@@ -266,9 +266,10 @@ namespace ArenaGUI2K4
 		/**
 		 * moEditBox: caption and a text field (typing through a focus widget). Returns true when the text was committed (Enter / focus lost).
 		 * bMasked draws the text as asterisks (GUIEditBox.bMaskText, password fields).
+		 * OnCommit applies the edit before page navigation, even if the field is no longer drawn.
 		 */
 		bool EditBox(uint32 Id, const FRect& R, const FString& Caption, FString& Value, const FString& Hint, float CaptionWidth = 0.5f,
-			int32 MaxLen = 24, bool bMasked = false);
+			int32 MaxLen = 24, bool bMasked = false, bool bSelectAllOnFocus = false, TFunction<void(const FString&)> OnCommit = {});
 		/**
 		 * GUIListBox (+ GUIVertScrollBar): rows in the list style, selection in STY2ListSelection, wheel / drag scrolling.
 		 * Returns true when Selected changed; bOutActivated on double click / Enter.
@@ -343,7 +344,9 @@ namespace ArenaGUI2K4
 		void DrawPopup();
 		void CaptionLabel(const FRect& R, const FString& Caption, EMenuState State) const;
 		float CaptionWidthFor(const FRect& R, const FString& Caption, float CaptionWidth) const;
-		void BeginTextEdit(uint32 Id, const FString& Value, int32 MaxLen);
+		void BeginTextEdit(uint32 Id, const FRect& R, const FString& Value, int32 MaxLen, bool bSelectAllOnFocus,
+			TFunction<void(const FString&)> OnCommit);
+		void UpdateTextEdit(const FRect& R);
 		void EndTextEdit(bool bCommit);
 
 		FArenaDraw D;
@@ -405,8 +408,11 @@ namespace ArenaGUI2K4
 		uint32 EditingId = 0;
 		FString EditText;
 		int32 EditMaxLen = 24;
-		bool bEditCommitted = false;
+		bool bEditSelectAll = false;
+		FRect EditRect;
+		TFunction<void(const FString&)> EditOnCommit;
 		uint32 CommittedId = 0;
+		FString CommittedText;
 		double EditStart = 0.0;
 		TSharedPtr<class SArenaGUITextSink> TextSink;
 		TSharedPtr<class SWidget> TextSinkHolder;
