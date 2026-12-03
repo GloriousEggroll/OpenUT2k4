@@ -12,6 +12,7 @@
 #include "ArenaUserSettings.h"
 #include "UScript/ArenaUScript.h"
 #include "ArenaPlayerSettingsTab.h"
+#include "ArenaPlayerController.h"
 
 #include "Engine/Engine.h"
 #include "Engine/World.h"
@@ -136,6 +137,9 @@ namespace ArenaGUI2K4PagesLocal
 			if (S == TEXT("Monitor"))             { R.Tab = TabDisplay; R.Section = 0; R.Kind = EKind::Combo; }
 			else if (S == TEXT("WindowMode") || S == TEXT("Resolution")) { R.Tab = TabDisplay; R.Section = 0; R.Kind = EKind::Spinner;
 				R.LocSection = TEXT("UT2K4Tab_DetailSettings"); R.LocKey = S == TEXT("Resolution") ? TEXT("VideoResolution.Caption") : nullptr; }
+			else if (S == TEXT("DoubleTapDodge")) { R.Tab = TabInput; R.Section = 1; R.Kind = EKind::Check; }
+			else if (S == TEXT("DodgeTapTime")) { R.Tab = TabInput; R.Section = 1; R.Kind = EKind::Spinner; }
+			else if (S == TEXT("WeaponViewShake")) { R.Tab = TabGame; R.Section = 1; R.Kind = EKind::Check; }
 			else if (S.StartsWith(TEXT("HDR")))   { R.Tab = TabDisplay; R.Section = 3; R.Kind = EKind::Spinner; }
 			else if (S == TEXT("Brightness"))     { R.Tab = TabDisplay; R.Section = 0; R.Kind = EKind::Slider; R.Order = 10; R.LocSection = TEXT("UT2K4Tab_DetailSettings"); R.LocKey = TEXT("BrightnessSlider.Caption"); }
 			else if (S == TEXT("RayTracing"))     { R.Tab = TabDisplay; R.Section = 1; R.Kind = EKind::Combo; }
@@ -216,6 +220,9 @@ namespace ArenaGUI2K4PagesLocal
 		if (S == TEXT("FOV")) return TEXT("Horizontal field of view in degrees");
 		if (S == TEXT("Sensitivity")) return TEXT("Mouse look speed in game");
 		if (S == TEXT("InvertY")) return TEXT("Moving the mouse forward looks down");
+		if (S == TEXT("DoubleTapDodge")) return TEXT("Tap a direction twice to dodge");
+		if (S == TEXT("DodgeTapTime")) return TEXT("Maximum time between directional taps");
+		if (S == TEXT("WeaponViewShake")) return TEXT("Allow the weapon to shake the view when firing");
 		if (S == TEXT("Crosshair")) return TEXT("The crosshair drawn in the middle of the screen");
 		if (S == TEXT("WindowMode")) return TEXT("Full screen, borderless or windowed");
 		if (S == TEXT("Resolution")) return TEXT("Screen resolution of the game");
@@ -274,6 +281,8 @@ namespace ArenaGUI2K4PagesLocal
 		const UArenaUserSettings* U = UArenaUserSettings::Get();
 		const FString S = Id.ToString();
 		if (S == TEXT("InvertY")) return U->bInvertY;
+		if (S == TEXT("DoubleTapDodge")) return U->bDoubleTapDodge;
+		if (S == TEXT("WeaponViewShake")) return U->bWeaponViewShake;
 		if (S == TEXT("TrackStats")) return U->bTrackStats;
 		if (S == TEXT("FullRayTracing")) return U->FullRayTracing != 0;
 		if (S == TEXT("LowLatency")) return U->LowLatency != 0;
@@ -322,6 +331,9 @@ namespace ArenaGUI2K4PagesLocal
 		const FString S = R.Id.ToString();
 		if (S == TEXT("Sensitivity")) U->MouseSensitivity = 1.f;
 		else if (S == TEXT("InvertY")) U->bInvertY = false;
+		else if (S == TEXT("DoubleTapDodge")) U->bDoubleTapDodge = true;
+		else if (S == TEXT("DodgeTapTime")) U->DodgeTapTime = 0.25f;
+		else if (S == TEXT("WeaponViewShake")) U->bWeaponViewShake = true;
 		else if (S == TEXT("FOV")) U->FOV = 100.f;
 		else if (S == TEXT("Crosshair")) U->Crosshair = 0;
 		else if (S == TEXT("Brightness")) U->Brightness = 0.f;
@@ -368,10 +380,12 @@ namespace ArenaGUI2K4PagesLocal
 			{ TEXT("UT2K4Tab_PlayerSettings"), TEXT("PlayerBK2.Caption"), TEXT("Misc."), 0.463047f, 0.017969f, 0.531719f, 0.573006f } };
 		case TabGame: return {
 			// GameBK3 "Stats" (the tab's other sections have no settings of ours yet)
-			{ TEXT("UT2K4Tab_GameSettings"), TEXT("GameBK3.Caption"), TEXT("Stats"), 0.014649f, 0.033853f, 0.449609f, 0.36f } };
+			{ TEXT("UT2K4Tab_GameSettings"), TEXT("GameBK3.Caption"), TEXT("Stats"), 0.014649f, 0.033853f, 0.449609f, 0.36f },
+			{ nullptr, nullptr, TEXT("Gameplay"), 0.49f, 0.033853f, 0.495f, 0.26f } };
 		case TabInput: return {
 			// InputBK1 "Options"
-			{ TEXT("UT2K4Tab_IForceSettings"), TEXT("InputBK1.Caption"), TEXT("Options"), 0.021641f, 0.028176f, 0.381328f, 0.655039f } };
+			{ nullptr, nullptr, TEXT("Mouse and Keyboard"), 0.015f, 0.025f, 0.48f, 0.42f },
+			{ nullptr, nullptr, TEXT("Dodge"), 0.51f, 0.025f, 0.475f, 0.34f } };
 		case TabHUD: return {
 			// GameBK "Options", GameBK1 "Visuals" (UT2K4Tab_HudSettings)
 			{ TEXT("UT2K4Tab_HudSettings"), TEXT("GameBK.Caption"), TEXT("Options"), 0.031797f, 0.057604f, 0.448633f, 0.901485f },
@@ -493,8 +507,120 @@ int32 ArenaGUI2K4Pages::FooterButtons(FGUI& G, const FRect& Footer, const TArray
 // Settings page
 // =================================================================================================
 
+void FSettingsPage::DrawBindings(FGUI& G)
+{
+	UArenaUserSettings* Settings = UArenaUserSettings::Get();
+	const TArray<FArenaBindingDefinition>& Definitions = UArenaUserSettings::GetBindingDefinitions();
+	SelectedBinding = FMath::Clamp(SelectedBinding, 0, Definitions.Num() - 1);
+	const FArenaBindingDefinition& Selected = Definitions[SelectedBinding];
+
+	if (BindingSlot != INDEX_NONE && !G.IsCapturingKey())
+	{
+		BindingSlot = INDEX_NONE;
+	}
+	if (BindingSlot != INDEX_NONE)
+	{
+		const FKey Key = G.GetCapturedKey();
+		if (Key.IsValid())
+		{
+			G.EndKeyCapture();
+			if (Key == EKeys::Escape || Key == EKeys::Gamepad_FaceButton_Right)
+			{
+				BindingMessage.Reset();
+			}
+			else
+			{
+				BindingMessage = Settings->SetKeyboardBinding(Selected.Id, BindingSlot, Key == EKeys::Delete ? FKey() : Key);
+				if (BindingMessage.IsEmpty())
+				{
+					if (AArenaPlayerController* Player = Cast<AArenaPlayerController>(G.GetPC()))
+					{
+						Player->RefreshKeyboardBindings();
+					}
+					const FArenaKeyboardBinding Updated = Settings->GetKeyboardBinding(Selected.Id);
+					UE_LOG(LogOpenUT2k4, Log, TEXT("Key bindings: %s primary=%s secondary=%s"),
+						*Selected.Id.ToString(), *Updated.Primary.GetFName().ToString(), *Updated.Secondary.GetFName().ToString());
+				}
+			}
+			BindingSlot = INDEX_NONE;
+		}
+	}
+	const bool bCapturing = BindingSlot != INDEX_NONE;
+	auto ActionLabel = [](const FArenaBindingDefinition& Definition)
+	{
+		return Definition.Label ? FString(Definition.Label)
+			: FString::Printf(TEXT("Weapon slot %s"), *Definition.Id.ToString().RightChop(4));
+	};
+	auto KeyLabel = [](const FKey& Key) { return Key.IsValid() ? Key.GetDisplayName().ToString() : FString(TEXT("Unbound")); };
+
+	G.PageBackground();
+	const FRect Header = G.Header(TEXT("Key Bindings"));
+	const FRect Footer = G.Footer(bCapturing ? TEXT("Press a key or mouse button. Delete clears the slot. Esc cancels.") : BindingMessage);
+	const FRect Page = G.Page();
+	const FRect Panel(Page.X + G.L(20), Header.B() + G.L(14), Page.W - G.L(40), Footer.Y - Header.B() - G.L(28));
+	const FRect List = G.Section(Panel.Sub(0.f, 0.f, 0.65f, 1.f), TEXT("Actions"));
+	const FRect Detail = G.Section(Panel.Sub(0.67f, 0.f, 0.33f, 0.55f), TEXT("Selected Action"));
+	TArray<FListItem> Rows;
+	for (const FArenaBindingDefinition& Definition : Definitions)
+	{
+		const FArenaKeyboardBinding Binding = Settings->GetKeyboardBinding(Definition.Id);
+		FListItem& Item = Rows.AddDefaulted_GetRef();
+		Item.Cells = { ActionLabel(Definition), KeyLabel(Binding.Primary), KeyLabel(Binding.Secondary) };
+	}
+	const TArray<FListColumn> Columns = {
+		{0.52f, EAlign::Left}, {0.24f, EAlign::Left}, {0.24f, EAlign::Left} };
+	bool bActivate = false;
+	if (G.List(FGUI::Id(TEXT("BindingActions")), List, Rows, SelectedBinding, bActivate, TEXT("Choose an action to edit."),
+		TEXT("UT2SmallFont"), false, &Columns))
+	{
+		BindingMessage.Reset();
+	}
+
+	const FArenaBindingDefinition& Current = Definitions[SelectedBinding];
+	const FArenaKeyboardBinding Keys = Settings->GetKeyboardBinding(Current.Id);
+	G.Label(Detail.Sub(0.08f, 0.10f, 0.84f, 0.16f), ActionLabel(Current));
+	for (int32 Slot = 0; Slot < 2; ++Slot)
+	{
+		const TCHAR* SlotLabel = Slot == 0 ? TEXT("Primary") : TEXT("Secondary");
+		const FString Label = FString::Printf(TEXT("%s: %s"), SlotLabel, *KeyLabel(Slot == 0 ? Keys.Primary : Keys.Secondary));
+		const bool bClicked = G.Button(FGUI::Id(TEXT("BindingSlot"), Slot), Detail.Sub(0.07f, 0.33f + Slot * 0.24f, 0.86f, 0.19f),
+			TEXT("FooterButton"), Label, TEXT("Choose a new key for this slot."), !bCapturing, EFontScale::Small);
+		if (!bCapturing && (bClicked || (bActivate && Slot == 0)))
+		{
+			BindingMessage.Reset();
+			BindingSlot = Slot;
+			G.BeginKeyCapture();
+			break;
+		}
+	}
+
+	const int32 Clicked = FooterButtons(G, Footer, { TEXT("BACK"), TEXT("RESET BINDINGS") },
+		{ TEXT("Return to Input settings"), TEXT("Restore default keyboard and mouse controls") }, { !bCapturing, !bCapturing });
+	if (Clicked == 1)
+	{
+		Settings->ResetKeyboardBindings();
+		BindingMessage = TEXT("Default bindings restored.");
+		if (AArenaPlayerController* Player = Cast<AArenaPlayerController>(G.GetPC()))
+		{
+			Player->RefreshKeyboardBindings();
+		}
+	}
+	if (Clicked == 0 || (!bCapturing && G.BackPressed()))
+	{
+		bBindingsOpen = false;
+		BindingSlot = INDEX_NONE;
+		G.ResetInteraction();
+		G.SetFocus(FGUI::Id(TEXT("OpenBindings")));
+	}
+}
+
 bool FSettingsPage::Draw(FGUI& G)
 {
+	if (bBindingsOpen)
+	{
+		DrawBindings(G);
+		return false;
+	}
 	static const TArray<FRow> AllRows = BuildRows();
 	// tabs that have rows (UT2K4SettingsPage.PanelCaption: Display, Audio, Player, Game, Input, Weapons, HUD)
 	struct FTabDef { int32 Tab; int32 LocIndex; const TCHAR* Fallback; const TCHAR* HintFallback; };
@@ -503,7 +629,7 @@ bool FSettingsPage::Draw(FGUI& G)
 		{ TabAudio, 1, TEXT("Audio"), TEXT("Volume levels") },
 		{ TabPlayer, 2, TEXT("Player"), TEXT("Your name and view") },
 		{ TabGame, 3, TEXT("Game"), TEXT("Gameplay and stats options") },
-		{ TabInput, 4, TEXT("Input"), TEXT("Mouse options") },
+		{ TabInput, 4, TEXT("Input"), TEXT("Mouse, keyboard and dodge options") },
 		{ TabHUD, 6, TEXT("HUD"), TEXT("Crosshair") },
 	};
 	TArray<int32> TabIds;
@@ -668,6 +794,19 @@ bool FSettingsPage::Draw(FGUI& G)
 	}
 
 	// tab extras
+	if (TabId == TabInput && Clients.IsValidIndex(0))
+	{
+		const FRect& C = Clients[0];
+		if (G.Button(FGUI::Id(TEXT("OpenBindings")), FRect(C.X + C.W * 0.05f, NextY[0] + G.L(8.f), C.W * 0.9f, RowH * 1.4f),
+			TEXT("FooterButton"), TEXT("KEY BINDINGS"), TEXT("Configure keyboard and mouse bindings")))
+		{
+			bBindingsOpen = true;
+			BindingMessage.Reset();
+			G.ResetInteraction();
+			G.SetFocus(0);
+			return false;
+		}
+	}
 	if (TabId == TabDisplay && Clients.IsValidIndex(2))
 	{
 		// GammaBar: 2K4Menus.Controls.Gamma test image in the Gamma Test section

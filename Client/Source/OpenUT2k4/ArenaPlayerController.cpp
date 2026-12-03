@@ -95,13 +95,37 @@ void AArenaPlayerController::CreateInputActions()
 	}
 
 	MappingContext = NewObject<UInputMappingContext>(this, TEXT("IMC_Arena"));
+	ConfigureInputMappings();
+}
+
+void AArenaPlayerController::ConfigureInputMappings()
+{
 	UInputMappingContext* IMC = MappingContext;
+	IMC->UnmapAll();
+	const UArenaUserSettings* Settings = UArenaUserSettings::Get();
 
 	auto Add = [this](const TCHAR* Name, EInputActionValueType Type) -> UInputAction*
 	{
-		UInputAction* A = PCMakeAction(this, Name, Type);
-		Actions.Add(FName(Name), A);
-		return A;
+		TObjectPtr<UInputAction>& Action = Actions.FindOrAdd(FName(Name));
+		if (!Action)
+		{
+			Action = PCMakeAction(this, Name, Type);
+		}
+		return Action;
+	};
+
+	auto MapBinding = [IMC, Settings](UInputAction* Action, FName Bind, UInputModifier* First = nullptr, UInputModifier* Second = nullptr)
+	{
+		const FArenaKeyboardBinding Binding = Settings->GetKeyboardBinding(Bind);
+		for (const FKey& Key : { Binding.Primary, Binding.Secondary })
+		{
+			if (Key.IsValid() && !Key.IsGamepadKey() && !Key.IsAnalog() && Key != EKeys::AnyKey && Key != EKeys::Escape)
+			{
+				FEnhancedActionKeyMapping& Mapping = IMC->MapKey(Action, Key);
+				if (First) Mapping.Modifiers.Add(First);
+				if (Second) Mapping.Modifiers.Add(Second);
+			}
+		}
 	};
 
 	auto Swizzle = [IMC]() -> UInputModifier*
@@ -124,15 +148,10 @@ void AArenaPlayerController::CreateInputActions()
 	// ---- movement ----
 	UInputAction* Move = Add(TEXT("Move"), EInputActionValueType::Axis2D);
 	{
-		// D = +X (right), A = -X, W = +Y (forward), S = -Y
-		IMC->MapKey(Move, EKeys::D);
-		IMC->MapKey(Move, EKeys::A).Modifiers.Add(Negate());
-		IMC->MapKey(Move, EKeys::W).Modifiers.Add(Swizzle());
-		{
-			FEnhancedActionKeyMapping& M = IMC->MapKey(Move, EKeys::S);
-			M.Modifiers.Add(Swizzle());
-			M.Modifiers.Add(Negate());
-		}
+		MapBinding(Move, TEXT("MoveRight"));
+		MapBinding(Move, TEXT("MoveLeft"), Negate());
+		MapBinding(Move, TEXT("MoveForward"), Swizzle());
+		MapBinding(Move, TEXT("MoveBack"), Swizzle(), Negate());
 		IMC->MapKey(Move, EKeys::Gamepad_Left2D).Modifiers.Add(DeadZone());
 	}
 
@@ -143,62 +162,59 @@ void AArenaPlayerController::CreateInputActions()
 	IMC->MapKey(PadLook, EKeys::Gamepad_Right2D).Modifiers.Add(DeadZone());
 
 	UInputAction* Jump = Add(TEXT("Jump"), EInputActionValueType::Boolean);
-	IMC->MapKey(Jump, EKeys::SpaceBar);
+	MapBinding(Jump, TEXT("Jump"));
 	IMC->MapKey(Jump, EKeys::Gamepad_FaceButton_Bottom);
 
 	UInputAction* Crouch = Add(TEXT("Crouch"), EInputActionValueType::Boolean);
-	IMC->MapKey(Crouch, EKeys::C);
-	IMC->MapKey(Crouch, EKeys::LeftControl);
+	MapBinding(Crouch, TEXT("Crouch"));
 	IMC->MapKey(Crouch, EKeys::Gamepad_RightThumbstick);
 
 	// UT2004 "Walking" (hold): WalkingPct speed, no walking off ledges
 	UInputAction* Walk = Add(TEXT("Walk"), EInputActionValueType::Boolean);
-	IMC->MapKey(Walk, EKeys::LeftShift);
+	MapBinding(Walk, TEXT("Walk"));
 
 	// Dodge key: dodge towards the held movement keys (same rules as a double tap)
 	UInputAction* DodgeKey = Add(TEXT("Dodge"), EInputActionValueType::Boolean);
-	IMC->MapKey(DodgeKey, EKeys::V);
+	MapBinding(DodgeKey, TEXT("Dodge"));
 	IMC->MapKey(DodgeKey, EKeys::Gamepad_FaceButton_Right);
 
 	// ---- weapons ----
 	UInputAction* Fire = Add(TEXT("Fire"), EInputActionValueType::Boolean);
-	IMC->MapKey(Fire, EKeys::LeftMouseButton);
+	MapBinding(Fire, TEXT("Fire"));
 	IMC->MapKey(Fire, EKeys::Gamepad_RightTrigger);
 
 	UInputAction* AltFire = Add(TEXT("AltFire"), EInputActionValueType::Boolean);
-	IMC->MapKey(AltFire, EKeys::RightMouseButton);
+	MapBinding(AltFire, TEXT("AltFire"));
 	IMC->MapKey(AltFire, EKeys::Gamepad_LeftTrigger);
 
 	UInputAction* NextWeapon = Add(TEXT("NextWeapon"), EInputActionValueType::Boolean);
-	IMC->MapKey(NextWeapon, EKeys::MouseScrollUp);
+	MapBinding(NextWeapon, TEXT("NextWeapon"));
 	IMC->MapKey(NextWeapon, EKeys::Gamepad_RightShoulder);
 
 	UInputAction* PrevWeapon = Add(TEXT("PrevWeapon"), EInputActionValueType::Boolean);
-	IMC->MapKey(PrevWeapon, EKeys::MouseScrollDown);
+	MapBinding(PrevWeapon, TEXT("PrevWeapon"));
 	IMC->MapKey(PrevWeapon, EKeys::Gamepad_LeftShoulder);
 
-	const FKey SlotKeys[10] = { EKeys::Zero, EKeys::One, EKeys::Two, EKeys::Three, EKeys::Four,
-		EKeys::Five, EKeys::Six, EKeys::Seven, EKeys::Eight, EKeys::Nine };
 	for (int32 i = 0; i < 10; ++i)
 	{
 		const FString Name = FString::Printf(TEXT("Slot%d"), i);
 		UInputAction* SlotAction = Add(*Name, EInputActionValueType::Boolean);
-		IMC->MapKey(SlotAction, SlotKeys[i]);
+		MapBinding(SlotAction, FName(*Name));
 	}
 
 	// ---- direction taps (dodge / combos) ----
 	UInputAction* TapF = Add(TEXT("TapForward"), EInputActionValueType::Boolean);
-	IMC->MapKey(TapF, EKeys::W);
+	MapBinding(TapF, TEXT("MoveForward"));
 	UInputAction* TapB = Add(TEXT("TapBack"), EInputActionValueType::Boolean);
-	IMC->MapKey(TapB, EKeys::S);
+	MapBinding(TapB, TEXT("MoveBack"));
 	UInputAction* TapL = Add(TEXT("TapLeft"), EInputActionValueType::Boolean);
-	IMC->MapKey(TapL, EKeys::A);
+	MapBinding(TapL, TEXT("MoveLeft"));
 	UInputAction* TapR = Add(TEXT("TapRight"), EInputActionValueType::Boolean);
-	IMC->MapKey(TapR, EKeys::D);
+	MapBinding(TapR, TEXT("MoveRight"));
 
 	// ---- misc ----
 	UInputAction* Scoreboard = Add(TEXT("Scoreboard"), EInputActionValueType::Boolean);
-	IMC->MapKey(Scoreboard, EKeys::Tab);
+	MapBinding(Scoreboard, TEXT("Scoreboard"));
 	IMC->MapKey(Scoreboard, EKeys::Gamepad_Special_Left);
 
 	UInputAction* Pause = Add(TEXT("Pause"), EInputActionValueType::Boolean);
@@ -206,21 +222,20 @@ void AArenaPlayerController::CreateInputActions()
 	IMC->MapKey(Pause, EKeys::Gamepad_Special_Right);
 
 	UInputAction* Suicide = Add(TEXT("Suicide"), EInputActionValueType::Boolean);
-	IMC->MapKey(Suicide, EKeys::K);
+	MapBinding(Suicide, TEXT("Suicide"));
 
 	UInputAction* Use = Add(TEXT("Use"), EInputActionValueType::Boolean);
-	IMC->MapKey(Use, EKeys::E);
+	MapBinding(Use, TEXT("Use"));
 	IMC->MapKey(Use, EKeys::Gamepad_FaceButton_Left);
 
 	UInputAction* TranslocatorKey = Add(TEXT("Translocator"), EInputActionValueType::Boolean);
-	IMC->MapKey(TranslocatorKey, EKeys::Q);
+	MapBinding(TranslocatorKey, TEXT("Translocator"));
 
 	// chat (ArenaChat.h): DefUser.ini T=Talk, R=TeamTalk; Y also opens team chat (a common rebinding, unused otherwise)
 	UInputAction* Talk = Add(TEXT("Talk"), EInputActionValueType::Boolean);
-	IMC->MapKey(Talk, EKeys::T);
+	MapBinding(Talk, TEXT("Talk"));
 	UInputAction* TeamTalk = Add(TEXT("TeamTalk"), EInputActionValueType::Boolean);
-	IMC->MapKey(TeamTalk, EKeys::R);
-	IMC->MapKey(TeamTalk, EKeys::Y);
+	MapBinding(TeamTalk, TEXT("TeamTalk"));
 
 	UInputAction* MenuUp = Add(TEXT("MenuUp"), EInputActionValueType::Boolean);
 	IMC->MapKey(MenuUp, EKeys::Up);
@@ -244,9 +259,24 @@ void AArenaPlayerController::CreateInputActions()
 
 	// ---- quick sensitivity hotkeys ----
 	UInputAction* SensDown = Add(TEXT("SensitivityDown"), EInputActionValueType::Boolean);
-	IMC->MapKey(SensDown, EKeys::LeftBracket);
+	MapBinding(SensDown, TEXT("SensitivityDown"));
 	UInputAction* SensUp = Add(TEXT("SensitivityUp"), EInputActionValueType::Boolean);
-	IMC->MapKey(SensUp, EKeys::RightBracket);
+	MapBinding(SensUp, TEXT("SensitivityUp"));
+}
+
+void AArenaPlayerController::RefreshKeyboardBindings()
+{
+	if (MappingContext && IsLocalController())
+	{
+		ConfigureInputMappings();
+		if (ULocalPlayer* LocalPlayer = GetLocalPlayer())
+		{
+			if (UEnhancedInputLocalPlayerSubsystem* Subsystem = LocalPlayer->GetSubsystem<UEnhancedInputLocalPlayerSubsystem>())
+			{
+				Subsystem->RequestRebuildControlMappings(FModifyContextOptions(), EInputMappingRebuildType::RebuildWithFlush);
+			}
+		}
+	}
 }
 
 void AArenaPlayerController::AddMappingContextToSubsystem()
@@ -345,6 +375,21 @@ void AArenaPlayerController::BeginPlay()
 		SetInputMode(FInputModeGameOnly());
 		UArenaUserSettings::Get()->ApplyAudio();
 	}
+}
+
+void AArenaPlayerController::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	if (MappingContext)
+	{
+		if (ULocalPlayer* LocalPlayer = GetLocalPlayer())
+		{
+			if (UEnhancedInputLocalPlayerSubsystem* Subsystem = LocalPlayer->GetSubsystem<UEnhancedInputLocalPlayerSubsystem>())
+			{
+				Subsystem->RemoveMappingContext(MappingContext);
+			}
+		}
+	}
+	Super::EndPlay(EndPlayReason);
 }
 
 void AArenaPlayerController::OnPossess(APawn* InPawn)

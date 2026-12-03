@@ -149,11 +149,15 @@ public:
 	/** Console commands we do not know go to a UT2004 server mod's exec functions (UTComp's "mymenu"): Net/UE2NetModMenus.h. */
 	virtual bool ProcessConsoleExec(const TCHAR* Cmd, FOutputDevice& Ar, UObject* Executor) override;
 	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+	/** Refreshes the local Enhanced Input context after a binding edit. */
+	void RefreshKeyboardBindings();
 	virtual void OnPossess(APawn* InPawn) override;
 	virtual void OnUnPossess() override;
 
 protected:
 	void CreateInputActions();
+	void ConfigureInputMappings();
 	// input handlers
 	void OnMove(const FInputActionValue& Value);
 	void OnLook(const FInputActionValue& Value);

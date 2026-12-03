@@ -308,6 +308,10 @@ namespace ArenaGUI2K4
 		int32 TabStep() const { return TabDir; }
 		/** Closes an open combo list / text field (page changes). */
 		void ResetInteraction();
+		void BeginKeyCapture();
+		void EndKeyCapture();
+		bool IsCapturingKey() const { return bCapturingKey; }
+		FKey GetCapturedKey() const { return CapturedKey; }
 		/** True while a text field is edited (keys go to the text). */
 		bool IsEditingText() const { return EditingId != 0; }
 		/** Lets another text sink (the content setup path field) receive keys: the GUI then does not consume them. */
@@ -363,6 +367,8 @@ namespace ArenaGUI2K4
 		bool bDoubleClick = false;
 		int32 Wheel = 0;
 		TArray<FKey> Keys;
+		bool bCapturingKey = false;
+		FKey CapturedKey;
 		TArray<TCHAR> Chars;
 		bool bShift = false;
 		bool bCtrl = false;
