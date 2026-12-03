@@ -174,6 +174,8 @@ UCLASS() class OPENUT2K4_API AWeap_RailRifle : public AArenaWeapon
 	GENERATED_BODY()
 public:
 	AWeap_RailRifle();
+	bool IsLightningScopeActive() const;
+	float GetScopeCharge() const;
 	virtual float GetZoomFOV() const override;
 	virtual void StartFire(uint8 Mode) override;
 	virtual void StopFire(uint8 Mode) override;
@@ -183,6 +185,8 @@ protected:
 	virtual void BuildViewModel() override;
 	virtual void FireHitscan(uint8 Mode, float ChargeAlpha) override;
 	float ZoomLevel = 0.f;
+	virtual void PlayFireEffects(uint8 Mode, float ChargeAlpha) override;
+	float ScopeShotTime = -100.f;
 	bool bZoomingIn = false;
 };
 

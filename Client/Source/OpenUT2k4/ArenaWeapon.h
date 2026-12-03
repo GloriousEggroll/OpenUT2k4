@@ -298,7 +298,7 @@ protected:
 	void UpdateLiveBeam(uint8 Mode);
 	void HideLiveBeam();
 	/** Sound, muzzle flash and recoil for a shot. */
-	void PlayFireEffects(uint8 Mode, float ChargeAlpha);
+	virtual void PlayFireEffects(uint8 Mode, float ChargeAlpha);
 	/** If completely out of ammo, ask the owner to switch. Returns true if a switch was requested. */
 	bool CheckOutOfAmmo();
 	AController* GetOwnerController() const;

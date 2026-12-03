@@ -6,6 +6,7 @@
 #include "ArenaDamage.h"
 #include "ArenaGameMode.h"
 #include "ArenaPickup.h"
+#include "ArenaPlayerController.h"
 #include "ArenaProjectile.h"
 #include "ArenaTypes.h"
 #include "ArenaWeapon.h"
@@ -19,6 +20,8 @@
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
+#include "EnhancedPlayerInput.h"
+#include "InputAction.h"
 #include "GameFramework/Controller.h"
 #include "GameFramework/ProjectileMovementComponent.h"
 
@@ -254,6 +257,86 @@ bool UArenaMoveTestSubsystem::TickWeaponTest(const FString& T, float DeltaTime)
 		return true;
 	}
 
+	if (T == TEXT("w_lightningscope"))
+	{
+		auto* PC = Cast<AArenaPlayerController>(C->GetController());
+		auto* Input = PC ? Cast<UEnhancedPlayerInput>(PC->PlayerInput) : nullptr;
+		auto* Look = PC ? FindObject<UInputAction>(PC, TEXT("Look")) : nullptr;
+		auto* Behind = IConsoleManager::Get().FindConsoleVariable(TEXT("arena.BehindView"));
+		if (!Input || !Look || !Behind) { Result(TEXT("look_action"),1,0,TEXT("flag")); FinishTest(); return true; }
+		if (SubPhase == 0)
+		{
+			Behind->Set(0, ECVF_SetByCode);
+			for (TActorIterator<AArenaPickup> It(GetWorld()); It; ++It)
+			{
+				if (It->GetPickupType() != EArenaPickupType::Weapon || It->GetWeaponClass() != AWeap_RailRifle::StaticClass()) continue;
+				C->SetActorLocation(It->GetActorLocation() + FVector(0,0,15), false, nullptr, ETeleportType::TeleportPhysics);
+				break;
+			}
+			NextSub();
+			return true;
+		}
+		auto* W = Cast<AWeap_RailRifle>(C->FindWeapon(AWeap_RailRifle::StaticClass()));
+		if (!W)
+		{
+			if (SubTime < 2.f) return true;
+			Result(TEXT("rail_pickup"),1,0,TEXT("flag")); FinishTest(); return true;
+		}
+		if (SubPhase == 1) { C->SwitchToWeapon(W); NextSub(); }
+		else if (SubPhase == 2 && SubTime >= 1.5f)
+		{
+			if (SubIndex == 1 || SubIndex == 2) C->StartFire(1);
+			NextSub();
+		}
+		else if (SubPhase == 3 && SubTime >= (SubIndex == 1 ? 0.5f : 1.1f))
+		{
+			if (SubIndex == 1 || SubIndex == 2) C->StopFire(1);
+			PC->SetControlRotation(FRotator(0.f, 90.f, 0.f));
+			MarkF = PC->GetDesiredFOV43();
+			if (SubIndex == 1) Result(TEXT("half_second_fov"),46.f,MarkF,TEXT("deg"),3.f);
+			if (SubIndex == 2) Result(TEXT("full_fov"),10.8f,MarkF,TEXT("deg"),0.02);
+			Input->InjectInputForAction(Look, FInputActionValue(FVector2D(64,64)));
+			NextSub();
+		}
+		else if (SubPhase == 4 && SubTime >= 0.12f)
+		{
+			const FRotator Rotation = PC->GetControlRotation().GetNormalized();
+			const float Yaw = FMath::Abs(FMath::FindDeltaAngleDegrees(90.f, float(Rotation.Yaw)));
+			const float Pitch = FMath::Abs(Rotation.Pitch);
+			if (SubIndex == 0)
+			{
+				Mark = FVector(Yaw,Pitch,MarkF);
+				Result(TEXT("both_axes_rotate"),1,Yaw > 0.01f && Pitch > 0.01f,TEXT("flag"));
+			}
+			Note(FString::Printf(TEXT("scope stage %d FOV %.2f yaw %.3f pitch %.3f"), SubIndex, MarkF, Yaw, Pitch));
+			Result(TEXT("turn_yaw"), Mark.X * MarkF / Mark.Z, Yaw, TEXT("deg"), 0.015);
+			Result(TEXT("turn_pitch"), Mark.Y * MarkF / Mark.Z, Pitch, TEXT("deg"), 0.015);
+			const bool bScoped = SubIndex == 1 || SubIndex == 2;
+			Result(TEXT("scope_active"),bScoped,W->IsLightningScopeActive(),TEXT("flag"));
+			auto* Mesh = W->FindComponentByClass<USkeletalMeshComponent>();
+			Result(TEXT("weapon_visible"),!bScoped,Mesh && Mesh->IsVisible(),TEXT("flag"));
+			Shot(FString::Printf(TEXT("stage%d"),SubIndex));
+			NextSub();
+		}
+		else if (SubPhase == 5 && SubTime >= 0.25f)
+		{
+			if (SubIndex == 2) { C->StartFire(0); C->StopFire(0); NextSub(); return true; }
+			if (SubIndex == 1) { C->StartFire(1); C->StopFire(1); }
+			if (++SubIndex == 4) { Behind->Set(1, ECVF_SetByCode); FinishTest(); return true; }
+			SubPhase = 2; SubTime = 0.f;
+		}
+		else if (SubPhase == 6 && SubTime >= 0.25f)
+		{
+			Result(TEXT("scope_recharging"),1,W->GetScopeCharge() > 0.f && W->GetScopeCharge() < 1.f,TEXT("flag"));
+			Shot(TEXT("recharging")); NextSub();
+		}
+		else if (SubPhase == 7 && SubTime >= 1.6f)
+		{
+			Result(TEXT("scope_ready"),1.f,W->GetScopeCharge(),TEXT("fraction"));
+			C->StartFire(1); C->StopFire(1); ++SubIndex; SubPhase = 2; SubTime = 0.f;
+		}
+		return true;
+	}
 	// ---------------------------------------------------------------- projectile speed, acceleration, gravity, lifespan
 	if (T == TEXT("w_proj"))
 	{

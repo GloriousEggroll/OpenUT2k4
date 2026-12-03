@@ -1600,6 +1600,24 @@ AWeap_RailRifle::AWeap_RailRifle()
 	FireModes[0].WarnTargetPct = 0.5f;
 }
 
+bool AWeap_RailRifle::IsLightningScopeActive() const
+{
+	// The Classic Sniper Rifle inherits the zoom controls but has different optics.
+	return GetClass() == AWeap_RailRifle::StaticClass() && GetZoomFOV() > 0.f;
+}
+
+void AWeap_RailRifle::PlayFireEffects(uint8 Mode, float ChargeAlpha)
+{
+	Super::PlayFireEffects(Mode, ChargeAlpha);
+	if (Mode == 0) ScopeShotTime = GetWorldTime();
+}
+
+float AWeap_RailRifle::GetScopeCharge() const
+{
+	const float Refire = FMath::Max(0.001f, FireModes[0].RefireTime * GetRefireScale());
+	return FMath::Clamp((GetWorldTime() - ScopeShotTime) / Refire, 0.f, 1.f);
+}
+
 float AWeap_RailRifle::GetZoomFOV() const
 {
 	// PlayerController zoom (SniperRifle: ToggleZoom on alt press, StopZoom on release): ZoomLevel grows 1 per
@@ -1650,6 +1668,10 @@ void AWeap_RailRifle::Tick(float DeltaSeconds)
 	if (bZoomingIn && bEquipped)
 	{
 		ZoomLevel = FMath::Min(ZoomLevel + DeltaSeconds, 0.9f);
+	}
+	if (bEquipped && ViewRoot && ViewRoot->IsVisible() == IsLightningScopeActive())
+	{
+		ViewRoot->SetVisibility(!IsLightningScopeActive(), true);
 	}
 }
 
