@@ -1,8 +1,25 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "InputCoreTypes.h"
 #include "UObject/Object.h"
 #include "ArenaUserSettings.generated.h"
+
+USTRUCT()
+struct FArenaKeyboardBinding
+{
+	GENERATED_BODY()
+
+	UPROPERTY() FKey Primary;
+	UPROPERTY() FKey Secondary;
+};
+
+struct FArenaBindingDefinition
+{
+	FName Id;
+	const TCHAR* Label;
+	FArenaKeyboardBinding Default;
+};
 
 /**
  * Persistent user preferences (stored in Game.ini under [/Script/OpenUT2k4.ArenaUserSettings]).
@@ -27,8 +44,17 @@ public:
 	/** Push the volume setting to the main audio device. */
 	void ApplyAudio() const;
 
+	static const TArray<FArenaBindingDefinition>& GetBindingDefinitions();
+	FArenaKeyboardBinding GetKeyboardBinding(FName Id) const;
+	/** Assigns or clears one slot. A non-empty result explains why an assignment was refused. */
+	FString SetKeyboardBinding(FName Id, int32 Slot, const FKey& Key);
+	void ResetKeyboardBindings();
+
+	static constexpr float MinDodgeTapTime = 0.05f;
+	static constexpr float MaxDodgeTapTime = 0.50f;
+
 	// ---- shared adjustable settings (used by the main menu and the in-game pause menu) ----
-	/** Ids of the adjustable rows, in display order: Sensitivity, InvertY, FOV, Crosshair, HudScale, HudWidth, HudWidthPercent, Brightness, RayTracing, FullRayTracing, Upscaler, UpscalerQuality, FSRSharpness, LowLatency, Volume, MusicVolume, Monitor, WindowMode, Resolution, HDR, HDRPeak, HDRPaperWhite. */
+	/** Ids of adjustable rows, in display order. */
 	static const TArray<FName>& GetAdjustableSettingIds();
 	/** Id of the crosshair row (the HUD draws a preview next to it). */
 	static FName CrosshairSettingId() { return FName(TEXT("Crosshair")); }
@@ -72,6 +98,9 @@ public:
 	// ---- controls / view ----
 	UPROPERTY(config) float MouseSensitivity = 1.f;
 	UPROPERTY(config) bool bInvertY = false;
+	UPROPERTY(config) bool bDoubleTapDodge = true;
+	UPROPERTY(config) float DodgeTapTime = 0.25f;
+	UPROPERTY(config) TMap<FName, FArenaKeyboardBinding> KeyboardBindings;
 	/** UT2004 GameInfo.bWeaponShouldViewShake ("Weapons Shake View"): firing weapons shake the shooter's view
 	 * (PlayerController.WeaponShakeView). Explosions, damage and vehicle blasts shake the view regardless, as in UT2004. */
 	UPROPERTY(config) bool bWeaponViewShake = true;

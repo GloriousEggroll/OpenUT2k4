@@ -760,6 +760,7 @@ namespace ArenaGUI2K4
 		double ActiveUntil = 0.0;
 		bool bInternalText = false;
 		bool bExternalText = false;
+		bool bBindingCapture = false;
 		// gamepad stick / button auto repeat
 		FKey HeldPad;
 		double HeldSince = 0.0, NextRepeat = 0.0;
@@ -816,9 +817,13 @@ namespace ArenaGUI2K4
 		virtual bool HandleKeyDownEvent(FSlateApplication& SlateApp, const FKeyEvent& InKeyEvent) override
 		{
 			const FKey K = InKeyEvent.GetKey();
-			if (!IsActive() || bInternalText || bExternalText || IsPassThrough(K))
+			if (!IsActive() || bInternalText || bExternalText || (!bBindingCapture && IsPassThrough(K)))
 			{
 				return false;
+			}
+			if (bBindingCapture && InKeyEvent.IsRepeat())
+			{
+				return true;
 			}
 			FGuiEvent E;
 			E.Key = K;
@@ -841,7 +846,7 @@ namespace ArenaGUI2K4
 			{
 				HeldPad = FKey();
 			}
-			return IsActive() && !bInternalText && !bExternalText && !IsPassThrough(K);
+			return IsActive() && !bInternalText && !bExternalText && (bBindingCapture || !IsPassThrough(K));
 		}
 
 		virtual bool HandleAnalogInputEvent(FSlateApplication& SlateApp, const FAnalogInputEvent& InEvent) override
@@ -1025,12 +1030,30 @@ FGUI::FGUI()
 
 FGUI::~FGUI()
 {
+	EndKeyCapture();
 	EndTextEdit(false);
 }
 
 uint32 FGUI::Id(const TCHAR* Name, int32 Index)
 {
 	return HashCombine(GetTypeHash(FString(Name)), GetTypeHash(Index + 7919)) | 1u;
+}
+
+void FGUI::BeginKeyCapture()
+{
+	ResetInteraction();
+	bCapturingKey = true;
+	FArenaGUIInput::Get().bBindingCapture = true;
+}
+
+void FGUI::EndKeyCapture()
+{
+	if (bCapturingKey)
+	{
+		bCapturingKey = false;
+		CapturedKey = FKey();
+		FArenaGUIInput::Get().bBindingCapture = false;
+	}
 }
 
 void FGUI::Begin(UCanvas* Canvas, APlayerController* InPC, bool bCaptureInput)
@@ -1075,6 +1098,29 @@ void FGUI::Begin(UCanvas* Canvas, APlayerController* InPC, bool bCaptureInput)
 	{
 		In.ActiveUntil = T + 0.25;
 		In.bInternalText = EditingId != 0;
+		In.bBindingCapture = bCapturingKey;
+		if (bCapturingKey)
+		{
+			CapturedKey = FKey();
+			for (const FGuiEvent& Event : In.Queue)
+			{
+				if (Event.Type == FGuiEvent::EType::Wheel && !FMath::IsNearlyZero(Event.Delta))
+				{
+					CapturedKey = Event.Delta > 0.f ? EKeys::MouseScrollUp : EKeys::MouseScrollDown;
+				}
+				else if (Event.Type == FGuiEvent::EType::Key || Event.Type == FGuiEvent::EType::MouseDown ||
+					Event.Type == FGuiEvent::EType::DoubleClick)
+				{
+					CapturedKey = Event.Key;
+				}
+				if (CapturedKey.IsValid())
+				{
+					break;
+				}
+			}
+			In.Queue.Reset();
+			return;
+		}
 		float MX = 0.f, MY = 0.f;
 		// an injected click keeps its position for its press and release frames
 		if (InjectedRelease == 0 && InjectedClicks.Num() == 0 && InPC && InPC->GetMousePosition(MX, MY))
@@ -1182,6 +1228,7 @@ void FGUI::ConsumeKey(const FKey& K)
 
 void FGUI::ResetInteraction()
 {
+	EndKeyCapture();
 	PopupId = 0;
 	PopupResultId = 0;
 	CaptureId = 0;

@@ -46,6 +46,13 @@ namespace ArenaGUI2K4Pages
 		bool bOpenStatsTab = false;
 		/** Draws the page; returns true when the player chose BACK / Esc (settings are saved). */
 		OPENUT2K4_API bool Draw(FGUI& G);
+
+	private:
+		void DrawBindings(FGUI& G);
+		bool bBindingsOpen = false;
+		int32 SelectedBinding = 0;
+		int32 BindingSlot = INDEX_NONE;
+		FString BindingMessage;
 	};
 
 	// ---- Instant Action data ----
