@@ -60,8 +60,8 @@ namespace ArenaDisplay
 	FIntPoint StepResolution(int32 Dir);
 	/** Aspect label of a size: "16:9", "16:10", "21:9", "32:9", "4:3", ... or "2.40:1". */
 	FString GetAspectText(FIntPoint Size);
-	/** Apply the window mode and resolution settings now (and store them in GameUserSettings.ini for the next start). */
-	void ApplyWindowSettings();
+	/** Queue a window mode or resolution change outside viewport drawing. */
+	void RequestWindowSettings();
 }
 
 /** Applies the monitor choice once the game window exists (and again after the window mode changes), the window mode / resolution settings and HDR. */
