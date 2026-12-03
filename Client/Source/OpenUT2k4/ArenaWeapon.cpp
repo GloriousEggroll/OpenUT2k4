@@ -1,4 +1,5 @@
 #include "ArenaWeapon.h"
+#include "ArenaWeaponAnimInstance.h"
 #include "ArenaUE2Effects.h"
 #include "ArenaEmitters.h"
 #include "ArenaWeaponHand.h"
@@ -172,11 +173,12 @@ void AArenaWeapon::Unequip()
 		HoldAnimMode = 255;
 		bViewShown = false;
 		PutDownEndTime = -1.f;
-		if (bWasShown && ArenaOwner && !ArenaOwner->IsDead() && PlayViewAnim(Art->PutDownAnim, false, 0.2f))
+		if (bWasShown && ArenaOwner && !ArenaOwner->IsDead() && PlayViewAnim(Art->PutDownAnim, false, Art->LowerRate > 0.f ? 0.f : 0.2f, 0.f,
+			Art->LowerRate > 0.f ? Art->LowerRate : 1.f))
 		{
 			// Keep the mesh up while it is put away; the next weapon appears afterwards.
 			ViewMesh->SetVisibility(true);
-			PutDownEndTime = GetWorldTime() + 0.2f;
+			PutDownEndTime = Art->LowerRate > 0.f ? GetWorldTime() + PutDownTime : ViewAnimEndTime;
 		}
 	}
 }
@@ -361,13 +363,9 @@ void AArenaWeapon::StartFire(uint8 Mode)
 		return;
 	}
 
-	if (ViewMesh && Art && Art->HoldAnim[Mode] && bViewShown)
+	if (FM.PreFireTime <= 0.f || !Art || !Art->bMechanicalView)
 	{
-		if (PlayViewAnim(Art->HoldAnim[Mode], Art->bLoopHold[Mode]))
-		{
-			HoldAnimMode = Mode;
-			ViewAnimEndTime = TNumericLimits<float>::Max();
-		}
+		StartViewHold(Mode);
 	}
 
 	if (FM.FireType == EArenaFireType::Shield)
@@ -389,6 +387,21 @@ void AArenaWeapon::StartFire(uint8 Mode)
 		AdvanceFireTime(Mode, Now);
 		CheckOutOfAmmo();
 	}
+}
+
+void AArenaWeapon::StartViewHold(uint8 Mode)
+{
+	if (Art && Art->HoldAnim[Mode] && bViewShown &&
+		PlayViewAnim(Art->HoldAnim[Mode], Art->bLoopHold[Mode], 0.f, 0.f,
+			Art->HoldRate[Mode] / (Art->bScaleHoldWithRefire ? GetRefireScale() : 1.f), Art->FireTweenTime))
+	{
+		HoldAnimMode = Mode;
+	}
+}
+
+const TCHAR* AArenaWeapon::GetShotAnim(uint8 Mode, float ChargeAlpha) const
+{
+	return Art->FireAnim[Mode];
 }
 
 void AArenaWeapon::AdvanceFireTime(uint8 Mode, float Now)
@@ -641,9 +654,11 @@ void AArenaWeapon::PlayFireEffects(uint8 Mode, float ChargeAlpha)
 
 	if (ViewMesh && Art && bViewShown && Art->FireAnim[Mode] && HoldAnimMode != Mode)
 	{
-		// Fit the shot animation into the refire time so rapid fire never lags behind
+		// A new shot interrupts the stock clip at its authored playback rate.
 		const float Refire = FMath::Max(0.05f, FM.RefireTime * GetRefireScale());
-		if (PlayViewAnim(Art->FireAnim[Mode], false, 0.f, Refire))
+		const float Rate = Art->ShotRate[Mode];
+		if (PlayViewAnim(GetShotAnim(Mode, ChargeAlpha), false, 0.f, Rate > 0.f ? 0.f : Refire,
+			Rate > 0.f ? Rate / GetRefireScale() : 1.f, Art->FireTweenTime))
 		{
 			HoldAnimMode = 255;
 		}
@@ -720,10 +735,9 @@ bool AArenaWeapon::SetNetFireHeld(uint8 Mode, bool bHeld, bool bReady)
 	{
 		// as StartFire: WeaponFire.PlayStartHold (the charge / hold animation), the shield's start sound
 		ChargeStart[Mode] = GetWorldTime();
-		if (ViewMesh && Art && Art->HoldAnim[Mode] && bViewShown && PlayViewAnim(Art->HoldAnim[Mode], Art->bLoopHold[Mode]))
+		if (FM.PreFireTime <= 0.f || !Art || !Art->bMechanicalView)
 		{
-			HoldAnimMode = Mode;
-			ViewAnimEndTime = TNumericLimits<float>::Max();
+			StartViewHold(Mode);
 		}
 		if (FM.FireType == EArenaFireType::Shield)
 		{
@@ -1634,7 +1648,14 @@ void AArenaWeapon::SetupImportedViewModel()
 	ViewMesh->SetOnlyOwnerSee(true);
 	// Drawn with its own field of view and scaled towards the camera so it never pokes into walls.
 	ViewMesh->SetFirstPersonPrimitiveType(EFirstPersonPrimitiveType::FirstPerson);
-	ViewMesh->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+	if (Art->bMechanicalView || Art->FireTweenTime > 0.f)
+	{
+		ViewMesh->SetAnimInstanceClass(UArenaWeaponAnimInstance::StaticClass());
+	}
+	else
+	{
+		ViewMesh->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+	}
 	ViewMesh->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::OnlyTickPoseWhenRendered;
 	ViewMesh->bComponentUseFixedSkelBounds = true;
 	ViewMesh->SetVisibility(bEquipped);
@@ -1650,7 +1671,7 @@ void AArenaWeapon::SetupImportedViewModel()
 			Part->SetHiddenInGame(true);
 		}
 	}
-	PlayViewAnim(Art->IdleAnim, true);
+	PlayViewAnim(Art->IdleAnim, true, 0.f, 0.f, Art->IdleRate);
 	if (bEquipped)
 	{
 		bViewShown = true;
@@ -1680,7 +1701,7 @@ UAnimSequence* AArenaWeapon::FindViewAnim(const TCHAR* Name)
 	return Seq;
 }
 
-bool AArenaWeapon::PlayViewAnim(const TCHAR* Name, bool bLoop, float Duration, float MaxTime)
+bool AArenaWeapon::PlayViewAnim(const TCHAR* Name, bool bLoop, float Duration, float MaxTime, float Rate, float TweenTime)
 {
 	UAnimSequence* Seq = FindViewAnim(Name);
 	if (!Seq || !ViewMesh)
@@ -1688,7 +1709,6 @@ bool AArenaWeapon::PlayViewAnim(const TCHAR* Name, bool bLoop, float Duration, f
 		return false;
 	}
 	const float Length = FMath::Max(Seq->GetPlayLength(), 0.01f);
-	float Rate = 1.f;
 	if (Duration > 0.f)
 	{
 		Rate = Length / Duration;
@@ -1697,9 +1717,17 @@ bool AArenaWeapon::PlayViewAnim(const TCHAR* Name, bool bLoop, float Duration, f
 	{
 		Rate = Length / MaxTime;
 	}
-	ViewMesh->PlayAnimation(Seq, bLoop);
+	if (Art && Art->FireTweenTime > 0.f)
+	{
+		if (auto* Instance = Cast<UArenaWeaponAnimInstance>(ViewMesh->GetSingleNodeInstance()))
+		{
+			Instance->BeginTween(TweenTime);
+		}
+	}
+	ViewMesh->SetAnimation(Seq);
+	ViewMesh->Play(bLoop);
 	ViewMesh->SetPlayRate(Rate);
-	ViewAnimEndTime = bLoop ? TNumericLimits<float>::Max() : GetWorldTime() + Length / Rate;
+	ViewAnimEndTime = bLoop ? TNumericLimits<float>::Max() : GetWorldTime() + TweenTime + Length / Rate;
 	return true;
 }
 
@@ -1726,16 +1754,24 @@ void AArenaWeapon::TickViewModel(float DeltaSeconds)
 			bViewShown = true;
 			ViewMesh->SetHiddenInGame(false);
 			ViewMesh->SetVisibility(true);
-			if (!PlayViewAnim(Art->SelectAnim, false, 0.3f))
+			if (!PlayViewAnim(Art->SelectAnim, false, Art->SelectRate > 0.f ? 0.f : 0.3f, 0.f,
+				Art->SelectRate > 0.f ? Art->SelectRate : 1.f))
 			{
-				PlayViewAnim(Art->IdleAnim, true);
+				PlayViewAnim(Art->IdleAnim, true, 0.f, 0.f, Art->IdleRate);
 			}
 		}
 		return;
 	}
-	if (HoldAnimMode == 255 && Now >= ViewAnimEndTime)
+	if (HoldAnimMode < 2 && Art->HoldLoop[HoldAnimMode] && Now >= ViewAnimEndTime)
 	{
-		PlayViewAnim(Art->IdleAnim, true);
+		if (!PlayViewAnim(Art->HoldLoop[HoldAnimMode], true))
+		{
+			ViewAnimEndTime = TNumericLimits<float>::Max();
+		}
+	}
+	else if (HoldAnimMode == 255 && Now >= ViewAnimEndTime)
+	{
+		PlayViewAnim(Art->IdleAnim, true, 0.f, 0.f, Art->IdleRate);
 	}
 	ApplyHandToViewModel();
 	// Only drawn (and animated) while someone looks through the owner's eyes; Weapon.RenderOverlays draws nothing for
