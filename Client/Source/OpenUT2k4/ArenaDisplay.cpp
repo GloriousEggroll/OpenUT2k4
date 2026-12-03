@@ -428,10 +428,10 @@ namespace ArenaDisplay
 		}
 	}
 
-	void ApplyWindowSettings()
+	static void ApplyWindowSettingsNow()
 	{
 		UGameUserSettings* GUS = GEngine ? GEngine->GetGameUserSettings() : nullptr;
-		if (!GUS)
+		if (!GUS || !GEngine->GameViewport || !GEngine->GameViewport->GetWindow().IsValid())
 		{
 			return;
 		}
@@ -445,6 +445,23 @@ namespace ArenaDisplay
 		GUS->ApplyResolutionSettings(false);
 		GUS->SaveSettings();
 		Apply();
+	}
+
+	void RequestWindowSettings()
+	{
+		static bool bPending = false;
+		if (bPending)
+		{
+			return;
+		}
+		bPending = true;
+		// Settings are drawn from DrawHUD. Resizing here would invalidate the viewport's active FCanvas.
+		FTSTicker::GetCoreTicker().AddTicker(TEXT("OpenUT2k4.WindowSettings"), 0.f, [](float)
+		{
+			bPending = false;
+			ApplyWindowSettingsNow();
+			return false;
+		});
 	}
 
 	/** True when the command line chose the window (-windowed, -fullscreen, -ResX=, -ResY=): the settings then leave it alone. */
@@ -468,7 +485,7 @@ namespace ArenaDisplay
 		const FIntPoint Res = GetWantedResolution(GetResolutions(S->WindowMode));
 		if (GUS->GetFullscreenMode() != ToEngineWindowMode(S->WindowMode) || GUS->GetScreenResolution() != Res)
 		{
-			ApplyWindowSettings();
+			ApplyWindowSettingsNow();
 		}
 	}
 }
