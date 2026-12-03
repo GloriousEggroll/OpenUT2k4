@@ -413,6 +413,34 @@ namespace ArenaRuntimeMapLocal
 			const int32 K = I >> 5;
 			return K < Bits.Num() && ((Bits[K] >> (I & 31)) & 1u) != 0;
 		};
+		TBitArray<> EmptyBspQuads;
+		const TArray<TSharedPtr<FJsonValue>>& EmptySectors = ArrayField(Terrain, TEXT("empty_bsp_sectors"));
+		if (bInverted && EmptySectors.Num() > 0)
+		{
+			EmptyBspQuads.Init(false, W * H);
+			for (const TSharedPtr<FJsonValue>& Sector : EmptySectors)
+			{
+				const TArray<TSharedPtr<FJsonValue>>* Rect = nullptr;
+				if (!Sector->TryGetArray(Rect) || Rect->Num() != 4)
+				{
+					continue;
+				}
+				const double X = (*Rect)[0]->AsNumber(), Y = (*Rect)[1]->AsNumber();
+				const double Width = (*Rect)[2]->AsNumber(), Height = (*Rect)[3]->AsNumber();
+				if (X < 0 || Y < 0 || Width <= 0 || Height <= 0 || X + Width > W - 1 || Y + Height > H - 1)
+				{
+					continue;
+				}
+				for (int32 Row = int32(Y); Row < int32(Y + Height); ++Row)
+				{
+					EmptyBspQuads.SetRange(Row * W + int32(X), int32(Width), true);
+				}
+			}
+		}
+		auto QuadVisible = [&](int32 Q)
+		{
+			return (Visible.IsEmpty() || Bit(Visible, Q)) && (EmptyBspQuads.IsEmpty() || !EmptyBspQuads[Q]);
+		};
 		auto Height = [&](int32 X, int32 Y) -> double
 		{
 			// UE2's terrain vertices sit one height step above (h - 32768) x scale (checked against the vertices
@@ -591,7 +619,7 @@ namespace ArenaRuntimeMapLocal
 			{
 				for (int32 X = 0; X < W - 1; ++X)
 				{
-					if (Visible.Num() > 0 && !Bit(Visible, Y * W + X))
+					if (!QuadVisible(Y * W + X))
 					{
 						continue;
 					}
@@ -615,7 +643,7 @@ namespace ArenaRuntimeMapLocal
 			for (int32 X = 0; X < W - 1; ++X)
 			{
 				const int32 Q = Y * W + X;
-				if (Visible.Num() > 0 && !Bit(Visible, Q))
+				if (!QuadVisible(Q))
 				{
 					continue;
 				}

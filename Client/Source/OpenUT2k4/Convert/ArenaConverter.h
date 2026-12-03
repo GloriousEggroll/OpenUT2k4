@@ -63,7 +63,7 @@ namespace ArenaConverterVersions
 	 * water are drawn; 10: maps saved with package version < 126, whose BSP nodes are 16 bytes longer, get their BSP
 	 * and the collision models of their own static meshes instead of failing) and is exported again.
 	 */
-	constexpr int32 MapSchemaVersion = 10;
+	constexpr int32 MapSchemaVersion = 11;
 
 	/**
 	 * "version" of <cache>/fonts/index.json (ArenaConvFonts.h). A cache whose fonts index is missing or older gets the
