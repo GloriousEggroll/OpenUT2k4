@@ -1,8 +1,25 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "InputCoreTypes.h"
 #include "UObject/Object.h"
 #include "ArenaUserSettings.generated.h"
+
+USTRUCT()
+struct FArenaKeyboardBinding
+{
+	GENERATED_BODY()
+
+	UPROPERTY() FKey Primary;
+	UPROPERTY() FKey Secondary;
+};
+
+struct FArenaBindingDefinition
+{
+	FName Id;
+	const TCHAR* Label;
+	FArenaKeyboardBinding Default;
+};
 
 /**
  * Persistent user preferences (stored in Game.ini under [/Script/OpenUT2k4.ArenaUserSettings]).
@@ -32,6 +49,15 @@ public:
 	static constexpr int32 MaxFPSLimit = 1000;
 	int32 GetFPSLimit(FName Id) const;
 	void SetFPSLimit(FName Id, int32 Limit);
+
+	static const TArray<FArenaBindingDefinition>& GetBindingDefinitions();
+	FArenaKeyboardBinding GetKeyboardBinding(FName Id) const;
+	/** Assigns or clears one slot. A non-empty result explains why an assignment was refused. */
+	FString SetKeyboardBinding(FName Id, int32 Slot, const FKey& Key);
+	void ResetKeyboardBindings();
+
+	static constexpr float MinDodgeTapTime = 0.05f;
+	static constexpr float MaxDodgeTapTime = 0.50f;
 
 	// ---- shared adjustable settings (used by the main menu and the in-game pause menu) ----
 	/** Ids of adjustable rows, in display order. */
@@ -78,6 +104,9 @@ public:
 	// ---- controls / view ----
 	UPROPERTY(config) float MouseSensitivity = 1.f;
 	UPROPERTY(config) bool bInvertY = false;
+	UPROPERTY(config) bool bDoubleTapDodge = true;
+	UPROPERTY(config) float DodgeTapTime = 0.25f;
+	UPROPERTY(config) TMap<FName, FArenaKeyboardBinding> KeyboardBindings;
 	/** UT2004 GameInfo.bWeaponShouldViewShake ("Weapons Shake View"): firing weapons shake the shooter's view
 	 * (PlayerController.WeaponShakeView). Explosions, damage and vehicle blasts shake the view regardless, as in UT2004. */
 	UPROPERTY(config) bool bWeaponViewShake = true;

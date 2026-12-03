@@ -39,6 +39,7 @@ void UArenaUserSettings::Save()
 	MenuFPSLimit = GetFPSLimit(TEXT("MenuFPSLimit"));
 	OfflineFPSLimit = GetFPSLimit(TEXT("OfflineFPSLimit"));
 	OnlineFPSLimit = GetFPSLimit(TEXT("OnlineFPSLimit"));
+	DodgeTapTime = FMath::Clamp(DodgeTapTime, MinDodgeTapTime, MaxDodgeTapTime);
 	FOV = FMath::Clamp(FOV, MinFOV, MaxFOV);
 	Brightness = FMath::Clamp(Brightness, MinBrightness, MaxBrightness);
 	Volume = FMath::Clamp(Volume, 0.f, 1.f);
@@ -91,9 +92,106 @@ void UArenaUserSettings::SetFPSLimit(FName Id, int32 Limit)
 	Save();
 }
 
+const TArray<FArenaBindingDefinition>& UArenaUserSettings::GetBindingDefinitions()
+{
+	static const TArray<FArenaBindingDefinition> Bindings = []()
+	{
+		TArray<FArenaBindingDefinition> Definitions = {
+			{ TEXT("MoveForward"), TEXT("Move forward"), { EKeys::W, {} } },
+			{ TEXT("MoveBack"), TEXT("Move backward"), { EKeys::S, {} } },
+			{ TEXT("MoveLeft"), TEXT("Strafe left"), { EKeys::A, {} } },
+			{ TEXT("MoveRight"), TEXT("Strafe right"), { EKeys::D, {} } },
+			{ TEXT("Jump"), TEXT("Jump"), { EKeys::SpaceBar, {} } },
+			{ TEXT("Crouch"), TEXT("Crouch"), { EKeys::C, EKeys::LeftControl } },
+			{ TEXT("Walk"), TEXT("Walk"), { EKeys::LeftShift, {} } },
+			{ TEXT("Dodge"), TEXT("Dodge"), { EKeys::V, {} } },
+			{ TEXT("Fire"), TEXT("Fire"), { EKeys::LeftMouseButton, {} } },
+			{ TEXT("AltFire"), TEXT("Alternate fire"), { EKeys::RightMouseButton, {} } },
+			{ TEXT("NextWeapon"), TEXT("Next weapon"), { EKeys::MouseScrollUp, {} } },
+			{ TEXT("PrevWeapon"), TEXT("Previous weapon"), { EKeys::MouseScrollDown, {} } },
+			{ TEXT("Translocator"), TEXT("Translocator"), { EKeys::Q, {} } },
+			{ TEXT("Use"), TEXT("Use"), { EKeys::E, {} } },
+			{ TEXT("Scoreboard"), TEXT("Scoreboard"), { EKeys::Tab, {} } },
+			{ TEXT("Talk"), TEXT("Chat"), { EKeys::T, {} } },
+			{ TEXT("TeamTalk"), TEXT("Team chat"), { EKeys::R, EKeys::Y } },
+			{ TEXT("Suicide"), TEXT("Suicide"), { EKeys::K, {} } },
+			{ TEXT("SensitivityDown"), TEXT("Decrease sensitivity"), { EKeys::LeftBracket, {} } },
+			{ TEXT("SensitivityUp"), TEXT("Increase sensitivity"), { EKeys::RightBracket, {} } }
+		};
+		const FKey SlotKeys[] = { EKeys::Zero, EKeys::One, EKeys::Two, EKeys::Three, EKeys::Four,
+			EKeys::Five, EKeys::Six, EKeys::Seven, EKeys::Eight, EKeys::Nine };
+		for (int32 Slot = 0; Slot < UE_ARRAY_COUNT(SlotKeys); ++Slot)
+		{
+			Definitions.Add({ FName(*FString::Printf(TEXT("Slot%d"), Slot)), nullptr, { SlotKeys[Slot], {} } });
+		}
+		return Definitions;
+	}();
+	return Bindings;
+}
+
+FArenaKeyboardBinding UArenaUserSettings::GetKeyboardBinding(FName Id) const
+{
+	if (const FArenaKeyboardBinding* Binding = KeyboardBindings.Find(Id))
+	{
+		return *Binding;
+	}
+	const FArenaBindingDefinition* Definition = GetBindingDefinitions().FindByPredicate(
+		[Id](const FArenaBindingDefinition& Entry) { return Entry.Id == Id; });
+	return Definition ? Definition->Default : FArenaKeyboardBinding();
+}
+
+FString UArenaUserSettings::SetKeyboardBinding(FName Id, int32 Slot, const FKey& Key)
+{
+	const TArray<FArenaBindingDefinition>& Definitions = GetBindingDefinitions();
+	const FArenaBindingDefinition* Definition = Definitions.FindByPredicate(
+		[Id](const FArenaBindingDefinition& Entry) { return Entry.Id == Id; });
+	if (!Definition || (Slot != 0 && Slot != 1))
+	{
+		return TEXT("Choose a binding slot first.");
+	}
+
+	const bool bClear = Key.GetFName().IsNone();
+	if (!bClear)
+	{
+		if (!Key.IsValid() || Key.IsGamepadKey() || Key.IsAnalog() || Key == EKeys::AnyKey ||
+			Key == EKeys::Escape || Key == EKeys::Delete || Key == EKeys::Tilde)
+		{
+			return TEXT("This key is reserved or cannot be assigned.");
+		}
+		for (const FArenaBindingDefinition& Other : Definitions)
+		{
+			const FArenaKeyboardBinding Binding = GetKeyboardBinding(Other.Id);
+			if ((Binding.Primary == Key && (Other.Id != Id || Slot != 0)) ||
+				(Binding.Secondary == Key && (Other.Id != Id || Slot != 1)))
+			{
+				const FString Action = Other.Label ? FString(Other.Label) : Other.Id.ToString();
+				return FString::Printf(TEXT("%s is already bound to %s."), *Key.GetDisplayName().ToString(), *Action);
+			}
+		}
+	}
+	FArenaKeyboardBinding Binding = GetKeyboardBinding(Id);
+	(Slot == 0 ? Binding.Primary : Binding.Secondary) = Key;
+	if (Binding.Primary == Definition->Default.Primary && Binding.Secondary == Definition->Default.Secondary)
+	{
+		KeyboardBindings.Remove(Id);
+	}
+	else
+	{
+		KeyboardBindings.Add(Id, Binding);
+	}
+	Save();
+	return FString();
+}
+
+void UArenaUserSettings::ResetKeyboardBindings()
+{
+	KeyboardBindings.Reset();
+	Save();
+}
+
 const TArray<FName>& UArenaUserSettings::GetAdjustableSettingIds()
 {
-	static const TArray<FName> Ids = { FName(TEXT("Sensitivity")), FName(TEXT("InvertY")), FName(TEXT("WeaponViewShake")), FName(TEXT("VSync")), FName(TEXT("MenuFPSLimit")), FName(TEXT("OfflineFPSLimit")), FName(TEXT("OnlineFPSLimit")), FName(TEXT("FOV")), FName(TEXT("Crosshair")), FName(TEXT("HudScale")), FName(TEXT("HudWidth")), FName(TEXT("HudWidthPercent")), FName(TEXT("Brightness")), FName(TEXT("RayTracing")), FName(TEXT("FullRayTracing")), FName(TEXT("Upscaler")), FName(TEXT("UpscalerQuality")), FName(TEXT("FSRSharpness")), FName(TEXT("LowLatency")), FName(TEXT("Volume")), FName(TEXT("MusicVolume")), FName(TEXT("Monitor")), FName(TEXT("WindowMode")), FName(TEXT("Resolution")), FName(TEXT("HDR")), FName(TEXT("HDRPeak")), FName(TEXT("HDRPaperWhite")) };
+	static const TArray<FName> Ids = { FName(TEXT("Sensitivity")), FName(TEXT("InvertY")), FName(TEXT("DoubleTapDodge")), FName(TEXT("DodgeTapTime")), FName(TEXT("WeaponViewShake")), FName(TEXT("VSync")), FName(TEXT("MenuFPSLimit")), FName(TEXT("OfflineFPSLimit")), FName(TEXT("OnlineFPSLimit")), FName(TEXT("FOV")), FName(TEXT("Crosshair")), FName(TEXT("HudScale")), FName(TEXT("HudWidth")), FName(TEXT("HudWidthPercent")), FName(TEXT("Brightness")), FName(TEXT("RayTracing")), FName(TEXT("FullRayTracing")), FName(TEXT("Upscaler")), FName(TEXT("UpscalerQuality")), FName(TEXT("FSRSharpness")), FName(TEXT("LowLatency")), FName(TEXT("Volume")), FName(TEXT("MusicVolume")), FName(TEXT("Monitor")), FName(TEXT("WindowMode")), FName(TEXT("Resolution")), FName(TEXT("HDR")), FName(TEXT("HDRPeak")), FName(TEXT("HDRPaperWhite")) };
 	return Ids;
 }
 
@@ -105,6 +203,9 @@ FString UArenaUserSettings::GetSettingLabel(FName Id)
 	if (Id == TEXT("MenuFPSLimit")) { return TEXT("Menu FPS Limit"); }
 	if (Id == TEXT("OfflineFPSLimit")) { return TEXT("Offline FPS Limit"); }
 	if (Id == TEXT("OnlineFPSLimit")) { return TEXT("Online FPS Limit"); }
+	if (Id == TEXT("DoubleTapDodge")) { return TEXT("Double-tap Dodge"); }
+	if (Id == TEXT("DodgeTapTime")) { return TEXT("Dodge Tap Interval"); }
+	if (Id == TEXT("WeaponViewShake")) { return TEXT("Weapon View Shake"); }
 	if (Id == TEXT("FOV"))         { return TEXT("Field of View"); }
 	if (Id == TEXT("Crosshair"))   { return TEXT("Crosshair"); }
 	if (Id == TEXT("HudScale"))    { return TEXT("HUD Scale"); }
@@ -138,6 +239,9 @@ FString UArenaUserSettings::GetSettingValueText(FName Id) const
 		const int32 Limit = GetFPSLimit(Id);
 		return Limit == 0 ? FString(TEXT("Unlimited")) : FString::FromInt(Limit);
 	}
+	if (Id == TEXT("DoubleTapDodge")) { return bDoubleTapDodge ? TEXT("On") : TEXT("Off"); }
+	if (Id == TEXT("DodgeTapTime")) { return FString::Printf(TEXT("%.2f s"), DodgeTapTime); }
+	if (Id == TEXT("WeaponViewShake")) { return bWeaponViewShake ? TEXT("On") : TEXT("Off"); }
 	if (Id == TEXT("FOV"))
 	{
 		// The setting is 4:3 horizontal (UT2004); show what that is on this screen
@@ -233,6 +337,19 @@ bool UArenaUserSettings::ChangeSetting(FName Id, int32 Dir)
 	{
 		const int32 Current = GetFPSLimit(Id);
 		SetFPSLimit(Id, Dir < 0 && Current <= MinFPSLimit ? 0 : Current + FMath::Sign(Dir) * 5);
+		return true;
+	}
+	if (Id == TEXT("DoubleTapDodge") || Id == TEXT("WeaponViewShake"))
+	{
+		bool& Enabled = Id == TEXT("DoubleTapDodge") ? bDoubleTapDodge : bWeaponViewShake;
+		Enabled = !Enabled;
+		Save();
+		return true;
+	}
+	if (Id == TEXT("DodgeTapTime"))
+	{
+		DodgeTapTime = FMath::Clamp(DodgeTapTime + FMath::Sign(Dir) * 0.01f, MinDodgeTapTime, MaxDodgeTapTime);
+		Save();
 		return true;
 	}
 	const int32 D = Dir >= 0 ? 1 : -1;
