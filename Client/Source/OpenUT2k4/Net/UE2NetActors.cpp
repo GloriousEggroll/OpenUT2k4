@@ -476,14 +476,14 @@ void AUE2NetPawn::ApplyModel()
 			bCharacterKnown ? TEXT("its character") : TEXT("a stock pick"));
 	}
 	const ArenaArt::FCharacterModel* M = Model ? Model : ArenaArt::PickCharacterModel(ModelPlayerId);
-	USkeletalMesh* Mesh = M ? ArenaArt::Load<USkeletalMesh>(M->Mesh) : nullptr;
-	if (!Mesh && M != ArenaArt::PickCharacterModel(ModelPlayerId))
+	USkeletalMesh* BodyMesh = M ? ArenaArt::Load<USkeletalMesh>(M->Mesh) : nullptr;
+	if (!BodyMesh && M != ArenaArt::PickCharacterModel(ModelPlayerId))
 	{
 		// the character's own mesh is not in the cache: a stock model
 		M = ArenaArt::PickCharacterModel(ModelPlayerId);
-		Mesh = M ? ArenaArt::Load<USkeletalMesh>(M->Mesh) : nullptr;
+		BodyMesh = M ? ArenaArt::Load<USkeletalMesh>(M->Mesh) : nullptr;
 	}
-	if (!Mesh)
+	if (!BodyMesh)
 	{
 		bModelApplied = true; // the procedural body stays
 		return;
@@ -492,7 +492,7 @@ void AUE2NetPawn::ApplyModel()
 	SkelMesh->EmptyOverrideMaterials();
 	SkelMesh->SetOverlayMaterial(nullptr);
 	BodySkinMaterial = nullptr;
-	SkelMesh->SetSkeletalMeshAsset(Mesh);
+	SkelMesh->SetSkeletalMeshAsset(BodyMesh);
 	SkelMesh->SetAnimationMode(EAnimationMode::AnimationBlueprint);
 	SkelMesh->SetAnimInstanceClass(UArenaCharacterAnimInstance::StaticClass());
 	UArenaCharacterAnimInstance* Anim = Cast<UArenaCharacterAnimInstance>(SkelMesh->GetAnimInstance());

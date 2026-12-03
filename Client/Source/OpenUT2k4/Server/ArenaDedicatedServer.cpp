@@ -55,6 +55,7 @@ namespace Local
 {
 	FArenaServerConfig ServerCfg;
 	bool bConfigLoaded = false;
+	uint8 RequestedExitCode = 0;
 	FString ConfigError;
 	FString StateDir;
 	/** The ban list the UE2 server uses (ArenaHost::SetUE2BanStore): "id|name". */
@@ -292,7 +293,7 @@ namespace Local
 					if (FailedMatches >= 3)
 					{
 						UE_LOG(LogArenaServer, Error, TEXT("Server: giving up after %d failed matches"), FailedMatches);
-						FPlatformMisc::RequestExitWithStatus(false, ArenaDedicatedServer::ExitMatchFailed);
+						ArenaDedicatedServer::RequestExit(ArenaDedicatedServer::ExitMatchFailed);
 						return;
 					}
 					FString Error;
@@ -301,7 +302,7 @@ namespace Local
 					if (!TravelTo(Next, Error))
 					{
 						UE_LOG(LogArenaServer, Error, TEXT("Server: %s"), *Error);
-						FPlatformMisc::RequestExitWithStatus(false, ArenaDedicatedServer::ExitMatchFailed);
+						ArenaDedicatedServer::RequestExit(ArenaDedicatedServer::ExitMatchFailed);
 					}
 					return;
 				}
@@ -323,7 +324,7 @@ namespace Local
 			{
 				// the UE2 server did not start (port in use, no UT2004 install ...): the service manager restarts us later
 				UE_LOG(LogArenaServer, Error, TEXT("Server: the UE2 server is not running on %s (port %d in use? see the log above)"), *CurrentMap, ServerCfg.Port);
-				FPlatformMisc::RequestExitWithStatus(false, ArenaDedicatedServer::ExitMatchFailed);
+				ArenaDedicatedServer::RequestExit(ArenaDedicatedServer::ExitMatchFailed);
 				bReportedHosting = true;
 			}
 		}
@@ -873,9 +874,13 @@ void OnModuleShutdown()
 	{
 		return;
 	}
-	uint8 Code = 0;
-	FPlatformMisc::HasOverriddenReturnCode(&Code);
-	ArenaServerService::Stop(Code);
+	ArenaServerService::Stop(Local::RequestedExitCode);
+}
+
+void RequestExit(uint8 ExitCode)
+{
+	Local::RequestedExitCode = ExitCode;
+	FPlatformMisc::RequestExitWithStatus(false, ExitCode);
 }
 
 bool PrepareFirstMatch(FString& OutUrl, FString& OutError)
@@ -1114,7 +1119,7 @@ FString ExecCommand(const FString& InLine)
 	if (Cmd == TEXT("quit") || Cmd == TEXT("exit") || Cmd == TEXT("shutdown"))
 	{
 		UE_LOG(LogArenaServer, Display, TEXT("Server: shutdown requested by the admin"));
-		FPlatformMisc::RequestExitWithStatus(false, 0);
+		ArenaDedicatedServer::RequestExit(0);
 		return TEXT("shutting down");
 	}
 	return FString::Printf(TEXT("unknown command %s (help lists them)"), *Cmd);

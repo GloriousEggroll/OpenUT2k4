@@ -460,20 +460,20 @@ bool FUSProperty::ImportText(const TCHAR*& In, void* Value) const
 				Key.AppendChar(*In++);
 			}
 			Key.TrimStartAndEndInline();
-			int32 Index = 0;
+			int32 ArrayIndex = 0;
 			int32 Br;
 			if (Key.FindChar(TEXT('['), Br))
 			{
-				Index = FCString::Atoi(*Key.Mid(Br + 1));
+				ArrayIndex = FCString::Atoi(*Key.Mid(Br + 1));
 				Key = Key.Left(Br);
 			}
 			if (*In == TEXT('='))
 			{
 				++In;
 				FUSProperty* P = Struct->FindPropertyByName(FName(*Key));
-				if (P && Index >= 0 && Index < P->ArrayDim)
+				if (P && ArrayIndex >= 0 && ArrayIndex < P->ArrayDim)
 				{
-					P->ImportText(In, static_cast<uint8*>(Value) + P->Offset + Index * P->ElementSize);
+					P->ImportText(In, static_cast<uint8*>(Value) + P->Offset + ArrayIndex * P->ElementSize);
 				}
 				else
 				{

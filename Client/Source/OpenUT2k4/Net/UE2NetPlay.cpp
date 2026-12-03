@@ -3507,9 +3507,9 @@ namespace UE2NetPlayLocal
 	FAutoConsoleCommand CmdModExec(TEXT("ModExec"), TEXT("ModExec <command> [args]: run an exec command of the UT2004 server's mod code (its controller, pawn or weapon): a mod weapon's reload or special key, a mod's menu command."),
 		FConsoleCommandWithArgsDelegate::CreateLambda([](const TArray<FString>& Args)
 		{
-			FUE2NetScriptHUD* S = FUE2NetScriptHUD::Get();
+			FUE2NetScriptHUD* ScriptHUD = FUE2NetScriptHUD::Get();
 			const FString Line = FString::Join(Args, TEXT(" "));
-			if (!S || !S->ConsoleExec(Line))
+			if (!ScriptHUD || !ScriptHUD->ConsoleExec(Line))
 			{
 				UE_LOG(LogUE2Net, Log, TEXT("ModExec %s: no exec function of that name in the server's mod code"), *Line);
 			}
@@ -3518,8 +3518,8 @@ namespace UE2NetPlayLocal
 		FConsoleCommandWithArgsDelegate::CreateLambda([](const TArray<FString>& Args)
 		{
 			const FString Line = FString::Join(Args, TEXT(" "));
-			FUE2NetScriptHUD* S = FUE2NetScriptHUD::Get();
-			if (S && S->ConsoleExec(TEXT("Mutate ") + Line))
+			FUE2NetScriptHUD* ScriptHUD = FUE2NetScriptHUD::Get();
+			if (ScriptHUD && ScriptHUD->ConsoleExec(TEXT("Mutate ") + Line))
 			{
 				return;
 			}

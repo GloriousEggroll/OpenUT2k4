@@ -1947,14 +1947,14 @@ void AArenaCharacter::SetupSkeletalBody()
 	{
 		Model = ArenaArt::PickCharacterModel(PS ? PS->GetPlayerId() : int32(GetUniqueID()));
 	}
-	USkeletalMesh* Mesh = Model ? ArenaArt::Load<USkeletalMesh>(Model->Mesh) : nullptr;
-	if (!Mesh)
+	USkeletalMesh* BodyMesh = Model ? ArenaArt::Load<USkeletalMesh>(Model->Mesh) : nullptr;
+	if (!BodyMesh)
 	{
 		return; // keep the procedural body
 	}
 
 	USkeletalMeshComponent* SkelMesh = GetMesh();
-	SkelMesh->SetSkeletalMeshAsset(Mesh);
+	SkelMesh->SetSkeletalMeshAsset(BodyMesh);
 	SkelMesh->SetAnimationMode(EAnimationMode::AnimationBlueprint);
 	SkelMesh->SetAnimInstanceClass(UArenaCharacterAnimInstance::StaticClass());
 	UArenaCharacterAnimInstance* Anim = Cast<UArenaCharacterAnimInstance>(SkelMesh->GetAnimInstance());
@@ -1994,12 +1994,12 @@ void AArenaCharacter::SetupSkeletalBody()
 	AppliedSkinTeam = -100;
 	ApplyBodySkin();
 	UpdateThirdPersonWeapon();
-	UE_LOG(LogOpenUT2k4, Log, TEXT("%s uses player model %s"), PS ? *PS->GetPlayerName() : *GetName(), *Mesh->GetPathName());
+	UE_LOG(LogOpenUT2k4, Log, TEXT("%s uses player model %s"), PS ? *PS->GetPlayerName() : *GetName(), *BodyMesh->GetPathName());
 	if (ArenaCharacterArt::CVarDebugArt.GetValueOnGameThread() != 0)
 	{
 		SkelMesh->RefreshBoneTransforms();
 		auto CS = [SkelMesh](const TCHAR* Bone) { return SkelMesh->GetBoneLocation(FName(Bone), EBoneSpaces::ComponentSpace).ToCompactString(); };
-		UE_LOG(LogOpenUT2k4, Log, TEXT("ArtDebug %s: head %s ltoe %s lfoot %s rhand %s weapon %s"), *Mesh->GetName(), *CS(TEXT("bip01-head")), *CS(TEXT("bip01-l-toe0")),
+		UE_LOG(LogOpenUT2k4, Log, TEXT("ArtDebug %s: head %s ltoe %s lfoot %s rhand %s weapon %s"), *BodyMesh->GetName(), *CS(TEXT("bip01-head")), *CS(TEXT("bip01-l-toe0")),
 			*CS(TEXT("bip01-l-foot")), *CS(TEXT("bip01-r-hand")), *CS(TEXT("bone_weapon")));
 	}
 }

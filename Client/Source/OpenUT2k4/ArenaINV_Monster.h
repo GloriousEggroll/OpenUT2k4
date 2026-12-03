@@ -167,7 +167,7 @@ public:
 	FVector GetFeetLocation() const;
 
 	/** Showcase (TickDebugShowcase): plays a sequence by role. 0 idle, 1 walk, 2 run, 3 melee, 4 fire, 5 hit, 6 death. */
-	void DebugPlayRole(int32 Role);
+	void DebugPlayRole(int32 AnimationRole);
 
 	/** True when the UT2004 mesh is shown (else the procedural stand-in). */
 	bool HasImportedBody() const { return bUsingImportedMesh; }
@@ -192,7 +192,7 @@ protected:
 	void PlaySequence(UAnimSequence* Seq, bool bLoop, float Rate = 1.f);
 
 	/** Add one shape part (pivot at the feet, relative to BodyRoot). MatIndex: 0 body, 1 dark, 2 glow, 3 accent. */
-	UStaticMeshComponent* AddPart(UStaticMesh* Mesh, const FVector& Loc, const FVector& SizeCm, int32 MatIndex, const FRotator& Rot = FRotator::ZeroRotator);
+	UStaticMeshComponent* AddPart(UStaticMesh* PartMesh, const FVector& Loc, const FVector& SizeCm, int32 MatIndex, const FRotator& Rot = FRotator::ZeroRotator);
 
 	EArenaINVMonsterType MonsterType = EArenaINVMonsterType::Gnashling;
 	float HealthScale = 1.f;
