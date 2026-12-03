@@ -1,4 +1,5 @@
 #include "ArenaBrightness.h"
+#include "ArenaGraphicsQuality.h"
 #include "ArenaUserSettings.h"
 #include "ArenaRayTracing.h"
 #include "SceneViewExtension.h"
@@ -29,8 +30,8 @@ void UArenaBrightnessSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
 	Extension = FSceneViewExtensions::NewExtension<FArenaBrightnessViewExtension>();
-	// The ray tracing setting is a display setting too: apply the saved choice before the first frame.
-	ArenaRayTracing::Apply();
+	// Lighting and ray tracing must use the saved quality choices before the first frame.
+	ArenaGraphicsQuality::Apply();
 	ArenaRayTracing::StartTestHooks();
 }
 

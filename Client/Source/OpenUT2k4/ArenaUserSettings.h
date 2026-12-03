@@ -174,6 +174,13 @@ public:
 
 	UPROPERTY(config) bool bShowPerformanceOverlay = false;
 
+	// Graphics detail: 0 = Low, 1 = Medium, 2 = High.
+	UPROPERTY(config) int32 TextureDetail = 2;
+	UPROPERTY(config) int32 LightingDetail = 2;
+	UPROPERTY(config) int32 ShadowDetail = 2;
+	UPROPERTY(config) int32 MeshDetail = 2;
+	UPROPERTY(config) int32 EffectsDetail = 2;
+
 	/** Fullscreen monitor: 0 = automatic (display at the desktop origin), 1.. = display (ArenaDisplay). */
 	UPROPERTY(config) int32 Monitor = 0;
 	/** Window mode: 0 = Fullscreen (renders at ResolutionX x ResolutionY, scaled to the display), 1 = Borderless (desktop size), 2 = Windowed. */
