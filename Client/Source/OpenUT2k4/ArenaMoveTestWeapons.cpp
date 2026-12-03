@@ -118,6 +118,60 @@ bool UArenaMoveTestSubsystem::TickWeaponTest(const FString& T, float DeltaTime)
 	{
 		return false;
 	}
+	if (T == TEXT("w_bio_merge"))
+	{
+		auto SpawnGlob = [this](const FVector& Location, int32 Goop)
+		{
+			const FTransform Transform(FRotator(-89.f, 0.f, 0.f), Location);
+			TWeakObjectPtr<AArenaProjectile> Glob;
+			if (AArenaProjectile* P = GetWorld()->SpawnActorDeferred<AArenaProjectile>(AArenaProjectile::StaticClass(),
+				Transform, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn))
+			{
+				FArenaProjectileParams Params;
+				Params.Kind = EArenaProjKind::BioGlob;
+				Params.GoopLevel = Goop;
+				Params.CollisionRadius = 4.f;
+				Params.Speed = 500.f;
+				Params.GravityScale = 1.f;
+				Params.LifeSpan = 4.f;
+				Glob = P;
+				P->Init(Params, nullptr, 1.f);
+				P->FinishSpawning(Transform);
+			}
+			return Glob;
+		};
+		if (SubPhase == 0)
+		{
+			TrackedProjectile = SpawnGlob(Origin + FVector(1000.f, -1000.f, 90.f), 1).Get();
+			++SubPhase;
+			return true;
+		}
+
+		AArenaProjectile* Grounded = Cast<AArenaProjectile>(TrackedProjectile.Get());
+		if (Grounded && Grounded->IsBioOnGround())
+		{
+			const TWeakObjectPtr<AArenaProjectile> Incoming = SpawnGlob(Grounded->GetActorLocation() + FVector(0.f, 0.f, 8.f), 5);
+			int32 SplashGoop = 0;
+			for (TActorIterator<AArenaProjectile> It(GetWorld()); It; ++It)
+			{
+				if (*It != Grounded && It->GetParams().Kind == EArenaProjKind::BioGlob)
+				{
+					SplashGoop += It->GetGoopLevel();
+				}
+			}
+			Result(TEXT("incoming_glob_consumed"), 1, !Incoming.IsValid(), TEXT("flag"));
+			Result(TEXT("splash_globs_created"), 1, SplashGoop > 0, TEXT("flag"));
+			Result(TEXT("goop_in_live_projectiles"), 6, Grounded->GetGoopLevel() + SplashGoop, TEXT(""));
+			FinishTest();
+		}
+		else if (TestTime > 1.f)
+		{
+			Result(TEXT("grounded_glob"), 1, 0, TEXT("flag"));
+			FinishTest();
+		}
+		return true;
+	}
+
 	AArenaCharacter* C = Pawn.Get();
 	AArenaCharacter* D = SpawnDummy();
 	const float Now = GetWorld()->GetTimeSeconds();
