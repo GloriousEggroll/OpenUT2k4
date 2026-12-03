@@ -131,6 +131,8 @@ public:
 	UPROPERTY(config) int32 HudWidth = 0;
 	/** Region width in percent of the screen width for HudWidth 3 (50 .. 100). */
 	UPROPERTY(config) float HudWidthPercent = 100.f;
+	UPROPERTY(config) bool bShowPerformanceOverlay = false;
+
 	/** Fullscreen monitor: 0 = automatic (display at the desktop origin), 1.. = display (ArenaDisplay). */
 	UPROPERTY(config) int32 Monitor = 0;
 	/** Window mode: 0 = Fullscreen (renders at ResolutionX x ResolutionY, scaled to the display), 1 = Borderless (desktop size), 2 = Windowed. */

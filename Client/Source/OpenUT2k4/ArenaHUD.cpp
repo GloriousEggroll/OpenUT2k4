@@ -13,6 +13,7 @@
 #include "ArenaFlag.h"
 #include "ArenaTypes.h"
 #include "ArenaUserSettings.h"
+#include "ArenaPerformanceOverlay.h"
 #include "ArenaCarryable.h"
 #include "ArenaGameRules.h"
 #include "ArenaArtHUD.h"
@@ -630,6 +631,7 @@ void AArenaHUD::DrawHUD()
 		}
 		// a UT2004 server mod's own menu (its GUI2K4 pages run as script: Net/UE2NetModMenus.h) over everything
 		UE2NetModMenus::DrawAndUpdate(this, Canvas);
+		ArenaPerformanceOverlay::Draw(D, GetWorld());
 		return;
 	}
 
@@ -685,6 +687,7 @@ void AArenaHUD::DrawHUD()
 		DrawPauseMenu();
 	}
 	UE2NetModMenus::DrawAndUpdate(this, Canvas);
+	ArenaPerformanceOverlay::Draw(D, GetWorld());
 }
 
 // =============================================================================================
