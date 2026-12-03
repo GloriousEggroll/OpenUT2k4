@@ -521,7 +521,7 @@ void AArenaHUD::DrawUTScoreboardTeams()
 		// ---- ScoreBoardTeamDeathMatch.DrawTeam ----
 		const TArray<AArenaPlayerState*>& PRIArray = TeamPRI[TeamNum];
 		const int32 PlayerCount = Count[TeamNum];
-		const int32 Owner = OwnerOffset[TeamNum];
+		const int32 OwnerRow = OwnerOffset[TeamNum];
 		int32 BoxWidth = int32(0.47f * B.W);
 		int32 BoxXPos = int32(0.5f * (0.5f * B.W - BoxWidth));
 		BoxWidth = int32(0.5f * B.W - 2 * BoxXPos);
@@ -554,7 +554,7 @@ void AArenaHUD::DrawUTScoreboardTeams()
 		}
 		// separators between the rows: InterfaceContent.Menu.ButtonBob in the team colour
 		const float ScoreBackScale = FrameW / 1024.f;
-		const int32 LastLine = Owner >= PlayerCount ? PlayerCount + 1 : PlayerCount;
+		const int32 LastLine = OwnerRow >= PlayerCount ? PlayerCount + 1 : PlayerCount;
 		for (int32 i = 1; i < LastLine; ++i)
 		{
 			DrawTileStretched(D, TEXT("Textures/InterfaceContent/Menu_ButtonBob"), float(NameXPos), HeaderOffsetY + Row * i - 0.5f * BoxSpaceY, 0.9f * BoxWidth,
@@ -596,36 +596,36 @@ void AArenaHUD::DrawUTScoreboardTeams()
 		const float BoxTextOffsetY = HeaderOffsetY + 0.5f * PlayerBoxSizeY - 0.5f * YL;
 		for (int32 i = 0; i < PlayerCount; ++i)
 		{
-			if (i == Owner)
+			if (i == OwnerRow)
 			{
 				continue;
 			}
 			// the owner's team leaves a line under each name (orders / location in UT2004)
-			const float NY = Owner == -1 ? Row * i + BoxTextOffsetY : Row * i + BoxTextOffsetY - 0.5f * YL + NameY;
+			const float NY = OwnerRow == -1 ? Row * i + BoxTextOffsetY : Row * i + BoxTextOffsetY - 0.5f * YL + NameY;
 			B.Text(NameFont, B.Fit(NameFont, PRIArray[i]->GetPlayerName(), MaxNamePos), float(NameXPos), NY, FColor::White);
 			B.Text(MainFont, PRIArray[i]->bEliminated ? OutText : FString::FromInt(FMath::RoundToInt(PRIArray[i]->GetScore())), float(ScoreXPos),
 				Row * i + BoxTextOffsetY, FColor::White);
 		}
-		if (Owner >= 0)
+		if (OwnerRow >= 0)
 		{
 			float OwnerPos;
-			if (Owner >= PlayerCount)
+			if (OwnerRow >= PlayerCount)
 			{
 				OwnerPos = float(Row * PlayerCount) + BoxTextOffsetY;
 				DrawTileStretched(D, ScoreBox(TeamNum), float(BoxXPos), float(HeaderOffsetY + Row * PlayerCount), float(BoxWidth), float(PlayerBoxSizeY), FLinearColor::White);
 			}
 			else
 			{
-				OwnerPos = float(Row * Owner) + BoxTextOffsetY;
+				OwnerPos = float(Row * OwnerRow) + BoxTextOffsetY;
 			}
-			const AArenaPlayerState* P = PRIArray[Owner];
+			const AArenaPlayerState* P = PRIArray[OwnerRow];
 			const FColor Gold(255, 255, 0, 255);
 			B.Text(NameFont, B.Fit(NameFont, P->GetPlayerName(), MaxNamePos), float(NameXPos), OwnerPos - 0.5f * YL + NameY, Gold);
 			B.Text(MainFont, P->bEliminated ? OutText : FString::FromInt(FMath::RoundToInt(P->GetScore())), float(ScoreXPos), OwnerPos, Gold);
 		}
 		// flag carriers: a flag left of the name (UT2004 drew MenuEffects.ScoreBoard.ScoreboardU_FB, a logo, here the HUD flag)
 		const float FlagIconScale = FrameW / 1024.f;
-		for (int32 i = 0; i < PlayerCount || i == Owner; ++i)
+		for (int32 i = 0; i < PlayerCount || i == OwnerRow; ++i)
 		{
 			if (!PRIArray.IsValidIndex(i))
 			{
@@ -636,7 +636,7 @@ void AArenaHUD::DrawUTScoreboardTeams()
 			{
 				continue;
 			}
-			const float RowY = (i == Owner && Owner >= PlayerCount) ? float(Row * PlayerCount) + BoxTextOffsetY : float(Row * i) + BoxTextOffsetY;
+			const float RowY = (i == OwnerRow && OwnerRow >= PlayerCount) ? float(Row * PlayerCount) + BoxTextOffsetY : float(Row * i) + BoxTextOffsetY;
 			const int32 OtherTeam = 1 - TeamNum;
 			DrawTile(D, ETex::Hud, NameXPos - 48.f * FlagIconScale, RowY - 16.f * FlagIconScale + 0.5f * YL - 16.f * FlagIconScale, 48.f * FlagIconScale,
 				32.f * FlagIconScale, 336.f, 129.f, 61.f, 41.f, C(Colors::Team(OtherTeam)));

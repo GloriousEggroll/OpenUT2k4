@@ -2237,7 +2237,7 @@ bool AArenaNavGraph::FindPath(const FVector& Start, const FVector& End, TArray<F
 	TArray<FOpenEntry> Open;
 	Open.Reserve(256);
 	G[S] = 0.f;
-	Open.HeapPush({ FVector::Dist(Nodes[S].Location, Goal) * HeuristicScale, S }, HeapPred);
+	Open.HeapPush({ static_cast<float>(FVector::Dist(Nodes[S].Location, Goal) * HeuristicScale), S }, HeapPred);
 
 	bool bFound = false;
 	while (Open.Num() > 0)
@@ -2275,7 +2275,7 @@ bool AArenaNavGraph::FindPath(const FVector& Start, const FVector& End, TArray<F
 				G[Link.To] = NewG;
 				Parent[Link.To] = Cur.Node;
 				ParentType[Link.To] = Link.Type;
-				Open.HeapPush({ NewG + FVector::Dist(Nodes[Link.To].Location, Goal) * HeuristicScale, Link.To }, HeapPred);
+				Open.HeapPush({ static_cast<float>(NewG + FVector::Dist(Nodes[Link.To].Location, Goal) * HeuristicScale), Link.To }, HeapPred);
 			}
 		}
 	}

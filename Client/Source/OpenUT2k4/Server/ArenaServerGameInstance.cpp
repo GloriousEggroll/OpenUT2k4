@@ -27,7 +27,7 @@ void UArenaServerGameInstance::StartGameInstance()
 	{
 		UE_LOG(LogOpenUT2k4, Error, TEXT("Server: cannot start: %s"), *Error);
 		const bool bContent = Error.Contains(TEXT("content cache")) || Error.Contains(TEXT("UT2004 install"));
-		FPlatformMisc::RequestExitWithStatus(false, bContent ? ArenaDedicatedServer::ExitNoContent : ArenaDedicatedServer::ExitConfigError);
+		ArenaDedicatedServer::RequestExit(bContent ? ArenaDedicatedServer::ExitNoContent : ArenaDedicatedServer::ExitConfigError);
 		return;
 	}
 	// UGameEngine::Init ran with GIsClient off (no viewport, window or local player). Back on, LoadMap does not
@@ -49,7 +49,7 @@ void UArenaServerGameInstance::StartGameInstance()
 	if (GetEngine()->Browse(*WorldContext, URL, Error) == EBrowseReturnVal::Failure)
 	{
 		UE_LOG(LogOpenUT2k4, Error, TEXT("Server: the first match could not be opened: %s"), *Error);
-		FPlatformMisc::RequestExitWithStatus(false, ArenaDedicatedServer::ExitMatchFailed);
+		ArenaDedicatedServer::RequestExit(ArenaDedicatedServer::ExitMatchFailed);
 		return;
 	}
 	BroadcastOnStart();

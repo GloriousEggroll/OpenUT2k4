@@ -19,6 +19,8 @@ class OPENUT2K4_API FArenaServerBrowserPage
 public:
 	FArenaServerBrowserPage();
 	~FArenaServerBrowserPage();
+	FArenaServerBrowserPage(const FArenaServerBrowserPage&) = delete;
+	FArenaServerBrowserPage& operator=(const FArenaServerBrowserPage&) = delete;
 
 	/** Draws and runs the page for one frame; true when the player chose BACK / Esc. */
 	bool Draw(ArenaGUI2K4::FGUI& G);
