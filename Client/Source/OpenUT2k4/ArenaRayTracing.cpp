@@ -2,6 +2,7 @@
 #include "OpenUT2k4.h"
 #include "ArenaUserSettings.h"
 #include "ArenaImportedLighting.h"
+#include "ArenaGraphicsQuality.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
 #include "GameFramework/PlayerController.h"
@@ -131,7 +132,7 @@ bool ArenaRayTracing::IsSupported()
 
 bool ArenaRayTracing::IsActive()
 {
-	if (!IsSupported())
+	if (!IsSupported() || !ArenaGraphicsQuality::UsesLumen())
 	{
 		return false;
 	}
@@ -153,10 +154,11 @@ void ArenaRayTracing::Apply()
 	}
 	SetCVarInt(TEXT("r.Lumen.HardwareRayTracing"), bOn ? 1 : 0);
 	ApplyFullCVars(IsFullActive());
-	UE_LOG(LogOpenUT2k4, Log, TEXT("RayTracing: setting %s, supported %s (RHI %s, inline %s, shaders %s, integrated GPU %s) -> %s Lumen; full ray tracing %s"),
+	UE_LOG(LogOpenUT2k4, Log, TEXT("RayTracing: setting %s, supported %s (RHI %s, inline %s, shaders %s, integrated GPU %s) -> %s; full ray tracing %s"),
 		*GetChoiceText(GetChoice()), IsSupported() ? TEXT("yes") : TEXT("no"), GRHISupportsRayTracing ? TEXT("yes") : TEXT("no"),
 		GRHISupportsInlineRayTracing ? TEXT("yes") : TEXT("no"), GRHISupportsRayTracingShaders ? TEXT("yes") : TEXT("no"),
-		GRHIDeviceIsIntegrated ? TEXT("yes") : TEXT("no"), bOn ? TEXT("hardware ray traced") : TEXT("software"), *GetFullChoiceText(GetFullChoice()));
+		GRHIDeviceIsIntegrated ? TEXT("yes") : TEXT("no"), bOn ? TEXT("hardware ray traced Lumen")
+			: ArenaGraphicsQuality::UsesLumen() ? TEXT("software Lumen") : TEXT("direct lighting"), *GetFullChoiceText(GetFullChoice()));
 	ArenaImportedLighting::Refresh();
 }
 
@@ -165,6 +167,10 @@ FString ArenaRayTracing::GetChoiceText(int32 Choice)
 	if (!IsSupported())
 	{
 		return TEXT("Off (unsupported)");
+	}
+	if (!ArenaGraphicsQuality::UsesLumen())
+	{
+		return TEXT("Off (Lighting Detail)");
 	}
 	switch (FMath::Clamp(Choice, 0, NumChoices - 1))
 	{

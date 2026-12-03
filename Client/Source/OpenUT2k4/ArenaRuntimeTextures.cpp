@@ -329,7 +329,7 @@ void ArenaRuntimePrivate::TrimTextures()
 	Pending.Reset();
 }
 
-UTexture2D* ArenaRuntimePrivate::BuildTexture(const FString& ObjectPath)
+UTexture2D* ArenaRuntimePrivate::BuildTexture(const FString& ObjectPath, int32 MipSkip)
 {
 	using namespace ArenaRuntimeTextures;
 	FDecodedPtr D = TakePending(ObjectPath.ToLower());
@@ -346,12 +346,23 @@ UTexture2D* ArenaRuntimePrivate::BuildTexture(const FString& ObjectPath)
 		UObject* Outer = AssetOuter();
 		UTexture2D* Tex = NewObject<UTexture2D>(Outer, MakeUniqueObjectName(Outer, UTexture2D::StaticClass(), FName(*AssetName(ObjectPath))), RF_Transient);
 		FTexturePlatformData* PD = new FTexturePlatformData();
-		PD->SizeX = D->Mips[0].W;
-		PD->SizeY = D->Mips[0].H;
+		int32 FirstMip = 0;
+		while (FirstMip < MipSkip && D->Mips.IsValidIndex(FirstMip + 1))
+		{
+			const FMip& Next = D->Mips[FirstMip + 1];
+			if (FMath::Max(Next.W, Next.H) < 64)
+			{
+				break;
+			}
+			++FirstMip;
+		}
+		PD->SizeX = D->Mips[FirstMip].W;
+		PD->SizeY = D->Mips[FirstMip].H;
 		PD->PixelFormat = D->Format;
 		int64 Bytes = 0;
-		for (FMip& M : D->Mips)
+		for (int32 Index = FirstMip; Index < D->Mips.Num(); ++Index)
 		{
+			FMip& M = D->Mips[Index];
 			FTexture2DMipMap* Mip = new FTexture2DMipMap(M.W, M.H, 1);
 			PD->Mips.Add(Mip);
 			Mip->BulkData.Lock(LOCK_READ_WRITE);

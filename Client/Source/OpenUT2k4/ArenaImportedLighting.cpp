@@ -1,4 +1,5 @@
 #include "ArenaImportedLighting.h"
+#include "ArenaGraphicsQuality.h"
 #include "OpenUT2k4.h"
 #include "EngineUtils.h"
 #include "Engine/World.h"
@@ -358,7 +359,8 @@ void ArenaImportedLighting::Refresh()
 		return;
 	}
 	// Cooked levels have distance fields (software Lumen sees them) and ray tracing sees every level: no change.
-	const bool bCompensate = ArenaContent::UseRuntimeContent() && !ArenaRayTracing::IsActive();
+	const bool bLumen = ArenaGraphicsQuality::UsesLumen();
+	const bool bCompensate = ArenaContent::UseRuntimeContent() && bLumen && !ArenaRayTracing::IsActive();
 	const float Open = FMath::SmoothStep(0.f, SoftwareOpenAirOpenness, FMath::Max(AppliedLevel.Openness, 0.f));
 	const float FillScale = bCompensate ? Opt(TEXT("ImpSwFill="), FMath::Lerp(SoftwareIndoorFillScale, 1.f, Open)) : 1.f;
 	for (const TWeakObjectPtr<USkyLightComponent>& Sky : AppliedLevel.Skies)
@@ -390,7 +392,8 @@ void ArenaImportedLighting::Refresh()
 			}
 		}
 	}
-	UE_LOG(LogOpenUT2k4, Log, TEXT("ImportedLighting: %s Lumen%s on a %s level (openness %.2f) -> fill x%.2f, %d of %d map lights cast shadows"),
-		ArenaRayTracing::IsActive() ? TEXT("ray traced") : TEXT("software"), bFull ? TEXT(" + full ray tracing") : TEXT(""),
+	UE_LOG(LogOpenUT2k4, Log, TEXT("ImportedLighting: %s%s on a %s level (openness %.2f) -> fill x%.2f, %d of %d map lights cast shadows"),
+		ArenaRayTracing::IsActive() ? TEXT("ray traced Lumen") : bLumen ? TEXT("software Lumen") : TEXT("direct lighting"),
+		bFull ? TEXT(" + full ray tracing") : TEXT(""),
 		ArenaContent::UseRuntimeContent() ? TEXT("runtime") : TEXT("cooked"), AppliedLevel.Openness, FillScale, NumShadowed, AppliedLevel.Lights.Num());
 }

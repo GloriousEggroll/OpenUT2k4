@@ -5,6 +5,7 @@
 #include "ArenaRuntimeMap.h"
 #include "ArenaDisplay.h"
 #include "ArenaGameRules.h"
+#include "ArenaGraphicsQuality.h"
 #include "ArenaLevelBuilder.h"
 #include "ArenaLocalMessages.h"
 #include "ArenaRayTracing.h"
@@ -108,7 +109,7 @@ namespace ArenaGUI2K4PagesLocal
 
 	// ---- settings model: our UArenaUserSettings rows in the UT2K4SettingsPage tabs ----
 	enum class EKind : uint8 { Check, Combo, Slider, Spinner, Name, StatsName, StatsPassword };
-	enum ETab : int32 { TabDisplay, TabAudio, TabPlayer, TabGame, TabInput, TabHUD, NumTabs };
+	enum ETab : int32 { TabDisplay, TabAudio, TabPlayer, TabGame, TabInput, TabHUD, TabGraphics, NumTabs };
 
 	struct FRow
 	{
@@ -154,6 +155,13 @@ namespace ArenaGUI2K4PagesLocal
 			else                                  { R.Tab = TabDisplay; R.Section = 1; R.Kind = EKind::Spinner; }
 			Rows.Add(R);
 		}
+		for (const ArenaGraphicsQuality::FOption& Option : ArenaGraphicsQuality::Options())
+		{
+			FRow& R = Rows.AddDefaulted_GetRef();
+			R.Id = Option.Id;
+			R.Tab = TabGraphics;
+			R.Kind = EKind::Combo;
+		}
 		FRow Name;
 		Name.Id = FName(TEXT("PlayerName"));
 		Name.Tab = TabPlayer;
@@ -184,6 +192,10 @@ namespace ArenaGUI2K4PagesLocal
 
 	FString RowLabel(const FRow& R)
 	{
+		if (const ArenaGraphicsQuality::FOption* Option = ArenaGraphicsQuality::Find(R.Id))
+		{
+			return Option->Label;
+		}
 		const FString S = R.Id.ToString();
 		const FString Ours = R.Kind == EKind::Name ? FString(TEXT("Player Name"))
 			: S == TEXT("TrackStats") ? FString(TEXT("Track Stats"))
@@ -195,6 +207,10 @@ namespace ArenaGUI2K4PagesLocal
 
 	FString RowHint(const FRow& R)
 	{
+		if (const ArenaGraphicsQuality::FOption* Option = ArenaGraphicsQuality::Find(R.Id))
+		{
+			return Option->Hint;
+		}
 		const FString S = R.Id.ToString();
 		if (S == TEXT("PlayerName")) return TEXT("The name other players see in the match");
 		if (S == TEXT("TrackStats")) return Loc(TEXT("GUI2K4"), TEXT("UT2K4Tab_GameSettings"), TEXT("OnlineTrackStats.Hint"),
@@ -225,6 +241,7 @@ namespace ArenaGUI2K4PagesLocal
 
 	int32 NumChoices(FName Id)
 	{
+		if (ArenaGraphicsQuality::Find(Id)) return ArenaGraphicsQuality::NumLevels;
 		const FString S = Id.ToString();
 		if (S == TEXT("Monitor")) return ArenaDisplay::NumChoices();
 		if (S == TEXT("RayTracing")) return ArenaRayTracing::NumChoices;
@@ -236,6 +253,7 @@ namespace ArenaGUI2K4PagesLocal
 
 	FString ChoiceText(FName Id, int32 I)
 	{
+		if (ArenaGraphicsQuality::Find(Id)) return ArenaGraphicsQuality::Label(I);
 		const FString S = Id.ToString();
 		if (S == TEXT("Monitor")) return ArenaDisplay::GetChoiceName(I);
 		if (S == TEXT("RayTracing")) return ArenaRayTracing::GetChoiceText(I);
@@ -248,6 +266,10 @@ namespace ArenaGUI2K4PagesLocal
 	int32 GetChoice(FName Id)
 	{
 		const UArenaUserSettings* U = UArenaUserSettings::Get();
+		if (const ArenaGraphicsQuality::FOption* Option = ArenaGraphicsQuality::Find(Id))
+		{
+			return ArenaGraphicsQuality::Clamp(U->*Option->Member);
+		}
 		const FString S = Id.ToString();
 		if (S == TEXT("Monitor")) return U->Monitor;
 		if (S == TEXT("RayTracing")) return U->RayTracing;
@@ -261,6 +283,17 @@ namespace ArenaGUI2K4PagesLocal
 	void SetChoice(FName Id, int32 I)
 	{
 		UArenaUserSettings* U = UArenaUserSettings::Get();
+		if (const ArenaGraphicsQuality::FOption* Option = ArenaGraphicsQuality::Find(Id))
+		{
+			int32& Value = U->*Option->Member;
+			if (Value != I)
+			{
+				Value = ArenaGraphicsQuality::Clamp(I);
+				U->Save();
+				ArenaGraphicsQuality::RequestApply();
+			}
+			return;
+		}
 		const FString S = Id.ToString();
 		if (S == TEXT("Monitor")) { U->Monitor = I; U->Save(); ArenaDisplay::Apply(); }
 		else if (S == TEXT("RayTracing")) { U->RayTracing = I; U->Save(); ArenaRayTracing::Apply(); }
@@ -318,6 +351,11 @@ namespace ArenaGUI2K4PagesLocal
 	/** DEFAULTS button: the values of UArenaUserSettings' initializers. */
 	void ResetRow(const FRow& R)
 	{
+		if (ArenaGraphicsQuality::Find(R.Id))
+		{
+			SetChoice(R.Id, ArenaGraphicsQuality::High);
+			return;
+		}
 		UArenaUserSettings* U = UArenaUserSettings::Get();
 		const FString S = R.Id.ToString();
 		if (S == TEXT("Sensitivity")) U->MouseSensitivity = 1.f;
@@ -359,6 +397,8 @@ namespace ArenaGUI2K4PagesLocal
 			{ TEXT("UT2K4Tab_DetailSettings"), TEXT("sbSection2.Caption"), TEXT("Options"), 0.495826f, 0.012761f, 0.502751f, 0.62f },
 			{ TEXT("UT2K4Tab_DetailSettings"), TEXT("sbSection3.Caption"), TEXT("Gamma Test"), 0.011132f, 0.476061f, 0.462891f, 0.511261f },
 			{ nullptr, nullptr, TEXT("HDR"), 0.495826f, 0.65f, 0.502751f, 0.337989f } };
+		case TabGraphics: return {
+			{ nullptr, nullptr, TEXT("Detail Settings"), 0.13f, 0.02f, 0.74f, 0.46f } };
 		case TabAudio: return {
 			// AudioBK1 "Sound Effects"
 			{ TEXT("UT2K4Tab_AudioSettings"), TEXT("AudioBK1.Caption"), TEXT("Sound Effects"), 0.004063f, 0.017393f, 0.987773f, 0.45f } };
@@ -505,6 +545,7 @@ bool FSettingsPage::Draw(FGUI& G)
 		{ TabGame, 3, TEXT("Game"), TEXT("Gameplay and stats options") },
 		{ TabInput, 4, TEXT("Input"), TEXT("Mouse options") },
 		{ TabHUD, 6, TEXT("HUD"), TEXT("Crosshair") },
+		{ TabGraphics, INDEX_NONE, TEXT("Graphics"), TEXT("Texture, lighting, shadow, mesh and effects detail") },
 	};
 	TArray<int32> TabIds;
 	TArray<FString> Captions, Hints;
@@ -513,8 +554,10 @@ bool FSettingsPage::Draw(FGUI& G)
 		if (AllRows.ContainsByPredicate([&T](const FRow& R) { return R.Tab == T.Tab; }))
 		{
 			TabIds.Add(T.Tab);
-			Captions.Add(LocArray(TEXT("GUI2K4"), TEXT("UT2K4SettingsPage"), TEXT("PanelCaption"), T.LocIndex, T.Fallback));
-			Hints.Add(LocArray(TEXT("GUI2K4"), TEXT("UT2K4SettingsPage"), TEXT("PanelHint"), T.LocIndex, T.HintFallback));
+			Captions.Add(T.LocIndex == INDEX_NONE ? FString(T.Fallback)
+				: LocArray(TEXT("GUI2K4"), TEXT("UT2K4SettingsPage"), TEXT("PanelCaption"), T.LocIndex, T.Fallback));
+			Hints.Add(T.LocIndex == INDEX_NONE ? FString(T.HintFallback)
+				: LocArray(TEXT("GUI2K4"), TEXT("UT2K4SettingsPage"), TEXT("PanelHint"), T.LocIndex, T.HintFallback));
 		}
 	}
 	if (bOpenStatsTab)
@@ -668,6 +711,14 @@ bool FSettingsPage::Draw(FGUI& G)
 	}
 
 	// tab extras
+	if (TabId == TabGraphics && Clients.IsValidIndex(0) && ArenaGraphicsQuality::TextureRestartPending())
+	{
+		const FRect& C = Clients[0];
+		const FFontRef Font = G.Font(TEXT("UT2SmallFont"));
+		G.TextIn(Font, TEXT("Restart OpenUT2k4 to apply texture detail."),
+			FRect(C.X + C.W * 0.05f, NextY[0] + G.L(8.f), C.W * 0.9f, Font.Height),
+			FLinearColor(1.f, 0.8f, 0.25f), EAlign::Left);
+	}
 	if (TabId == TabDisplay && Clients.IsValidIndex(2))
 	{
 		// GammaBar: 2K4Menus.Controls.Gamma test image in the Gamma Test section

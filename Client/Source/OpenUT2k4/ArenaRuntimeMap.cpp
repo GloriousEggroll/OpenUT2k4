@@ -1,6 +1,7 @@
 #include "ArenaRuntimeMap.h"
 #include "OpenUT2k4.h"
 #include "ArenaContent.h"
+#include "ArenaGraphicsQuality.h"
 #include "ArenaRuntimeContent.h"
 #include "ArenaRuntimeContentPrivate.h"
 #include "ArenaLevelBuilder.h"
@@ -1648,6 +1649,10 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 		}
 		// map static mesh (the UE2 world code checks which ones are in the sky zone)
 		Actor->Tags.Add(TEXT("ArenaMapMesh"));
+		if (!bCollides && !bMover)
+		{
+			Actor->Tags.Add(ArenaGraphicsQuality::DecorationTag);
+		}
 		const TArray<TSharedPtr<FJsonValue>>& Skins = ArrayField(A, TEXT("skins"));
 		for (int32 i = 0; i < Skins.Num(); ++i)
 		{
@@ -1692,6 +1697,7 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 	// UE2 world behaviour: zones, volumes, movers, triggers, teleporters, emitters, ambient sounds, sky box
 	{
 		ArenaUE2World::SpawnWorldActors(World, Doc, Dir);
+		ArenaGraphicsQuality::ApplyMeshDetail(World);
 		if (FPhysScene* Scene = World->GetPhysicsScene())
 		{
 			Scene->Flush();

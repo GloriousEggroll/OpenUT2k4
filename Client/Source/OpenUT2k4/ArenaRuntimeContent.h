@@ -55,8 +55,8 @@ namespace ArenaRuntimeContent
 
 	/** "Textures/<Pkg>/<Name>" -> sRGB world texture with mips (normal maps / UI textures get their own settings). */
 	OPENUT2K4_API UTexture2D* LoadTexture(const FString& RelativePath);
-	/** "Pkg.Group.Name" (a UT2004 texture object path). */
-	OPENUT2K4_API UTexture2D* LoadTextureByObjectPath(const FString& ObjectPath);
+	/** "Pkg.Group.Name" (a UT2004 texture object path). Material textures can use the saved mip detail. */
+	OPENUT2K4_API UTexture2D* LoadTextureByObjectPath(const FString& ObjectPath, bool bMaterialTexture = false);
 
 	// ---- materials -----------------------------------------------------------------------------
 
