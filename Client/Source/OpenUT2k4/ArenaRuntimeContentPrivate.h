@@ -38,7 +38,7 @@ namespace ArenaRuntimePrivate
 	void Keep(UObject* Object, bool bPermanent);
 
 	// ---- per-kind builders (game thread) ----
-	UTexture2D* BuildTexture(const FString& ObjectPath);
+	UTexture2D* BuildTexture(const FString& ObjectPath, int32 MipSkip);
 	UMaterialInterface* BuildMaterial(const FString& ObjectPath, ArenaRuntimeContent::EMaterialVariant Variant);
 	UMaterialInterface* GetMaster(const FString& Name);
 	UMaterialInterface* DefaultMaterial();

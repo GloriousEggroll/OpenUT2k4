@@ -4,6 +4,7 @@
 #include "ArenaArtHUD.h"
 #include "ArenaDisplay.h"
 #include "ArenaHDR.h"
+#include "ArenaGraphicsQuality.h"
 #include "ArenaRayTracing.h"
 #include "ArenaUpscalerSettings.h"
 
@@ -48,6 +49,10 @@ void UArenaUserSettings::Save()
 	WindowMode = FMath::Clamp(WindowMode, 0, ArenaDisplay::NumWindowModes - 1);
 	ResolutionX = FMath::Max(0, ResolutionX);
 	ResolutionY = FMath::Max(0, ResolutionY);
+	for (const ArenaGraphicsQuality::FOption& Option : ArenaGraphicsQuality::Options())
+	{
+		this->*Option.Member = ArenaGraphicsQuality::Clamp(this->*Option.Member);
+	}
 	HDR = HDR != 0 ? 1 : 0;
 	HDRPeakNits = FMath::Clamp(HDRPeakNits, 0, 10000);
 	HDRPaperWhiteNits = FMath::Clamp(HDRPaperWhiteNits, ArenaHDR::MinPaperWhite, ArenaHDR::MaxPaperWhite);
