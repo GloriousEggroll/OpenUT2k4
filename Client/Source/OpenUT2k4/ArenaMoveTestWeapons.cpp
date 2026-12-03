@@ -12,6 +12,7 @@
 #include "ArenaWeapons.h"
 #include "ArenaWeaponsExtra.h"
 #include "ArenaWeaponActors.h"
+#include "Animation/AnimSingleNodeInstance.h"
 #include "Camera/CameraComponent.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -142,6 +143,216 @@ bool UArenaMoveTestSubsystem::TickWeaponTest(const FString& T, float DeltaTime)
 		D->Health = 10000.f;
 		D->Shield = 0.f;
 	};
+	if (T == TEXT("w_bioview"))
+	{
+		auto* BehindView = IConsoleManager::Get().FindConsoleVariable(TEXT("arena.BehindView"));
+		if (SubPhase == 0)
+		{
+			if (BehindView) BehindView->Set(0, ECVF_SetByCode);
+			for (TActorIterator<AArenaPickup> It(GetWorld()); It; ++It)
+			{
+				if (It->GetPickupType() == EArenaPickupType::Weapon && It->GetWeaponClass() == AWeap_GooLauncher::StaticClass())
+				{
+					Note(TEXT("Bio Rifle map pickup ") + It->GetActorLocation().ToString());
+					C->SetActorLocation(It->GetActorLocation() + FVector(0, 0, 15), false, nullptr, ETeleportType::TeleportPhysics);
+					break;
+				}
+			}
+			NextSub();
+			return true;
+		}
+		auto* W = Cast<AWeap_GooLauncher>(C->FindWeapon(AWeap_GooLauncher::StaticClass()));
+		if (!W)
+		{
+			if (SubTime < 2.f) return true;
+			Result(TEXT("map_pickup"), 1, 0, TEXT("flag"));
+			FinishTest();
+			return true;
+		}
+		if (SubPhase == 1)
+		{
+			Result(TEXT("map_pickup"), 1, 1, TEXT("flag"));
+			C->SwitchToWeapon(W);
+			C->GetController()->SetControlRotation(FRotator(30, 0, 0));
+			NextSub();
+			return true;
+		}
+		auto* Mesh = W->FindComponentByClass<USkeletalMeshComponent>();
+		auto CheckClip = [&](const TCHAR* Label, const TCHAR* Clip, float Rate)
+		{
+			auto* Instance = Mesh ? Mesh->GetSingleNodeInstance() : nullptr;
+			const FString Name = GetNameSafe(Instance ? Instance->GetCurrentAsset() : nullptr);
+			Note(FString::Printf(TEXT("%s %s %.3fs"), Label, *Name, Mesh ? Mesh->GetPosition() : 0.f));
+			const FString Prefix(Label);
+			Result(*(Prefix + TEXT("_clip")), 1, Name.Contains(FString(TEXT("_")) + Clip), TEXT("flag"));
+			Result(*(Prefix + TEXT("_rate")), Rate, Mesh ? Mesh->GetPlayRate() : 0.f, TEXT("x"), 0.001);
+		};
+		const float Holds[] = {0.f, 0.4f, 3.2f, 0.f};
+		const int32 Loads[] = {1, 2, 10, 1};
+		const TCHAR* Labels[] = {TEXT("primary"), TEXT("partial"), TEXT("full"), TEXT("tap")};
+		const uint8 Mode = SubIndex == 0 ? 0 : 1;
+		if (SubPhase == 2 && SubTime >= 1.5f)
+		{
+			CheckClip(TEXT("ready"), TEXT("Idle"), 1.f);
+			W->StartFire(Mode);
+			NextSub();
+		}
+		if (SubPhase == 3 && !Counter && ((SubIndex == 1 && SubTime >= 0.20f) ||
+			(SubIndex == 2 && SubTime >= 2.8f)))
+		{
+			Shot(SubIndex == 1 ? TEXT("charging") : TEXT("fully_charged"));
+			Counter = 1;
+		}
+		if (SubPhase == 3 && SubTime >= Holds[SubIndex])
+		{
+			if (Mode == 1)
+			{
+				Result(TEXT("stored_charge"), Loads[SubIndex], W->GetGoopLoad(), TEXT("units"));
+				if (SubIndex == 1)
+				{
+					CheckClip(TEXT("charging"), TEXT("AltFire"), 0.4f);
+					Result(TEXT("charge_after_tween"), (SubTime - 0.1f) * 0.4f,
+						Mesh ? Mesh->GetPosition() : 0.f, TEXT("s"), 0.025);
+				}
+				if (SubIndex == 2) CheckClip(TEXT("fully_charged"), TEXT("HOLD"), 1.f);
+			}
+			W->StopFire(Mode);
+			CheckClip(Labels[SubIndex], TEXT("Fire"), 1.f);
+			bool bFoundGlob = false;
+			for (TActorIterator<AArenaProjectile> It(GetWorld()); It; ++It)
+			{
+				if (It->GetParams().Kind == EArenaProjKind::BioGlob && It->GetGameTimeSinceCreation() <= KINDA_SMALL_NUMBER &&
+					It->GetGoopLevel() == Loads[SubIndex])
+					bFoundGlob = true;
+			}
+			Result(*(FString(Labels[SubIndex]) + TEXT("_projectile")), 1, bFoundGlob, TEXT("flag"));
+			Counter = 0;
+			NextSub();
+		}
+		else if (SubPhase == 4 && !Counter && SubTime >= 0.16f)
+		{
+			Shot(Labels[SubIndex]);
+			Counter = 1;
+		}
+		else if (SubPhase == 4 && SubTime >= 0.6f)
+		{
+			CheckClip(TEXT("recovered"), TEXT("Idle"), 1.f);
+			if (++SubIndex == UE_ARRAY_COUNT(Holds))
+			{
+				if (BehindView) BehindView->Set(1, ECVF_SetByCode);
+				FinishTest();
+			}
+			else
+			{
+				SubPhase = 2;
+				SubTime = 0.f;
+				Counter = 0;
+			}
+		}
+		return true;
+	}
+	if (T == TEXT("w_view_anims"))
+	{
+		auto* BehindView = IConsoleManager::Get().FindConsoleVariable(TEXT("arena.BehindView"));
+		if (SubIndex == 0 && SubPhase == 0 && BehindView)
+		{
+			BehindView->Set(0, ECVF_SetByCode);
+		}
+		struct FClipCase
+		{
+			UClass* Class;
+			uint8 Mode;
+			const TCHAR* Clip;
+			float Rate;
+			float Hold;
+			bool bRelease;
+		};
+		static const FClipCase Cases[] = {
+			{AWeap_Carbine::StaticClass(), 0, TEXT("Fire"), 1.f, 0.f, false},
+			{AWeap_Carbine::StaticClass(), 1, TEXT("Fire"), 0.5f, 0.5f, true},
+			{AWeap_PulseRifle::StaticClass(), 0, TEXT("Fire"), 1.f, 0.f, false},
+			{AWeap_PulseRifle::StaticClass(), 1, TEXT("AltFire"), 1.5f, 0.f, false},
+			{AWeap_ShardCannon::StaticClass(), 0, TEXT("Fire"), 0.95f, 0.f, false},
+			{AWeap_ShardCannon::StaticClass(), 1, TEXT("AltFire"), 0.9f, 0.f, false},
+			{AWeap_RailRifle::StaticClass(), 0, TEXT("Fire"), 1.25f, 0.f, false},
+			{AWeap_ArcLinker::StaticClass(), 0, TEXT("Fire"), 0.75f, 0.f, false},
+			{AWeap_ArcLinker::StaticClass(), 1, TEXT("Idle"), 1.f, 0.f, false},
+			{AWeap_RotaryGun::StaticClass(), 0, TEXT("FireLoop"), 9.f, 0.35f, false},
+			{AWeap_RotaryGun::StaticClass(), 1, TEXT("FireLoop"), 3.f, 0.25f, false},
+			{AWeap_RocketLauncher::StaticClass(), 0, TEXT("Fire"), 1.f, 0.f, false},
+			{AWeap_RocketLauncher::StaticClass(), 1, TEXT("Fire"), 1.f, 0.4f, true},
+			{AWeap_RocketLauncher::StaticClass(), 1, TEXT("AltFire"), 1.f, 1.2f, true},
+			{AWeap_Gauntlet::StaticClass(), 1, TEXT("Shield"), 1.f, 0.f, false},
+			{AWeap_Gauntlet::StaticClass(), 0, TEXT("Charged"), 1.f, 2.8f, false},
+		};
+		if (SubIndex >= UE_ARRAY_COUNT(Cases))
+		{
+			if (BehindView) BehindView->Set(1, ECVF_SetByCode);
+			FinishTest();
+			return true;
+		}
+		const FClipCase& Case = Cases[SubIndex];
+		if (SubPhase == 0)
+		{
+			Equip(Case.Class);
+			NextSub();
+			return true;
+		}
+		AArenaWeapon* W = C->FindWeapon(Case.Class);
+		if (!W || !W->HasImportedViewModel())
+		{
+			Result(TEXT("imported_view_model"), 1, 0, TEXT("flag"));
+			if (BehindView) BehindView->Set(1, ECVF_SetByCode);
+			FinishTest();
+			return true;
+		}
+		auto* Mesh = W->FindComponentByClass<USkeletalMeshComponent>();
+		if (SubPhase == 1 && SubTime >= 1.5f)
+		{
+			W->StartFire(Case.Mode);
+			NextSub();
+		}
+		else if (SubPhase == 2 && SubTime >= Case.Hold)
+		{
+			if (Case.bRelease) W->StopFire(Case.Mode);
+			NextSub();
+		}
+		else if (SubPhase == 3 && SubTime >= 0.04f)
+		{
+			auto* Instance = Mesh ? Mesh->GetSingleNodeInstance() : nullptr;
+			auto* Asset = Instance ? Instance->GetCurrentAsset() : nullptr;
+			const FString Label = FString::Printf(TEXT("%s_%d_%s"), *Case.Class->GetName(), Case.Mode, Case.Clip);
+			const FString Name = GetNameSafe(Asset);
+			Note(Label + TEXT(" asset=") + Name);
+			Result(*(Label + TEXT("_clip")), 1, Asset && Name.Contains(FString(TEXT("_")) + Case.Clip), TEXT("flag"));
+			Result(*(Label + TEXT("_rate")), Case.Rate, Mesh ? Mesh->GetPlayRate() : 0.f, TEXT("x"), 0.001);
+			Result(*(Label + TEXT("_advances")), 1, Mesh && Mesh->GetPosition() > 0.f, TEXT("flag"));
+			Shot(Label);
+			if (Mesh && (Case.Class == AWeap_RotaryGun::StaticClass() ||
+				(Case.Class == AWeap_RocketLauncher::StaticClass() && Case.Mode == 0)))
+			{
+				const FName Bone = Case.Class == AWeap_RotaryGun::StaticClass() ? TEXT("Bone-Barrels") : TEXT("Bone_Barrel");
+				Mark = Mesh->GetSocketTransform(Bone, RTS_ParentBoneSpace).GetRotation().Euler();
+				NextSub();
+				return true;
+			}
+			W->StopFire(Case.Mode);
+			++SubIndex;
+			SubPhase = 0;
+		}
+		else if (SubPhase == 4 && SubTime >= 0.19f)
+		{
+			const FName Bone = Case.Class == AWeap_RotaryGun::StaticClass() ? TEXT("Bone-Barrels") : TEXT("Bone_Barrel");
+			const FQuat Q = Mesh->GetSocketTransform(Bone, RTS_ParentBoneSpace).GetRotation();
+			const float Degrees = FMath::RadiansToDegrees(Q.AngularDistance(FQuat::MakeFromEuler(Mark)));
+			Note(FString::Printf(TEXT("%s rotated %.1f degrees"), *Bone.ToString(), Degrees));
+			Result(TEXT("barrel_rotates"), 1, Degrees > 1.f, TEXT("flag"));
+			W->StopFire(Case.Mode);
+			++SubIndex;
+			SubPhase = 0;
+		}
+		return true;
+	}
 	if (T == TEXT("w_transloc"))
 	{
 		return TickTranslocTest(DeltaTime);

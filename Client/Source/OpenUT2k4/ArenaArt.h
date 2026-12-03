@@ -5,6 +5,7 @@
 class UObject;
 class UClass;
 class USkeletalMesh;
+class USkeletalMeshComponent;
 class UAnimSequence;
 class USoundBase;
 class UTexture;
@@ -89,7 +90,7 @@ namespace ArenaArt
 	 * on meshes whose face slot has no material of its own (UE2 None: the ECE Skaarj, Hellions, Xan robots ...); meshes
 	 * with their own face material keep it.
 	 */
-	OPENUT2K4_API void ApplyFaceSkin(class USkeletalMeshComponent* Comp, const FString& UE2FaceSkin, int32 Team);
+	OPENUT2K4_API void ApplyFaceSkin(USkeletalMeshComponent* Comp, const FString& UE2FaceSkin, int32 Team);
 
 	// ---------------------------------------------------------------------------------------------
 	// Weapons
@@ -111,6 +112,17 @@ namespace ArenaArt
 		/** Looped (or held on its last frame) while the button is held: charging, shields, beams, spinning barrels. */
 		const TCHAR* HoldAnim[2] = { nullptr, nullptr };
 		bool bLoopHold[2] = { false, false };
+		// Stock Weapon/WeaponFire playback rates. Zero selects the existing time-fit behavior
+		// for weapons whose original timings have not been mapped (including mod stand-ins).
+		float SelectRate = 0.f;
+		float LowerRate = 0.f;
+		float IdleRate = 1.f;
+		float ShotRate[2] = {};
+		float HoldRate[2] = { 1.f, 1.f };
+		float FireTweenTime = 0.f;
+		bool bScaleHoldWithRefire = false;
+		const TCHAR* HoldLoop[2] = {};
+		bool bMechanicalView = false;
 		/** Socket on the first-person mesh used for the muzzle (flash and beam start). */
 		const TCHAR* MuzzleSocket = TEXT("tip");
 		/** Third-person mesh shown in the character's right hand. */

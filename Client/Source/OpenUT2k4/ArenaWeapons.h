@@ -89,6 +89,7 @@ protected:
 	virtual void BuildViewModel() override;
 	virtual void FireProjectile(uint8 Mode, float ChargeAlpha) override;
 	int32 GoopLoad = 0;
+	void UpdateGoopLoad();
 	float NextGoopTime = 0.f;
 };
 
@@ -131,6 +132,10 @@ protected:
 	virtual void BuildViewModel() override;
 	UPROPERTY() TObjectPtr<USceneComponent> Barrels;
 	float SpinSpeed = 0.f;
+	float ViewSpinSpeed = 0.f;
+	float BarrelRoll = 0.f;
+	float GearRoll = 0.f;
+	uint8 SpinMode = 0;
 };
 
 UCLASS() class OPENUT2K4_API AWeap_ShardCannon : public AArenaWeapon
@@ -156,7 +161,15 @@ public:
 protected:
 	virtual void BuildViewModel() override;
 	virtual void FireProjectile(uint8 Mode, float ChargeAlpha) override;
-	void FireLoad();
+	virtual const TCHAR* GetShotAnim(uint8 Mode, float ChargeAlpha) const override;
+	virtual void PlayFireEffects(uint8 Mode, float ChargeAlpha) override;
+	virtual void NetFireHeldChanged(uint8 Mode, bool bHeld) override;
+	void StartLoaderCycle();
+	void UpdateViewLoader(float Now);
+	float LoaderStart = -1.f;
+	float LastBarrelRoll = 0.f;
+	float NetSecondLoad = -1.f;
+	int32 VolleySize = 1;
 	/** RocketMultiFire: rockets loaded while alt is held (1, 2 at 0.95 s, 3 at 1.9 s; fires itself at 2.3 s). */
 	int32 Load = 0;
 	float LoadStart = 0.f;
