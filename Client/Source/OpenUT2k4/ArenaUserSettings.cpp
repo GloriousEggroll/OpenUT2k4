@@ -76,7 +76,7 @@ void UArenaUserSettings::ApplyAudio() const
 
 const TArray<FName>& UArenaUserSettings::GetAdjustableSettingIds()
 {
-	static const TArray<FName> Ids = { FName(TEXT("Sensitivity")), FName(TEXT("InvertY")), FName(TEXT("FOV")), FName(TEXT("Crosshair")), FName(TEXT("HudScale")), FName(TEXT("HudWidth")), FName(TEXT("HudWidthPercent")), FName(TEXT("Brightness")), FName(TEXT("RayTracing")), FName(TEXT("FullRayTracing")), FName(TEXT("Upscaler")), FName(TEXT("UpscalerQuality")), FName(TEXT("FSRSharpness")), FName(TEXT("LowLatency")), FName(TEXT("Volume")), FName(TEXT("MusicVolume")), FName(TEXT("Monitor")), FName(TEXT("WindowMode")), FName(TEXT("Resolution")), FName(TEXT("HDR")), FName(TEXT("HDRPeak")), FName(TEXT("HDRPaperWhite")) };
+	static const TArray<FName> Ids = { FName(TEXT("Sensitivity")), FName(TEXT("InvertY")), FName(TEXT("WeaponViewShake")), FName(TEXT("PerformanceOverlay")), FName(TEXT("FOV")), FName(TEXT("Crosshair")), FName(TEXT("HudScale")), FName(TEXT("HudWidth")), FName(TEXT("HudWidthPercent")), FName(TEXT("Brightness")), FName(TEXT("RayTracing")), FName(TEXT("FullRayTracing")), FName(TEXT("Upscaler")), FName(TEXT("UpscalerQuality")), FName(TEXT("FSRSharpness")), FName(TEXT("LowLatency")), FName(TEXT("Volume")), FName(TEXT("MusicVolume")), FName(TEXT("Monitor")), FName(TEXT("WindowMode")), FName(TEXT("Resolution")), FName(TEXT("HDR")), FName(TEXT("HDRPeak")), FName(TEXT("HDRPaperWhite")) };
 	return Ids;
 }
 
@@ -84,6 +84,7 @@ FString UArenaUserSettings::GetSettingLabel(FName Id)
 {
 	if (Id == TEXT("Sensitivity")) { return TEXT("Mouse Sensitivity"); }
 	if (Id == TEXT("InvertY"))     { return TEXT("Invert Mouse Y"); }
+	if (Id == TEXT("PerformanceOverlay")) { return TEXT("Performance Overlay"); }
 	if (Id == TEXT("FOV"))         { return TEXT("Field of View"); }
 	if (Id == TEXT("Crosshair"))   { return TEXT("Crosshair"); }
 	if (Id == TEXT("HudScale"))    { return TEXT("HUD Scale"); }
@@ -111,6 +112,7 @@ FString UArenaUserSettings::GetSettingValueText(FName Id) const
 {
 	if (Id == TEXT("Sensitivity")) { return FString::Printf(TEXT("%.2f"), MouseSensitivity); }
 	if (Id == TEXT("InvertY"))     { return bInvertY ? TEXT("On") : TEXT("Off"); }
+	if (Id == TEXT("PerformanceOverlay")) { return bShowPerformanceOverlay ? TEXT("On") : TEXT("Off"); }
 	if (Id == TEXT("FOV"))
 	{
 		// The setting is 4:3 horizontal (UT2004); show what that is on this screen
@@ -196,6 +198,12 @@ bool UArenaUserSettings::HasValidStatsLogin() const
 
 bool UArenaUserSettings::ChangeSetting(FName Id, int32 Dir)
 {
+	if (Id == TEXT("PerformanceOverlay"))
+	{
+		bShowPerformanceOverlay = !bShowPerformanceOverlay;
+		Save();
+		return true;
+	}
 	const int32 D = Dir >= 0 ? 1 : -1;
 	if (Id == TEXT("Sensitivity"))
 	{

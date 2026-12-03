@@ -66,7 +66,7 @@ public class OpenUT2k4 : ModuleRules
 		PrivateDependencyModuleNames.Add("ApplicationCore");
 		if (Target.Platform == UnrealTargetPlatform.Win64)
 		{
-			PublicSystemLibraries.AddRange(new string[] { "ole32.lib", "shell32.lib" });
+			PublicSystemLibraries.AddRange(new string[] { "ole32.lib", "shell32.lib", "pdh.lib" });
 		}
 		else if (Target.Platform == UnrealTargetPlatform.Mac)
 		{

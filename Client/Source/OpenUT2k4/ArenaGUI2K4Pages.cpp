@@ -136,6 +136,7 @@ namespace ArenaGUI2K4PagesLocal
 			if (S == TEXT("Monitor"))             { R.Tab = TabDisplay; R.Section = 0; R.Kind = EKind::Combo; }
 			else if (S == TEXT("WindowMode") || S == TEXT("Resolution")) { R.Tab = TabDisplay; R.Section = 0; R.Kind = EKind::Spinner;
 				R.LocSection = TEXT("UT2K4Tab_DetailSettings"); R.LocKey = S == TEXT("Resolution") ? TEXT("VideoResolution.Caption") : nullptr; }
+			else if (S == TEXT("PerformanceOverlay")) { R.Tab = TabHUD; R.Section = 0; R.Kind = EKind::Check; }
 			else if (S.StartsWith(TEXT("HDR")))   { R.Tab = TabDisplay; R.Section = 3; R.Kind = EKind::Spinner; }
 			else if (S == TEXT("Brightness"))     { R.Tab = TabDisplay; R.Section = 0; R.Kind = EKind::Slider; R.Order = 10; R.LocSection = TEXT("UT2K4Tab_DetailSettings"); R.LocKey = TEXT("BrightnessSlider.Caption"); }
 			else if (S == TEXT("RayTracing"))     { R.Tab = TabDisplay; R.Section = 1; R.Kind = EKind::Combo; }
@@ -216,6 +217,7 @@ namespace ArenaGUI2K4PagesLocal
 		if (S == TEXT("FOV")) return TEXT("Horizontal field of view in degrees");
 		if (S == TEXT("Sensitivity")) return TEXT("Mouse look speed in game");
 		if (S == TEXT("InvertY")) return TEXT("Moving the mouse forward looks down");
+		if (S == TEXT("PerformanceOverlay")) return TEXT("Show FPS, 1% low, CPU and GPU load, and the game's RAM use");
 		if (S == TEXT("Crosshair")) return TEXT("The crosshair drawn in the middle of the screen");
 		if (S == TEXT("WindowMode")) return TEXT("Full screen, borderless or windowed");
 		if (S == TEXT("Resolution")) return TEXT("Screen resolution of the game");
@@ -274,6 +276,7 @@ namespace ArenaGUI2K4PagesLocal
 		const UArenaUserSettings* U = UArenaUserSettings::Get();
 		const FString S = Id.ToString();
 		if (S == TEXT("InvertY")) return U->bInvertY;
+		if (S == TEXT("PerformanceOverlay")) return U->bShowPerformanceOverlay;
 		if (S == TEXT("TrackStats")) return U->bTrackStats;
 		if (S == TEXT("FullRayTracing")) return U->FullRayTracing != 0;
 		if (S == TEXT("LowLatency")) return U->LowLatency != 0;
@@ -322,6 +325,7 @@ namespace ArenaGUI2K4PagesLocal
 		const FString S = R.Id.ToString();
 		if (S == TEXT("Sensitivity")) U->MouseSensitivity = 1.f;
 		else if (S == TEXT("InvertY")) U->bInvertY = false;
+		else if (S == TEXT("PerformanceOverlay")) U->bShowPerformanceOverlay = false;
 		else if (S == TEXT("FOV")) U->FOV = 100.f;
 		else if (S == TEXT("Crosshair")) U->Crosshair = 0;
 		else if (S == TEXT("Brightness")) U->Brightness = 0.f;
