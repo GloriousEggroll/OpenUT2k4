@@ -99,6 +99,7 @@ protected:
 	FTimerHandle KindTimer;
 	FVector SurfaceNormal = FVector::UpVector;
 	int32 BioRand3 = 0;
+	bool bSpawningBioSplash = false;
 	float NextSteerTime = 0.f;
 	FVector InitialDir = FVector::ForwardVector;
 	TArray<TWeakObjectPtr<AArenaProjectile>> Flock;

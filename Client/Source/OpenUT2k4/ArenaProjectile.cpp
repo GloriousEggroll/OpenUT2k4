@@ -611,10 +611,11 @@ void AArenaProjectile::OnCollisionOverlap(UPrimitiveComponent* OverlappedComp, A
 			return;
 		}
 		// BioGlob.Flying.ProcessTouch: a flying glob merges into a glob on the ground
-		if (Params.Kind == EArenaProjKind::BioGlob && !bStuck && OtherProj->IsBioOnGround())
+		if (Params.Kind == EArenaProjKind::BioGlob && !bStuck && !bSpawningBioSplash && OtherProj->IsBioOnGround())
 		{
-			OtherProj->BioMergeWithGlob(Params.GoopLevel);
+			// A merge can resize the grounded glob and synchronously send more overlap events.
 			bExploded = true;
+			OtherProj->BioMergeWithGlob(Params.GoopLevel);
 			Destroy();
 			return;
 		}
@@ -1022,6 +1023,9 @@ void AArenaProjectile::BioSplashGlobs(int32 NumGloblings)
 		if (AArenaProjectile* P = World->SpawnActorDeferred<AArenaProjectile>(AArenaProjectile::StaticClass(), T, GetOwner(), GetInstigator(),
 			ESpawnActorCollisionHandlingMethod::AlwaysSpawn))
 		{
+			// The initial overlaps are already registered by FinishSpawning. They must not merge the
+			// splash back into its source and spawn another splash inside that same callback.
+			TGuardValue<bool> SpawningSplash(P->bSpawningBioSplash, true);
 			P->Init(G, InstigatorController.Get(), DamageScale);
 			P->FinishSpawning(T);
 		}
