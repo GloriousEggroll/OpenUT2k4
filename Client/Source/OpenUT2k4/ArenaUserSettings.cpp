@@ -191,7 +191,7 @@ void UArenaUserSettings::ResetKeyboardBindings()
 
 const TArray<FName>& UArenaUserSettings::GetAdjustableSettingIds()
 {
-	static const TArray<FName> Ids = { FName(TEXT("Sensitivity")), FName(TEXT("InvertY")), FName(TEXT("DoubleTapDodge")), FName(TEXT("DodgeTapTime")), FName(TEXT("WeaponViewShake")), FName(TEXT("VSync")), FName(TEXT("MenuFPSLimit")), FName(TEXT("OfflineFPSLimit")), FName(TEXT("OnlineFPSLimit")), FName(TEXT("FOV")), FName(TEXT("Crosshair")), FName(TEXT("HudScale")), FName(TEXT("HudWidth")), FName(TEXT("HudWidthPercent")), FName(TEXT("Brightness")), FName(TEXT("RayTracing")), FName(TEXT("FullRayTracing")), FName(TEXT("Upscaler")), FName(TEXT("UpscalerQuality")), FName(TEXT("FSRSharpness")), FName(TEXT("LowLatency")), FName(TEXT("Volume")), FName(TEXT("MusicVolume")), FName(TEXT("Monitor")), FName(TEXT("WindowMode")), FName(TEXT("Resolution")), FName(TEXT("HDR")), FName(TEXT("HDRPeak")), FName(TEXT("HDRPaperWhite")) };
+	static const TArray<FName> Ids = { FName(TEXT("Sensitivity")), FName(TEXT("InvertY")), FName(TEXT("DoubleTapDodge")), FName(TEXT("DodgeTapTime")), FName(TEXT("WeaponViewShake")), FName(TEXT("VSync")), FName(TEXT("MenuFPSLimit")), FName(TEXT("OfflineFPSLimit")), FName(TEXT("OnlineFPSLimit")), FName(TEXT("PerformanceOverlay")), FName(TEXT("FOV")), FName(TEXT("Crosshair")), FName(TEXT("HudScale")), FName(TEXT("HudWidth")), FName(TEXT("HudWidthPercent")), FName(TEXT("Brightness")), FName(TEXT("RayTracing")), FName(TEXT("FullRayTracing")), FName(TEXT("Upscaler")), FName(TEXT("UpscalerQuality")), FName(TEXT("FSRSharpness")), FName(TEXT("LowLatency")), FName(TEXT("Volume")), FName(TEXT("MusicVolume")), FName(TEXT("Monitor")), FName(TEXT("WindowMode")), FName(TEXT("Resolution")), FName(TEXT("HDR")), FName(TEXT("HDRPeak")), FName(TEXT("HDRPaperWhite")) };
 	return Ids;
 }
 
@@ -206,6 +206,7 @@ FString UArenaUserSettings::GetSettingLabel(FName Id)
 	if (Id == TEXT("DoubleTapDodge")) { return TEXT("Double-tap Dodge"); }
 	if (Id == TEXT("DodgeTapTime")) { return TEXT("Dodge Tap Interval"); }
 	if (Id == TEXT("WeaponViewShake")) { return TEXT("Weapon View Shake"); }
+	if (Id == TEXT("PerformanceOverlay")) { return TEXT("Performance Overlay"); }
 	if (Id == TEXT("FOV"))         { return TEXT("Field of View"); }
 	if (Id == TEXT("Crosshair"))   { return TEXT("Crosshair"); }
 	if (Id == TEXT("HudScale"))    { return TEXT("HUD Scale"); }
@@ -242,6 +243,7 @@ FString UArenaUserSettings::GetSettingValueText(FName Id) const
 	if (Id == TEXT("DoubleTapDodge")) { return bDoubleTapDodge ? TEXT("On") : TEXT("Off"); }
 	if (Id == TEXT("DodgeTapTime")) { return FString::Printf(TEXT("%.2f s"), DodgeTapTime); }
 	if (Id == TEXT("WeaponViewShake")) { return bWeaponViewShake ? TEXT("On") : TEXT("Off"); }
+	if (Id == TEXT("PerformanceOverlay")) { return bShowPerformanceOverlay ? TEXT("On") : TEXT("Off"); }
 	if (Id == TEXT("FOV"))
 	{
 		// The setting is 4:3 horizontal (UT2004); show what that is on this screen
@@ -349,6 +351,12 @@ bool UArenaUserSettings::ChangeSetting(FName Id, int32 Dir)
 	if (Id == TEXT("DodgeTapTime"))
 	{
 		DodgeTapTime = FMath::Clamp(DodgeTapTime + FMath::Sign(Dir) * 0.01f, MinDodgeTapTime, MaxDodgeTapTime);
+		Save();
+		return true;
+	}
+	if (Id == TEXT("PerformanceOverlay"))
+	{
+		bShowPerformanceOverlay = !bShowPerformanceOverlay;
 		Save();
 		return true;
 	}
