@@ -233,6 +233,7 @@ protected:
 	void DrawUTNodeHealthBar(const FUTPowerNode& Node);
 
 	bool bUTHud = false;
+	bool bLightningScope = false;
 	ArenaHudUT::FHudFrame UTFrame;
 	/** HudCDeathmatch animation state */
 	struct FUTAnimState

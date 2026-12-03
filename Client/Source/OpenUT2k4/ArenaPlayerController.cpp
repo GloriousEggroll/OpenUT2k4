@@ -846,7 +846,8 @@ void AArenaPlayerController::OnLook(const FInputActionValue& Value)
 	}
 	const UArenaUserSettings* S = UArenaUserSettings::Get();
 	const FVector2D Axis = Value.Get<FVector2D>();
-	const float Scale = PCMouseDegreesPerCount * FMath::Max(0.01f, S->MouseSensitivity);
+	// Engine.PlayerInput scales both mouse axes using DesiredFOV in UT's 4:3 coordinates.
+	const float Scale = PCMouseDegreesPerCount * FMath::Max(0.01f, S->MouseSensitivity) * (GetDesiredFOV43() * 0.01111f);
 	// Applied straight to RotationInput so legacy input scale settings don't interfere.
 	RotationInput.Yaw += Axis.X * Scale;
 	RotationInput.Pitch += Axis.Y * Scale * (S->bInvertY ? -1.f : 1.f);
