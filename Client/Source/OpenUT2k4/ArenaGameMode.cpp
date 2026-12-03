@@ -22,6 +22,7 @@
 #include "ArenaFlag.h"
 #include "ArenaGameRules.h"
 #include "ArenaGameSession.h"
+#include "ArenaSinglePlayer.h"
 #include "ArenaRules_CTF.h"
 #include "ArenaWeapons.h"
 #include "UScript/ArenaUScript.h"
@@ -1452,6 +1453,12 @@ void AArenaGameMode::ReturnToMenu()
 
 void AArenaGameMode::RestartMatch()
 {
+	if (ArenaSinglePlayer::IsCampaignMatch(GetWorld()))
+	{
+		UE_LOG(LogOpenUT2k4, Log, TEXT("SinglePlayer: restart blocked for tournament match"));
+		return;
+	}
+
 	// Reopen the current level (a cooked map, or the base level the runtime map is built into) with the same options.
 	const FString LevelPackage = UWorld::RemovePIEPrefix(GetWorld()->GetOutermost()->GetName());
 	UGameplayStatics::OpenLevel(this, FName(*LevelPackage), true, MatchOptions);

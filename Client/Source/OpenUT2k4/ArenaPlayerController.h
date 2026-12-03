@@ -118,7 +118,7 @@ public:
 	float GetDesiredFOV43() const;
 
 	// ---- pause menu helpers (used by AArenaHUD for mouse support) ----
-	static const TArray<FString>& GetPauseMenuItems();
+	const TArray<FString>& GetPauseMenuItems() const;
 	void SetPauseMenuSelection(int32 Index);
 	void ClickPauseItem(int32 Index);
 	void SetPauseMenuOpen(bool bOpen);
