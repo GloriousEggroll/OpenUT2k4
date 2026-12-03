@@ -11,6 +11,10 @@
 #include "Misc/Parse.h"
 #include "DynamicRHI.h"
 #include "ArenaHDR.h"
+#include "ArenaMenuGameMode.h"
+#include "ArenaUE2World.h"
+#include "Engine/World.h"
+#include "HAL/IConsoleManager.h"
 
 #if PLATFORM_LINUX
 THIRD_PARTY_INCLUDES_START
@@ -473,6 +477,45 @@ namespace ArenaDisplay
 	}
 }
 
+namespace
+{
+	void ApplyFramePacing(UWorld* World, FName& LastLimitId)
+	{
+		const APlayerController* Player = World && World->IsGameWorld() ? World->GetFirstPlayerController() : nullptr;
+		if (!Player || !Player->IsLocalController())
+		{
+			return;
+		}
+
+		const bool bMenu = Player->IsA<AArenaMenuPlayerController>();
+		const bool bOnline = World->GetNetMode() != NM_Standalone || ArenaUE2World::IsUE2NetWorld(World);
+		const FName LimitId(bMenu ? TEXT("MenuFPSLimit") : bOnline ? TEXT("OnlineFPSLimit") : TEXT("OfflineFPSLimit"));
+		const UArenaUserSettings* Settings = UArenaUserSettings::Get();
+
+		auto Apply = [](IConsoleVariable* Variable, int32 Value)
+		{
+			if (Variable && !FMath::IsNearlyEqual(Variable->GetFloat(), float(Value)) &&
+				(Variable->GetFlags() & ECVF_SetByMask) <= ECVF_SetByGameSetting)
+			{
+				Variable->Set(Value, ECVF_SetByGameSetting);
+				return true;
+			}
+			return false;
+		};
+
+		static IConsoleVariable* FrameLimit = IConsoleManager::Get().FindConsoleVariable(TEXT("t.MaxFPS"));
+		static IConsoleVariable* VSync = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VSync"));
+		const bool bLimitChanged = Apply(FrameLimit, Settings->GetFPSLimit(LimitId));
+		const bool bVSyncChanged = Apply(VSync, Settings->bVSync ? 1 : 0);
+		if (bLimitChanged || bVSyncChanged || LimitId != LastLimitId)
+		{
+			UE_LOG(LogOpenUT2k4, Log, TEXT("Frame pacing: %s=%d, VSync=%d"), *LimitId.ToString(),
+				FrameLimit ? FrameLimit->GetInt() : 0, VSync ? VSync->GetInt() : 0);
+			LastLimitId = LimitId;
+		}
+	}
+}
+
 void UArenaDisplaySubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
@@ -487,6 +530,7 @@ void UArenaDisplaySubsystem::Deinitialize()
 
 bool UArenaDisplaySubsystem::Tick(float DeltaTime)
 {
+	ApplyFramePacing(GetWorld(), LastFrameLimitId);
 #if PLATFORM_LINUX
 	// The engine may (re)enter fullscreen on its own default display at startup or after a resolution or window
 	// mode change; keep the window on the chosen display. Cheap: a few SDL queries every quarter second.

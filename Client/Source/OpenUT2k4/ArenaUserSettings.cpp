@@ -36,6 +36,9 @@ void UArenaUserSettings::PostInitProperties()
 void UArenaUserSettings::Save()
 {
 	MouseSensitivity = FMath::Clamp(MouseSensitivity, MinSensitivity, MaxSensitivity);
+	MenuFPSLimit = GetFPSLimit(TEXT("MenuFPSLimit"));
+	OfflineFPSLimit = GetFPSLimit(TEXT("OfflineFPSLimit"));
+	OnlineFPSLimit = GetFPSLimit(TEXT("OnlineFPSLimit"));
 	FOV = FMath::Clamp(FOV, MinFOV, MaxFOV);
 	Brightness = FMath::Clamp(Brightness, MinBrightness, MaxBrightness);
 	Volume = FMath::Clamp(Volume, 0.f, 1.f);
@@ -74,9 +77,23 @@ void UArenaUserSettings::ApplyAudio() const
 	}
 }
 
+int32 UArenaUserSettings::GetFPSLimit(FName Id) const
+{
+	const int32 Limit = Id == TEXT("MenuFPSLimit") ? MenuFPSLimit : Id == TEXT("OnlineFPSLimit") ? OnlineFPSLimit : OfflineFPSLimit;
+	return Limit <= 0 ? 0 : FMath::Clamp(Limit, MinFPSLimit, MaxFPSLimit);
+}
+
+void UArenaUserSettings::SetFPSLimit(FName Id, int32 Limit)
+{
+	if (Id == TEXT("MenuFPSLimit")) MenuFPSLimit = Limit;
+	else if (Id == TEXT("OfflineFPSLimit")) OfflineFPSLimit = Limit;
+	else if (Id == TEXT("OnlineFPSLimit")) OnlineFPSLimit = Limit;
+	Save();
+}
+
 const TArray<FName>& UArenaUserSettings::GetAdjustableSettingIds()
 {
-	static const TArray<FName> Ids = { FName(TEXT("Sensitivity")), FName(TEXT("InvertY")), FName(TEXT("FOV")), FName(TEXT("Crosshair")), FName(TEXT("HudScale")), FName(TEXT("HudWidth")), FName(TEXT("HudWidthPercent")), FName(TEXT("Brightness")), FName(TEXT("RayTracing")), FName(TEXT("FullRayTracing")), FName(TEXT("Upscaler")), FName(TEXT("UpscalerQuality")), FName(TEXT("FSRSharpness")), FName(TEXT("LowLatency")), FName(TEXT("Volume")), FName(TEXT("MusicVolume")), FName(TEXT("Monitor")), FName(TEXT("WindowMode")), FName(TEXT("Resolution")), FName(TEXT("HDR")), FName(TEXT("HDRPeak")), FName(TEXT("HDRPaperWhite")) };
+	static const TArray<FName> Ids = { FName(TEXT("Sensitivity")), FName(TEXT("InvertY")), FName(TEXT("WeaponViewShake")), FName(TEXT("VSync")), FName(TEXT("MenuFPSLimit")), FName(TEXT("OfflineFPSLimit")), FName(TEXT("OnlineFPSLimit")), FName(TEXT("FOV")), FName(TEXT("Crosshair")), FName(TEXT("HudScale")), FName(TEXT("HudWidth")), FName(TEXT("HudWidthPercent")), FName(TEXT("Brightness")), FName(TEXT("RayTracing")), FName(TEXT("FullRayTracing")), FName(TEXT("Upscaler")), FName(TEXT("UpscalerQuality")), FName(TEXT("FSRSharpness")), FName(TEXT("LowLatency")), FName(TEXT("Volume")), FName(TEXT("MusicVolume")), FName(TEXT("Monitor")), FName(TEXT("WindowMode")), FName(TEXT("Resolution")), FName(TEXT("HDR")), FName(TEXT("HDRPeak")), FName(TEXT("HDRPaperWhite")) };
 	return Ids;
 }
 
@@ -84,6 +101,10 @@ FString UArenaUserSettings::GetSettingLabel(FName Id)
 {
 	if (Id == TEXT("Sensitivity")) { return TEXT("Mouse Sensitivity"); }
 	if (Id == TEXT("InvertY"))     { return TEXT("Invert Mouse Y"); }
+	if (Id == TEXT("VSync"))       { return TEXT("VSync"); }
+	if (Id == TEXT("MenuFPSLimit")) { return TEXT("Menu FPS Limit"); }
+	if (Id == TEXT("OfflineFPSLimit")) { return TEXT("Offline FPS Limit"); }
+	if (Id == TEXT("OnlineFPSLimit")) { return TEXT("Online FPS Limit"); }
 	if (Id == TEXT("FOV"))         { return TEXT("Field of View"); }
 	if (Id == TEXT("Crosshair"))   { return TEXT("Crosshair"); }
 	if (Id == TEXT("HudScale"))    { return TEXT("HUD Scale"); }
@@ -111,6 +132,12 @@ FString UArenaUserSettings::GetSettingValueText(FName Id) const
 {
 	if (Id == TEXT("Sensitivity")) { return FString::Printf(TEXT("%.2f"), MouseSensitivity); }
 	if (Id == TEXT("InvertY"))     { return bInvertY ? TEXT("On") : TEXT("Off"); }
+	if (Id == TEXT("VSync")) { return bVSync ? TEXT("On") : TEXT("Off"); }
+	if (Id == TEXT("MenuFPSLimit") || Id == TEXT("OfflineFPSLimit") || Id == TEXT("OnlineFPSLimit"))
+	{
+		const int32 Limit = GetFPSLimit(Id);
+		return Limit == 0 ? FString(TEXT("Unlimited")) : FString::FromInt(Limit);
+	}
 	if (Id == TEXT("FOV"))
 	{
 		// The setting is 4:3 horizontal (UT2004); show what that is on this screen
@@ -196,6 +223,18 @@ bool UArenaUserSettings::HasValidStatsLogin() const
 
 bool UArenaUserSettings::ChangeSetting(FName Id, int32 Dir)
 {
+	if (Id == TEXT("VSync"))
+	{
+		bVSync = !bVSync;
+		Save();
+		return true;
+	}
+	if (Id == TEXT("MenuFPSLimit") || Id == TEXT("OfflineFPSLimit") || Id == TEXT("OnlineFPSLimit"))
+	{
+		const int32 Current = GetFPSLimit(Id);
+		SetFPSLimit(Id, Dir < 0 && Current <= MinFPSLimit ? 0 : Current + FMath::Sign(Dir) * 5);
+		return true;
+	}
 	const int32 D = Dir >= 0 ? 1 : -1;
 	if (Id == TEXT("Sensitivity"))
 	{

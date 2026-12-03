@@ -78,6 +78,7 @@ private:
 	bool Tick(float DeltaTime);
 
 	FTSTicker::FDelegateHandle TickHandle;
+	FName LastFrameLimitId;
 	/** Window settings and HDR applied once the game window exists. */
 	bool bStartupApplied = false;
 	double StartTime = 0.0;
