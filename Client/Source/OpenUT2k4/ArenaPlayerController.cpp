@@ -12,6 +12,7 @@
 #include "ArenaArt.h"
 #include "ArenaChat.h"
 #include "ArenaDisplay.h"
+#include "ArenaSinglePlayer.h"
 
 #include "EnhancedInputComponent.h"
 #include "EnhancedInputSubsystems.h"
@@ -1276,8 +1277,13 @@ void AArenaPlayerController::OnSuicide()
 // Pause menu
 // ---------------------------------------------------------------------------------------------
 
-const TArray<FString>& AArenaPlayerController::GetPauseMenuItems()
+const TArray<FString>& AArenaPlayerController::GetPauseMenuItems() const
 {
+	if (ArenaSinglePlayer::IsCampaignMatch(GetWorld()))
+	{
+		static const TArray<FString> CampaignItems = { TEXT("Settings"), TEXT("Forfeit"), TEXT("Exit Game") };
+		return CampaignItems;
+	}
 	static const TArray<FString> Items = {
 		TEXT("Resume"),
 		TEXT("Settings"),
@@ -1362,7 +1368,7 @@ void AArenaPlayerController::OpenPauseSettings(bool bOpen)
 	}
 	else
 	{
-		PauseMenuSelection = 1; // back on the "Settings" entry
+		PauseMenuSelection = ArenaSinglePlayer::IsCampaignMatch(GetWorld()) ? 0 : 1; // back on Settings
 		UArenaUserSettings::Get()->Save();
 	}
 }
@@ -1517,6 +1523,17 @@ void AArenaPlayerController::ActivatePauseItem(int32 Index)
 {
 	ArenaAssets::PlaySound2D(this, TEXT("S_MenuSelect"));
 	AArenaGameMode* GM = GetWorld()->GetAuthGameMode<AArenaGameMode>();
+	const bool bCampaign = ArenaSinglePlayer::IsCampaignMatch(GetWorld());
+	if (bCampaign)
+	{
+		// The three campaign entries are Settings, Forfeit and the existing Exit Game action.
+		static constexpr int32 CampaignActions[] = { 1, 3, 4 };
+		if (Index < 0 || Index >= UE_ARRAY_COUNT(CampaignActions))
+		{
+			return;
+		}
+		Index = CampaignActions[Index];
+	}
 
 	switch (Index)
 	{
@@ -1557,7 +1574,15 @@ void AArenaPlayerController::ActivatePauseItem(int32 Index)
 		break;
 
 	case 4: // Quit
-		UKismetSystemLibrary::QuitGame(this, this, EQuitPreference::Quit, false);
+		if (!bCampaign || ArenaSinglePlayer::SavePendingMatchBeforeExit())
+		{
+			UKismetSystemLibrary::QuitGame(this, this, EQuitPreference::Quit, false);
+		}
+		else
+		{
+			SetPauseMenuOpen(false);
+			AddCenterMessage(TEXT("Could not save your tournament profile."), FLinearColor::Red, 4.f);
+		}
 		break;
 
 	default:
