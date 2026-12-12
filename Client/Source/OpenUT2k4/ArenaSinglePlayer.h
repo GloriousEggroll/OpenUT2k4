@@ -5,6 +5,7 @@
 #include "ArenaSPProfile.h"
 
 class AHUD;
+class UWorld;
 
 /**
  * UT2004's single player tournament (GUI2K4 UT2K4SP_Main and its UT2K4SPTab_* tabs and UT2K4SP_* dialogs) in the
@@ -159,6 +160,10 @@ private:
 /** Match session state shared between the menu and the match (process lifetime). */
 namespace ArenaSinglePlayer
 {
+	/** Whether the current world was launched as a tournament match. */
+	bool IsCampaignMatch(const UWorld* World);
 	/** True while a single player match is being played or its result waits for the menu. */
 	OPENUT2K4_API bool HasPendingMatch();
+	/** Registers the finished match or settles a forfeit when Exit Game skips the campaign page. */
+	bool SavePendingMatchBeforeExit();
 }

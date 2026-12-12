@@ -121,6 +121,11 @@ namespace ArenaSPUI
 	}
 }
 
+bool ArenaSinglePlayer::IsCampaignMatch(const UWorld* World)
+{
+	return World && World->URL.HasOption(TEXT("SinglePlayer"));
+}
+
 bool ArenaSinglePlayer::HasPendingMatch()
 {
 	return Session().bActive;
@@ -145,7 +150,7 @@ namespace ArenaSPUI
 		UWorld* World = nullptr;
 		for (const FWorldContext& C : GEngine->GetWorldContexts())
 		{
-			if (C.WorldType == EWorldType::Game || C.WorldType == EWorldType::PIE)
+			if ((C.WorldType == EWorldType::Game || C.WorldType == EWorldType::PIE) && ArenaSinglePlayer::IsCampaignMatch(C.World()))
 			{
 				World = C.World();
 				break;
@@ -349,6 +354,22 @@ namespace ArenaSPUI
 		return true;
 	}
 
+	void ApplyMatchOutcome(FProfile& Profile, const FSession& S)
+	{
+		if (S.bResultReady && S.Result.bValid)
+		{
+			Profile.RegisterGame(S.Result);
+		}
+		else
+		{
+			// Leaving early keeps the already-paid forfeit fee with the team mates.
+			UE_LOG(LogOpenUT2k4, Log, TEXT("SinglePlayer: the match was left before its end, forfeit fee %d kept"), Profile.ForfeitFee);
+			Profile.ForfeitFee = 0;
+			Profile.bInLadderGame = false;
+			Profile.bIsChallenge = false;
+		}
+	}
+
 	void EnsureTicker()
 	{
 		static bool bRegistered = false;
@@ -363,6 +384,31 @@ namespace ArenaSPUI
 // =================================================================================================
 // Page
 // =================================================================================================
+
+bool ArenaSinglePlayer::SavePendingMatchBeforeExit()
+{
+	FSession& S = Session();
+	if (!S.bActive)
+	{
+		return true;
+	}
+	// The match may have ended this frame, before the session ticker observed the result.
+	TickMatch(0.f);
+	const TSharedPtr<FProfile> Profile = FProfile::Load(S.ProfileName);
+	if (!Profile)
+	{
+		return false;
+	}
+	ApplyMatchOutcome(*Profile, S);
+	if (!Profile->Save())
+	{
+		return false;
+	}
+	S.bActive = false;
+	S.bResultReady = false;
+	S.Result = FMatchResult();
+	return true;
+}
 
 FArenaSinglePlayerPage::FArenaSinglePlayerPage(AHUD* InOwner)
 	: Owner(InOwner)
@@ -393,18 +439,7 @@ void FArenaSinglePlayerPage::OnOpened()
 		LoadProfile(S.ProfileName);
 		if (GP)
 		{
-			if (S.bResultReady && S.Result.bValid)
-			{
-				GP->RegisterGame(S.Result);
-			}
-			else
-			{
-				// left before the end: the forfeit fee stays with the team mates
-				UE_LOG(LogOpenUT2k4, Log, TEXT("SinglePlayer: the match was left before its end, forfeit fee %d kept"), GP->ForfeitFee);
-				GP->ForfeitFee = 0;
-				GP->bInLadderGame = false;
-				GP->bIsChallenge = false;
-			}
+			ApplyMatchOutcome(*GP, S);
 			SaveProfile();
 			ProcessProfileEvents();
 		}

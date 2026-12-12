@@ -408,14 +408,16 @@ void FArenaMenuScreens::Draw(UCanvas* Canvas)
 		PageOpenedAt = G.Time();
 	}
 	RunLegacyTestHooks();
-	// the script runs in the first menu of the process (not again when a match returns to the menu)
-	if (Automation.Claim())
+#if !UE_BUILD_SHIPPING
+	// A campaign test can use SPScript for the tournament page and reserve AutoMenuScript for the match.
+	if (!FParse::Param(FCommandLine::Get(), TEXT("AutoMenuScriptInMatch")) && Automation.Claim())
 	{
 		for (const TPair<FString, FString>& Cmd : Automation.Tick(G, G.Time(), HUD->GetWorld()))
 		{
 			ApplyTestCommand(Cmd.Key, Cmd.Value);
 		}
 	}
+#endif
 
 #if ARENA_HAS_SINGLEPLAYER
 	// back from a Single Player match: straight to the tournament page

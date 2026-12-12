@@ -2,6 +2,8 @@
 #include "ArenaChat.h"
 #include "OpenUT2k4.h"
 #include "ArenaGameState.h"
+#include "ArenaGameMode.h"
+#include "ArenaSinglePlayer.h"
 #include "ArenaGUI2K4.h"
 #include "ArenaGUI2K4Pages.h"
 #include "ArenaPlayerController.h"
@@ -98,7 +100,18 @@ namespace ArenaMidGameMenuLocal
 					else if (Cmd.Key == TEXT("Settings"))
 					{
 						PC->SetPauseMenuOpen(true);
-						PC->ClickPauseItem(1);
+						PC->ClickPauseItem(ArenaSinglePlayer::IsCampaignMatch(PC->GetWorld()) ? 0 : 1);
+					}
+					else if (Cmd.Key == TEXT("PauseItem"))
+					{
+						PC->ClickPauseItem(FCString::Atoi(*Cmd.Value));
+					}
+					else if (Cmd.Key == TEXT("RestartMatch"))
+					{
+						if (AArenaGameMode* GM = PC->GetWorld()->GetAuthGameMode<AArenaGameMode>())
+						{
+							GM->RestartMatch();
+						}
 					}
 					else if (Cmd.Key == TEXT("AdminKick") || Cmd.Key == TEXT("AdminBan"))
 					{
@@ -457,6 +470,7 @@ void ArenaMidGameMenu::DrawPauseMenu(AHUD* HUD, UCanvas* Canvas, AArenaPlayerCon
 		}
 		// buttons on the UT2K4Tab_PlayerLoginControls grid (X 0.025 / 0.375 / 0.725, Y 0.675 / 0.75, 0.2 x 0.05)
 		struct FBtn { int32 Item; const TCHAR* LocKey; const TCHAR* Fallback; const TCHAR* Hint; float X, Y; };
+		const bool bCampaign = ArenaSinglePlayer::IsCampaignMatch(HUD->GetWorld());
 		// on a UT2004 server there is no match of ours to restart: the middle button is Map Voting when the server runs it
 		const bool bOnServer = HUD->GetWorld() && HUD->GetWorld()->URL.HasOption(TEXT("UE2Net"));
 		if (bOnServer && VoteTab != INDEX_NONE
@@ -472,9 +486,15 @@ void ArenaMidGameMenu::DrawPauseMenu(AHUD* HUD, UCanvas* Canvas, AArenaPlayerCon
 			{ 1, TEXT("SettingsButton.Caption"), TEXT("Settings"), TEXT("Change your settings"), 0.025f, 0.855f },
 			{ 4, TEXT("QuitGameButton.Caption"), TEXT("Exit Game"), TEXT("Close the game"), 0.725f, 0.855f },
 		};
-		for (const FBtn& B : Btns)
+		const FBtn CampaignBtns[] = {
+			{ 0, TEXT("SettingsButton.Caption"), TEXT("Settings"), TEXT("Change your settings"), 0.075f, 0.765f },
+			{ 1, TEXT("LeaveSPButtonText"), TEXT("Forfeit"), TEXT("Leave this match and return to the tournament"), 0.375f, 0.765f },
+			{ 2, TEXT("QuitGameButton.Caption"), TEXT("Exit Game"), TEXT("Close the game"), 0.675f, 0.765f },
+		};
+		const TConstArrayView<FBtn> MatchButtons = bCampaign ? MakeArrayView(CampaignBtns) : MakeArrayView(Btns);
+		for (const FBtn& B : MatchButtons)
 		{
-			if (bOnServer && B.Item == 2)
+			if (bOnServer && !bCampaign && B.Item == 2)
 			{
 				continue;
 			}
