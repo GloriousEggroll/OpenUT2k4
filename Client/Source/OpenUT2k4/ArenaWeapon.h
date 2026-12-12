@@ -226,7 +226,9 @@ protected:
 	void SetupImportedViewModel();
 	UAnimSequence* FindViewAnim(const TCHAR* Name);
 	/** Plays a view model sequence. Duration > 0 fits the sequence into that time, MinRateTime fits it only if longer. */
-	bool PlayViewAnim(const TCHAR* Name, bool bLoop, float Duration = 0.f, float MaxTime = 0.f);
+	bool PlayViewAnim(const TCHAR* Name, bool bLoop, float Duration = 0.f, float MaxTime = 0.f, float Rate = 1.f, float TweenTime = 0.f);
+	void StartViewHold(uint8 Mode);
+	virtual const TCHAR* GetShotAnim(uint8 Mode, float ChargeAlpha) const;
 	void TickViewModel(float DeltaSeconds);
 	/** UT2004 weapon hand / small weapons on the view model (ArenaWeaponHand.h): offset, pivot, mirroring, hidden. */
 	void ApplyHandToViewModel();
@@ -298,7 +300,7 @@ protected:
 	void UpdateLiveBeam(uint8 Mode);
 	void HideLiveBeam();
 	/** Sound, muzzle flash and recoil for a shot. */
-	void PlayFireEffects(uint8 Mode, float ChargeAlpha);
+	virtual void PlayFireEffects(uint8 Mode, float ChargeAlpha);
 	/** If completely out of ammo, ask the owner to switch. Returns true if a switch was requested. */
 	bool CheckOutOfAmmo();
 	AController* GetOwnerController() const;

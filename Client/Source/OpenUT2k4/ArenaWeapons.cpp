@@ -1,4 +1,6 @@
 #include "ArenaWeapons.h"
+#include "ArenaWeaponAnimInstance.h"
+#include "Animation/AnimSequence.h"
 #include "ArenaViewShake.h"
 #include "OpenUT2k4.h"
 #include "ArenaAssets.h"
@@ -656,13 +658,18 @@ void AWeap_GooLauncher::BuildViewModel()
 
 void AWeap_GooLauncher::StartFire(uint8 Mode)
 {
+	if (Mode == 1 && Ammo <= 0)
+	{
+		return;
+	}
 	const bool bWasHeld = Mode < 2 && bFireHeld[Mode];
 	Super::StartFire(Mode);
 	if (Mode == 1 && !bWasHeld && bFireHeld[1])
 	{
 		// BioChargedFire.HOLD.BeginState: the first goop loads at once
+		NextGoopTime = FMath::Max(GetWorldTime(), NextFireTime);
 		GoopLoad = 0;
-		NextGoopTime = GetWorldTime();
+		UpdateGoopLoad();
 	}
 }
 
@@ -673,6 +680,11 @@ void AWeap_GooLauncher::Tick(float DeltaSeconds)
 	{
 		return;
 	}
+	UpdateGoopLoad();
+}
+
+void AWeap_GooLauncher::UpdateGoopLoad()
+{
 	// BioChargedFire.HOLD.Timer: one goop per GoopUpRate (0.25 s, x0.75 berserk), each taking 1 ammo, up to 10
 	const float Now = GetWorldTime();
 	while (Now >= NextGoopTime && GoopLoad < 10 && Ammo > 0)
@@ -1102,6 +1114,28 @@ void AWeap_RotaryGun::BuildViewModel()
 void AWeap_RotaryGun::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+	// The authored FireLoop animates the gun body. UT2004 rolls the barrel cluster and gear separately.
+	if (auto* Anim = ViewMesh ? Cast<UArenaWeaponAnimInstance>(ViewMesh->GetAnimInstance()) : nullptr)
+	{
+		const bool Primary = bFireHeld[0] || bNetFireHeld[0];
+		const bool Secondary = bFireHeld[1] || bNetFireHeld[1];
+		const bool Active = bEquipped && HasAmmo() && (Primary || Secondary);
+		if (Active) SpinMode = Primary ? 0 : 1;
+		const float FullSpeed = SpinMode == 0 ? 1080.f : 360.f;
+		const float Acceleration = FullSpeed / FireModes[SpinMode].PreFireTime;
+		const float OldSpeed = ViewSpinSpeed;
+		ViewSpinSpeed = FMath::FInterpConstantTo(OldSpeed, Active ? FullSpeed : 0.f, DeltaSeconds, Acceleration);
+		const float Step = 0.5f * (OldSpeed + ViewSpinSpeed) * DeltaSeconds;
+		BarrelRoll = FMath::Fmod(BarrelRoll + Step, 360.f);
+		GearRoll = FMath::Fmod(GearRoll - 2.37f * Step, 360.f);
+		Anim->bMinigun = true;
+		Anim->BarrelRoll = BarrelRoll;
+		Anim->GearRoll = GearRoll;
+		if (Active && ViewSpinSpeed >= FullSpeed && HoldAnimMode != SpinMode)
+		{
+			StartViewHold(SpinMode);
+		}
+	}
 	const bool bSpinning = bEquipped && (bFireHeld[0] || bFireHeld[1]) && HasAmmo();
 	const float Target = bSpinning ? (bFireHeld[0] ? 1500.f : 800.f) : 0.f;
 	SpinSpeed = FMath::FInterpTo(SpinSpeed, Target, DeltaSeconds, bSpinning ? 6.f : 2.f);
@@ -1366,6 +1400,7 @@ void AWeap_RocketLauncher::StartFire(uint8 Mode)
 	{
 		// RocketMultiFire: load starts at 1 rocket
 		Load = Ammo > 0 ? 1 : 0;
+		if (Load) StartLoaderCycle();
 		LoadStart = FMath::Max(GetWorldTime(), NextFireTime);
 		bTightSpread = false;
 	}
@@ -1380,6 +1415,62 @@ void AWeap_RocketLauncher::StopFire(uint8 Mode)
 	}
 }
 
+void AWeap_RocketLauncher::StartLoaderCycle()
+{
+	if (!bViewShown || !ViewMesh) return;
+	if (auto* Anim = Cast<UArenaWeaponAnimInstance>(ViewMesh->GetAnimInstance()))
+	{
+		LoaderStart = GetWorldTime();
+		LastBarrelRoll = Anim->BarrelRoll;
+		Anim->LoadSequence = FindViewAnim(TEXT("load"));
+	}
+}
+
+void AWeap_RocketLauncher::UpdateViewLoader(float Now)
+{
+	if (LoaderStart < 0.f || !ViewMesh) return;
+	if (auto* Anim = Cast<UArenaWeaponAnimInstance>(ViewMesh->GetAnimInstance()))
+	{
+		const float Age = Now - LoaderStart;
+		Anim->BarrelRoll = FMath::Fmod(LastBarrelRoll + 120.f * FMath::Clamp((Age - 0.15f) * 2.95f, 0.f, 1.f), 360.f);
+		Anim->LoadPosition = (Age - 0.5f) * 0.8f;
+		if (Age > 0.5f && (!Anim->LoadSequence || Anim->LoadPosition >= Anim->LoadSequence->GetPlayLength()))
+		{
+			LoaderStart = -1.f;
+			Anim->LoadPosition = -1.f;
+		}
+	}
+}
+
+void AWeap_RocketLauncher::NetFireHeldChanged(uint8 Mode, bool bHeld)
+{
+	if (Mode == 1)
+	{
+		NetSecondLoad = -1.f;
+		if (bHeld && Ammo > 0)
+		{
+			StartLoaderCycle();
+			NetSecondLoad = GetWorldTime() + FireModes[1].RefireTime * GetRefireScale();
+		}
+	}
+}
+
+const TCHAR* AWeap_RocketLauncher::GetShotAnim(uint8 Mode, float ChargeAlpha) const
+{
+	return Art->FireAnim[Mode == 1 && VolleySize > 1 ? 1 : 0];
+}
+
+void AWeap_RocketLauncher::PlayFireEffects(uint8 Mode, float ChargeAlpha)
+{
+	if (NetState.bValid && Mode == 1)
+	{
+		const float PerRocket = FMath::Max(0.01f, FireModes[1].RefireTime * GetRefireScale());
+		VolleySize = FMath::Clamp(1 + FMath::FloorToInt(ChargeAlpha * FireModes[1].MaxChargeTime / PerRocket), 1, 3);
+	}
+	Super::PlayFireEffects(Mode, ChargeAlpha);
+	if (Mode == 0 || VolleySize == 3) StartLoaderCycle();
+}
+
 void AWeap_RocketLauncher::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
@@ -1390,6 +1481,12 @@ void AWeap_RocketLauncher::Tick(float DeltaSeconds)
 		return;
 	}
 	const float Now = GetWorldTime();
+	if (NetSecondLoad >= 0.f && Now >= NetSecondLoad && bNetFireHeld[1])
+	{
+		if (Ammo >= 2) StartLoaderCycle();
+		NetSecondLoad = -1.f;
+	}
+	UpdateViewLoader(Now);
 	if (bFireHeld[1] && Load > 0)
 	{
 		// RocketMultiFire.ModeTick: a 2nd rocket after FireRate (0.95 s), a 3rd after 2 x FireRate; fires itself at
@@ -1399,6 +1496,7 @@ void AWeap_RocketLauncher::Tick(float DeltaSeconds)
 		if (Load == 1 && Hold >= Rate && Ammo >= 2)
 		{
 			Load = 2;
+			StartLoaderCycle();
 		}
 		else if (Load == 2 && Hold >= 2.f * Rate && Ammo >= 3)
 		{
@@ -1513,6 +1611,7 @@ void AWeap_RocketLauncher::FireProjectile(uint8 Mode, float ChargeAlpha)
 		return;
 	}
 	const int32 N = FMath::Clamp(Load, 1, Ammo);
+	VolleySize = N;
 	Ammo = FMath::Max(0, Ammo - N);
 	if (bTightSpread && N >= 2)
 	{

@@ -4,6 +4,7 @@
 #include "ArenaRuntimeContent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
+#include "Engine/Texture.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/PackageName.h"
 #include "Sound/SoundBase.h"
@@ -364,6 +365,13 @@ namespace ArenaArtPrivate
 		{	// Melee / shield
 			FWeaponArt A;
 			A.ClassName = TEXT("Weap_Gauntlet");
+			A.SelectRate = 1.3636f;
+			A.LowerRate = 1.3636f;
+			A.ShotRate[0] = 1.f;
+			A.ShotRate[1] = 1.f;
+			A.HoldRate[0] = 0.4f;
+			A.HoldLoop[0] = TEXT("Charged");
+			A.bLoopHold[1] = true;
 			A.SetViewFromSource(FVector(2.f, -0.7f, -2.7f), FIntVector(500, 500, 0), 0.4f, 60.f);
 			A.SetHandFromSource(FVector::ZeroVector, FIntVector(0, 0, 0), 0.4f);
 			A.FirstPersonMesh = TEXT("SkeletalMeshes/Weapons/ShieldGun_1st");
@@ -381,6 +389,11 @@ namespace ArenaArtPrivate
 		{	// Assault rifle with grenades
 			FWeaponArt A;
 			A.ClassName = TEXT("Weap_Carbine");
+			A.SelectRate = 1.3636f;
+			A.LowerRate = 1.3636f;
+			A.ShotRate[0] = 1.f;
+			A.FireAnim[1] = TEXT("Fire");
+			A.ShotRate[1] = 0.5f;
 			A.SetViewFromSource(FVector(4.f, 5.5f, -6.f), FIntVector(400, 0, 0), 0.8f, 70.f);
 			A.SetHandFromSource(FVector(-20.f, -5.f, 0.f), FIntVector(32768, 0, 0), 0.3f);
 			A.FirstPersonMesh = TEXT("SkeletalMeshes/NewWeapons2004/AssaultRifle");
@@ -398,7 +411,15 @@ namespace ArenaArtPrivate
 			A.SetHandFromSource(FVector::ZeroVector, FIntVector(0, 0, 0), 0.4f);
 			A.FirstPersonMesh = TEXT("SkeletalMeshes/Weapons/BioRifle_1st");
 			A.AnimPrefix = TEXT("Animations/Weapons/BioRifle_1st_");
-			A.HoldAnim[1] = TEXT("HOLD");
+			A.SelectRate = A.LowerRate = 1.3636f;
+			A.ShotRate[0] = A.ShotRate[1] = 1.f;
+			A.FireAnim[1] = TEXT("Fire");
+			// BioChargedFire.PlayStartHold winds up over ten 0.25-second loads.
+			A.HoldAnim[1] = TEXT("AltFire");
+			A.HoldRate[1] = 1.f / (10.f * 0.25f);
+			A.bScaleHoldWithRefire = true;
+			A.FireTweenTime = 0.1f;
+			A.HoldLoop[1] = TEXT("HOLD");
 			A.ThirdPersonMesh = TEXT("SkeletalMeshes/Weapons/BioRifle_3rd");
 			A.FireSound[0] = TEXT("Sounds/WeaponSounds/BaseFiringSounds_BBioRifleFire");
 			A.FireSound[1] = TEXT("Sounds/WeaponSounds/BaseFiringSounds_BBioRifleFire");
@@ -408,6 +429,10 @@ namespace ArenaArtPrivate
 		{	// Shock-like
 			FWeaponArt A;
 			A.ClassName = TEXT("Weap_PulseRifle");
+			A.SelectRate = 1.3636f;
+			A.LowerRate = 1.3636f;
+			A.ShotRate[0] = 1.f;
+			A.ShotRate[1] = 1.5f;
 			A.SetViewFromSource(FVector(4.f, 8.f, -2.f), FIntVector(-1000, 0, 0), 0.7f, 70.f);
 			A.SetHandFromSource(FVector(-3.f, -5.f, -10.f), FIntVector(32768, 0, 0), 0.4f);
 			A.FirstPersonMesh = TEXT("SkeletalMeshes/NewWeapons2004/ShockRifle");
@@ -421,12 +446,17 @@ namespace ArenaArtPrivate
 		{	// Link-like
 			FWeaponArt A;
 			A.ClassName = TEXT("Weap_ArcLinker");
+			A.SelectRate = 1.3636f;
+			A.LowerRate = 1.3636f;
+			A.ShotRate[1] = 1.f;
+			A.IdleRate = 0.03f;
+			A.ShotRate[0] = 0.75f;
 			A.SetViewFromSource(FVector(-5.f, -3.f, 0.f), FIntVector(0, 500, 0), 1.f, 60.f);
 			A.SetHandFromSource(FVector(15.f, -5.f, -7.f), FIntVector(32768, 0, 0), 0.4f);
 			A.FirstPersonMesh = TEXT("SkeletalMeshes/NewWeapons2004/FatLinkGun");
 			A.AnimPrefix = TEXT("Animations/NewWeapons2004/LinkGun_");
 			A.FireAnim[1] = nullptr;
-			A.HoldAnim[1] = TEXT("AltFire");
+			A.HoldAnim[1] = TEXT("Idle");
 			A.bLoopHold[1] = true;
 			A.ThirdPersonMesh = TEXT("SkeletalMeshes/NewWeapons2004/NewLinkGun_3rd");
 			A.FireSound[0] = TEXT("Sounds/WeaponSounds/LinkGun_BLinkedFire");
@@ -436,6 +466,13 @@ namespace ArenaArtPrivate
 		{	// Minigun-like
 			FWeaponArt A;
 			A.ClassName = TEXT("Weap_RotaryGun");
+			A.SelectRate = 1.3636f;
+			A.LowerRate = 1.3636f;
+			A.ShotRate[0] = 1.f;
+			A.ShotRate[1] = 1.f;
+			A.bMechanicalView = true;
+			A.HoldRate[0] = 9.f;
+			A.HoldRate[1] = 3.f;
 			A.SetViewFromSource(FVector(2.f, -1.f, 0.f), FIntVector(0, 500, 0), 0.4f, 60.f);
 			A.SetHandFromSource(FVector::ZeroVector, FIntVector(0, 0, 0), 0.4f);
 			A.FirstPersonMesh = TEXT("SkeletalMeshes/Weapons/Minigun_1st");
@@ -457,6 +494,10 @@ namespace ArenaArtPrivate
 		{	// Flak-like
 			FWeaponArt A;
 			A.ClassName = TEXT("Weap_ShardCannon");
+			A.SelectRate = 1.3636f;
+			A.LowerRate = 1.3636f;
+			A.ShotRate[0] = 0.95f;
+			A.ShotRate[1] = 0.9f;
 			A.SetViewFromSource(FVector(-7.f, 8.f, 0.f), FIntVector(0, 500, 200), 1.f, 60.f);
 			A.SetHandFromSource(FVector::ZeroVector, FIntVector(0, 0, 0), 0.4f);
 			A.FirstPersonMesh = TEXT("SkeletalMeshes/Weapons/Flak_1st");
@@ -471,6 +512,12 @@ namespace ArenaArtPrivate
 		{	// Rockets
 			FWeaponArt A;
 			A.ClassName = TEXT("Weap_RocketLauncher");
+			A.SelectRate = 1.3636f;
+			A.LowerRate = 1.3636f;
+			A.ShotRate[0] = 1.f;
+			A.ShotRate[1] = 1.f;
+			A.bMechanicalView = true;
+			A.IdleRate = 0.5f;
 			A.SetViewFromSource(FVector(0.f, 8.f, 0.f), FIntVector(0, 500, 1000), 1.f, 60.f);
 			A.SetHandFromSource(FVector::ZeroVector, FIntVector(0, 0, 0), 0.4f);
 			A.FirstPersonMesh = TEXT("SkeletalMeshes/Weapons/RocketLauncher_1st");
@@ -485,6 +532,10 @@ namespace ArenaArtPrivate
 		{	// Lightning / sniper
 			FWeaponArt A;
 			A.ClassName = TEXT("Weap_RailRifle");
+			A.SelectRate = 1.25f;
+			A.LowerRate = 1.3636f;
+			A.ShotRate[1] = 1.f;
+			A.ShotRate[0] = 1.25f;
 			A.SetViewFromSource(FVector(0.f, 2.3f, 0.f), FIntVector(0, 0, 0), 0.4f, 60.f);
 			A.SetHandFromSource(FVector::ZeroVector, FIntVector(0, 0, 0), 0.4f);
 			A.FirstPersonMesh = TEXT("SkeletalMeshes/Weapons/Sniper_1st");
