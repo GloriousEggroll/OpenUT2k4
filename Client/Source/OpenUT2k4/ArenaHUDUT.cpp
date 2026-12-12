@@ -24,6 +24,7 @@
 #include "ArenaTranslocator.h"
 
 #include "Engine/Canvas.h"
+#include "Engine/Texture2D.h"
 #include "Engine/World.h"
 #include "GameFramework/PlayerController.h"
 
@@ -858,6 +859,7 @@ void AArenaHUD::DrawUTWeaponBar(const AArenaCharacter* Char)
 
 void AArenaHUD::DrawUTCrosshair(const AArenaCharacter* Char)
 {
+	if (bLightningScope) return;
 	using namespace ArenaHudUT;
 	using namespace ArenaHUDUTLocal;
 	// CrosshairStyle (Settings > Crosshair; 0 = the first stock crosshair), CrossHairColor white, CrosshairScale 1
