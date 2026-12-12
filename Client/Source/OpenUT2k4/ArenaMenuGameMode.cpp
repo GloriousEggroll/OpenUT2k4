@@ -3,6 +3,7 @@
 #include "ArenaArtHUD.h"
 #include "ArenaHUD.h"
 #include "ArenaMenuScreens.h"
+#include "ArenaPerformanceOverlay.h"
 #include "ArenaUserSettings.h"
 
 #include "Engine/Canvas.h"
@@ -86,4 +87,5 @@ void AArenaMenuHUD::DrawHUD()
 		Screens = MakeUnique<FArenaMenuScreens>(this);
 	}
 	Screens->Draw(Canvas);
+	ArenaPerformanceOverlay::Draw(FArenaDraw(Canvas), GetWorld());
 }

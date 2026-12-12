@@ -172,6 +172,8 @@ public:
 	UPROPERTY(config) int32 OfflineFPSLimit = 0;
 	UPROPERTY(config) int32 OnlineFPSLimit = 0;
 
+	UPROPERTY(config) bool bShowPerformanceOverlay = false;
+
 	/** Fullscreen monitor: 0 = automatic (display at the desktop origin), 1.. = display (ArenaDisplay). */
 	UPROPERTY(config) int32 Monitor = 0;
 	/** Window mode: 0 = Fullscreen (renders at ResolutionX x ResolutionY, scaled to the display), 1 = Borderless (desktop size), 2 = Windowed. */
