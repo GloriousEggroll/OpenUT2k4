@@ -17,6 +17,7 @@ namespace ArenaConvLevelLocal
 	// 6: "collision_only" BSP primitives (invisible solid surfaces: invisible walls and floors)
 	// 7: static meshes re-exported with their "collision_model" primitive
 	// 8: sky (FakeBackdrop) surfaces as "collision_only" + "fake_backdrop" primitives
+	// 11: inverted terrain sectors with no saved BSP leaf coverage
 	constexpr int32 SchemaVersion = ArenaConverterVersions::MapSchemaVersion;
 	constexpr int32 DT_StaticMesh = 8;
 
@@ -1485,6 +1486,78 @@ FConvJson FConvMapExporter::Volume(FConvObject* O, const FConvJson& Rec)
 	return D;
 }
 
+namespace ArenaConvLevelLocal
+{
+	/**
+	 * TerrainSector stores a list of BSP leaf coverage bitmaps after its grid rectangle and FBox. An inverted
+	 * terrain's QuadVisibilityBitmap can keep quads in sectors that never appear in any BSP leaf. Treat those
+	 * sectors as empty only when the saved sector list has at least one valid nonempty coverage map.
+	 */
+	FConvJson EmptyTerrainSectors(FConvObject& Terrain)
+	{
+		FConvJson Empty = FConvJson::Array();
+		const TArray<int32>* Children = Terrain.Pkg->Children(Terrain.Ei);
+		if (!Children)
+		{
+			return Empty;
+		}
+		bool bHasLeafCoverage = false;
+		for (int32 Index : *Children)
+		{
+			if (Terrain.Pkg->ExportClassName(Index) != TEXT("TerrainSector"))
+			{
+				continue;
+			}
+			FConvReader Reader = Terrain.Pkg->GetObject(Index)->NativeReader();
+			const int32 Owner = Reader.Index();
+			const int32 Width = Reader.I32(), Height = Reader.I32();
+			const int32 X = Reader.I32(), Y = Reader.I32();
+			Reader.Skip(6 * sizeof(float) + sizeof(uint8)); // native FBox
+			const int32 NumLeaves = Reader.Index();
+			if (Reader.bError || Owner != Terrain.Ei + 1 || Width <= 0 || Height <= 0 || Width > 256 || Height > 256
+				|| X < 0 || Y < 0 || NumLeaves < 0 || NumLeaves > Reader.Remaining() / 2)
+			{
+				return FConvJson::Array();
+			}
+			const int32 MaskBytes = ((Width + 1) * (Height + 1) + 7) / 8;
+			bool bCovered = false;
+			for (int32 Leaf = 0; Leaf < NumLeaves; ++Leaf)
+			{
+				const int32 LeafIndex = Reader.Index();
+				const int32 Size = Reader.Index();
+				if (LeafIndex < 0 || Size != MaskBytes)
+				{
+					return FConvJson::Array();
+				}
+				const uint8* Mask = Reader.Bytes(Size);
+				if (!Mask)
+				{
+					return FConvJson::Array();
+				}
+				for (int32 Byte = 0; Byte < Size; ++Byte)
+				{
+					bCovered |= Mask[Byte] != 0;
+				}
+			}
+			if (Reader.Remaining() != 0)
+			{
+				return FConvJson::Array();
+			}
+			bHasLeafCoverage |= bCovered;
+			if (!bCovered)
+			{
+				FConvJson Rect = FConvJson::Array();
+				Rect.Add(X);
+				Rect.Add(Y);
+				Rect.Add(Width);
+				Rect.Add(Height);
+				Empty.Add(Rect);
+			}
+		}
+		return bHasLeafCoverage ? MoveTemp(Empty) : FConvJson::Array();
+	}
+}
+
 FConvJson FConvMapExporter::Terrain(FConvObject* O, const FConvJson& Rec)
 {
 	const FConvProps& P = O->Props();
@@ -1519,6 +1592,10 @@ FConvJson FConvMapExporter::Terrain(FConvObject* O, const FConvJson& Rec)
 	for (int32 i = 0; i < 3; ++i) Raw.Add(FConvJson::RoundTo(SV[i], 6));
 	D.Set(TEXT("terrain_scale_raw"), Raw);
 	D.Set(TEXT("layers"), Layers);
+	if (GB(O, TEXT("Inverted"), false))
+	{
+		D.Set(TEXT("empty_bsp_sectors"), ArenaConvLevelLocal::EmptyTerrainSectors(*O));
+	}
 	D.Set(TEXT("note"), TEXT("UE2 terrain: vertex(x,y) = location + ((x - W/2) * sx, (y - H/2) * sy, (h - 32767) * sz / 256); quads split along (x,y)-(x+1,y+1), the other diagonal where EdgeTurnBitmap is set; heightmap is a 16-bit PNG"));
 	return D;
 }
