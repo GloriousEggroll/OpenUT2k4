@@ -8,6 +8,7 @@
 
 #include "Windows/AllowWindowsPlatformTypes.h"
 #include <windows.h>
+#include <winsvc.h>
 #include "Windows/HideWindowsPlatformTypes.h"
 #include <atomic>
 

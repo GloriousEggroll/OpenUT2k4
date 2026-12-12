@@ -107,13 +107,13 @@ void AArenaBR_Ball::BuildModel()
 
 void AArenaBR_Ball::UpdateBeaconColor()
 {
-	const int32 Team = (IsCarried() && Carrier) ? Carrier->GetTeam() : -1;
-	if (Team == BeaconTeam)
+	const int32 CarrierTeam = (IsCarried() && Carrier) ? Carrier->GetTeam() : -1;
+	if (CarrierTeam == BeaconTeam)
 	{
 		return;
 	}
-	BeaconTeam = Team;
-	const FLinearColor Col = (Team == 0 || Team == 1) ? ArenaTeam::Color(Team) : ArenaBR::BallColor;
+	BeaconTeam = CarrierTeam;
+	const FLinearColor Col = (CarrierTeam == 0 || CarrierTeam == 1) ? ArenaTeam::Color(CarrierTeam) : ArenaBR::BallColor;
 	if (BeaconMaterial)
 	{
 		BeaconMaterial->SetVectorParameterValue(TEXT("Color"), Col);

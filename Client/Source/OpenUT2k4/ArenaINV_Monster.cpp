@@ -400,14 +400,14 @@ bool AArenaINV_Monster::SetupImportedBody()
 {
 	const FArenaINVMonsterDef& Def = GetDef();
 	const FArenaINVVisual& V = Def.Visual;
-	USkeletalMesh* Mesh = V.Mesh ? ArenaArt::Load<USkeletalMesh>(V.Mesh) : nullptr;
-	if (!Mesh)
+	USkeletalMesh* BodyMesh = V.Mesh ? ArenaArt::Load<USkeletalMesh>(V.Mesh) : nullptr;
+	if (!BodyMesh)
 	{
 		UE_LOG(LogOpenUT2k4, Log, TEXT("Invasion: no art for %s (%s), using the procedural stand-in"), Def.Name, V.Mesh ? V.Mesh : TEXT("-"));
 		return false;
 	}
 	USkeletalMeshComponent* Skel = GetMesh();
-	Skel->SetSkeletalMeshAsset(Mesh);
+	Skel->SetSkeletalMeshAsset(BodyMesh);
 	// UE2: the mesh origin is the collision cylinder's centre (the converted mesh has MeshOrigin / RotOrigin baked in).
 	Skel->SetRelativeLocation(FVector::ZeroVector);
 	Skel->SetRelativeRotation(FRotator(0.f, V.Yaw, 0.f));
@@ -427,7 +427,7 @@ bool AArenaINV_Monster::SetupImportedBody()
 	for (int32 Slot = 0; Slot < 2; ++Slot)
 	{
 		const TCHAR* Skin = V.Skins[Slot];
-		if (!Skin || Slot >= Mesh->GetMaterials().Num())
+		if (!Skin || Slot >= BodyMesh->GetMaterials().Num())
 		{
 			continue;
 		}
@@ -460,7 +460,7 @@ bool AArenaINV_Monster::SetupImportedBody()
 			const UMaterialInterface* M = Skel->GetMaterial(i);
 			Mats += FString::Printf(TEXT(" [%d] %s"), i, M ? *M->GetName() : TEXT("none"));
 		}
-		UE_LOG(LogOpenUT2k4, Log, TEXT("Invasion: %s uses %s, materials%s"), Def.Name, *Mesh->GetName(), *Mats);
+		UE_LOG(LogOpenUT2k4, Log, TEXT("Invasion: %s uses %s, materials%s"), Def.Name, *BodyMesh->GetName(), *Mats);
 	}
 	PlaySequence(LoadSequence(Def.bFlying && V.Fly ? V.Fly : V.Idle), true);
 	return true;
@@ -626,10 +626,10 @@ bool AArenaINV_Monster::HandleDeathBody(bool bGib, const FVector& Velocity)
 // Procedural stand-in (no UT2004 art)
 // ---------------------------------------------------------------------------------------------
 
-UStaticMeshComponent* AArenaINV_Monster::AddPart(UStaticMesh* Mesh, const FVector& Loc, const FVector& SizeCm, int32 MatIndex, const FRotator& Rot)
+UStaticMeshComponent* AArenaINV_Monster::AddPart(UStaticMesh* PartMesh, const FVector& Loc, const FVector& SizeCm, int32 MatIndex, const FRotator& Rot)
 {
 	UStaticMeshComponent* C = NewObject<UStaticMeshComponent>(this);
-	C->SetStaticMesh(Mesh);
+	C->SetStaticMesh(PartMesh);
 	C->SetupAttachment(BodyRoot);
 	C->SetRelativeLocation(Loc);
 	C->SetRelativeRotation(Rot);
@@ -935,11 +935,11 @@ void AArenaINV_Monster::Tick(float DeltaSeconds)
 // Showcase (test hook)
 // ---------------------------------------------------------------------------------------------
 
-void AArenaINV_Monster::DebugPlayRole(int32 Role)
+void AArenaINV_Monster::DebugPlayRole(int32 AnimationRole)
 {
 	const FArenaINVVisual& V = GetDef().Visual;
 	const float Now = GetWorld()->GetTimeSeconds();
-	switch (Role)
+	switch (AnimationRole)
 	{
 	case 0: PlaySequence(LoadSequence(GetDef().bFlying && V.Fly ? V.Fly : V.Idle), true); OneShotEnd = 0.f; break;
 	case 1: PlaySequence(LoadSequence(V.Walk ? V.Walk : (V.Fly ? V.Fly : V.Idle)), true); OneShotEnd = Now + 2.f; break;

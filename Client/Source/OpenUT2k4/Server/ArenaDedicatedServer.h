@@ -38,6 +38,8 @@ namespace ArenaDedicatedServer
 	void OnModuleStartup();
 	/** Called from the game module's ShutdownModule. */
 	void OnModuleShutdown();
+	/** Requests shutdown and records the exit code for the Windows service manager. */
+	void RequestExit(uint8 ExitCode);
 
 	/**
 	 * The first match's URL (UArenaServerGameInstance::StartGameInstance). False with OutError when the server cannot

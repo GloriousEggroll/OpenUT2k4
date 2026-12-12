@@ -105,9 +105,9 @@ void AArenaBotController::ShouldDestroyTranslocator()
 	for (TActorIterator<AArenaTransBeacon> It(World); It; ++It)
 	{
 		AArenaTransBeacon* B = *It;
-		const AArenaCharacter* Owner = B->GetBeaconOwner();
-		if (B->IsActorBeingDestroyed() || B->Disrupted() || !Owner || Owner == P || !Owner->GetController()
-			|| ArenaWeaponActors::SameTeam(World, this, Owner->GetController()) || FVector::Dist(Eye, B->GetActorLocation()) > 1500.f * UU)
+		const AArenaCharacter* BeaconOwner = B->GetBeaconOwner();
+		if (B->IsActorBeingDestroyed() || B->Disrupted() || !BeaconOwner || BeaconOwner == P || !BeaconOwner->GetController()
+			|| ArenaWeaponActors::SameTeam(World, this, BeaconOwner->GetController()) || FVector::Dist(Eye, B->GetActorLocation()) > 1500.f * UU)
 		{
 			continue;
 		}
@@ -121,7 +121,7 @@ void AArenaBotController::ShouldDestroyTranslocator()
 		ArenaTranslocator::Stats().BeaconsShotAt++;
 		if (BotLog())
 		{
-			UE_LOG(LogOpenUT2k4, Log, TEXT("BotTransloc: %s shoots the beacon of %s (%.0f cm)"), *GetName(), *Owner->GetName(), FVector::Dist(Eye, B->GetActorLocation()));
+			UE_LOG(LogOpenUT2k4, Log, TEXT("BotTransloc: %s shoots the beacon of %s (%.0f cm)"), *GetName(), *BeaconOwner->GetName(), FVector::Dist(Eye, B->GetActorLocation()));
 		}
 		return;
 	}
