@@ -298,7 +298,7 @@ bool UArenaUserSettings::ChangeSetting(FName Id, int32 Dir)
 	}
 	else if (Id == TEXT("WindowMode") || Id == TEXT("Resolution"))
 	{
-		// Fullscreen / Borderless / Windowed wrap around; resolutions step through the mode's list. Applied right away.
+		// Fullscreen / Borderless / Windowed wrap around; resolutions step through the mode's list.
 		if (Id == TEXT("WindowMode"))
 		{
 			WindowMode = ((FMath::Clamp(WindowMode, 0, ArenaDisplay::NumWindowModes - 1) + D) % ArenaDisplay::NumWindowModes + ArenaDisplay::NumWindowModes) % ArenaDisplay::NumWindowModes;
@@ -314,7 +314,7 @@ bool UArenaUserSettings::ChangeSetting(FName Id, int32 Dir)
 			ResolutionY = Res.Y;
 		}
 		Save();
-		ArenaDisplay::ApplyWindowSettings();
+		ArenaDisplay::RequestWindowSettings();
 		return true;
 	}
 	else if (Id == TEXT("HDR") || Id == TEXT("HDRPeak") || Id == TEXT("HDRPaperWhite"))
