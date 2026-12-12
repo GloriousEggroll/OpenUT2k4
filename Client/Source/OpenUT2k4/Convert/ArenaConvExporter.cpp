@@ -14,14 +14,14 @@
 namespace ArenaConvExporterLocal
 {
 	constexpr int32 ToolVersion = 1;
-	/** tool_version of static mesh json files (2: the UE2 collision model as a "collision_model" primitive). */
-	constexpr int32 StaticMeshToolVersion = 2;
+	/** Static mesh cache version 3 also reads unpadded collision nodes in pre-126 packages. */
+	constexpr int32 StaticMeshToolVersion = 3;
 
 	/**
 	 * Triangles of a static mesh's collision model (a UModel: a BSP of convex hulls whose nodes carry the boundary
 	 * polygons), scaled to project units. Unreal winding is irrelevant: the runtime uses double-sided collision.
 	 */
-	bool ReadCollisionModel(FConvObject* Mo, float Scale, FConvPrim& Out, FString& OutError)
+	bool ReadCollisionModelLayout(FConvObject* Mo, float Scale, int32 NodeExtra, FConvPrim& Out, FString& OutError)
 	{
 		FConvReader R = Mo->NativeReader();
 		R.Skip(25 + 16); // bounding box + sphere
@@ -32,11 +32,12 @@ namespace ArenaConvExporterLocal
 		if (R.bError || Npt < 0 || int64(Npt) * 12 > R.Remaining()) { OutError = TEXT("bad point count"); return false; }
 		const float* Pts = Npt ? (const float*)R.Bytes(int64(Npt) * 12) : nullptr;
 		const int32 Nn = R.Index();
-		if (R.bError || Nn < 0 || Nn > 1000000) { OutError = TEXT("bad node count"); return false; }
+		const int32 MinNodeBytes = 71 + NodeExtra; // each of the seven compact indices takes at least one byte
+		if (R.bError || Nn < 0 || Nn > 1000000 || Nn > R.Remaining() / MinNodeBytes) { OutError = TEXT("bad node count"); return false; }
 		struct FNode { float Plane[4]; int32 VPool, NVerts; };
 		TArray<FNode> Nodes;
 		Nodes.SetNumUninitialized(Nn);
-		const int32 NodeExtra = Mo->Pkg->BspNodeExtraBytes();
+
 		for (int32 i = 0; i < Nn && !R.bError; ++i)
 		{
 			R.Raw(Nodes[i].Plane, 16);
@@ -52,7 +53,7 @@ namespace ArenaConvExporterLocal
 			R.Skip(20);
 		}
 		const int32 Ns = R.Index();
-		if (R.bError || Ns < 0 || Ns > 1000000) { OutError = TEXT("bad surface count"); return false; }
+		if (R.bError || Ns < 0 || Ns > 1000000 || Ns > R.Remaining() / 31) { OutError = TEXT("bad surface count"); return false; }
 		for (int32 i = 0; i < Ns && !R.bError; ++i)
 		{
 			R.Index(); R.U32(); R.Index(); R.Index(); R.Index(); R.Index(); R.Index(); R.Index();
@@ -60,7 +61,7 @@ namespace ArenaConvExporterLocal
 			R.F32();
 		}
 		const int32 Nv = R.Index();
-		if (R.bError || Nv < 0 || Nv > 4000000) { OutError = TEXT("bad vertex count"); return false; }
+		if (R.bError || Nv < 0 || Nv > 4000000 || Nv > R.Remaining() / 2) { OutError = TEXT("bad vertex count"); return false; }
 		TArray<int32> Verts;
 		Verts.SetNumUninitialized(Nv);
 		for (int32 i = 0; i < Nv && !R.bError; ++i)
@@ -78,7 +79,7 @@ namespace ArenaConvExporterLocal
 			{
 				continue;
 			}
-			if (N.VPool < 0 || N.VPool + N.NVerts > Nv) { OutError = TEXT("node vertex pool out of range"); return false; }
+			if (N.VPool < 0 || N.VPool > Nv - N.NVerts) { OutError = TEXT("node vertex pool out of range"); return false; }
 			for (int32 k = 0; k < N.NVerts; ++k)
 			{
 				const int32 Pi = Verts[N.VPool + k];
@@ -105,6 +106,31 @@ namespace ArenaConvExporterLocal
 			return false;
 		}
 		return Out.Indices.Num() > 0;
+	}
+
+	bool ReadCollisionModel(FConvObject* Mo, float Scale, FConvPrim& Out, FString& OutError)
+	{
+		const int32 NodeExtra = Mo->Pkg->BspNodeExtraBytes();
+		if (ReadCollisionModelLayout(Mo, Scale, NodeExtra, Out, OutError))
+		{
+			return true;
+		}
+		if (NodeExtra == 0)
+		{
+			return false;
+		}
+
+		// Pre-126 packages can also contain collision nodes without the extra 16 bytes.
+		// Retry from the export's start and use only a complete, validated result.
+		FConvPrim Unpadded;
+		FString UnpaddedError;
+		if (!ReadCollisionModelLayout(Mo, Scale, 0, Unpadded, UnpaddedError))
+		{
+			return false;
+		}
+		Out = MoveTemp(Unpadded);
+		OutError.Reset();
+		return true;
 	}
 
 	FConvJson Vec3(const float V[3], double Mul = 1.0)
