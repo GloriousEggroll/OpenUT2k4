@@ -27,8 +27,14 @@ public:
 	/** Push the volume setting to the main audio device. */
 	void ApplyAudio() const;
 
+	static constexpr int32 DefaultMenuFPSLimit = 120;
+	static constexpr int32 MinFPSLimit = 20;
+	static constexpr int32 MaxFPSLimit = 1000;
+	int32 GetFPSLimit(FName Id) const;
+	void SetFPSLimit(FName Id, int32 Limit);
+
 	// ---- shared adjustable settings (used by the main menu and the in-game pause menu) ----
-	/** Ids of the adjustable rows, in display order: Sensitivity, InvertY, FOV, Crosshair, HudScale, HudWidth, HudWidthPercent, Brightness, RayTracing, FullRayTracing, Upscaler, UpscalerQuality, FSRSharpness, LowLatency, Volume, MusicVolume, Monitor, WindowMode, Resolution, HDR, HDRPeak, HDRPaperWhite. */
+	/** Ids of adjustable rows, in display order. */
 	static const TArray<FName>& GetAdjustableSettingIds();
 	/** Id of the crosshair row (the HUD draws a preview next to it). */
 	static FName CrosshairSettingId() { return FName(TEXT("Crosshair")); }
@@ -131,6 +137,12 @@ public:
 	UPROPERTY(config) int32 HudWidth = 0;
 	/** Region width in percent of the screen width for HudWidth 3 (50 .. 100). */
 	UPROPERTY(config) float HudWidthPercent = 100.f;
+	UPROPERTY(config) bool bVSync = false;
+	/** 0 leaves frame rate uncapped. */
+	UPROPERTY(config) int32 MenuFPSLimit = DefaultMenuFPSLimit;
+	UPROPERTY(config) int32 OfflineFPSLimit = 0;
+	UPROPERTY(config) int32 OnlineFPSLimit = 0;
+
 	/** Fullscreen monitor: 0 = automatic (display at the desktop origin), 1.. = display (ArenaDisplay). */
 	UPROPERTY(config) int32 Monitor = 0;
 	/** Window mode: 0 = Fullscreen (renders at ResolutionX x ResolutionY, scaled to the display), 1 = Borderless (desktop size), 2 = Windowed. */

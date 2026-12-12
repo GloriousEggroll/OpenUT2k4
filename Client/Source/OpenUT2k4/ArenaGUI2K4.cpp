@@ -1156,6 +1156,10 @@ void FGUI::Begin(UCanvas* Canvas, APlayerController* InPC, bool bCaptureInput)
 			TabDir = +1;
 		}
 	}
+	if (EditingId != 0 && EditOnCommit)
+	{
+		UpdateTextEdit(EditRect);
+	}
 }
 
 bool FGUI::KeyPressed(const FKey& K) const
@@ -2289,7 +2293,8 @@ int32 FGUI::Spinner(uint32 InId, const FRect& R, const FString& Caption, const F
 	return Dir;
 }
 
-void FGUI::BeginTextEdit(uint32 InId, const FString& Value, int32 MaxLen)
+void FGUI::BeginTextEdit(uint32 InId, const FRect& R, const FString& Value, int32 MaxLen, bool bSelectAllOnFocus,
+	TFunction<void(const FString&)> OnCommit)
 {
 	if (EditingId == InId)
 	{
@@ -2299,6 +2304,9 @@ void FGUI::BeginTextEdit(uint32 InId, const FString& Value, int32 MaxLen)
 	EditingId = InId;
 	EditText = Value;
 	EditMaxLen = MaxLen;
+	bEditSelectAll = bSelectAllOnFocus;
+	EditRect = R;
+	EditOnCommit = MoveTemp(OnCommit);
 	EditStart = Now;
 	FArenaGUIInput::Get().bInternalText = true;
 	if (FSlateApplication::IsInitialized() && GEngine && GEngine->GameViewport)
@@ -2319,10 +2327,7 @@ void FGUI::EndTextEdit(bool bCommit)
 	{
 		return;
 	}
-	if (bCommit)
-	{
-		CommittedId = EditingId;
-	}
+	const uint32 FinishedId = EditingId;
 	EditingId = 0;
 	FArenaGUIInput::Get().bInternalText = false;
 	if (TextSink.IsValid() && FSlateApplication::IsInitialized() && GEngine && GEngine->GameViewport)
@@ -2332,10 +2337,27 @@ void FGUI::EndTextEdit(bool bCommit)
 	}
 	TextSink.Reset();
 	TextSinkHolder.Reset();
+	TFunction<void(const FString&)> OnCommit = MoveTemp(EditOnCommit);
+	if (bCommit)
+	{
+		FString Clean = EditText.TrimStartAndEnd();
+		if (OnCommit)
+		{
+			if (!Clean.IsEmpty())
+			{
+				OnCommit(Clean);
+			}
+		}
+		else
+		{
+			CommittedId = FinishedId;
+			CommittedText = MoveTemp(Clean);
+		}
+	}
 }
 
 bool FGUI::EditBox(uint32 InId, const FRect& R, const FString& Caption, FString& Value, const FString& InHint, float CaptionWidth, int32 MaxLen,
-	bool bMasked)
+	bool bMasked, bool bSelectAllOnFocus, TFunction<void(const FString&)> OnCommit)
 {
 	CaptionWidth = CaptionWidthFor(R, Caption, CaptionWidth);
 	const bool bEditing = EditingId == InId;
@@ -2343,6 +2365,7 @@ bool FGUI::EditBox(uint32 InId, const FRect& R, const FString& Caption, FString&
 	if (bEditing)
 	{
 		FocusChain.Add({ InId, R, true });
+		EditRect = R;
 	}
 	CaptionLabel(FRect(R.X, R.Y, R.W * CaptionWidth, R.H), Caption, State);
 	const FRect Comp(R.X + R.W * CaptionWidth, R.Y, R.W * (1.f - CaptionWidth), R.H);
@@ -2355,8 +2378,13 @@ bool FGUI::EditBox(uint32 InId, const FRect& R, const FString& Caption, FString&
 	const FRect TR = Comp.Inset(L(Edit.BorderOffsets[0]), 0.f, L(4.f), 0.f);
 	const FString& Text = bEditing ? EditText : Value;
 	const FString Shown = bMasked ? FString::ChrN(Text.Len(), TEXT('*')) : Text;
+	if (bEditing && bEditSelectAll)
+	{
+		D.Rect(TR.X, TR.Y + TR.H * 0.12f, FMath::Min(TR.W, TextSize(F, Shown).X), TR.H * 0.76f,
+			FLinearColor(0.18f, 0.45f, 0.80f, 0.65f));
+	}
 	TextIn(F, Shown, TR, ToLinear(Edit.FontColors[int32(bEditing ? EMenuState::Focused : EMenuState::Blurry)]), EAlign::Left);
-	if (bEditing && FMath::Fmod(Now - EditStart, 1.0) < 0.6)
+	if (bEditing && !bEditSelectAll && FMath::Fmod(Now - EditStart, 1.0) < 0.6)
 	{
 		const float CX = TR.X + FMath::Min(TR.W, TextSize(F, Shown).X) + 1.f;
 		D.Rect(CX, TR.Y + TR.H * 0.18f, FMath::Max(1.f, L(1.5f)), TR.H * 0.64f, FLinearColor::White);
@@ -2365,33 +2393,59 @@ bool FGUI::EditBox(uint32 InId, const FRect& R, const FString& Caption, FString&
 	if (CommittedId == InId)
 	{
 		CommittedId = 0;
-		const FString Clean = EditText.TrimStartAndEnd();
-		if (!Clean.IsEmpty() && Clean != Value)
+		if (!CommittedText.IsEmpty() && CommittedText != Value)
 		{
-			Value = Clean;
+			Value = MoveTemp(CommittedText);
 			bCommitted = true;
 		}
+		CommittedText.Reset();
 	}
 	if (!bEditing)
 	{
 		if ((bMouseReleased && PressedId == InId && Hovered(R)) || (Focused == InId && AnyKey({ EKeys::Enter, EKeys::Gamepad_FaceButton_Bottom })))
 		{
 			ConsumeKey(EKeys::Enter);
-			BeginTextEdit(InId, Value, MaxLen);
+			BeginTextEdit(InId, R, Value, MaxLen, bSelectAllOnFocus, MoveTemp(OnCommit));
 			PlaySound(ESound::Edit);
 		}
-		return bCommitted;
 	}
-	// editing: characters and keys arrive through the focus widget
+	else if (!EditOnCommit)
+	{
+		UpdateTextEdit(R);
+	}
+	return bCommitted;
+}
+
+void FGUI::UpdateTextEdit(const FRect& R)
+{
+	// Characters and keys arrive through the focus widget.
 	EditStart = Chars.Num() > 0 || Keys.Num() > 0 ? Now : EditStart;
+	if (bCtrl && KeyPressed(EKeys::A))
+	{
+		bEditSelectAll = true;
+	}
 	for (const TCHAR C : Chars)
 	{
-		if (C >= 32 && C != 127 && EditText.Len() < EditMaxLen)
+		if (C < 32 || C == 127)
+		{
+			continue;
+		}
+		if (bEditSelectAll)
+		{
+			EditText.Reset();
+			bEditSelectAll = false;
+		}
+		if (EditText.Len() < EditMaxLen)
 		{
 			EditText.AppendChar(C);
 		}
 	}
-	if (KeyPressed(EKeys::BackSpace) && EditText.Len() > 0)
+	if (bEditSelectAll && AnyKey({ EKeys::BackSpace, EKeys::Delete }))
+	{
+		EditText.Reset();
+		bEditSelectAll = false;
+	}
+	else if (KeyPressed(EKeys::BackSpace) && !EditText.IsEmpty())
 	{
 		EditText.LeftChopInline(1);
 	}
@@ -2401,19 +2455,26 @@ bool FGUI::EditBox(uint32 InId, const FRect& R, const FString& Caption, FString&
 		FPlatformApplicationMisc::ClipboardPaste(Clip);
 		Clip.ReplaceInline(TEXT("\r"), TEXT(""));
 		Clip.ReplaceInline(TEXT("\n"), TEXT(""));
-		EditText = (EditText + Clip).Left(EditMaxLen);
+		if (!Clip.IsEmpty())
+		{
+			if (bEditSelectAll)
+			{
+				EditText.Reset();
+				bEditSelectAll = false;
+			}
+			EditText = (EditText + Clip).Left(EditMaxLen);
+		}
 	}
-	if (AnyKey({ EKeys::Enter, EKeys::Tab, EKeys::Gamepad_FaceButton_Bottom }) || (bMousePressed && !Hovered(R)))
+	if (AnyKey({ EKeys::Escape, EKeys::Gamepad_FaceButton_Right }))
+	{
+		EndTextEdit(false);
+	}
+	else if (AnyKey({ EKeys::Enter, EKeys::Tab, EKeys::Gamepad_FaceButton_Bottom }) || (bMousePressed && !Hovered(R)))
 	{
 		EndTextEdit(true);
 		PlaySound(ESound::Click);
 	}
-	else if (AnyKey({ EKeys::Escape, EKeys::Gamepad_FaceButton_Right }))
-	{
-		EndTextEdit(false);
-	}
 	Keys.Reset();
-	return bCommitted;
 }
 
 float FGUI::ListRowHeight(const FString& FontKey, bool bLargeRows) const

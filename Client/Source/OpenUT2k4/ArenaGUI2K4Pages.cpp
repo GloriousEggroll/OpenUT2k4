@@ -107,7 +107,7 @@ namespace ArenaGUI2K4PagesLocal
 	}
 
 	// ---- settings model: our UArenaUserSettings rows in the UT2K4SettingsPage tabs ----
-	enum class EKind : uint8 { Check, Combo, Slider, Spinner, Name, StatsName, StatsPassword };
+	enum class EKind : uint8 { Check, Combo, Slider, Spinner, FPSLimit, Name, StatsName, StatsPassword };
 	enum ETab : int32 { TabDisplay, TabAudio, TabPlayer, TabGame, TabInput, TabHUD, NumTabs };
 
 	struct FRow
@@ -136,6 +136,8 @@ namespace ArenaGUI2K4PagesLocal
 			if (S == TEXT("Monitor"))             { R.Tab = TabDisplay; R.Section = 0; R.Kind = EKind::Combo; }
 			else if (S == TEXT("WindowMode") || S == TEXT("Resolution")) { R.Tab = TabDisplay; R.Section = 0; R.Kind = EKind::Spinner;
 				R.LocSection = TEXT("UT2K4Tab_DetailSettings"); R.LocKey = S == TEXT("Resolution") ? TEXT("VideoResolution.Caption") : nullptr; }
+			else if (S == TEXT("VSync")) { R.Tab = TabDisplay; R.Section = 4; R.Kind = EKind::Check; }
+			else if (S.EndsWith(TEXT("FPSLimit"))) { R.Tab = TabDisplay; R.Section = 4; R.Kind = EKind::FPSLimit; }
 			else if (S.StartsWith(TEXT("HDR")))   { R.Tab = TabDisplay; R.Section = 3; R.Kind = EKind::Spinner; }
 			else if (S == TEXT("Brightness"))     { R.Tab = TabDisplay; R.Section = 0; R.Kind = EKind::Slider; R.Order = 10; R.LocSection = TEXT("UT2K4Tab_DetailSettings"); R.LocKey = TEXT("BrightnessSlider.Caption"); }
 			else if (S == TEXT("RayTracing"))     { R.Tab = TabDisplay; R.Section = 1; R.Kind = EKind::Combo; }
@@ -216,6 +218,8 @@ namespace ArenaGUI2K4PagesLocal
 		if (S == TEXT("FOV")) return TEXT("Horizontal field of view in degrees");
 		if (S == TEXT("Sensitivity")) return TEXT("Mouse look speed in game");
 		if (S == TEXT("InvertY")) return TEXT("Moving the mouse forward looks down");
+		if (S == TEXT("VSync")) return TEXT("Synchronize presentation with the display refresh");
+		if (S.EndsWith(TEXT("FPSLimit"))) return TEXT("Enter 20 to 1000 FPS, or 0 for unlimited.");
 		if (S == TEXT("Crosshair")) return TEXT("The crosshair drawn in the middle of the screen");
 		if (S == TEXT("WindowMode")) return TEXT("Full screen, borderless or windowed");
 		if (S == TEXT("Resolution")) return TEXT("Screen resolution of the game");
@@ -274,6 +278,7 @@ namespace ArenaGUI2K4PagesLocal
 		const UArenaUserSettings* U = UArenaUserSettings::Get();
 		const FString S = Id.ToString();
 		if (S == TEXT("InvertY")) return U->bInvertY;
+		if (S == TEXT("VSync")) return U->bVSync;
 		if (S == TEXT("TrackStats")) return U->bTrackStats;
 		if (S == TEXT("FullRayTracing")) return U->FullRayTracing != 0;
 		if (S == TEXT("LowLatency")) return U->LowLatency != 0;
@@ -322,6 +327,8 @@ namespace ArenaGUI2K4PagesLocal
 		const FString S = R.Id.ToString();
 		if (S == TEXT("Sensitivity")) U->MouseSensitivity = 1.f;
 		else if (S == TEXT("InvertY")) U->bInvertY = false;
+		else if (S == TEXT("VSync")) U->bVSync = false;
+		else if (S.EndsWith(TEXT("FPSLimit"))) { U->SetFPSLimit(R.Id, S == TEXT("MenuFPSLimit") ? UArenaUserSettings::DefaultMenuFPSLimit : 0); return; }
 		else if (S == TEXT("FOV")) U->FOV = 100.f;
 		else if (S == TEXT("Crosshair")) U->Crosshair = 0;
 		else if (S == TEXT("Brightness")) U->Brightness = 0.f;
@@ -354,11 +361,12 @@ namespace ArenaGUI2K4PagesLocal
 		{
 		case TabDisplay: return {
 			// sbSection1 "Resolution", sbSection2 "Options", sbSection3 "Gamma Test" (UT2K4Tab_DetailSettings)
-			{ TEXT("UT2K4Tab_DetailSettings"), TEXT("sbSection1.Caption"), TEXT("Resolution"), 0.000948f, 0.012761f, 0.491849f, 0.440729f },
+			{ TEXT("UT2K4Tab_DetailSettings"), TEXT("sbSection1.Caption"), TEXT("Resolution"), 0.000948f, 0.012761f, 0.491849f, 0.32f },
 			// (Options keeps its left / width; its lower part holds our HDR group)
 			{ TEXT("UT2K4Tab_DetailSettings"), TEXT("sbSection2.Caption"), TEXT("Options"), 0.495826f, 0.012761f, 0.502751f, 0.62f },
-			{ TEXT("UT2K4Tab_DetailSettings"), TEXT("sbSection3.Caption"), TEXT("Gamma Test"), 0.011132f, 0.476061f, 0.462891f, 0.511261f },
-			{ nullptr, nullptr, TEXT("HDR"), 0.495826f, 0.65f, 0.502751f, 0.337989f } };
+			{ TEXT("UT2K4Tab_DetailSettings"), TEXT("sbSection3.Caption"), TEXT("Gamma Test"), 0.000948f, 0.71f, 0.491849f, 0.277989f },
+			{ nullptr, nullptr, TEXT("HDR"), 0.495826f, 0.65f, 0.502751f, 0.337989f },
+			{ nullptr, nullptr, TEXT("Frame Pacing"), 0.000948f, 0.345f, 0.491849f, 0.352f } };
 		case TabAudio: return {
 			// AudioBK1 "Sound Effects"
 			{ TEXT("UT2K4Tab_AudioSettings"), TEXT("AudioBK1.Caption"), TEXT("Sound Effects"), 0.004063f, 0.017393f, 0.987773f, 0.45f } };
@@ -582,6 +590,20 @@ bool FSettingsPage::Draw(FGUI& G)
 				U->PlayerName = Name;
 				U->Save();
 			}
+			break;
+		}
+		case EKind::FPSLimit:
+		{
+			FString Limit = FString::FromInt(U->GetFPSLimit(R.Id));
+			G.EditBox(Id, Box, Label, Limit, HintText, 0.64f, 4, false, true, [SettingId = R.Id](const FString& Text)
+			{
+				int32 Value = 0;
+				UArenaUserSettings* Settings = UArenaUserSettings::Get();
+				if (LexTryParseString(Value, *Text) && Settings->GetFPSLimit(SettingId) != Value)
+				{
+					Settings->SetFPSLimit(SettingId, Value);
+				}
+			});
 			break;
 		}
 		case EKind::StatsName:
