@@ -1188,7 +1188,7 @@ UMaterialInterface* ArenaRuntimePrivate::BuildMaterial(const FString& ObjectPath
 	const bool bStandIn = StandInColour(Info, StandIn, bShiny);
 	if (!Info.Texture.IsEmpty() && !bStandIn)
 	{
-		if (UTexture2D* Tex = ArenaRuntimeContent::LoadTextureByObjectPath(Info.Texture))
+		if (UTexture2D* Tex = ArenaRuntimeContent::LoadTextureByObjectPath(Info.Texture, true))
 		{
 			MID->SetTextureParameterValue(TEXT("Base"), Tex);
 		}

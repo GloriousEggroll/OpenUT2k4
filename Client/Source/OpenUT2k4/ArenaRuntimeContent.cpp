@@ -1,4 +1,5 @@
 #include "ArenaRuntimeContent.h"
+#include "ArenaGraphicsQuality.h"
 #include "ArenaHitchLog.h"
 #include "ArenaRuntimeContentPrivate.h"
 #include "ArenaContent.h"
@@ -447,20 +448,22 @@ UTexture2D* ArenaRuntimeContent::LoadTexture(const FString& RelativePath)
 	return ObjectPath.IsEmpty() ? nullptr : LoadTextureByObjectPath(ObjectPath);
 }
 
-UTexture2D* ArenaRuntimeContent::LoadTextureByObjectPath(const FString& ObjectPath)
+UTexture2D* ArenaRuntimeContent::LoadTextureByObjectPath(const FString& ObjectPath, bool bMaterialTexture)
 {
 	using namespace ArenaRuntimePrivate;
 	if (!IsActive() || ObjectPath.IsEmpty() || ObjectPath == TEXT("None"))
 	{
 		return nullptr;
 	}
-	return FindOrBuild<UTexture2D>(TEXT("tex|") + ObjectPath.ToLower(), [&]() -> UTexture2D*
+	const int32 MipSkip = bMaterialTexture ? ArenaGraphicsQuality::MaterialMipSkip() : 0;
+	const FString CacheKey = MipSkip > 0 ? FString::Printf(TEXT("tex%d|%s"), MipSkip, *ObjectPath.ToLower()) : TEXT("tex|") + ObjectPath.ToLower();
+	return FindOrBuild<UTexture2D>(CacheKey, [&]() -> UTexture2D*
 	{
 		if (UTexture2D* Rep = Cast<UTexture2D>(LoadReplacement(UTexture2D::StaticClass(), ObjectPathToRelative(TEXT("Textures"), ObjectPath))))
 		{
 			return Rep;
 		}
-		return BuildTexture(ObjectPath);
+		return BuildTexture(ObjectPath, MipSkip);
 	});
 }
 
