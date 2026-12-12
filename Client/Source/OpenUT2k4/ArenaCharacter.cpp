@@ -1,4 +1,5 @@
 #include "ArenaCharacter.h"
+#include "ArenaUserSettings.h"
 #include "ArenaMatchStats.h"
 #include "ArenaSPData.h"
 #include "ArenaViewShake.h"
@@ -856,14 +857,17 @@ void AArenaCharacter::OnDodgeKey()
 uint8 AArenaCharacter::CheckForDoubleClickMove(float DeltaTime)
 {
 	using namespace ArenaMoveUE2;
-	const uint8 Edges = PendingTapEdges;
+	const UArenaUserSettings* LocalSettings = IsLocallyControlled() && IsPlayerControlled() ? UArenaUserSettings::Get() : nullptr;
+	const uint8 Edges = LocalSettings && !LocalSettings->bDoubleTapDodge ? 0 : PendingTapEdges;
 	PendingTapEdges = 0;
 	const bool bDodgeKey = bDodgeKeyPending;
 	bDodgeKeyPending = false;
 
 	uint8 Move = DoubleClickDir == DClickActive ? DClickActive : DClickNone;
 	const UCharacterMovementComponent* CM = GetCharacterMovement();
-	const float DoubleClickTime = ArenaTuning::DoubleTapTime;
+	const float DoubleClickTime = LocalSettings
+		? FMath::Clamp(LocalSettings->DodgeTapTime, UArenaUserSettings::MinDodgeTapTime, UArenaUserSettings::MaxDodgeTapTime)
+		: ArenaTuning::DoubleTapTime;
 
 	if (DoubleClickDir == DClickActive)
 	{
