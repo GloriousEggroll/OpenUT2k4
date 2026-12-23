@@ -2809,6 +2809,10 @@ bool FUE2NetWorld::ShowScriptedMessage(const FString& ClassPath, FUSClass* Class
 	{
 		return false;
 	}
+	if (Connection && ClassPath.EndsWith(TEXT("ClientScreenMessage"), ESearchCase::IgnoreCase))
+	{
+		Connection->RememberScreenMessage(Text, ClassPath, Switch, PRI1, OwnPRIChannel);
+	}
 	// the class's look: LocalMessage defaults, GetColor / GetFontSize / GetLifeTime per switch where it has them
 	ArenaLocalMessages::FStyle Style = {};
 	Style.SourceClass = nullptr;
@@ -3755,7 +3759,7 @@ void FUE2NetWorld::LogSummary()
 	{
 		Msgs.Add(FString::Printf(TEXT("%s x%d"), *U.Key, U.Value));
 	}
-	UE_LOG(LogUE2Net, Log, TEXT("UE2NetWorld summary (%.0f s): live/opened%s; projectiles flown %d (average %.0f cm); pawn updates %d (shown vs received: average %.1f cm, max %.0f cm); pickups matched %d, unmatched %d; messages %d, kill lines %d, sounds %d; unknown classes (ignored): %s; messages not shown: %s"),
+	UE_LOG(LogUE2Net, Log, TEXT("UE2NetWorld summary (%.0f s): live/opened%s; projectiles flown %d (average %.0f cm); pawn updates %d (shown vs received: average %.1f cm, max %.0f cm); pickups matched %d, unmatched %d; messages %d, kill lines %d, sounds %d; classes without a dedicated native world handler: %s; messages not shown: %s"),
 		FPlatformTime::Seconds() - StartTime, *Kinds, AUE2NetProjectile::NumEnded, AUE2NetProjectile::NumEnded ? AUE2NetProjectile::SumDistance / AUE2NetProjectile::NumEnded : 0.0,
 		AUE2NetPawn::NumCorrections, AUE2NetPawn::NumCorrections ? AUE2NetPawn::SumCorrection / AUE2NetPawn::NumCorrections : 0.0, AUE2NetPawn::MaxCorrection, PickupsMatched, PickupsUnmatched, MessagesShown, KillLines, SoundsPlayed,
 		Unknown.Num() ? *FString::Join(Unknown, TEXT(", ")) : TEXT("none"), Msgs.Num() ? *FString::Join(Msgs, TEXT(", ")) : TEXT("none"));

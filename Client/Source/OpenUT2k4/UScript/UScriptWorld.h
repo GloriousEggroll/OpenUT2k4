@@ -17,11 +17,17 @@ public:
 	FUSWorld& operator=(const FUSWorld&) = delete;
 
 	/** Creates an instance: memory initialised from the class defaults. Does not call any event. */
-	FUSObject* ConstructObject(FUSClass* Class, FUSObject* Outer = nullptr, FName Name = NAME_None);
+	FUSObject* ConstructObject(FUSClass* Class, FUSObject* Outer = nullptr, FName Name = NAME_None, uint32 ObjectFlags = 0);
 	/** Marks an object dead; references are cleared by CleanupDestroyed. */
 	void MarkPendingKill(FUSObject* Obj);
+	/** Defer OBJ GARBAGE until script locals and native parameter frames have unwound. */
+	void RequestGarbageCollection() { bCollectRequested = true; }
 	/** UE2 CleanupDestroyed: clears references to dead objects and frees them. */
 	void CleanupDestroyed();
+	/** Logs the first occurrence immediately and groups identical script warnings within a short interval. */
+	void LogScriptWarning(const FString& Line);
+	/** Writes pending repeat counts and retires warnings that were quiet for the interval. */
+	void FlushWarningRepeats();
 	/** Every live instance. */
 	const TArray<FUSObject*>& GetObjects() const { return Objects; }
 
@@ -34,10 +40,31 @@ public:
 	virtual class FUSGameWorld* AsGameWorld() { return nullptr; }
 	/** LevelInfo.GetLocalPlayerController of worlds that are not game worlds (the UE2 client mirror). */
 	virtual FUSObject* GetLocalPlayerController() { return nullptr; }
+	/** References serialized by native objects in addition to their script properties. */
+	virtual void VisitNativeReferences(const FUSObject* Source, TFunctionRef<void(FUSObject*)> Visit) const;
+	/** Bind the local viewport's native objects to this world only. */
+	void BindLocalViewport(FUSObject* Viewport, FUSObject* Canvas);
+	FUSObject* GetViewport() const { return LocalViewport; }
+	FUSObject* GetInputDevice() const { return InputDevice; }
+	/** A binding can change and be queried again during the same script call. */
+	void InvalidateInputBindings() { InputFrame = MAX_uint64; }
+	void RefreshInputBindings();
+	/** Public travel information only. Login options and credentials belong to the connection. */
+	struct FClientLevel
+	{
+		FUSObject* Entry = nullptr;
+		FString Map;
+		FString Host;
+		int32 Port = 7777;
+		FString RemoteAddress;
+	};
+	virtual const FClientLevel* GetClientLevel() const { return nullptr; }
 	/** The UE world sounds, traces and effects of a world that is not a game world go to (the UE2 client mirror's map). */
 	virtual class UWorld* GetPresentationWorld() { return nullptr; }
 	/** Where an actor of such a world is shown (UE coordinates), when it has a native counterpart. */
 	virtual bool GetPresentationLocation(FUSObject* Actor, FVector& OutLocation) { return false; }
+	/** True when the player's movement is already predicted and sent by native physics. */
+	virtual bool ReplicatesLocalMovement(const FUSObject* Player) const { return false; }
 	/** A replicated function script calls on Actor goes to the other side (the UE2 client mirror: a server function on an
 	 *  actor our connection owns) instead of running here. */
 	virtual bool IsRemoteCall(FUSObject* Actor, FUSFunction* Function) { return false; }
@@ -51,11 +78,27 @@ public:
 	/** Seconds since the world started (Level.TimeSeconds). */
 	float TimeSeconds = 0.f;
 
-	/** World for objects created outside a map (tests, static calls). */
+	/** UE2 GTransientNaming. Keep this local to the world so an online match cannot change a saved game. */
+	bool bMakeNames = true;
+
+	/** Resolve a script call's world through static functions and metadata contexts. */
+	static FUSWorld& ForCall(const FUSObject* Self, const FUSFrame& Stack);
+	/** World for calls made without any live map or caller. */
 	static FUSWorld& Transient();
 
 protected:
 	TArray<FUSObject*> Objects;
 	int32 PendingKillCount = 0;
 	TMap<FName, int32> NameCounters;
+	TSet<FName> ExplicitNames;
+
+private:
+	FUSObject* LocalViewport = nullptr;
+	FUSObject* ViewportCanvas = nullptr;
+	FUSObject* InputDevice = nullptr;
+	uint64 InputFrame = MAX_uint64;
+	void CollectScriptGarbage();
+	bool bCollectRequested = false;
+	TMap<FString, uint64> WarningRepeats;
+	double NextWarningFlush = 0.0;
 };

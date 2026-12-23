@@ -276,7 +276,6 @@ void FArenaServerBrowserPage::RemoveFavourite(const FString& Address)
 
 void FArenaServerBrowserPage::JoinOrAsk(const ArenaServerBrowser::FServer& S)
 {
-	// a server whose details name an anti-cheat that never lets us play: ask first (spectate or cancel)
 	FString AntiCheat;
 #if ARENA_HAS_UE2_JOIN
 	for (const TPair<FString, FString>& Rule : S.Rules)
@@ -293,7 +292,7 @@ void FArenaServerBrowserPage::JoinOrAsk(const ArenaServerBrowser::FServer& S)
 		Join(S.Address());
 		return;
 	}
-	UE_LOG(LogOpenUT2k4, Log, TEXT("Server browser: %s runs %s, asking to spectate"), *S.Address(), *AntiCheat);
+	UE_LOG(LogOpenUT2k4, Log, TEXT("Server browser: %s runs %s, showing join options"), *S.Address(), *AntiCheat);
 	AntiCheatPrompt = AntiCheat;
 	AntiCheatAddress = S.Address();
 }
@@ -795,9 +794,8 @@ void FArenaServerBrowserPage::DrawAntiCheatPrompt(FGUI& G)
 	}
 	G.TextIn(G.Font(TEXT("UT2HeaderFont")), FString::Printf(TEXT("This server runs %s"), *AntiCheatPrompt),
 		FRect(P.X, Band.Y + 0.04f * H, P.W, G.L(32.f)), FArenaDraw::UTColor(FColor(253, 237, 244)), EAlign::Center, true);
-	const FString Desc = FString::Printf(TEXT("%s is an anti-cheat that holds every new player until its own check runs in the player's game. ")
-		TEXT("OpenUT2k4 does not run anti-cheat software, so %s will never let you play on this server.\n\n")
-		TEXT("You can join as a spectator and watch the match."), *AntiCheatPrompt, *AntiCheatPrompt);
+	const FString Desc = FString::Printf(TEXT("The server checks players with %s before allowing them to play. ")
+		TEXT("Join as a player to request a slot, or spectate to watch the match."), *AntiCheatPrompt);
 	const FFontRef F = G.Font(TEXT("UT2MenuFont"));
 	float Y = Band.Y + 0.1f * H;
 	for (const FString& Line : G.Wrap(F, Desc, P.W * 0.8f))
@@ -806,22 +804,21 @@ void FArenaServerBrowserPage::DrawAntiCheatPrompt(FGUI& G)
 		Y += F.Height;
 	}
 	const float BY = Band.B() - 0.08f * H, BH = 0.05f * H, BW = 0.2f * P.W;
-	if (G.Button(FGUI::Id(TEXT("AntiCheatSpectate")), FRect(P.X + 0.2f * P.W, BY, BW, BH), TEXT("RoundButton"), TEXT("SPECTATE"),
-		TEXT("Join this server as a spectator")))
+	const bool bJoin = G.Button(FGUI::Id(TEXT("AntiCheatJoin")), FRect(P.X + 0.1f * P.W, BY, BW, BH), TEXT("RoundButton"),
+		TEXT("JOIN"), TEXT("Join this server as a player"));
+	const bool bSpectate = G.Button(FGUI::Id(TEXT("AntiCheatSpectate")), FRect(P.X + 0.4f * P.W, BY, BW, BH), TEXT("RoundButton"),
+		TEXT("SPECTATE"), TEXT("Join this server as a spectator"));
+	const bool bCancel = G.Button(FGUI::Id(TEXT("AntiCheatCancel")), FRect(P.X + 0.7f * P.W, BY, BW, BH), TEXT("RoundButton"),
+		TEXT("CANCEL"), TEXT("Do not join this server")) || G.BackPressed();
+	if (bJoin || bSpectate || bCancel)
 	{
-		const FString Address = AntiCheatAddress;
+		const FString Address = MoveTemp(AntiCheatAddress);
 		AntiCheatPrompt.Reset();
-		AntiCheatAddress.Reset();
 		G.SetFocus(0);
-		Join(Address + TEXT("?SpectatorOnly=1"));
-		return;
-	}
-	if (G.Button(FGUI::Id(TEXT("AntiCheatCancel")), FRect(P.X + 0.6f * P.W, BY, BW, BH), TEXT("RoundButton"), TEXT("CANCEL"),
-		TEXT("Do not join this server")) || G.BackPressed())
-	{
-		AntiCheatPrompt.Reset();
-		AntiCheatAddress.Reset();
-		G.SetFocus(0);
+		if (!bCancel)
+		{
+			Join(bSpectate ? Address + TEXT("?SpectatorOnly=1") : Address);
+		}
 	}
 }
 
@@ -830,19 +827,37 @@ void FArenaServerBrowserPage::DrawMessage(FGUI& G)
 	const FRect P = G.Page();
 	const float W = G.ScreenW(), H = G.ScreenH();
 	G.Draw().Rect(0.f, 0.f, W, H, FLinearColor(0.f, 0.f, 0.f, 0.55f));
-	const FRect Band(0.f, 0.36f * H, W, 0.24f * H);
+	const FFontRef Font = G.Font(TEXT("UT2MenuFont"));
+	const float TextWidth = P.W * 0.9f;
+	const TArray<FString> Lines = G.Wrap(Font, Message, TextWidth);
+	const float BodyH = FMath::Min(FMath::Max(1, Lines.Num()) * Font.Height, 0.62f * H);
+	const float BandH = BodyH + 0.17f * H;
+	const FRect Band(0.f, (H - BandH) * 0.5f, W, BandH);
 	if (!G.Image(TEXT("2K4Menus.NewControls.Display2"), Band, EImgStyle::Stretched, FLinearColor::White))
 	{
 		G.FallbackBox(Band, EMenuState::Blurry, false);
 	}
-	G.TextIn(G.Font(TEXT("UT2HeaderFont")), Message, FRect(P.X, Band.Y + 0.06f * H, P.W, G.L(32.f)), FArenaDraw::UTColor(FColor(253, 237, 244)),
-		EAlign::Center, true);
+	const FRect Body(P.X + 0.05f * P.W, Band.Y + 0.04f * H, TextWidth, BodyH);
+	const FLinearColor Color = FArenaDraw::UTColor(FColor(253, 237, 244));
+	if (Lines.Num() * Font.Height > BodyH)
+	{
+		G.ScrollText(FGUI::Id(TEXT("BrowserMsgBody")), Body, Message, TEXT("UT2MenuFont"), Color);
+	}
+	else
+	{
+		float Y = Body.Y;
+		for (const FString& Line : Lines)
+		{
+			G.TextIn(Font, Line, FRect(Body.X, Y, Body.W, Font.Height), Color, EAlign::Center);
+			Y += Font.Height;
+		}
+	}
 	const uint32 OkId = FGUI::Id(TEXT("BrowserMsgOk"));
 	if (G.GetFocus() == 0)
 	{
 		G.SetFocus(OkId);
 	}
-	if (G.Button(OkId, FRect(P.X + 0.4f * P.W, Band.Y + 0.14f * H, 0.2f * P.W, 0.05f * H), TEXT("RoundButton"), TEXT("OK"), FString()) || G.BackPressed())
+	if (G.Button(OkId, FRect(P.X + 0.4f * P.W, Band.B() - 0.09f * H, 0.2f * P.W, 0.05f * H), TEXT("RoundButton"), TEXT("OK"), FString()) || G.BackPressed())
 	{
 		Message.Reset();
 		G.SetFocus(0);
@@ -1183,7 +1198,7 @@ void FArenaServerBrowserPage::ApplyTestCommand(const FString& Name, const FStrin
 	}
 	else if (Name == TEXT("BrowserJoinSelected"))
 	{
-		// as the JOIN button: the selected server, asking first when it runs an anti-cheat we can only spectate on
+		// Use the JOIN button's player / spectator prompt on servers that advertise AntiTCC.
 		for (const ArenaServerBrowser::FServer& S : BrowserFor(Tab).GetServers())
 		{
 			if (S.Address() == SelectedAddress)

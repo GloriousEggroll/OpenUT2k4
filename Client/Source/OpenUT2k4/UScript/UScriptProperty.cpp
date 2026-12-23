@@ -106,6 +106,43 @@ bool FUSProperty::HasReferences() const
 	}
 }
 
+bool FUSProperty::VisitReferences(const uint8* Value, TFunctionRef<void(FUSObject*)> Visit, int32 Depth) const
+{
+	if (!Value || Depth >= 64) return false;
+	for (int32 I = 0; I < ArrayDim; ++I, Value += ElementSize)
+	{
+		switch (Type)
+		{
+		case EUSType::Object:
+		case EUSType::Class:
+			Visit(*reinterpret_cast<FUSObject* const*>(Value));
+			break;
+		case EUSType::Delegate:
+			Visit(reinterpret_cast<const FUSDelegate*>(Value)->Object);
+			break;
+		case EUSType::Struct:
+			if (!Struct) return false;
+			for (FUSProperty* Field : Struct->RefProps)
+			{
+				if (!Field->VisitReferences(Value + Field->Offset, Visit, Depth + 1)) return false;
+			}
+			break;
+		case EUSType::Array:
+		{
+			const auto& Array = *reinterpret_cast<const FUSScriptArray*>(Value);
+			if (!Inner || Array.Num < 0 || Array.Num > Array.Max || (Array.Num && !Array.Data)) return false;
+			for (int32 J = 0; J < Array.Num; ++J)
+			{
+				if (!Inner->VisitReferences(Array.Data + int64(J) * Inner->ElementSize, Visit, Depth + 1)) return false;
+			}
+			break;
+		}
+		default: break;
+		}
+	}
+	return true;
+}
+
 void FUSProperty::CopySingle(void* Dst, const void* Src) const
 {
 	if (Dst == Src)
@@ -436,7 +473,12 @@ bool FUSProperty::ImportText(const TCHAR*& In, void* Value) const
 		else
 		{
 			O = RT.FindObject(T, PropertyClass);
-			if (!O)
+			// UE2's UObjectProperty::ImportText resolves/loads the referenced object and yields None when it does
+			// not exist; it never fabricates an object of the property's class. Guard the placeholder with
+			// ContentObjectExists, as this module's other GetPlaceholder call sites do (UScriptNativesCore.cpp,
+			// UScriptNativesXGame.cpp), so a non-existent or type-mismatched literal (e.g. SetPropertyText of
+			// Package'Core' into an object property of another class) resolves to None instead of a new instance.
+			if (!O && RT.ContentObjectExists && PropertyClass && RT.ContentObjectExists(T, PropertyClass->GetName()))
 			{
 				O = RT.GetPlaceholder(T, PropertyClass);
 			}
@@ -661,6 +703,7 @@ int32 FUSExprType::Size() const
 
 FUSObject::~FUSObject()
 {
+	if (Linker && World) Linker->DetachExportObject(this);
 	delete StateFrame;
 }
 
@@ -712,6 +755,45 @@ FName FUSObject::GetPackageName() const
 FUSProperty* FUSObject::FindProperty(FName PropName) const
 {
 	return Class ? Class->FindPropertyByName(PropName) : nullptr;
+}
+
+const void* FUSObject::IdentityField(const FUSProperty* P) const
+{
+	if (!P || P->ArrayDim != 1 || !P->Outer || P->Outer != FUSRuntime::Get().ObjectClass())
+	{
+		return nullptr;
+	}
+	if (P->Type == EUSType::Name && P->Name == TEXT("Name"))
+	{
+		return &Name;
+	}
+	if (P->Type == EUSType::Object && P->Name == TEXT("Outer"))
+	{
+		return &Outer;
+	}
+	if (P->Type == EUSType::Class && P->Name == TEXT("Class"))
+	{
+		return &Class;
+	}
+	if (P->Type == EUSType::Int && P->Name == TEXT("ObjectFlags"))
+	{
+		return &ObjectFlags;
+	}
+	return nullptr;
+}
+
+void FUSObject::InitIdentityFields()
+{
+	if (!Data || !Class) return;
+	static const FName Fields[] = { TEXT("Name"), TEXT("Outer"), TEXT("Class"), TEXT("ObjectFlags") };
+	for (FName Field : Fields)
+	{
+		FUSProperty* P = Class->FindPropertyByName(Field);
+		if (const void* Value = IdentityField(P); Value && P->Offset + P->GetSize() <= Class->PropertiesSize)
+		{
+			P->CopySingle(Data + P->Offset, Value);
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------------------------

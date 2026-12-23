@@ -19,9 +19,8 @@ struct FUSFunction;
  *    that class in a client-side script world, with the class defaults and the received properties on top (Role and
  *    RemoteRole swapped, object references resolved to the mirrored actors or to placeholders of textures, fonts and
  *    classes). The Level (NM_Client, TimeSeconds, GRI, GetLocalPlayerController), GRI.PRIArray, the PlayerController's
- *    GameReplicationInfo, Player (viewport) and ViewTarget are kept like UE2's client keeps them. Only data: mirrored
- *    actors never run their own code, except the local PlayerController's PostBeginPlay (the mods' client settings
- *    objects).
+ *    GameReplicationInfo, Player (viewport) and ViewTarget are kept like UE2's client keeps them.
+ *    The local controller and supported mod actors run client callbacks with a script execution budget.
  *  - The HUD: PlayerController.ClientSetHUD from the server is run on the mirrored controller, which spawns the HUD
  *    class and its scoreboard in the script world (their BeginPlay events, timers and Tick run there). Each frame the
  *    HUD's PostRender draws on a script Canvas through the Canvas natives (UScript/UScriptCanvas.h), whose backend is
@@ -29,7 +28,7 @@ struct FUSFunction;
  *    have are converted on demand (UE2NetModContent).
  *  - Fallback: stock HUD classes stay drawn by our native HUD (ArenaHUDUT); a mod HUD or scoreboard that fails (script
  *    error, nothing drawn, too slow) falls back to ours for that element. Messages, the kill feed, chat and our
- *    notices are always ours. Anti-cheat packages are never mirrored nor run.
+ *    notices are always ours. The downloaded AntiTCC script uses the Security actor path.
  *
  * Test hooks: -UE2ScriptHUD=0 (off) / all (stock HUD classes too); -UE2ScriptHUDLog (per-frame statistics every 5 s).
  */
@@ -40,6 +39,7 @@ public:
 	~FUE2NetScriptHUD();
 
 	void ActorOpened(const FUE2NetActor& Actor);
+	void InitialBunchComplete(const FUE2NetActor& Actor);
 	void ActorUpdated(const FUE2NetActor& Actor, const TArray<FString>& Changed);
 	void ActorClosed(const FUE2NetActor& Actor);
 	void FunctionCall(const FUE2NetActor& Actor, FUSFunction* Function, const TArray<TPair<FName, FUE2NetValue>>& Params);
@@ -57,6 +57,9 @@ public:
 	/** Draws the script HUD / scoreboard on the HUD's canvas (AArenaHUD::DrawHUD). */
 	FDrawResult Draw(AHUD* Hud, UCanvas* Canvas, bool bShowScores);
 
+	bool HasStoppedAntiTCCSecurity() const;
+	/** True if the local controller's script already sent the startup ready call. */
+	bool HasSentStartupReady() const;
 	FString Describe() const;
 	/**
 	 * A message the server sends our controller (ReceiveLocalizedMessage, ClientMessage, TeamMessage), given to the
@@ -129,6 +132,12 @@ public:
 	/** UE2 EInputKey / EInputAction into the menus; a typed character; the mouse in canvas pixels. */
 	bool MenuKey(uint8 Key, uint8 Action, float Delta = 0.f);
 	bool MenuType(uint8 Key, const FString& Unicode);
+	/**
+	 * Deliver the player's genuine bound Fire/AltFire key into the UE2 viewport's interaction chain on a
+	 * real press (bPressed) or release, so key-watching interactions (e.g. a server's input monitor) see
+	 * the actual input exactly as a native client's viewport would. Call only on a true fire command.
+	 */
+	void DispatchFireKey(bool bAlt, bool bPressed);
 	void MenuMouse(float X, float Y);
 	void CloseMenus();
 	/** GUIController.OpenMenu (test hook / console). */

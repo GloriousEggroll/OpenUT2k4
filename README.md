@@ -393,10 +393,12 @@ See the "Unverified and future work" section of `Server/Docs/DedicatedServer.md`
 
 ## OpenUT2k4 Validator (server admins)
 
-OpenUT2k4 identifies itself honestly: every login carries `?OpenUT2k4=<version>`. It never claims to be the stock
-client and never runs, answers or imitates third-party anti-cheat tools. For admins who want more, the **OpenUT2k4
-Validator** is an opt-in mutator for stock UT2004 servers (3369 / OldUnreal 3374, source in `Server/Validator/`) and
-is built into the OpenUT2k4 dedicated server (off by default):
+Every login carries `?OpenUT2k4=<version>`. The client can run the server's downloaded AntiTCC script.
+Player admission is still blocked in local tests. See [AntiTCC compatibility](Client/Docs/UE2Net.md#antitcc-compatibility)
+for the tested versions and results.
+
+The **OpenUT2k4 Validator** is a separate opt-in mutator for stock UT2004 servers (3369 / OldUnreal 3374,
+source in `Server/Validator/`). The OpenUT2k4 dedicated server also includes it, disabled by default.
 
 - Each OpenUT2k4 player has a key the game makes silently on first start (no prompt, no account). The validator
   challenges OpenUT2k4 clients (real UT2004 clients are never challenged) and the key's fingerprint becomes a stable,

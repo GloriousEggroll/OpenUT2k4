@@ -32,9 +32,8 @@ namespace ArenaNet
 	 */
 	OPENUT2K4_API FString GetSpectatorBarText(const UWorld* World);
 	/**
-	 * The name of an anti-cheat that never lets OpenUT2k4 play when Text (a package name, a server rule key or value)
-	 * names it ("AntiTCC"), else empty. Such a server holds new players until the anti-cheat's client check answers,
-	 * and OpenUT2k4 never runs, answers or imitates anti-cheat: on those servers we can only spectate.
+	 * Detect AntiTCC in a package name or server rule so the browser can offer both player and spectator joins.
+	 * The server decides player admission after its checks.
 	 */
 	OPENUT2K4_API FString FindSpawnBlockingAntiCheat(const FString& Text);
 	/** A server mod's status line for the playing HUD (UTComp's warmup: "Warmup: 2 of 4 ready ..."), else empty. */

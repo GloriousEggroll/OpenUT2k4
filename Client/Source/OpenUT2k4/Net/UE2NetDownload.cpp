@@ -28,6 +28,7 @@ namespace UE2NetDownloadLocal
 {
 	/** UE2 EPackageFlags: the server may send the package to clients. */
 	constexpr uint32 PKG_AllowDownload = 0x0001;
+	constexpr uint32 UE2ClientOptional = 0x0002;
 	/** Seconds without any data before a download is given up. */
 	constexpr double StallTimeout = 30.0;
 	/** Seconds the redirect has to answer at all (status line or data): a dead redirect host is given up quickly. */
@@ -654,12 +655,11 @@ bool FUE2NetDownloader::Start()
 	}
 	// nothing to download; packages that came from the net cache earlier may still need their conversion, and their
 	// code the script runtime
-	RegisterScriptPackages();
-	StartConvert();
+	FinishPackageRegistration();
 	return Phase != EPhase::Done && Phase != EPhase::Idle;
 }
 
-void FUE2NetDownloader::RegisterScriptPackages()
+void FUE2NetDownloader::FinishPackageRegistration()
 {
 	// code packages: the script runtime resolves imports between packages by name
 	TArray<FString> Scripts;
@@ -686,6 +686,37 @@ void FUE2NetDownloader::RegisterScriptPackages()
 			}
 		}
 	}
+	for (const FUE2PackageInfo& Info : Connection.GetPackageMap().GetList())
+	{
+		if ((Info.PackageFlags & UE2ClientOptional) || !Info.Name.StartsWith(TEXT("AntiTCC"), ESearchCase::IgnoreCase))
+		{
+			continue;
+		}
+		if (!Info.bGuidMatch)
+		{
+			Abort(FString::Printf(TEXT("Cannot join: the server requires %s and its matching package is unavailable."), *Info.Name));
+			return;
+		}
+		if (IsScriptFile(Info.LocalPath))
+		{
+			FUSLinker* Linker = ArenaUScript::EnsureRuntime() ? FUSRuntime::Get().LoadPackageFile(Info.LocalPath) : nullptr;
+			if (!Linker || !Linker->Pkg)
+			{
+				Abort(FString::Printf(TEXT("Cannot join: the client could not open the required %s script package."), *Info.Name));
+				return;
+			}
+			if (!FPaths::IsSamePath(Linker->Pkg->PathOnDisk, Info.LocalPath))
+			{
+				FUE2PackageHeader Header;
+				if (!UE2ReadPackageHeader(Linker->Pkg->PathOnDisk, Header) || Header.Guid != Info.Guid)
+				{
+					Abort(FString::Printf(TEXT("Cannot join: another version of %s is already loaded. Restart the client before reconnecting."), *Info.Name));
+					return;
+				}
+			}
+		}
+	}
+	StartConvert();
 }
 
 void FUE2NetDownloader::StartNext(double Now)
@@ -708,8 +739,7 @@ void FUE2NetDownloader::StartNext(double Now)
 			Connection.OnFileData = nullptr;
 			// the package map finds the new files by GUID
 			Connection.GetPackageMap().MatchLocalPackages();
-			RegisterScriptPackages();
-			StartConvert();
+			FinishPackageRegistration();
 			return;
 		}
 		FItem& Item = Queue[Current];
@@ -1126,8 +1156,20 @@ void FUE2NetDownloader::StartConvert()
 	// a script package needs the converter once, for its own assets (a mod weapon's: Net/UE2NetModWeapons.h)
 	FConvJson NetState;
 	FConvJson::LoadFile(ArenaContent::GetCacheDir() / TEXT("netcache") / TEXT("state.json"), NetState);
+	FArenaLayoutInfo Layout;
+	const FString ServerMap = Connection.GetMapName();
+	const bool bNeedsLayout = !AArenaLevelBuilder::FindLayout(ServerMap, Layout);
+	FString MatchedMapFile;
 	for (const FUE2PackageInfo& Info : Connection.GetPackageMap().GetList())
 	{
+		if (bNeedsLayout && Info.bGuidMatch && Info.Name.Equals(ServerMap, ESearchCase::IgnoreCase)
+			&& Info.LocalPath.EndsWith(TEXT(".ut2"), ESearchCase::IgnoreCase))
+		{
+			MatchedMapFile = Info.LocalPath;
+			Chosen.Add(Info.Name.ToLower(), Info.LocalPath);
+			ServerNames.Add(Info.Name.ToLower());
+			bNeeded = true;
+		}
 		if (Info.bGuidMatch && IsUnder(Info.LocalPath, NetDir))
 		{
 			Chosen.Add(Info.Name.ToLower(), Info.LocalPath);
@@ -1142,17 +1184,31 @@ void FUE2NetDownloader::StartConvert()
 	}
 	if (!ArenaContent::UseRuntimeContent() || !ArenaContent::IsCacheReady())
 	{
+		if (!MatchedMapFile.IsEmpty())
+		{
+			MapConversionProblem = ArenaContent::UseRuntimeContent()
+				? TEXT("The map file is installed. Finish the UT2004 content setup before joining.")
+				: TEXT("The map file is installed. Enable runtime content to convert it for play.");
+		}
 		UE_LOG(LogUE2Net, Log, TEXT("Downloaded maps / packages are not converted: no runtime content cache"));
 		return;
 	}
 	const FString Install = ArenaContent::FindUT2004Install();
 	if (Install.IsEmpty())
 	{
+		if (!MatchedMapFile.IsEmpty())
+		{
+			MapConversionProblem = TEXT("The map file is present. Select the UT2004 installation so its dependencies can be converted.");
+		}
 		UE_LOG(LogUE2Net, Warning, TEXT("Downloaded maps / packages cannot be converted without a UT2004 install (the stock packages they use)"));
 		return;
 	}
 	if (FArenaConverter::Get().IsRunning() || ArenaUserContent::IsScanning())
 	{
+		if (!MatchedMapFile.IsEmpty())
+		{
+			MapConversionProblem = TEXT("Content conversion is busy. Join again when it finishes.");
+		}
 		UE_LOG(LogUE2Net, Warning, TEXT("The content converter is busy: downloaded maps are converted on the next join"));
 		return;
 	}
@@ -1181,6 +1237,7 @@ void FUE2NetDownloader::StartConvert()
 	}
 	ArenaConvUserContent::FOptions Opt;
 	Opt.InstallDir = Install;
+	Opt.MatchedMapFile = MatchedMapFile;
 	Opt.CacheDir = ArenaContent::GetCacheDir();
 	Opt.UserDir = NetDir;
 	Opt.StateDirName = TEXT("netcache");

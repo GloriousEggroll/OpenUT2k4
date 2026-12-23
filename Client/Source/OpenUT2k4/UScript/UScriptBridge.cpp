@@ -14,6 +14,7 @@
 #include "../ArenaTranslocator.h"
 #include "../ArenaTypes.h"
 #include "../ArenaUE2World.h"
+#include "../ArenaWorldZones.h"
 #include "../ArenaPlayerController.h"
 #include "ArenaScriptActor.h"
 #include "../ArenaRuntimeContent.h"
@@ -258,6 +259,76 @@ FUSEngineProps& USProps()
 	return P;
 }
 
+void FUSEngineProps::NotifyOwner(FUSObject* Child, FName EventName) const
+{
+	FUSObject* Target = Owner.Get<FUSObject*>(Child);
+	FUSFunction* F = Target && !Target->IsPendingKill() ? USVM::FindFunction(Target, EventName) : nullptr;
+	if (F && F->Parms.Num() == 1 && F->Parms[0] && F->Parms[0]->Type == EUSType::Object)
+	{
+		FUSParms Params(F);
+		Params.Object(Child).Call(Target);
+	}
+}
+
+void FUSEngineProps::SetActorOwner(FUSObject* Actor, FUSObject* NewOwner) const
+{
+	// AActor::SetOwner sends both events even if the same owner was supplied.
+	NotifyOwner(Actor, TEXT("LostChild"));
+	if (!Actor || Actor->IsPendingKill()) return;
+	Owner.Set<FUSObject*>(Actor, NewOwner);
+	NotifyOwner(Actor, TEXT("GainedChild"));
+}
+
+void FUSEngineProps::UpdateNetOwner(FUSObject* Actor) const
+{
+	if (!Actor || !(Actor->Flags & USF_Actor)) return;
+	bNetOwner.Set<uint32>(Actor, 0u);
+	FUSObject* Top = Actor;
+	// Bound the walk in case a mod creates a cycle in the owner chain.
+	for (int32 Depth = 0; Depth < 1024; ++Depth)
+	{
+		if (!(Top->Flags & USF_Actor) || Top->IsPendingKill()) return;
+		if (FUSObject* Next = Owner.Get<FUSObject*>(Top))
+		{
+			Top = Next;
+			continue;
+		}
+		if (!Top->IsA(TEXT("PlayerController"))) return;
+		FUSPropRef Player;
+		if (!Player.Resolve(Top->Class, TEXT("Player")) || Player.Prop->Type != EUSType::Object) return;
+		FUSObject* Local = Player.Get<FUSObject*>(Top);
+		if (Local && Local->IsA(TEXT("Viewport"))) bNetOwner.Set<uint32>(Actor, 1u);
+		return;
+	}
+}
+
+void FUSEngineProps::SetInitialVolume(FUSObject* Actor, FUSObject* Volume) const
+{
+	PhysicsVolume.Set<FUSObject*>(Actor, Volume);
+	if (Actor && Actor->IsA(TEXT("Pawn"))) HeadVolume.Set<FUSObject*>(Actor, Volume);
+}
+
+FUSObject* FUSEngineProps::PhysicsVolumeAt(FUSObject* LevelInfo, const FVector& Point) const
+{
+	// A point outside the map's brushes belongs to this level's default
+	// volume. The entry level and the playing level have different defaults.
+	FUSWorld* World = LevelInfo ? LevelInfo->World : nullptr;
+	FUSObject* Default = PhysicsVolume.Get<FUSObject*>(LevelInfo);
+	if (!World || (World->GetClientLevel() && World->GetClientLevel()->Entry == LevelInfo)) return Default;
+	UWorld* Scene = World->GetPresentationWorld();
+	const UArenaWorldZoneSubsystem* Zones = Scene ? Scene->GetSubsystem<UArenaWorldZoneSubsystem>() : nullptr;
+	const AArenaPhysicsVolume* Volume = Zones ? Zones->GetPhysicsVolumeAt(Point) : nullptr;
+	if (Volume && !Volume->UE2Name.IsEmpty())
+	{
+		const FName Name(*Volume->UE2Name, FNAME_Find);
+		for (FUSObject* O : World->GetObjects())
+		{
+			if (O && O->Name == Name && O->Outer == LevelInfo->Outer && !O->IsPendingKill() && O->IsA(TEXT("PhysicsVolume"))) return O;
+		}
+	}
+	return Default;
+}
+
 void FUSEngineProps::Resolve()
 {
 	if (bResolved)
@@ -283,6 +354,9 @@ void FUSEngineProps::Resolve()
 	Location.Resolve(Actor, TEXT("Location")); Rotation.Resolve(Actor, TEXT("Rotation")); Velocity.Resolve(Actor, TEXT("Velocity"));
 	Acceleration.Resolve(Actor, TEXT("Acceleration")); Owner.Resolve(Actor, TEXT("Owner")); Tag.Resolve(Actor, TEXT("Tag"));
 	Event.Resolve(Actor, TEXT("Event")); this->Level.Resolve(Actor, TEXT("Level")); Instigator.Resolve(Actor, TEXT("Instigator"));
+	XLevel.Resolve(Actor, TEXT("XLevel"));
+	bNetOwner.Resolve(Actor, TEXT("bNetOwner"));
+	bPendingDelete.Resolve(Actor, TEXT("bPendingDelete"));
 	Base.Resolve(Actor, TEXT("Base")); Physics.Resolve(Actor, TEXT("Physics")); bDeleteMe.Resolve(Actor, TEXT("bDeleteMe"));
 	TimerRate.Resolve(Actor, TEXT("TimerRate")); TimerCounter.Resolve(Actor, TEXT("TimerCounter")); bTimerLoop.Resolve(Actor, TEXT("bTimerLoop"));
 	Role.Resolve(Actor, TEXT("Role")); RemoteRole.Resolve(Actor, TEXT("RemoteRole")); CollisionRadius.Resolve(Actor, TEXT("CollisionRadius"));
@@ -310,6 +384,7 @@ void FUSEngineProps::Resolve()
 	JumpZ.Resolve(Pawn, TEXT("JumpZ")); GroundSpeed.Resolve(Pawn, TEXT("GroundSpeed")); AirSpeed.Resolve(Pawn, TEXT("AirSpeed"));
 	WaterSpeed.Resolve(Pawn, TEXT("WaterSpeed")); AirControl.Resolve(Pawn, TEXT("AirControl")); MaxFallSpeed.Resolve(Pawn, TEXT("MaxFallSpeed"));
 	DamageScaling.Resolve(Pawn, TEXT("DamageScaling"));
+	HeadVolume.Resolve(Pawn, TEXT("HeadVolume"));
 	if (XPawn)
 	{
 		MaxMultiJump.Resolve(XPawn, TEXT("MaxMultiJump")); MultiJumpBoost.Resolve(XPawn, TEXT("MultiJumpBoost"));
@@ -423,6 +498,14 @@ bool FUSGameWorld::Init(const FString& ModeId, FString& OutError)
 	}
 	FUSEngineProps& P = USProps();
 	P.Resolve();
+	// The native viewport class is registered before startup mutators can
+	// look it up, even if no script player has been constructed yet.
+	LoadClass(TEXT("Engine.Viewport"));
+	if (World.IsValid() && World->GetNetMode() != NM_DedicatedServer)
+	{
+		LoadClass(TEXT("Engine.Input"));
+		LocalClient = ConstructObject(LoadClass(TEXT("Engine.Client")));
+	}
 	FUSClass* LevelClass = LoadClass(TEXT("Engine.LevelInfo"));
 	FUSClass* GameClass = LoadClass(*GameClassForMode(ModeId));
 	if (!GameClass)
@@ -434,8 +517,18 @@ bool FUSGameWorld::Init(const FString& ModeId, FString& OutError)
 		OutError = TEXT("stock Engine/XGame classes missing");
 		return false;
 	}
-	Level = ConstructObject(LevelClass, nullptr, TEXT("LevelInfo0"));
+	if (AArenaGameMode* GM = GameMode.Get())
+	{
+		MapName = GM->GetLayoutId();
+		MapName.RemoveFromStart(TEXT("Imported:"));
+	}
+	FUSRuntime& Runtime = FUSRuntime::Get();
+	FUSObject* MapPackage = !MapName.IsEmpty() && Runtime.FindPackageFile(MapName).EndsWith(TEXT(".ut2"))
+		? Runtime.GetContentPackage(FName(*MapName)) : Runtime.GetTransientPackage();
+	FUSObject* XLevel = ConstructObject(LoadClass(TEXT("Engine.Level")), MapPackage, TEXT("MyLevel"));
+	Level = ConstructObject(LevelClass, MapPackage, TEXT("LevelInfo0"));
 	P.Level.Set<FUSObject*>(Level, Level);
+	P.XLevel.Set<FUSObject*>(Level, XLevel);
 	P.Role.Set<uint8>(Level, 4);
 	P.NetMode.Set<uint8>(Level, 0);
 	P.TimeSeconds.Set<float>(Level, 0.f);
@@ -443,8 +536,9 @@ bool FUSGameWorld::Init(const FString& ModeId, FString& OutError)
 	// a mutator's absolute value such as MutLowGrav's -300)
 	BaseWorldGravityZ = UPhysicsSettings::Get()->DefaultGravityZ;
 
-	Game = ConstructObject(GameClass, Level, NAME_None);
+	Game = ConstructObject(GameClass, MapPackage, NAME_None);
 	P.Level.Set<FUSObject*>(Game, Level);
+	P.XLevel.Set<FUSObject*>(Game, XLevel);
 	P.Role.Set<uint8>(Game, 4);
 	P.Game.Set<FUSObject*>(Level, Game);
 	if (AArenaGameMode* GM = GameMode.Get())
@@ -460,16 +554,20 @@ bool FUSGameWorld::Init(const FString& ModeId, FString& OutError)
 		FUSClass* GRIClass = *reinterpret_cast<FUSClass**>(Game->Data + GRIClassProp->Offset);
 		if (GRIClass && GRIClass->EnsureLoaded())
 		{
-			GRI = ConstructObject(GRIClass, Level, NAME_None);
+			GRI = ConstructObject(GRIClass, MapPackage, NAME_None);
 			P.Level.Set<FUSObject*>(GRI, Level);
+			P.XLevel.Set<FUSObject*>(GRI, XLevel);
 			P.GameReplicationInfo.Set<FUSObject*>(Game, GRI);
 			P.GRI.Set<FUSObject*>(Level, GRI);
 		}
 	}
 	if (FUSClass* DPV = LoadClass(TEXT("Engine.DefaultPhysicsVolume")))
 	{
-		DefaultPhysicsVolume = ConstructObject(DPV, Level, NAME_None);
+		DefaultPhysicsVolume = ConstructObject(DPV, MapPackage, NAME_None);
 		P.Level.Set<FUSObject*>(DefaultPhysicsVolume, Level);
+		P.XLevel.Set<FUSObject*>(DefaultPhysicsVolume, XLevel);
+		P.PhysicsVolume.Set<FUSObject*>(Level, DefaultPhysicsVolume);
+		P.PhysicsVolume.Set<FUSObject*>(DefaultPhysicsVolume, DefaultPhysicsVolume);
 		FUSActorLink* L = new FUSActorLink();
 		L->Kind = FUSActorLink::EKind::PhysicsVolume;
 		if (FUSVector* G = P.Gravity.Ptr<FUSVector>(DefaultPhysicsVolume))
@@ -479,6 +577,9 @@ bool FUSGameWorld::Init(const FString& ModeId, FString& OutError)
 		Links.Add(DefaultPhysicsVolume, L);
 		DefaultPhysicsVolume->Link = L;
 	}
+	// UE2 finishes loading the map with a collection before InitGame.
+	RequestGarbageCollection();
+	CleanupDestroyed();
 	bReady = true;
 
 	// UT2004 GameInfo.InitGame: BaseMutator = Spawn(MutatorClass) (UnrealGame.DMMutator for the stock games)
@@ -558,8 +659,6 @@ void FUSGameWorld::CallEvent(FUSObject* Obj, const TCHAR* EventName)
 
 void FUSGameWorld::BeginPlayEvents(FUSObject* A)
 {
-	CallEvent(A, TEXT("Spawned"));
-	if (A->IsPendingKill()) { return; }
 	CallEvent(A, TEXT("PreBeginPlay"));
 	if (A->IsPendingKill()) { return; }
 	CallEvent(A, TEXT("BeginPlay"));
@@ -573,20 +672,21 @@ void FUSGameWorld::BeginPlayEvents(FUSObject* A)
 
 FUSObject* FUSGameWorld::SpawnActor(FUSClass* Class, FUSObject* Owner, FName Tag, const FUSVector* Location, const FUSRotator* Rotation, FUSObject* Spawner)
 {
+	if (!Level) return nullptr;
 	FUSRuntime& RT = FUSRuntime::Get();
 	if (!Class || !Class->EnsureLoaded() || (Class->ClassFlags & USFlags::CLASS_Abstract) || !RT.ActorClass || !Class->IsChildOf(RT.ActorClass))
 	{
 		return nullptr;
 	}
 	FUSEngineProps& P = USProps();
-	FUSObject* A = ConstructObject(Class, Level, NAME_None);
+	FUSObject* A = ConstructObject(Class, Level->Outer, NAME_None);
 	if (!A)
 	{
 		return nullptr;
 	}
 	P.Level.Set<FUSObject*>(A, Level);
-	P.Owner.Set<FUSObject*>(A, Owner);
-	P.Tag.Set<FName>(A, Tag != NAME_None ? Tag : Class->Name);
+	P.XLevel.Set<FUSObject*>(A, P.XLevel.Get<FUSObject*>(Level));
+	P.Tag.Set<FName>(A, Class->Name);
 	if (Location)
 	{
 		P.Location.Set<FUSVector>(A, *Location);
@@ -595,27 +695,28 @@ FUSObject* FUSGameWorld::SpawnActor(FUSClass* Class, FUSObject* Owner, FName Tag
 	{
 		P.Rotation.Set<FUSRotator>(A, *Rotation);
 	}
-	if (Spawner)
-	{
-		P.Instigator.Set<FUSObject*>(A, P.Instigator.Get<FUSObject*>(Spawner));
-	}
 	P.Role.Set<uint8>(A, 4);
 	if (DefaultPhysicsVolume)
 	{
-		P.PhysicsVolume.Set<FUSObject*>(A, DefaultPhysicsVolume);
+		P.SetInitialVolume(A, DefaultPhysicsVolume);
 	}
+	P.SetActorOwner(A, Owner);
+	if (A->IsPendingKill()) return nullptr;
+	if (Spawner) P.Instigator.Set<FUSObject*>(A, P.Instigator.Get<FUSObject*>(Spawner));
 	RecentSpawns.Add(A);
 	// Pickups, weapons and other inventory are represented by our C++ actors: no script begin-play.
 	static FUSClass* PickupClass = RT.FindClass(TEXT("Engine.Pickup"));
 	static FUSClass* InventoryClass = RT.FindClass(TEXT("Engine.Inventory"));
 	if ((PickupClass && Class->IsChildOf(PickupClass)) || (InventoryClass && Class->IsChildOf(InventoryClass)))
 	{
+		if (!Tag.IsNone()) P.Tag.Set<FName>(A, Tag);
 		return A;
 	}
 	BeginPlayEvents(A);
 	if (!A->IsPendingKill())
 	{
 		P.bScriptInitialized.Set<uint32>(A, 1u);
+		if (!Tag.IsNone()) P.Tag.Set<FName>(A, Tag);
 	}
 	return A->IsPendingKill() ? nullptr : A;
 }
@@ -631,12 +732,16 @@ bool FUSGameWorld::DestroyActor(FUSObject* A)
 	{
 		return false;
 	}
-	P.bDeleteMe.Set<uint32>(A, 1u);
+	if (P.bPendingDelete.Get<uint32>(A)) return true;
+	P.bPendingDelete.Set<uint32>(A, 1u);
 	// proxies mirror game actors: their UT2004 Destroyed() (PawnDied, inventory cleanup ...) is the game's job
 	if (!A->Link)
 	{
+		CallEvent(A, TEXT("EndState"));
 		CallEvent(A, TEXT("Destroyed"));
+		P.NotifyOwner(A, TEXT("LostChild"));
 	}
+	P.bDeleteMe.Set<uint32>(A, 1u);
 	if (FUSActorLink* L = GetLink(A))
 	{
 		if (L->Kind == FUSActorLink::EKind::Controller)
@@ -655,22 +760,23 @@ bool FUSGameWorld::DestroyActor(FUSObject* A)
 
 FUSObject* FUSGameWorld::MakeProxy(FUSClass* Class, AActor* Actor, FUSActorLink::EKind Kind)
 {
-	if (!Class)
+	if (!Class || !Level)
 	{
 		return nullptr;
 	}
-	FUSObject* O = ConstructObject(Class, Level, NAME_None);
+	FUSObject* O = ConstructObject(Class, Level->Outer, NAME_None);
 	if (!O)
 	{
 		return nullptr;
 	}
 	FUSEngineProps& P = USProps();
 	P.Level.Set<FUSObject*>(O, Level);
+	P.XLevel.Set<FUSObject*>(O, P.XLevel.Get<FUSObject*>(Level));
 	P.Role.Set<uint8>(O, 4);
 	P.Tag.Set<FName>(O, Class->Name);
 	if (DefaultPhysicsVolume)
 	{
-		P.PhysicsVolume.Set<FUSObject*>(O, DefaultPhysicsVolume);
+		P.SetInitialVolume(O, DefaultPhysicsVolume);
 	}
 	FUSActorLink* L = new FUSActorLink();
 	L->Kind = Kind;
@@ -836,6 +942,19 @@ FUSObject* FUSGameWorld::ProxyForController(AController* C, bool bCreate)
 	}
 	FUSEngineProps& P = USProps();
 	P.bIsPlayer.Set<uint32>(O, 1u);
+	if (LocalClient && bHuman && C->IsLocalPlayerController())
+	{
+		if (!GetViewport()) BindLocalViewport(ConstructObject(LoadClass(TEXT("Engine.Viewport")), LocalClient), nullptr);
+		if (FUSObject* Viewport = GetViewport())
+		{
+			FUSPropRef Actor, Player;
+			if (Actor.Resolve(Viewport->Class, TEXT("Actor")) && Player.Resolve(O->Class, TEXT("Player")))
+			{
+				Actor.Set<FUSObject*>(Viewport, O);
+				Player.Set<FUSObject*>(O, Viewport);
+			}
+		}
+	}
 	FUSObject* PRI = ProxyForPlayerState(C->PlayerState);
 	P.ControllerPRI.Set<FUSObject*>(O, PRI);
 	if (PRI)
@@ -1791,7 +1910,7 @@ int32 FUSGameWorld::SpawnMapScriptActors(const FString& InMapName)
 			}
 			continue;
 		}
-		FUSObject* A = ConstructObject(C, Level, FName(*L->GetExportName(Ei)));
+		FUSObject* A = ConstructObject(C, L->PackageObject, FName(*L->GetExportName(Ei)));
 		if (!A)
 		{
 			continue;
@@ -1804,10 +1923,11 @@ int32 FUSGameWorld::SpawnMapScriptActors(const FString& InMapName)
 		FUSObject* A = N.Obj;
 		L->LoadInstanceProperties(N.Ei, A);
 		P.Level.Set<FUSObject*>(A, Level);
+		P.XLevel.Set<FUSObject*>(A, P.XLevel.Get<FUSObject*>(Level));
 		P.Role.Set<uint8>(A, 4);
 		if (DefaultPhysicsVolume)
 		{
-			P.PhysicsVolume.Set<FUSObject*>(A, DefaultPhysicsVolume);
+			P.SetInitialVolume(A, DefaultPhysicsVolume);
 		}
 		// the world module may have spawned a native stand-in for the base class: the script version replaces it
 		if (AActor* Native = ArenaUE2World::FindActorByName(UW, A->GetName()))

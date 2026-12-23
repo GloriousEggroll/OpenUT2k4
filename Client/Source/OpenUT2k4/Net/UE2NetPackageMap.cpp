@@ -3,7 +3,9 @@
 #include "../ArenaContent.h"
 #include "../ArenaUserContent.h"
 #include "../Convert/ArenaConvPackage.h"
+#include "../Convert/ArenaConvScripts.h"
 #include "HAL/FileManager.h"
+#include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "../UScript/ArenaUScript.h"
 #include "../UScript/UScriptRuntime.h"
@@ -36,6 +38,44 @@ namespace UE2NetPackageMapLocal
 		bPresent = FParse::Value(*Params, Key, Value, false);
 		return Value.TrimQuotes();
 	}
+}
+
+int32 UE2LocalProtocolVersion()
+{
+	// 3374 and 3369 use the same wire format. The game packages are conformed
+	// (same GUIDs, additional generations), so a GUID alone cannot identify a patch.
+	// In particular, an older conversion can coexist with an updated installation.
+	constexpr int32 Retail = 3369;
+	const FString Install = ArenaContent::FindUT2004Install();
+	const FString Cache = ArenaContent::GetCacheDir();
+	const FUSRuntime& RT = FUSRuntime::Get();
+	const FString ScriptDir = RT.IsInitialized() ? RT.GetGameDir() : ArenaConvScripts::ResolveGameDir(Cache, Install);
+	if (ScriptDir.IsEmpty()) return Retail;
+	if (Install.IsEmpty() && ArenaConvScripts::NeedsUpdate(Cache, Install)) return Retail;
+	const FString BuildFile = ArenaConvScripts::SystemFile(ScriptDir, TEXT("Build.ini"));
+	if (BuildFile.IsEmpty()) return Retail;
+	FString Build;
+	const int64 Size = IFileManager::Get().FileSize(*BuildFile);
+	if (Size <= 0 || Size > 4096 || !FFileHelper::LoadFileToString(Build, *BuildFile)) return Retail;
+	TArray<FString> Lines;
+	Build.ParseIntoArrayLines(Lines);
+	if (!Lines.ContainsByPredicate([](const FString& Line) { return Line.TrimStartAndEnd().StartsWith(TEXT("Label=UT2004_v3374_")); }))
+		return Retail;
+
+	// The 3369 Core, Engine and IpDrv tables end at generation 62. Require
+	// the mounted release and the runtime to agree on all three tables.
+	for (const TCHAR* Name : { TEXT("Core"), TEXT("Engine"), TEXT("IpDrv") })
+	{
+		const FString File = FString(Name) + TEXT(".u");
+		const FString Expected = ArenaConvScripts::SystemFile(ScriptDir, File);
+		FUE2PackageHeader Active;
+		if (Expected.IsEmpty() || (RT.IsInitialized() && !FPaths::IsSamePath(RT.FindPackageFile(Name), Expected))
+			|| !UE2ReadPackageHeader(Expected, Active) || Active.Generations.Num() <= 62)
+		{
+			return Retail;
+		}
+	}
+	return 3374;
 }
 
 bool UE2ParsePackageHeader(const uint8* Data, int64 Size, FUE2PackageHeader& Out, FString* OutError)
@@ -263,14 +303,19 @@ void FUE2PackageMap::AddUses(const FString& Params)
 
 void FUE2PackageMap::MatchLocalPackages()
 {
+	ScriptGuidOk.Reset();
 	const FString Install = ArenaContent::FindUT2004Install();
+	const FUSRuntime& Runtime = FUSRuntime::Get();
 	if (!Files)
 	{
-		// the install's own search paths (UT2004.ini Paths=), then the content cache's script copies, then custom content
-		Files = new FConvPackageManager(Install.IsEmpty() ? FPaths::Combine(ArenaContent::GetCacheDir(), TEXT("scripts")) : Install);
+		const FString ScriptDir = Runtime.IsInitialized() ? Runtime.GetGameDir()
+			: ArenaConvScripts::ResolveGameDir(ArenaContent::GetCacheDir(), Install);
+		Files = new FConvPackageManager(Install.IsEmpty() ? ScriptDir : Install);
 		TArray<FString> Extra;
-		const FString CacheScripts = FPaths::Combine(ArenaContent::GetCacheDir(), TEXT("scripts"));
-		IFileManager::Get().FindFilesRecursive(Extra, *CacheScripts, TEXT("*.u"), true, false, false);
+		if (!ScriptDir.IsEmpty() && !Install.IsEmpty() && !FPaths::IsSamePath(Install, ScriptDir))
+		{
+			IFileManager::Get().FindFilesRecursive(Extra, *ScriptDir, TEXT("*.u"), true, false, false);
+		}
 		const FString UserDir = ArenaContent::GetUserContentDir();
 		if (!UserDir.IsEmpty() && IFileManager::Get().DirectoryExists(*UserDir))
 		{
@@ -289,7 +334,14 @@ void FUE2PackageMap::MatchLocalPackages()
 		Info.LocalGeneration = 0;
 		Info.Pkg = nullptr;
 		Info.bPkgTried = false;
+		Info.ScriptLinker = nullptr;
 		Info.LocalPath = Files->FindFile(Info.Name);
+		// HAVE and object indices must use the script generation the VM loaded.
+		if (Runtime.IsInitialized())
+		{
+			const FString Active = Runtime.FindPackageFile(Info.Name);
+			if (Active.EndsWith(TEXT(".u"))) Info.LocalPath = Active;
+		}
 		FUE2PackageHeader Header;
 		FString Err;
 		bool bHeader = !Info.LocalPath.IsEmpty() && UE2ReadPackageHeader(Info.LocalPath, Header, &Err);
@@ -509,19 +561,30 @@ bool FUE2PackageMap::EnsureScriptRuntime(FString* OutError)
 	return ArenaUScript::EnsureRuntime(OutError);
 }
 
-FUSClass* FUE2PackageMap::LoadClassExport(int32 PackageIndex, int32 ExportIndex, FString* OutError)
+void FUE2PackageMap::VisitScriptReferences(TFunctionRef<void(FUSObject*)> Visit) const
+{
+	for (const FUE2PackageInfo& Info : List)
+	{
+		if (FUSLinker* L = Info.ScriptLinker)
+		{
+			Visit(L->PackageObject);
+			Visit(L);
+		}
+	}
+	for (const auto& Entry : ClassCaches) Visit(Entry.Key);
+}
+
+FUSLinker* FUE2PackageMap::GetVerifiedLinker(int32 PackageIndex, FString* OutError)
 {
 	if (!List.IsValidIndex(PackageIndex) || !EnsureScriptRuntime(OutError))
 	{
 		return nullptr;
 	}
 	FUE2PackageInfo& Info = List[PackageIndex];
+	if (Info.ScriptLinker) return Info.ScriptLinker;
 	FUSRuntime& RT = FUSRuntime::Get();
-	FUSLinker* L = RT.LoadPackage(FName(*Info.Name), OutError);
-	if (!L && Info.bFound)
-	{
-		L = RT.LoadPackageFile(Info.LocalPath, OutError);
-	}
+	FUSLinker* L = Info.bGuidMatch && FUSRuntime::IsGamePackage(Info.LocalPath)
+		? RT.LoadPackageFile(Info.LocalPath, OutError) : RT.LoadPackage(FName(*Info.Name), OutError);
 	if (!L || !L->Pkg)
 	{
 		return nullptr;
@@ -531,7 +594,8 @@ FUSClass* FUE2PackageMap::LoadClassExport(int32 PackageIndex, int32 ExportIndex,
 	if (!ScriptGuidOk.Contains(Key))
 	{
 		FUE2PackageHeader Header;
-		const bool bOk = UE2ReadPackageHeader(L->Pkg->PathOnDisk, Header) && Header.Guid == Info.Guid;
+		const bool bOk = UE2ParsePackageHeader(L->Pkg->Buf(), L->Pkg->BufSize(), Header) && Header.Guid == Info.Guid
+			&& (!Info.bGuidMatch || Info.LocalGeneration <= 0 || Info.LocalGeneration == Header.Generations.Num());
 		ScriptGuidOk.Add(Key, bOk);
 		if (!bOk)
 		{
@@ -547,12 +611,20 @@ FUSClass* FUE2PackageMap::LoadClassExport(int32 PackageIndex, int32 ExportIndex,
 		}
 		return nullptr;
 	}
+	Info.ScriptLinker = L;
+	return L;
+}
+
+FUSClass* FUE2PackageMap::LoadClassExport(int32 PackageIndex, int32 ExportIndex, FString* OutError)
+{
+	FUSLinker* L = GetVerifiedLinker(PackageIndex, OutError);
+	if (!L) return nullptr;
 	FUSObject* Obj = L->GetExport(ExportIndex, false);
 	if (!Obj || !(Obj->Flags & USF_Field) || !Obj->Class || Obj->Class->Name != TEXT("Class"))
 	{
 		if (OutError)
 		{
-			*OutError = FString::Printf(TEXT("%s export %d is not a class"), *Info.Name, ExportIndex);
+			*OutError = FString::Printf(TEXT("%s export %d is not a class"), *List[PackageIndex].Name, ExportIndex);
 		}
 		return nullptr;
 	}

@@ -4,7 +4,12 @@
 #include "UScriptRuntime.h"
 #if OPENUT2K4_USCRIPT_ENABLED
 #include "../ArenaContent.h"
+#include "../ArenaRuntimeAudio.h"
+#include "../Convert/ArenaConvArchive.h"
 #include "../Convert/ArenaConvPackage.h"
+#include "../Convert/ArenaConvScripts.h"
+#include "../Net/UE2NetDownload.h"
+#include "../Net/UE2NetPackageMap.h"
 #include "HAL/FileManager.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
@@ -13,6 +18,10 @@ DEFINE_LOG_CATEGORY(LogUScript);
 
 namespace
 {
+	// Only these package types are mounted for the script VM. Host configuration, saved
+	// games and arbitrary files in a user-supplied mod directory stay outside this view.
+	const TCHAR* const GameExtensions[] = { TEXT(".u"), TEXT(".ut2"), TEXT(".utx"), TEXT(".uax"), TEXT(".umx"), TEXT(".usx"), TEXT(".ukx") };
+
 	enum class EFieldKind : uint8 { Other, Class, Function, State, Struct, Enum, Const, Property, TextBuffer };
 
 	EFieldKind KindOfClassName(const FString& Cn)
@@ -154,17 +163,53 @@ FUSLinker::FUSLinker(FUSRuntime* InRuntime, FConvPackage* InPkg)
 	Imports.SetNumZeroed(InPkg->Imports.Num());
 	ImportResolved.SetNumZeroed(InPkg->Imports.Num());
 	PackageObject = Runtime->GetPackageObject(PackageName);
+	Class = Runtime->GetIntrinsicClass(TEXT("LinkerLoad"));
+	Outer = Runtime->GetTransientPackage();
+	Name = FName(*FString::Printf(TEXT("LinkerLoad%d"), Runtime->GetLoadedLinkers().Num()));
+	Flags = USF_Linker;
+	ObjectFlags = USFlags::RF_Transient;
+	Runtime->AddMetadata(this);
+	// Keep a stable load-order cache index for Actor.GetCacheEntry. Only
+	// mounted packages under this client's cache root can contribute, and
+	// the filename must agree with the GUID in the bytes actually opened.
+	if (FUSRuntime::IsGamePackage(InPkg->PathOnDisk))
+	{
+		const FString Path = FUSRuntime::GamePackagePath(InPkg->PathOnDisk);
+		FUE2PackageHeader Header;
+		if (Path.EndsWith(TEXT(".uxx")) && UE2ParsePackageHeader(InPkg->Buf(), InPkg->BufSize(), Header)
+			&& Header.Guid.IsValid() && UE2GuidToString(Header.Guid) == FPaths::GetBaseFilename(Path))
+		{
+			const FString Guid = UE2GuidToString(Header.Guid);
+			if (!Runtime->CachedFiles.ContainsByPredicate([&](const auto& Entry) { return Entry.Key == Guid; }))
+			{
+				Runtime->CachedFiles.Emplace(Guid, FPaths::GetCleanFilename(InPkg->PathOnDisk));
+			}
+		}
+	}
 }
 
-FUSObject* FUSLinker::IndexToObject(int32 Index, bool bLoad)
+bool FUSLinker::ReferencesObject(const FUSObject* Target) const
 {
-	if (Index > 0)
+	if (PackageObject == Target) return true;
+	if (Target->Flags & USF_Linker)
 	{
-		return GetExport(Index - 1, bLoad);
+		for (const FUSLinker* Source : SourceLinkers)
+		{
+			if (Source == Target) return true;
+		}
 	}
-	if (Index < 0)
+	return false;
+}
+
+FUSObject* FUSLinker::IndexToObject(int32 PackageIndex, bool bLoad)
+{
+	if (PackageIndex > 0)
 	{
-		FUSObject* Obj = GetImport(-Index - 1);
+		return GetExport(PackageIndex - 1, bLoad);
+	}
+	if (PackageIndex < 0)
+	{
+		FUSObject* Obj = GetImport(-PackageIndex - 1);
 		if (bLoad && Obj && (Obj->Flags & USF_Field))
 		{
 			FUSField* F = static_cast<FUSField*>(Obj);
@@ -186,7 +231,7 @@ FUSObject* FUSLinker::GetExport(int32 Ei, bool bLoad)
 	}
 	if (!Exports[Ei])
 	{
-		Exports[Ei] = CreateExport(Ei);
+		SetExportObject(Ei, CreateExport(Ei));
 	}
 	FUSObject* Obj = Exports[Ei];
 	if (bLoad && Obj && (Obj->Flags & USF_Field))
@@ -232,15 +277,16 @@ FUSObject* FUSLinker::CreateExport(int32 Ei)
 			}
 		}
 		FUSObject* P = Runtime->GetPlaceholder(Pkg->ExportPath(Ei), ObjClass ? ObjClass : Runtime->GetIntrinsicClass(*ClassName));
+		P->ObjectFlags = E.Flags & USFlags::RF_LoadMask;
+		P->InitIdentityFields();
 		return P;
 	}
 	Obj->Name = FName(*E.Name);
 	Obj->Flags |= USF_Field;
+	Obj->ObjectFlags = (E.Flags & USFlags::RF_LoadMask) | USFlags::RF_NeedLoad | USFlags::RF_NeedPostLoad;
 	Obj->Class = Runtime->GetIntrinsicClass(*ClassName);
 	FUSField* F = static_cast<FUSField*>(Obj);
-	F->Linker = this;
-	F->ExportIndex = Ei;
-	Exports[Ei] = Obj; // before resolving the outer (cycles)
+	SetExportObject(Ei, F); // before resolving the outer (cycles)
 	Obj->Outer = E.PackageIndex != 0 ? IndexToObject(E.PackageIndex) : PackageObject;
 	Runtime->AddMetadata(Obj);
 	return Obj;
@@ -260,24 +306,28 @@ FUSObject* FUSLinker::GetImport(int32 Ii)
 	const FConvImport& Im = Pkg->Imports[Ii];
 	if (Im.PackageIndex == 0)
 	{
-		Imports[Ii] = Runtime->GetPackageObject(FName(*Im.Name));
+		Imports[Ii] = Runtime->GetContentPackage(FName(*Im.Name));
+		if (FUSLinker* L = Runtime->Linkers.FindRef(Imports[Ii]->Name)) SourceLinkers.Add(L);
 		return Imports[Ii];
 	}
 	// outermost package and the path below it
 	TArray<FString, TInlineAllocator<8>> Parts;
-	int32 Index = -Ii - 1;
+	int32 ImportIndex = -Ii - 1;
 	FString Top;
-	for (int32 Guard = 0; Guard < 64 && Index < 0; ++Guard)
+	for (int32 Guard = 0; Guard < 64 && ImportIndex < 0; ++Guard)
 	{
-		const FConvImport& X = Pkg->Imports[-Index - 1];
+		const int32 ParentIndex = -(ImportIndex + 1);
+		if (!Pkg->Imports.IsValidIndex(ParentIndex)) return nullptr;
+		const FConvImport& X = Pkg->Imports[ParentIndex];
 		if (X.PackageIndex == 0)
 		{
 			Top = X.Name;
 			break;
 		}
 		Parts.Insert(X.Name, 0);
-		Index = X.PackageIndex;
+		ImportIndex = X.PackageIndex;
 	}
+	if (Top.IsEmpty()) return nullptr;
 	const FString RelPath = FString::Join(Parts, TEXT("."));
 	FUSObject* Result = nullptr;
 	const EFieldKind Kind = KindOfClassName(Im.ClassName);
@@ -294,6 +344,11 @@ FUSObject* FUSLinker::GetImport(int32 Ii)
 			{
 				Result = L->GetExport(Ei);
 			}
+			else if (Kind == EFieldKind::Class)
+			{
+				Result = L->FindNativeClass(FName(*RelPath));
+			}
+			if (Result) SourceLinkers.Add(L);
 		}
 		// classes without script (Core's, and C++-only classes such as Engine.Font or Engine.Viewport, which have no
 		// export in their package) are intrinsic
@@ -308,7 +363,8 @@ FUSObject* FUSLinker::GetImport(int32 Ii)
 	}
 	else
 	{
-		// Do not open content packages for textures/sounds: a placeholder with the right class is enough.
+		// The renderer supplies the asset itself. Keep its real package, export flags and
+		// import relationship available to the VM even when the visual uses converted data.
 		FUSClass* ObjClass = nullptr;
 		if (Kind != EFieldKind::TextBuffer)
 		{
@@ -323,6 +379,20 @@ FUSObject* FUSLinker::GetImport(int32 Ii)
 			ObjClass = Runtime->GetIntrinsicClass(TEXT("Package"));
 		}
 		Result = Runtime->GetPlaceholder(Top + TEXT(".") + RelPath, ObjClass);
+		if (FUSLinker* L = Runtime->Linkers.FindRef(FName(*Top)))
+		{
+			const int32 Ei = L->FindExport(RelPath, Im.ClassName);
+			if (Ei != INDEX_NONE)
+			{
+				SourceLinkers.Add(L);
+				if (!L->Exports[Ei])
+				{
+					Result->ObjectFlags = L->Pkg->Exports[Ei].Flags & USFlags::RF_LoadMask;
+					Result->InitIdentityFields();
+					L->SetExportObject(Ei, Result);
+				}
+			}
+		}
 	}
 	Imports[Ii] = Result;
 	return Result;
@@ -343,6 +413,36 @@ int32 FUSLinker::FindExport(const FString& RelPath, const FString& ClassName) co
 	return Ei;
 }
 
+int32 FUSLinker::FindDynamicExport(FName Leaf, FUSClass* RequiredClass)
+{
+	if (Leaf.IsNone() || !RequiredClass) return INDEX_NONE;
+	if (ExportsByName.IsEmpty())
+	{
+		ExportsByName.Reserve(Pkg->Exports.Num());
+		for (int32 I = 0; I < Pkg->Exports.Num(); ++I)
+		{
+			ExportsByName.Add(FName(*Pkg->Exports[I].Name), I);
+		}
+	}
+	// UE2 checks exact classes in the export hash first. Its subclass
+	// fallback walks the original export table in file order.
+	TArray<int32, TInlineAllocator<4>> Candidates;
+	ExportsByName.MultiFind(Leaf, Candidates, true);
+	for (int32 I = Candidates.Num() - 1; I >= 0; --I)
+	{
+		const int32 Ei = Candidates[I];
+		if (FName(*Pkg->ExportClassName(Ei)) == RequiredClass->Name && GetExportClass(Ei) == RequiredClass)
+		{
+			return Ei;
+		}
+	}
+	for (int32 Ei : Candidates)
+	{
+		if (FUSClass* C = GetExportClass(Ei); C && C->IsChildOf(RequiredClass)) return Ei;
+	}
+	return INDEX_NONE;
+}
+
 bool FUSLinker::IsTopLevelClass(int32 Ei) const
 {
 	return Pkg->Exports.IsValidIndex(Ei) && Pkg->Exports[Ei].ClassIndex == 0 && Pkg->Exports[Ei].PackageIndex == 0 && Pkg->Exports[Ei].Size > 0;
@@ -351,6 +451,223 @@ bool FUSLinker::IsTopLevelClass(int32 Ei) const
 int32 FUSLinker::FindClassExport(FName ClassName) const
 {
 	return FindExport(ClassName.ToString(), TEXT("Class"));
+}
+
+FUSClass* FUSLinker::FindNativeClass(FName ClassName)
+{
+	if (PackageName == TEXT("Core"))
+	{
+		FUSClass* C = Runtime->Intrinsics.FindRef(ClassName);
+		return C && C->Outer == PackageObject ? C : nullptr;
+	}
+	// These UE2 types have native class registrations and no script export.
+	// C++ adapters implement their script-visible inheritance and references.
+	struct FNativeType
+	{
+		FName Package, Name;
+		const TCHAR* Parent;
+		uint32 Flags;
+	};
+	constexpr uint32 NetworkFlags = USFlags::CLASS_Transient | USFlags::CLASS_Config;
+	static const FNativeType Types[] = {
+		{ TEXT("Engine"), TEXT("Client"), nullptr, USFlags::CLASS_Abstract },
+		{ TEXT("Engine"), TEXT("Input"), TEXT("Core.Subsystem"), USFlags::CLASS_Transient | USFlags::CLASS_Config },
+		{ TEXT("Engine"), TEXT("Viewport"), TEXT("Engine.Player"), USFlags::CLASS_Abstract },
+		{ TEXT("Engine"), TEXT("LevelBase"), nullptr, USFlags::CLASS_Abstract },
+		{ TEXT("Engine"), TEXT("Level"), TEXT("Engine.LevelBase"), 0 },
+		// UE2 serializes these types as imports from Engine even though their
+		// declarations are native. Preserve the package and inheritance when
+		// the data for an instance is supplied by the content converter.
+		{ TEXT("Engine"), TEXT("Primitive"), nullptr, 0 },
+		{ TEXT("Engine"), TEXT("Mesh"), TEXT("Engine.Primitive"), 0 },
+		{ TEXT("Engine"), TEXT("LodMesh"), TEXT("Engine.Mesh"), USFlags::CLASS_SafeReplace },
+		{ TEXT("Engine"), TEXT("SkeletalMesh"), TEXT("Engine.LodMesh"), USFlags::CLASS_SafeReplace },
+		{ TEXT("Engine"), TEXT("VertMesh"), TEXT("Engine.LodMesh"), 0 },
+		{ TEXT("Engine"), TEXT("MeshInstance"), TEXT("Engine.Primitive"), 0 },
+		{ TEXT("Engine"), TEXT("LodMeshInstance"), TEXT("Engine.MeshInstance"), USFlags::CLASS_Transient },
+		{ TEXT("Engine"), TEXT("SkeletalMeshInstance"), TEXT("Engine.LodMeshInstance"), USFlags::CLASS_Transient },
+		{ TEXT("Engine"), TEXT("VertMeshInstance"), TEXT("Engine.LodMeshInstance"), USFlags::CLASS_Transient },
+		{ TEXT("Engine"), TEXT("MeshAnimation"), nullptr, USFlags::CLASS_SafeReplace },
+		{ TEXT("Engine"), TEXT("StaticMesh"), TEXT("Engine.Primitive"), USFlags::CLASS_SafeReplace | USFlags::CLASS_CollapseCategories },
+		{ TEXT("Engine"), TEXT("StaticMeshInstance"), nullptr, 0 },
+		{ TEXT("Engine"), TEXT("Model"), TEXT("Engine.Primitive"), 0 },
+		{ TEXT("Engine"), TEXT("ConvexVolume"), TEXT("Engine.Primitive"), 0 },
+		{ TEXT("Engine"), TEXT("FluidSurfacePrimitive"), TEXT("Engine.Primitive"), 0 },
+		{ TEXT("Engine"), TEXT("TerrainPrimitive"), TEXT("Engine.Primitive"), 0 },
+		{ TEXT("Engine"), TEXT("TerrainSector"), nullptr, 0 },
+		{ TEXT("Engine"), TEXT("KMeshProps"), nullptr, 0 },
+		{ TEXT("Engine"), TEXT("Polys"), nullptr, USFlags::CLASS_RuntimeStatic },
+		{ TEXT("Engine"), TEXT("Font"), nullptr, 0 },
+		{ TEXT("Engine"), TEXT("RenderResource"), nullptr, USFlags::CLASS_Abstract },
+		{ TEXT("Engine"), TEXT("VertexStreamBase"), TEXT("Engine.RenderResource"), USFlags::CLASS_Abstract },
+		{ TEXT("Engine"), TEXT("VertexBuffer"), TEXT("Engine.VertexStreamBase"), 0 },
+		{ TEXT("Engine"), TEXT("IndexBuffer"), TEXT("Engine.RenderResource"), 0 },
+		{ TEXT("Engine"), TEXT("AudioSubsystem"), TEXT("Core.Subsystem"), USFlags::CLASS_Config },
+		{ TEXT("Engine"), TEXT("RenderDevice"), TEXT("Core.Subsystem"), USFlags::CLASS_Abstract | USFlags::CLASS_Config },
+		{ TEXT("Engine"), TEXT("PendingLevel"), nullptr, USFlags::CLASS_Abstract },
+		{ TEXT("Engine"), TEXT("PackageCheckInfo"), nullptr, 0 },
+		{ TEXT("Engine"), TEXT("NetDriver"), TEXT("Core.Subsystem"), NetworkFlags | USFlags::CLASS_Abstract },
+		{ TEXT("Engine"), TEXT("NetConnection"), TEXT("Engine.Player"), NetworkFlags | USFlags::CLASS_Abstract },
+		{ TEXT("Engine"), TEXT("PackageMapLevel"), TEXT("Core.PackageMap"), USFlags::CLASS_Transient },
+		{ TEXT("IpDrv"), TEXT("TcpNetDriver"), TEXT("Engine.NetDriver"), NetworkFlags },
+		{ TEXT("IpDrv"), TEXT("TcpipConnection"), TEXT("Engine.NetConnection"), NetworkFlags },
+	};
+	const FNativeType* Type = nullptr;
+	for (const FNativeType& Entry : Types)
+	{
+		if (Entry.Package == PackageName && Entry.Name == ClassName) { Type = &Entry; break; }
+	}
+	if (!Type) return nullptr;
+
+	// Imports, casts and lookups by path must share a single class. UViewport
+	// is a UPlayer within UClient, and ULevel derives from ULevelBase.
+	FUSClass* C = Runtime->GetIntrinsicClass(ClassName);
+	if (C->DefaultObject)
+	{
+		return C;
+	}
+	const bool bViewport = ClassName == TEXT("Viewport");
+	FUSClass* Parent = Type->Parent ? Runtime->FindClass(Type->Parent) : Runtime->ObjectClass();
+	if (!Parent || !Parent->IsLoaded())
+	{
+		return nullptr;
+	}
+	C->Outer = PackageObject;
+	C->SuperField = Parent;
+	C->ClassWithin = bViewport ? Runtime->FindClass(TEXT("Engine.Client")) : Runtime->ObjectClass();
+	C->ClassFlags = Type->Flags;
+	C->FuncMap = Parent->FuncMap;
+	C->StateMap = Parent->StateMap;
+	if (ClassName == TEXT("Input")) RegisterInputFields(C);
+	LinkStruct(C);
+	C->Defaults.SetNumZeroed(C->PropertiesSize);
+	Parent->CopyValue(C->Defaults.GetData(), Parent->Defaults.GetData());
+	CreateDefaultObject(C);
+	return C;
+}
+
+// Engine-native classes register their own fields instead of loading them from script exports.
+static FUSProperty* AddNativeField(FUSRuntime& RT, FUSStruct* Owner, FName Name, EUSType Type, FName Kind, int32 Size, FUSProperty* Container = nullptr)
+{
+	FUSProperty* P = new FUSProperty();
+	P->Name = Name;
+	P->Class = RT.GetIntrinsicClass(Kind);
+	P->Flags = USF_Field | USF_Loaded | USF_Intrinsic;
+	P->ObjectFlags = USFlags::RF_Public;
+	P->PropertyFlags = USFlags::CPF_Const;
+	P->Type = Type;
+	P->ElementSize = Size;
+	if (Container)
+	{
+		P->Outer = Container;
+		Container->Inner = P;
+	}
+	else
+	{
+		P->Outer = Owner;
+		P->Next = Owner->Children;
+		Owner->Children = P;
+	}
+	RT.AddMetadata(P);
+	return P;
+}
+
+void FUSLinker::RegisterInputFields(FUSClass* Input)
+{
+	// UInput::StaticInitInput registers these at runtime. Our input system
+	// owns the bindings. Do not import commands from another engine's INI.
+	FUSObject* Keys = Runtime->FindObject(TEXT("Engine.Interactions.EInputKey"));
+	if (!Keys || !(Keys->Flags & USF_Field) || !Keys->Class || Keys->Class->Name != TEXT("Enum")) return;
+	Runtime->InputKeys = static_cast<FUSEnum*>(Keys);
+	// Enhanced Input has no UE2 command aliases. Its legacy alias slots
+	// therefore stay empty, with the original Alias/Command structure.
+	FUSStruct* Alias = new FUSStruct();
+	Alias->Name = TEXT("Alias");
+	Alias->Class = Runtime->GetIntrinsicClass(TEXT("Struct"));
+	Alias->Flags = USF_Field | USF_Loaded | USF_Intrinsic;
+	Alias->Outer = Input;
+	Alias->Next = Input->Children;
+	Input->Children = Alias;
+	Runtime->AddMetadata(Alias);
+	// Field order matters: Core.Object.GetPropertyText renders a struct in declaration (chain) order, and
+	// AddNativeField prepends to Owner->Children. Retail UT2004 declares this struct as { string Command; name Alias; },
+	// so GetPropertyText must emit (Command="...",Alias=...) in that order. Mods that parse Engine.Input.Aliases
+	// (e.g. AntiTCC's input monitor) depend on Command-first. Add Alias first, then Command, so the chain is
+	// [Command -> Alias] and the rendered text matches retail.
+	AddNativeField(*Runtime, Alias, TEXT("Alias"), EUSType::Name, TEXT("NameProperty"), sizeof(FName));
+	AddNativeField(*Runtime, Alias, TEXT("Command"), EUSType::Str, TEXT("StrProperty"), sizeof(FString));
+	LinkStruct(Alias);
+	FUSProperty* Slots = AddNativeField(*Runtime, Input, TEXT("Aliases"), EUSType::Struct, TEXT("StructProperty"), Alias->PropertiesSize);
+	Slots->Struct = Alias;
+	Slots->ArrayDim = 40;
+
+	const TArray<FName>& KeyNames = Runtime->InputKeys->Names;
+	Runtime->BindingProperties.SetNumZeroed(FMath::Min(255, KeyNames.Num()));
+	for (int32 I = 0; I < Runtime->BindingProperties.Num(); ++I)
+	{
+		if (KeyNames[I].IsNone()) continue;
+		const FName Key(*KeyNames[I].ToString().RightChop(3)); // IK_ prefix
+		Runtime->BindingProperties[I] = AddNativeField(*Runtime, Input, Key.IsNone() ? FName(TEXT("StrProperty0")) : Key,
+			EUSType::Str, TEXT("StrProperty"), sizeof(FString));
+	}
+}
+
+void FUSLinker::InitCoreClasses()
+{
+	// Native metadata classes have no class exports. Class contexts (C.static
+	// and C.default) still need the inherited Object defaults and identity.
+	FUSClass* Base = Runtime->ObjectClass();
+	for (const auto& Pair : Runtime->Intrinsics)
+	{
+		FUSClass* Type = Pair.Value;
+		if (Type->Outer != PackageObject || Type->DefaultObject || Type->Name == TEXT("System")
+			|| Type->PropertiesSize != Base->PropertiesSize) continue;
+		Type->ClassWithin = Base;
+		Type->Defaults.SetNumZeroed(Type->PropertiesSize);
+		Base->CopyValue(Type->Defaults.GetData(), Base->Defaults.GetData());
+		CreateDefaultObject(Type);
+	}
+
+	// UE2 registers these fields in USystem::StaticConstructor rather than Core.u.
+	FUSClass* Parent = Runtime->FindClass(TEXT("Core.Subsystem"));
+	if (!Parent) return;
+	FUSClass* C = Runtime->GetIntrinsicClass(TEXT("System"));
+	C->SuperField = Parent;
+	C->ClassWithin = Runtime->ObjectClass();
+	C->ClassFlags = USFlags::CLASS_Config;
+	C->FuncMap = Parent->FuncMap;
+	C->StateMap = Parent->StateMap;
+	FUSProperty* Paths = AddNativeField(*Runtime, C, TEXT("Paths"), EUSType::Array, TEXT("ArrayProperty"), sizeof(FUSScriptArray));
+	AddNativeField(*Runtime, C, TEXT("StrProperty0"), EUSType::Str, TEXT("StrProperty"), sizeof(FString), Paths);
+	FUSProperty* CachePath = AddNativeField(*Runtime, C, TEXT("CachePath"), EUSType::Str, TEXT("StrProperty"), sizeof(FString));
+	// The VM mounts downloaded packages by GUID. Their physical files retain the
+	// package names and original extensions needed by the content converter.
+	FUSProperty* CacheExt = AddNativeField(*Runtime, C, TEXT("CacheExt"), EUSType::Str, TEXT("StrProperty"), sizeof(FString));
+	AddNativeField(*Runtime, C, TEXT("PurgeCacheDays"), EUSType::Int, TEXT("IntProperty"), sizeof(int32));
+	LinkStruct(C);
+	C->Defaults.SetNumZeroed(C->PropertiesSize);
+	Parent->CopyValue(C->Defaults.GetData(), Parent->Defaults.GetData());
+	TArray<FString> Patterns;
+	for (const TCHAR* Ext : GameExtensions)
+	{
+		Patterns.Add(FUSRuntime::GamePackagePath(FString(TEXT("*")) + Ext));
+	}
+	const FUSScriptArray Source{reinterpret_cast<uint8*>(Patterns.GetData()), Patterns.Num(), Patterns.Num()};
+	Paths->CopySingle(C->Defaults.GetData() + Paths->Offset, &Source);
+	*reinterpret_cast<FString*>(C->Defaults.GetData() + CachePath->Offset) = TEXT("../NetCache");
+	*reinterpret_cast<FString*>(C->Defaults.GetData() + CacheExt->Offset) = TEXT(".uxx");
+	CreateDefaultObject(C);
+
+	FUSObject* System = new FUSObject();
+	System->Name = TEXT("System0");
+	System->Class = C;
+	System->Outer = Runtime->GetTransientPackage();
+	System->ObjectFlags = USFlags::RF_Transient;
+	System->Data = static_cast<uint8*>(FMemory::Malloc(C->PropertiesSize, 16));
+	FMemory::Memzero(System->Data, C->PropertiesSize);
+	C->CopyValue(System->Data, C->Defaults.GetData());
+	System->InitIdentityFields();
+	Runtime->AddMetadata(System);
 }
 
 bool FUSLinker::LoadField(FUSField* Field)
@@ -433,6 +750,12 @@ bool FUSLinker::LoadField(FUSField* Field)
 	if (!bOk)
 	{
 		Field->Flags |= USF_LoadFailed;
+	}
+	else
+	{
+		// The VM reads the body and finishes linking the field in the same call.
+		Field->ObjectFlags &= ~(USFlags::RF_NeedLoad | USFlags::RF_NeedPostLoad);
+		Field->ObjectFlags |= USFlags::RF_DebugSerialize | USFlags::RF_DebugPostLoad;
 	}
 	return bOk;
 }
@@ -666,9 +989,38 @@ bool FUSLinker::LinkStruct(FUSStruct* S)
 // Bytecode
 // ---------------------------------------------------------------------------------------------
 
+bool FUSLinker::ScriptReferences(const FUSStruct* Owner, const FUSObject* Target) const
+{
+	// In UE2 a reference archive visits object operands even in functions that
+	// have never run. ResolveRef would preload the owning class while iterating
+	// metadata. Match lazy entries against the existing export/import tables.
+	for (int32 I = Owner->FirstScriptRef; I < Owner->EndScriptRef; ++I)
+	{
+		const FUSRuntime::FRef& Ref = Runtime->Refs[I];
+		if (Ref.Obj == Target) return true;
+		if (Ref.Linker != this) continue;
+		if (Ref.Index > 0)
+		{
+			if (Exports.IsValidIndex(Ref.Index - 1) && Exports[Ref.Index - 1] == Target) return true;
+		}
+		else if (Ref.Index < 0)
+		{
+			const int32 Ii = -(Ref.Index + 1);
+			if (!Imports.IsValidIndex(Ii)) continue;
+			if (Imports[Ii] == Target) return true;
+			const FConvImport& Im = Pkg->Imports[Ii];
+			if (!ImportResolved[Ii] && Target->Class && Target->Name == *Im.Name && Target->Class->Name == *Im.ClassName
+				&& Pkg->RefPath(Ref.Index).Equals(Target->GetPathName(), ESearchCase::IgnoreCase)) return true;
+		}
+	}
+	return false;
+}
+
 bool FUSLinker::SerializeScript(FConvReader& R, FUSStruct* Owner, int32 ScriptSize)
 {
 	Owner->Script.Reset();
+	// SerializeExpr only appends lazy object refs. No nested loads occur here.
+	Owner->FirstScriptRef = Owner->EndScriptRef = Runtime->Refs.Num();
 	if (ScriptSize <= 0)
 	{
 		return true;
@@ -682,6 +1034,7 @@ bool FUSLinker::SerializeScript(FConvReader& R, FUSStruct* Owner, int32 ScriptSi
 			return false;
 		}
 	}
+	Owner->EndScriptRef = Runtime->Refs.Num();
 	return !R.bError && Owner->Script.Num() == ScriptSize;
 }
 
@@ -863,6 +1216,19 @@ namespace
 	{
 		FUSLinker* L;
 		FConvReader& R;
+		// Instance data may refer to actors in this particular world. Their
+		// lifetimes are shorter than the runtime's shared package metadata.
+		const TMap<int32, FUSObject*>* WorldExports = nullptr;
+
+		FUSObject* ReadReference()
+		{
+			const int32 Index = R.Index();
+			if (Index > 0 && WorldExports)
+			{
+				if (FUSObject* const* Found = WorldExports->Find(Index - 1)) return *Found;
+			}
+			return L->IndexToObject(Index);
+		}
 
 		bool ReadItemBinary(FUSProperty* P, uint8* Addr)
 		{
@@ -871,7 +1237,7 @@ namespace
 			case EUSType::Byte: *Addr = R.U8(); return true;
 			case EUSType::Int: case EUSType::Float: case EUSType::Bool: R.Raw(Addr, 4); return true;
 			case EUSType::Name: *reinterpret_cast<FName*>(Addr) = L->NameAt(R.Index()); return true;
-			case EUSType::Object: case EUSType::Class: *reinterpret_cast<FUSObject**>(Addr) = L->IndexToObject(R.Index()); return true;
+			case EUSType::Object: case EUSType::Class: *reinterpret_cast<FUSObject**>(Addr) = ReadReference(); return true;
 			case EUSType::Str: *reinterpret_cast<FString*>(Addr) = R.FString_(); return true;
 			case EUSType::Struct: return ReadStruct(P->Struct, Addr, -1);
 			case EUSType::Delegate:
@@ -880,7 +1246,7 @@ namespace
 				// its owner's class; FUSWorld::ConstructObject and USGUI::InstanceSubobjects bind those to the instance)
 				// and the function name
 				FUSDelegate* D = reinterpret_cast<FUSDelegate*>(Addr);
-				D->Object = L->IndexToObject(R.Index());
+				D->Object = ReadReference();
 				D->FunctionName = L->NameAt(R.Index());
 				return true;
 			}
@@ -926,12 +1292,13 @@ namespace
 			FUSScriptArray* A = reinterpret_cast<FUSScriptArray*>(Addr);
 			P->DestroySingle(Addr);
 			const int32 Count = R.Index();
-			if (R.bError || Count < 0 || Count > 1000000)
+			if (R.bError || Count < 0 || Count > 1000000 || Count > End - R.Pos || !P->Inner)
 			{
 				return false;
 			}
 			FUSProperty* Inner = P->Inner;
 			const int32 ES = Inner->ElementSize;
+			if (ES <= 0 || int64(Count) * ES > 64 * 1024 * 1024) return false;
 			if (Count > 0)
 			{
 				A->Data = static_cast<uint8*>(FMemory::Malloc(int64(Count) * ES, 16));
@@ -1004,6 +1371,7 @@ namespace
 					return false;
 				}
 				const int64 Start = R.Pos;
+				if (Size < 0 || (Type != 3 && Size > R.Remaining())) return false;
 				const int64 ValueEnd = Type == 3 ? Start : Start + Size;
 				FUSProperty* P = Owner->FindPropertyByName(PName);
 				if (P && ArrayIndex >= 0 && ArrayIndex < P->ArrayDim)
@@ -1019,7 +1387,7 @@ namespace
 					else
 					{
 						FConvReader Sub(R.Buf, Start, FMath::Min<int64>(ValueEnd, R.End));
-						FDefaultsReader SubReader{ L, Sub };
+						FDefaultsReader SubReader{ L, Sub, WorldExports };
 						bool bOk = true;
 						switch (P->Type)
 						{
@@ -1064,11 +1432,24 @@ void FUSLinker::SetExportObject(int32 Ei, FUSObject* Obj)
 {
 	if (Exports.IsValidIndex(Ei))
 	{
+		if (Obj)
+		{
+			Obj->Linker = this;
+			Obj->ExportIndex = Ei;
+		}
 		Exports[Ei] = Obj;
 	}
 }
 
-bool FUSLinker::LoadInstanceProperties(int32 Ei, FUSObject* Obj)
+void FUSLinker::DetachExportObject(const FUSObject* Obj)
+{
+	if (Exports.IsValidIndex(Obj->ExportIndex) && Exports[Obj->ExportIndex] == Obj)
+	{
+		Exports[Obj->ExportIndex] = nullptr;
+	}
+}
+
+bool FUSLinker::LoadInstanceProperties(int32 Ei, FUSObject* Obj, const TMap<int32, FUSObject*>* WorldExports)
 {
 	if (!Obj || !Obj->Data || !Obj->Class || !Pkg->Exports.IsValidIndex(Ei))
 	{
@@ -1086,7 +1467,7 @@ bool FUSLinker::LoadInstanceProperties(int32 Ei, FUSObject* Obj)
 			R.Index();
 		}
 	}
-	FDefaultsReader DR{ this, R };
+	FDefaultsReader DR{ this, R, WorldExports };
 	return DR.ReadTagged(Obj->Class, Obj->Data);
 }
 
@@ -1121,7 +1502,13 @@ bool FUSLinker::LoadClassBody(FUSClass* C)
 	const int32 NumDeps = R.Index();
 	for (int32 i = 0; i < NumDeps && !R.bError; ++i)
 	{
-		R.Index();
+		// FDependency::Class is an object reference. Creating its class shell is
+		// enough here, including when a pair of classes depend on one another.
+		FUSObject* Dep = IndexToObject(R.Index());
+		if (Dep && (Dep->Flags & USF_Field) && Dep->Class && Dep->Class->Name == TEXT("Class"))
+		{
+			C->Dependencies.Add(static_cast<FUSClass*>(Dep));
+		}
 		R.I32();
 		R.U32();
 	}
@@ -1229,6 +1616,7 @@ bool FUSLinker::LoadClassBody(FUSClass* C)
 						Fn->FunctionFlags |= USFlags::FUNC_Native;
 						// natives called from C++ read their parameters from a NativeParm script
 						Fn->Script.Reset();
+						Fn->FirstScriptRef = Fn->EndScriptRef = 0;
 						for (FUSProperty* Parm : Fn->Parms)
 						{
 							Fn->Script.Add(USToken::NativeParm);
@@ -1421,14 +1809,7 @@ bool FUSLinker::LoadClassBody(FUSClass* C)
 		}
 	}
 
-	FUSObject* DO = new FUSObject();
-	DO->Class = C;
-	DO->Name = FName(*(TEXT("Default__") + C->GetName()));
-	DO->Outer = PackageObject;
-	DO->Flags = USF_ClassDefault;
-	DO->Data = C->Defaults.GetData();
-	C->DefaultObject = DO;
-	Runtime->AddMetadata(DO);
+	CreateDefaultObject(C);
 
 	if (C->Name == TEXT("Actor") && PackageName == TEXT("Engine"))
 	{
@@ -1443,6 +1824,22 @@ bool FUSLinker::LoadClassBody(FUSClass* C)
 		Runtime->ControllerClass = C;
 	}
 	return true;
+}
+
+void FUSLinker::CreateDefaultObject(FUSClass* C)
+{
+	FUSObject* DO = new FUSObject();
+	DO->Class = C;
+	DO->Flags = USF_ClassDefault;
+	DO->Data = C->Defaults.GetData();
+	// UE2 InitClassDefaultObject sets only the class in the Object header. Inherited
+	// defaults may still refer to the parent class until this point.
+	if (DO->Data && C->Defaults.Num() >= C->PropertiesSize)
+	{
+		DO->InitIdentityFields();
+	}
+	C->DefaultObject = DO;
+	Runtime->AddMetadata(DO);
 }
 
 bool FUSClass::EnsureLoaded()
@@ -1486,7 +1883,7 @@ FUSRuntime::~FUSRuntime()
 	delete Packages;
 }
 
-bool FUSRuntime::Initialize(const FString& InGameDir, FString& OutError)
+bool FUSRuntime::Initialize(const FString& InGameDir, const FString& Install, FString& OutError)
 {
 	if (Packages)
 	{
@@ -1498,7 +1895,41 @@ bool FUSRuntime::Initialize(const FString& InGameDir, FString& OutError)
 		return false;
 	}
 	GameDir = InGameDir;
-	Packages = new FConvPackageManager(InGameDir);
+	ExtraFolders.Reset();
+	TArray<FString> Matches;
+	Packages = new FConvPackageManager(InGameDir, &Matches);
+	if (!Install.IsEmpty() && !FPaths::IsSamePath(Install, InGameDir))
+	{
+		ExtraFolders.Add(Install);
+		TArray<FString> OriginalMatches;
+		FConvPackageManager Original(Install, &OriginalMatches);
+		if (ArenaConvScripts::CanRefresh(Install))
+		{
+			// Resolve Paths before loading even Core. Only substitute a cached
+			// script when the winning file actually came from System.
+			for (auto& File : Original.FileIndex)
+			{
+				if (!File.Value.EndsWith(TEXT(".u")) ||
+					!FPaths::IsSamePath(FPaths::GetPath(File.Value), Original.GameDir / TEXT("System"))) continue;
+				const FString* Copy = Packages->FileIndex.Find(File.Key);
+				if (Copy && Copy->EndsWith(TEXT(".u")) &&
+					FPaths::IsSamePath(FPaths::GetPath(*Copy), Packages->GameDir / TEXT("System"))) File.Value = *Copy;
+			}
+			Packages->FileIndex = MoveTemp(Original.FileIndex);
+			Matches = MoveTemp(OriginalMatches);
+		}
+		else
+		{
+			// A moved install may only have media left. Keep the coherent
+			// script set in the cache and supplement it with mounted media.
+			TArray<FString> Additional;
+			Original.FileIndex.GenerateValueArray(Additional);
+			Additional.RemoveAll([](const FString& Path) { return !IsGamePackage(Path) || Path.EndsWith(TEXT(".u")); });
+			Packages->AddPackageFiles(Additional);
+			Matches.Append(OriginalMatches.FilterByPredicate([](const FString& Path) { return !Path.EndsWith(TEXT(".u")); }));
+		}
+	}
+	GameFiles.MountInstall(Matches, Packages->FileIndex);
 	USVM::Init();
 	CreateIntrinsics();
 	AddName(NAME_None);
@@ -1530,29 +1961,38 @@ bool FUSRuntime::Initialize(const FString& InGameDir, FString& OutError)
 			KV.Value->PropertyMap = CoreObject->PropertyMap;
 		}
 	}
-	UE_LOG(LogUScript, Log, TEXT("UScript runtime: %s (Core.Object %d bytes)"), *GameDir, CoreObject->PropertiesSize);
-	return true;
-}
-
-void FUSRuntime::AddPackageFolder(const FString& Folder)
-{
-	if (!Packages || ExtraFolders.Contains(Folder))
+	// Native metadata classes have no class exports in Core.u. Preserve their UE2
+	// inheritance for IsA, ClassIsChildOf and the typed object iterator.
+	GetIntrinsicClass(TEXT("Struct"))->SuperField = GetIntrinsicClass(TEXT("Field"));
+	GetIntrinsicClass(TEXT("State"))->SuperField = GetIntrinsicClass(TEXT("Struct"));
+	GetIntrinsicClass(TEXT("Class"))->SuperField = GetIntrinsicClass(TEXT("State"));
+	GetIntrinsicClass(TEXT("Function"))->SuperField = GetIntrinsicClass(TEXT("Struct"));
+	GetIntrinsicClass(TEXT("LinkerLoad"))->SuperField = GetIntrinsicClass(TEXT("Linker"));
+	GetIntrinsicClass(TEXT("LinkerSave"))->SuperField = GetIntrinsicClass(TEXT("Linker"));
+	GetIntrinsicClass(TEXT("PackageMap"))->ClassFlags = USFlags::CLASS_Transient;
+	GetIntrinsicClass(TEXT("Language"))->ClassFlags = USFlags::CLASS_Abstract | USFlags::CLASS_Transient;
+	GetIntrinsicClass(TEXT("Factory"))->ClassFlags = USFlags::CLASS_Abstract;
+	GetIntrinsicClass(TEXT("TextBufferFactory"))->SuperField = GetIntrinsicClass(TEXT("Factory"));
+	GetIntrinsicClass(TEXT("Exporter"))->ClassFlags = USFlags::CLASS_Abstract;
+	GetIntrinsicClass(TEXT("ObjectExporterT3D"))->SuperField = GetIntrinsicClass(TEXT("Exporter"));
+	for (const TCHAR* N : { TEXT("Property"), TEXT("Const"), TEXT("Enum") })
 	{
-		return;
+		GetIntrinsicClass(N)->SuperField = GetIntrinsicClass(TEXT("Field"));
 	}
-	ExtraFolders.Add(Folder);
-	TArray<FString> Files;
-	IFileManager::Get().FindFilesRecursive(Files, *Folder, TEXT("*.*"), true, false);
-	TArray<FString> Pkgs;
-	for (const FString& F : Files)
+	for (const TPair<FName, FUSClass*>& KV : Intrinsics)
 	{
-		const FString Ext = FPaths::GetExtension(F).ToLower();
-		if (Ext == TEXT("u") || Ext == TEXT("ut2") || Ext == TEXT("utx") || Ext == TEXT("usx") || Ext == TEXT("uax") || Ext == TEXT("ukx"))
+		if (KV.Key != TEXT("Property") && KV.Key.ToString().EndsWith(TEXT("Property")))
 		{
-			Pkgs.Add(F);
+			KV.Value->SuperField = Intrinsics.FindRef(TEXT("Property"));
 		}
 	}
-	Packages->AddPackageFiles(Pkgs, nullptr);
+	GetIntrinsicClass(TEXT("ClassProperty"))->SuperField = GetIntrinsicClass(TEXT("ObjectProperty"));
+	Core->InitCoreClasses();
+	// The early 3374 previews (9 and 17) left the iterator output unchanged.
+	// Preview 23 introduced AllPackageFiles and restored retail AllObjects behavior.
+	bPreserveAllObjectsOutput = !CoreObject->FindFunction(TEXT("AllPackageFiles")) && UE2LocalProtocolVersion() == 3374;
+	UE_LOG(LogUScript, Log, TEXT("UScript runtime: %s (Core.Object %d bytes)"), *GameDir, CoreObject->PropertiesSize);
+	return true;
 }
 
 void FUSRuntime::AddPackageFiles(const TArray<FString>& Files)
@@ -1574,6 +2014,17 @@ void FUSRuntime::AddPackageFiles(const TArray<FString>& Files)
 		}
 	}
 	Packages->AddPackageFiles(Pkgs, nullptr);
+	for (const FString& File : Pkgs) GameFiles.AddFile(File);
+	// Failed imports are cached in both the file manager and the VM. A later
+	// network download can supply a package that was missing during startup.
+	for (const FString& File : Pkgs)
+	{
+		const FName Key(*FPaths::GetBaseFilename(File), FNAME_Find);
+		if (FUSLinker** Existing = Linkers.Find(Key); Existing && !*Existing)
+		{
+			Linkers.Remove(Key);
+		}
+	}
 }
 
 void FUSRuntime::CreateIntrinsics()
@@ -1581,11 +2032,16 @@ void FUSRuntime::CreateIntrinsics()
 	static const TCHAR* IntrinsicNames[] = { TEXT("Class"), TEXT("Function"), TEXT("State"), TEXT("Struct"), TEXT("Enum"), TEXT("Const"),
 		TEXT("ByteProperty"), TEXT("IntProperty"), TEXT("BoolProperty"), TEXT("FloatProperty"), TEXT("ObjectProperty"),
 		TEXT("ClassProperty"), TEXT("NameProperty"), TEXT("StrProperty"), TEXT("StructProperty"), TEXT("ArrayProperty"),
-		TEXT("DelegateProperty"), TEXT("PointerProperty"), TEXT("Package"), TEXT("TextBuffer"), TEXT("Field"), TEXT("Property") };
+		TEXT("DelegateProperty"), TEXT("PointerProperty"), TEXT("Package"), TEXT("TextBuffer"), TEXT("Field"), TEXT("Property"),
+		TEXT("Linker"), TEXT("LinkerLoad"), TEXT("LinkerSave"), TEXT("PackageMap"),
+		TEXT("FixedArrayProperty"), TEXT("MapProperty"), TEXT("Language"), TEXT("Factory"),
+		TEXT("TextBufferFactory"), TEXT("Exporter"), TEXT("ObjectExporterT3D") };
 	for (const TCHAR* N : IntrinsicNames)
 	{
 		GetIntrinsicClass(N);
 	}
+	// Core is created before the Package metaclass exists.
+	GetPackageObject(TEXT("Core"))->Class = GetIntrinsicClass(TEXT("Package"));
 }
 
 FUSClass* FUSRuntime::GetIntrinsicClass(FName ClassName)
@@ -1597,6 +2053,7 @@ FUSClass* FUSRuntime::GetIntrinsicClass(FName ClassName)
 	FUSClass* C = new FUSClass();
 	C->Name = ClassName;
 	C->Flags = USF_Field | USF_Loaded | USF_Intrinsic;
+	C->ObjectFlags = USFlags::RF_Public | USFlags::RF_Standalone | USFlags::RF_Transient | USFlags::RF_Native;
 	C->Outer = GetPackageObject(TEXT("Core"));
 	C->SuperField = CoreObject;
 	if (CoreObject)
@@ -1626,29 +2083,73 @@ FUSObject* FUSRuntime::GetPackageObject(FName PackageName)
 	FUSObject* P = new FUSObject();
 	P->Name = PackageName;
 	P->Flags = USF_Placeholder;
+	// CreatePackage exposes top-level packages publicly. The transient root is created separately.
+	P->ObjectFlags = PackageName == TEXT("Package") ? 0u : USFlags::RF_Public;
 	PackageObjects.Add(PackageName, P);
 	P->Class = Intrinsics.FindRef(TEXT("Package"));
 	AddMetadata(P);
 	return P;
 }
 
+FUSObject* FUSRuntime::GetContentPackage(FName PackageName)
+{
+	if (FUSLinker* L = Linkers.FindRef(PackageName)) return L->PackageObject;
+	if (IsGamePackage(FindPackageFile(PackageName.ToString())))
+	{
+		if (FUSLinker* L = LoadPackage(PackageName)) return L->PackageObject;
+	}
+	// An install containing only converted content can still supply the asset.
+	return GetPackageObject(PackageName);
+}
+
+// A nested asset can belong to an exported package group or a class
+// (e.g. xPawn.PawnKParams). Loading a child resolves that outer too.
+static FUSObject* ResolveExportOuter(FUSRuntime& RT, const FString& Path)
+{
+	FString Package, Relative;
+	if (!Path.Split(TEXT("."), &Package, &Relative)) return RT.GetContentPackage(FName(*Path));
+	const FName PackageName(*Package);
+	RT.GetContentPackage(PackageName);
+	if (FUSLinker* L = RT.Linkers.FindRef(PackageName))
+	{
+		const int32 Owner = L->FindExport(Relative, TEXT("Class"));
+		if (L->IsTopLevelClass(Owner)) return L->GetExport(Owner);
+		const int32 Group = L->FindExport(Relative, TEXT("Package"));
+		if (Group != INDEX_NONE) return L->GetExport(Group);
+	}
+	return nullptr;
+}
+
 FUSObject* FUSRuntime::GetPlaceholder(const FString& PathName, FUSClass* ObjClass)
 {
 	const FString Key = PathName.ToLower();
-	if (FUSObject** Hit = Placeholders.Find(Key))
+	if (FUSObject* Hit = Placeholders.FindRef(Key))
 	{
 		// made as the outer of another placeholder (a font's page textures are inside the font): now its class is known
-		if (ObjClass && (*Hit)->Class && (*Hit)->Class->Name == TEXT("Package") && ObjClass->Name != TEXT("Package"))
+		if (ObjClass && Hit->Class && Hit->Class->Name == TEXT("Package") && ObjClass->Name != TEXT("Package"))
 		{
-			(*Hit)->Class = ObjClass;
+			Hit->Class = ObjClass;
+			Hit->InitIdentityFields();
 		}
-		return *Hit;
+		// A downloaded package may have become available since a content-only
+		// lookup. Reuse the existing child and resolve its actual outer.
+		FUSObject* Group = Hit->Outer;
+		if (Group && Group->Outer && !Group->Linker && Group->Class && Group->Class->Name == TEXT("Package"))
+		{
+			if (FUSObject* Resolved = ResolveExportOuter(*this, Group->GetPathName()))
+			{
+				Hit->Outer = Resolved;
+				Hit->InitIdentityFields();
+			}
+		}
+		return Hit;
 	}
 	FString Outer, Leaf;
 	FUSObject* OuterObj = nullptr;
 	if (PathName.Split(TEXT("."), &Outer, &Leaf, ESearchCase::IgnoreCase, ESearchDir::FromEnd))
 	{
-		OuterObj = Outer.Contains(TEXT(".")) ? GetPlaceholder(Outer, GetIntrinsicClass(TEXT("Package"))) : GetPackageObject(FName(*Outer));
+		OuterObj = ResolveExportOuter(*this, Outer);
+		if (!OuterObj) OuterObj = GetPlaceholder(Outer, GetIntrinsicClass(TEXT("Package")));
 	}
 	else
 	{
@@ -1662,6 +2163,56 @@ FUSObject* FUSRuntime::GetPlaceholder(const FString& PathName, FUSClass* ObjClas
 	Placeholders.Add(Key, P);
 	AddMetadata(P);
 	return P;
+}
+
+// USound and its two compound subclasses serialize their native fields
+// after the tagged properties. The data is useful even with audio disabled.
+static void ReadSoundFields(FUSObject* Obj)
+{
+	auto Set = [Obj](const TCHAR* Name, EUSType Type, auto Value)
+	{
+		FUSPropRef Field;
+		if (Field.Resolve(Obj->Class, Name) && Field.Prop->Type == Type && Field.Prop->ElementSize == sizeof(Value))
+		{
+			Field.Set(Obj, Value);
+		}
+	};
+	Set(TEXT("Duration"), EUSType::Float, -1.f);
+	FUSLinker* L = Obj->Linker;
+	if (!L || !L->Pkg || !L->Pkg->Exports.IsValidIndex(Obj->ExportIndex)) return;
+	FConvReader R = L->Pkg->ExportReader(Obj->ExportIndex);
+	FDefaultsReader Properties{ L, R };
+	if (!Properties.ReadTagged(Obj->Class, Obj->Data)) return;
+	if (Obj->IsA(TEXT("SoundGroup")))
+	{
+		FUSProperty* Sounds = Obj->FindProperty(TEXT("Sounds"));
+		if (L->Pkg->Licensee >= 27 && Sounds && Sounds->Type == EUSType::Array
+			&& Sounds->Inner && Sounds->Inner->Type == EUSType::Object)
+		{
+			Properties.ReadArray(Sounds, Obj->Data + Sounds->Offset, R.End);
+		}
+		return;
+	}
+	if (Obj->IsA(TEXT("ProceduralSound")))
+	{
+		Set(TEXT("Likelihood"), EUSType::Float, R.F32());
+		Set(TEXT("BaseSound"), EUSType::Object, Properties.ReadReference());
+		for (const TCHAR* Key : { TEXT("PitchModification"), TEXT("VolumeModification"), TEXT("PitchVariance"), TEXT("VolumeVariance") })
+		{
+			Set(Key, EUSType::Float, R.F32());
+		}
+		Set(TEXT("RenderedPitchModification"), EUSType::Float, 1.f);
+		Set(TEXT("RenderedVolumeModification"), EUSType::Float, 1.f);
+		return;
+	}
+	const FName Format = L->NameAt(R.Index());
+	if (L->Pkg->Licensee >= 2) Set(TEXT("Likelihood"), EUSType::Float, R.F32());
+	int64 Offset = 0, Length = 0;
+	if (!R.LazyBytesSpan(L->Pkg->Version > 61, Offset, Length) || Length < 0 || Length > MAX_int32) return;
+	Set(TEXT("FileType"), EUSType::Name, Format);
+	Set(TEXT("OriginalSize"), EUSType::Int, int32(Length));
+	const float Duration = ArenaRuntimeAudio::WaveDuration(MakeArrayView(L->Pkg->Buf() + Offset, int32(Length)));
+	Set(TEXT("Duration"), EUSType::Float, Duration);
 }
 
 bool FUSRuntime::MaterializePlaceholder(FUSObject* Obj)
@@ -1681,10 +2232,18 @@ bool FUSRuntime::MaterializePlaceholder(FUSObject* Obj)
 			P->CopyComplete(Obj->Data + P->Offset, C->Defaults.GetData() + P->Offset);
 		}
 	}
+	if (Obj->IsA(TEXT("Sound"))) ReadSoundFields(Obj);
+	else if (Obj->Linker && Obj->IsA(TEXT("Material")))
+	{
+		// GetPropertyText and script field reads need the dimensions, format,
+		// sampler settings and references saved in this specific export.
+		Obj->Linker->LoadInstanceProperties(Obj->ExportIndex, Obj);
+	}
 	if (PlaceholderInit)
 	{
 		PlaceholderInit(Obj);
 	}
+	Obj->InitIdentityFields();
 	return true;
 }
 
@@ -1692,6 +2251,33 @@ void FUSRuntime::AddMetadata(FUSObject* Obj)
 {
 	Obj->Index = Metadata.Num();
 	Metadata.Add(Obj);
+	if (Obj->Outer && !Obj->Name.IsNone() && (!(Obj->Flags & USF_Field) || !Obj->Outer->Outer))
+		SharedNames.Add(Obj->Name, Obj);
+}
+
+void FUSRuntime::FinishLoadingFields(const TSet<FName>& PackageNames, int32& NextMetadata)
+{
+	// UE2 EndLoad preloads objects created while resolving references. Only
+	// follow fields already requested from these packages. Reading a body
+	// can append more fields and reallocate Metadata during this loop.
+	while (NextMetadata < Metadata.Num())
+	{
+		FUSObject* O = Metadata[NextMetadata++];
+		if (!(O->Flags & USF_Field) || !(O->ObjectFlags & USFlags::RF_NeedLoad)
+			|| (O->Flags & (USF_Loaded | USF_Loading | USF_LoadFailed))
+			|| !O->Linker || !PackageNames.Contains(O->Linker->PackageName)) continue;
+		if (!O->Linker->LoadField(static_cast<FUSField*>(O)))
+		{
+			UE_LOG(LogUScript, Warning, TEXT("Could not finish loading a referenced field in %s"), *O->Linker->GetName());
+		}
+	}
+}
+
+bool FUSRuntime::HasMetadataName(const FUSObject* Outer, FName Name) const
+{
+	for (auto It = SharedNames.CreateConstKeyIterator(Name); It; ++It)
+		if (It.Value()->Outer == Outer) return true;
+	return false;
 }
 
 FUSLinker* FUSRuntime::LoadPackage(FName PackageName, FString* OutError)
@@ -1753,8 +2339,174 @@ FUSLinker* FUSRuntime::LoadPackageFile(const FString& Path, FString* OutError)
 	return L;
 }
 
-FUSClass* FUSRuntime::FindClass(const FString& PathName, FString* OutError)
+void FUSRuntime::LoadValidationPackage()
 {
+	if (ValidationPackage) return;
+	// UGameEngine::Init loads this ordinary package of PackageCheckInfo
+	// records before connecting. Only accept this installation file, never
+	// another package called "Packages" from a mod or a network download.
+	FString Path = GameDir / TEXT("System/Packages.md5");
+	for (const FString& Folder : ExtraFolders)
+	{
+		if (IFileManager::Get().FileExists(*Path)) break;
+		Path = Folder / TEXT("System/Packages.md5");
+	}
+	if (!IFileManager::Get().FileExists(*Path)) return;
+	FUSLinker* Database = LoadPackageFile(Path);
+	if (!Database || !Database->Pkg || !FPaths::IsSamePath(Database->Pkg->PathOnDisk, Path)) return;
+	ValidationPackage = Database;
+	for (int32 Index : Database->Pkg->ExportsOfClass({ TEXT("PackageCheckInfo") }))
+	{
+		Database->GetExport(Index);
+	}
+}
+
+FString FUSRuntime::FindPackageFile(const FString& PackageName) const
+{
+	if (const FUSLinker* L = Linkers.FindRef(FName(*PackageName, FNAME_Find)); L && L->Pkg)
+	{
+		return L->Pkg->PathOnDisk;
+	}
+	return Packages ? Packages->FindFile(PackageName) : FString();
+}
+
+FString FUSRuntime::GamePackagePath(const FString& Filename)
+{
+	const FString Directory = FPaths::GetPath(Filename);
+	FGuid Guid;
+	if (UE2GuidFromString(FPaths::GetCleanFilename(Directory), Guid) && Guid.IsValid())
+	{
+		const FString Kind = FPaths::GetPath(Directory);
+		const FString Base = UE2NetDownload::GetNetCacheDir();
+		if (FPaths::IsSamePath(Kind, Base / TEXT("scripts")) || FPaths::IsSamePath(Kind, Base / TEXT("packages")))
+		{
+			return FString(TEXT("../NetCache")) / (UE2GuidToString(Guid) + TEXT(".uxx"));
+		}
+	}
+	const FString Folder = ArenaConvArchive::FolderForExtension(FPaths::GetExtension(Filename, true));
+	const FString Leaf = FPaths::GetCleanFilename(Filename);
+	return Folder.IsEmpty() ? Leaf : FString(TEXT("..")) / Folder / Leaf;
+}
+
+bool FUSRuntime::IsGamePackage(const FString& Filename)
+{
+	const FString Extension = FPaths::GetExtension(Filename, true);
+	for (const TCHAR* Ext : GameExtensions)
+	{
+		if (Extension.Equals(Ext, ESearchCase::IgnoreCase)) return true;
+	}
+	return false;
+}
+
+bool FUSRuntime::GetCacheEntry(int32 Index, FString& Guid, FString& Filename) const
+{
+	Guid.Reset();
+	Filename.Reset();
+	if (!CachedFiles.IsValidIndex(Index)) return false;
+	Guid = CachedFiles[Index].Key;
+	Filename = CachedFiles[Index].Value;
+	return true;
+}
+
+void FUSGameFiles::MountInstall(const TArray<FString>& Matches, const TMap<FString, FString>& Resolved)
+{
+	// Preserve duplicate matches, even when two Paths entries point to the same
+	// directory. DIR uses the chosen spelling of a case-variant script.
+	ByLeaf.Reset();
+	SearchLeaves.Reset(Matches.Num());
+	for (const FString& Path : Matches)
+	{
+		if (!FUSRuntime::IsGamePackage(Path) || FUSRuntime::GamePackagePath(Path).EndsWith(TEXT(".uxx"))) continue;
+		const FString& Leaf = SearchLeaves.Add_GetRef(FPaths::GetCleanFilename(Path));
+		const FString* Winner = Resolved.Find(FPaths::GetBaseFilename(Leaf).ToLower());
+		const bool bSameLeaf = Winner && FPaths::GetCleanFilename(*Winner).Equals(Leaf, ESearchCase::IgnoreCase);
+		ByLeaf.FindOrAdd(Leaf.ToLower(), bSameLeaf ? *Winner : Path);
+	}
+}
+
+void FUSGameFiles::AddFile(const FString& Path)
+{
+	if (!FUSRuntime::IsGamePackage(Path) || FUSRuntime::GamePackagePath(Path).EndsWith(TEXT(".uxx"))) return;
+	const FString Leaf = FPaths::GetCleanFilename(Path);
+	const FString Key = Leaf.ToLower();
+	if (ByLeaf.Contains(Key)) return;
+	ByLeaf.Add(Key, Path);
+	SearchLeaves.Add(Leaf);
+}
+
+TArray<FString> FUSGameFiles::Names(const FString& FileExt, const FString& Prefix) const
+{
+	TArray<FString> NamesFound;
+	// Both arguments are literal filters. Never use script text as a path.
+	for (const FString& Leaf : SearchLeaves)
+	{
+		if (!FileExt.IsEmpty() && !FPaths::GetExtension(Leaf).Equals(FileExt, ESearchCase::IgnoreCase)) continue;
+		FString Name = FPaths::GetBaseFilename(Leaf);
+		if (!Prefix.IsEmpty() && !Name.StartsWith(Prefix, ESearchCase::IgnoreCase)) continue;
+		NamesFound.Add(MoveTemp(Name));
+	}
+	return NamesFound;
+}
+
+TArray<FString> FUSRuntime::GetPackageFilenames(const FString& GameFolder, const FString& Pattern) const
+{
+	TArray<FString> Filenames;
+	if (GameFolder.Equals(TEXT("NetCache"), FilePathCase))
+	{
+		// Only expose the manifest of mounted packages. Never enumerate the host cache.
+		for (const FUSLinker* Linker : OwnedLinkers)
+		{
+			if (!Linker || !Linker->Pkg || !IsGamePackage(Linker->Pkg->PathOnDisk)) continue;
+			const FString Leaf = FPaths::GetCleanFilename(GamePackagePath(Linker->Pkg->PathOnDisk));
+			if (!Leaf.EndsWith(TEXT(".uxx")) || !Leaf.MatchesWildcard(Pattern, ESearchCase::IgnoreCase)) continue;
+			FUE2PackageHeader Header;
+			if (UE2ReadPackageHeader(Linker->Pkg->PathOnDisk, Header) && UE2GuidToString(Header.Guid) == FPaths::GetBaseFilename(Leaf))
+			{
+				Filenames.AddUnique(Leaf);
+			}
+		}
+		return Filenames;
+	}
+	// DIR matches the leaf pattern case-insensitively, after locating the
+	// directory. Only the installed validation database is mounted as .md5.
+	if (GameFolder.Equals(TEXT("System"), FilePathCase) && ValidationPackage && ValidationPackage->Pkg)
+	{
+		const FString& Path = ValidationPackage->Pkg->PathOnDisk;
+		const FString Leaf = FPaths::GetCleanFilename(Path);
+		FUE2PackageHeader Header;
+		if (Leaf.MatchesWildcard(Pattern, ESearchCase::IgnoreCase) && UE2ReadPackageHeader(Path, Header))
+		{
+			Filenames.Add(Leaf);
+		}
+	}
+	if (Packages)
+	{
+		// Match the virtual directory against fixed UE2 search paths. No part of a
+		// script's query is passed to the platform filesystem.
+		for (const TCHAR* Ext : GameExtensions)
+		{
+			if (!GameFolder.Equals(ArenaConvArchive::FolderForExtension(Ext), FilePathCase)) continue;
+			for (const auto& File : GameFiles.ByLeaf)
+			{
+				if (!File.Value.EndsWith(Ext, ESearchCase::IgnoreCase)) continue;
+				const FString Filename = FPaths::GetCleanFilename(File.Value);
+				if (!Filename.MatchesWildcard(Pattern, ESearchCase::IgnoreCase)) continue;
+				FUE2PackageHeader Header;
+				if (UE2ReadPackageHeader(File.Value, Header))
+				{
+					Filenames.Add(Filename);
+				}
+			}
+			break;
+		}
+	}
+	return Filenames;
+}
+
+FUSClass* FUSRuntime::FindClass(const FString& Name, FString* OutError)
+{
+	const FString PathName = ResolveObjectName(Name);
+	if (PathName.IsEmpty()) return nullptr;
 	FString PkgName, ClassName;
 	if (!PathName.Split(TEXT("."), &PkgName, &ClassName))
 	{
@@ -1776,12 +2528,9 @@ FUSClass* FUSRuntime::FindClass(const FString& PathName, FString* OutError)
 	const int32 Ei = L->FindClassExport(FName(*ClassName));
 	if (Ei == INDEX_NONE)
 	{
-		if (PkgName.Equals(TEXT("Core"), ESearchCase::IgnoreCase))
+		if (FUSClass* C = L->FindNativeClass(FName(*ClassName)))
 		{
-			if (FUSClass** I = Intrinsics.Find(FName(*ClassName)))
-			{
-				return *I;
-			}
+			return C;
 		}
 		if (OutError)
 		{
@@ -1826,8 +2575,9 @@ FUSClass* FUSRuntime::FindLoadedClass(FName ClassName) const
 	return nullptr;
 }
 
-FUSObject* FUSRuntime::FindObject(const FString& PathName, FUSClass* RequiredClass)
+FUSObject* FUSRuntime::FindObject(const FString& Name, FUSClass* RequiredClass)
 {
+	const FString PathName = ResolveObjectName(Name);
 	FString PkgName, Rest;
 	if (!PathName.Split(TEXT("."), &PkgName, &Rest))
 	{
@@ -1842,7 +2592,7 @@ FUSObject* FUSRuntime::FindObject(const FString& PathName, FUSClass* RequiredCla
 	const int32 Ei = L->FindExport(Rest, ClassName);
 	if (Ei == INDEX_NONE)
 	{
-		return nullptr;
+		return (!RequiredClass || ClassName == TEXT("Class")) ? L->FindNativeClass(FName(*Rest)) : nullptr;
 	}
 	FUSObject* O = L->GetExport(Ei, true);
 	if (O && O->Class && O->Class->Name == TEXT("Class"))
@@ -1902,6 +2652,8 @@ FUSObject* FUSRuntime::ResolveRef(int32 Index)
 	{
 		// loading can add references (Refs may reallocate), so the entry is looked up again afterwards
 		FUSObject* O = Refs[Index].Linker->IndexToObject(Refs[Index].Index, true);
+		// Map exports can be rebound across travel. Keep their reference indirect.
+		if (O && O->World) return O;
 		// fields used by code need their owning class loaded (offsets, function scopes)
 		if (O && (O->Flags & USF_Field))
 		{
@@ -2093,23 +2845,32 @@ void FUSRuntime::WriteUserConfig(FIniFile* F)
 	FFileHelper::SaveStringToFile(Out, *UserConfigFile());
 }
 
-bool FUSRuntime::GetConfigValue(const FString& Section, const FString& Key, TArray<FString>& OutValues)
+FString FUSRuntime::ResolveObjectName(const FString& Name)
 {
-	if (FIniFile* U = LoadIni(UserConfigFile()))
+	const bool bSystem = Name.StartsWith(TEXT("ini:"), ESearchCase::IgnoreCase);
+	if (!bSystem && !Name.StartsWith(TEXT("usr:"), ESearchCase::IgnoreCase)) return Name;
+	int32 Dot = INDEX_NONE;
+	if (Name.Len() >= 1024 || !Name.FindLastChar(TEXT('.'), Dot) || Dot <= 4 || Dot + 1 >= Name.Len()) return {};
+	TArray<FString> Values;
+	if (!GetConfigValue(Name.Mid(4, Dot - 4), Name.Mid(Dot + 1), Values, bSystem ? EConfigSource::System : EConfigSource::User)
+		|| Values.IsEmpty()) return {};
+	// This API resolves object references. No filename, nested config reference,
+	// arbitrary console command or unqualified string can be returned to a script.
+	const FString Path = Values[0].TrimStartAndEnd();
+	if (Path.Len() >= 1024 || !Path.Contains(TEXT(".")) || Path.StartsWith(TEXT("."))
+		|| Path.EndsWith(TEXT(".")) || Path.Contains(TEXT(".."))) return {};
+	for (TCHAR C : Path)
 	{
-		if (const TMap<FString, TArray<FString>>* S = U->Sections.Find(Section.ToLower()))
-		{
-			if (const TArray<FString>* V = S->Find(Key.ToLower()))
-			{
-				OutValues = *V;
-				return true;
-			}
-		}
+		if (!FChar::IsAlnum(C) && C != TEXT('_') && C != TEXT('-') && C != TEXT('.')) return {};
 	}
-	const FString System = GameDir / TEXT("System");
-	for (const TCHAR* File : { TEXT("UT2004.ini"), TEXT("Default.ini"), TEXT("User.ini"), TEXT("DefUser.ini") })
+	return Path;
+}
+
+bool FUSRuntime::GetConfigValue(const FString& Section, const FString& Key, TArray<FString>& OutValues, EConfigSource Source)
+{
+	auto Read = [&](const FString& File)
 	{
-		if (FIniFile* F = LoadIni(System / File))
+		if (FIniFile* F = LoadIni(File))
 		{
 			if (const TMap<FString, TArray<FString>>* S = F->Sections.Find(Section.ToLower()))
 			{
@@ -2120,8 +2881,12 @@ bool FUSRuntime::GetConfigValue(const FString& Section, const FString& Key, TArr
 				}
 			}
 		}
-	}
-	return false;
+		return false;
+	};
+	const FString System = GameDir / TEXT("System");
+	return (Source != EConfigSource::System && Read(UserConfigFile()))
+		|| (Source != EConfigSource::User && (Read(System / TEXT("UT2004.ini")) || Read(System / TEXT("Default.ini"))))
+		|| (Source != EConfigSource::System && (Read(System / TEXT("User.ini")) || Read(System / TEXT("DefUser.ini"))));
 }
 
 bool FUSRuntime::GetLocalized(const FString& Package, const FString& Section, const FString& Key, FString& OutValue)

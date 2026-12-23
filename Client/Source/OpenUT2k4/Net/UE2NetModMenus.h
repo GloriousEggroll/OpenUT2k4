@@ -5,6 +5,7 @@
 
 class AHUD;
 class UCanvas;
+class UWorld;
 
 /**
  * The game side of mods' menus (their GUI2K4 / XInterface pages run as script: Net/UE2NetScriptHUD.h,
@@ -29,4 +30,7 @@ namespace UE2NetModMenus
 	bool IsOpen();
 	/** UE2 EInputKey of a key (0 for keys UE2 has no code for). */
 	uint8 KeyCode(const FKey& Key);
+	/** Replace Out with 255 UE2 EInputKey slots for the local player. Unbound slots are empty.
+	 *  Each slot lists live Enhanced Input action names and mod commands separated by " | ". */
+	void GetInputBindings(UWorld* World, TArray<FString>& Out);
 }

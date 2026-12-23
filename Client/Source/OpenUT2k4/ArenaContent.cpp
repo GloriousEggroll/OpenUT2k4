@@ -214,6 +214,21 @@ namespace ArenaContent
 // Localization files
 // ---------------------------------------------------------------------------------------------
 
+TArray<FString> ArenaContent::LocalizationDirectories(const FString& Install)
+{
+	TArray<FString> Result;
+	if (Install.IsEmpty()) return Result;
+	const FString System = ArenaContentLocal::FindChildDir(Install, TEXT("System"));
+	if (!System.IsEmpty()) Result.Add(System);
+	const FString Localized = ArenaContentLocal::FindChildDir(Install, TEXT("SystemLocalized"));
+	if (!Localized.IsEmpty())
+	{
+		const FString English = ArenaContentLocal::FindChildDir(Localized, TEXT("int"));
+		if (!English.IsEmpty()) Result.Add(English);
+	}
+	return Result;
+}
+
 FString ArenaContent::FindLocalizationFile(const FString& FileName)
 {
 	// lower-case file name -> path, per folder (scanned once; the cache's copies win over the install)
@@ -230,10 +245,10 @@ FString ArenaContent::FindLocalizationFile(const FString& FileName)
 		{
 			L = &Listings.FindOrAdd(Dir);
 			TArray<FString> Files;
-			IFileManager::Get().FindFiles(Files, *(Dir / TEXT("*.int")), true, false);
+			IFileManager::Get().FindFiles(Files, *(Dir / TEXT("*")), true, false);
 			for (const FString& F : Files)
 			{
-				L->Add(F.ToLower(), Dir / F);
+				if (F.EndsWith(TEXT(".int"), ESearchCase::IgnoreCase)) L->Add(F.ToLower(), Dir / F);
 			}
 		}
 		const FString* P = L->Find(Name.ToLower());
@@ -242,20 +257,11 @@ FString ArenaContent::FindLocalizationFile(const FString& FileName)
 	FString Path = Lookup(GetCacheDir() / TEXT("localization"), FileName);
 	if (Path.IsEmpty())
 	{
-		static const FString Install = FindUT2004Install();
-		if (!Install.IsEmpty())
+		static const TArray<FString> Dirs = LocalizationDirectories(FindUT2004Install());
+		for (const FString& Dir : Dirs)
 		{
-			// System/ may be spelled differently on case-sensitive file systems
-			TArray<FString> Dirs;
-			IFileManager::Get().FindFiles(Dirs, *(Install / TEXT("*")), false, true);
-			for (const FString& D : Dirs)
-			{
-				if (D.Equals(TEXT("System"), ESearchCase::IgnoreCase))
-				{
-					Path = Lookup(Install / D, FileName);
-					break;
-				}
-			}
+			Path = Lookup(Dir, FileName);
+			if (!Path.IsEmpty()) break;
 		}
 	}
 	return Path;

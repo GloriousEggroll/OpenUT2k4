@@ -341,12 +341,11 @@ bool ArenaUScript::EnsureRuntime(FString* OutError)
 		return true;
 	}
 	FString Err;
-	// the content cache's copy of the script packages (ArenaConvScripts.h, laid out like an install) first; the install,
-	// when there, adds what the cache does not have (texture / sound packages script defaults may refer to)
-	const FString CacheScripts = ArenaConvScripts::GetDir(ArenaContent::GetCacheDir());
+	// Use one coherent script set. The install supplies texture and sound
+	// packages that are absent from a converted script cache.
 	const FString Install = ArenaContent::FindUT2004Install();
-	const bool bFromCache = ArenaConvScripts::HasScripts(ArenaContent::GetCacheDir());
-	if (!RT.Initialize(bFromCache ? CacheScripts : Install, Err))
+	const FString ScriptDir = ArenaConvScripts::ResolveGameDir(ArenaContent::GetCacheDir(), Install);
+	if (!RT.Initialize(ScriptDir, Install, Err))
 	{
 		if (OutError)
 		{
@@ -360,10 +359,7 @@ bool ArenaUScript::EnsureRuntime(FString* OutError)
 		}
 		return false;
 	}
-	if (bFromCache && !Install.IsEmpty())
-	{
-		RT.AddPackageFolder(Install);
-	}
+	RT.LoadValidationPackage();
 	TArray<FString> Files;
 	for (const TPair<FString, FString>& KV : ArenaUserContent::GetScriptPackages())
 	{

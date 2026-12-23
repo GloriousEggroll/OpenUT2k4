@@ -1383,6 +1383,42 @@ namespace
 		US_RESULT(FString) = FString::Printf(TEXT("%dx%d"), int32(ScreenW()), int32(ScreenH()));
 	}
 
+	US_NATIVE(NotifyMenuStatus)
+	{
+		USP_GET_UBOOL(bOpen);
+		USP_GET_STR(MenuName);
+		USP_FINISH;
+		if (GCurrent && GCurrent->GetController() == Self)
+		{
+			GCurrent->NotifyMenuStatus(bOpen != 0, MenuName);
+		}
+	}
+
+	// GUIController calls ResetInput on both push and pop, including a return to a parent without a status notification.
+	US_NATIVE(ResetGUIInput)
+	{
+		USP_FINISH;
+		if (GCurrent && GCurrent->GetController() == Self)
+		{
+			GCurrent->ResetPageInput();
+		}
+		if (FUSProperty* Keys = Prop(Self, TEXT("KeyDown"), EUSType::Byte))
+		{
+			FMemory::Memzero(Self->Data + Keys->Offset, Keys->GetSize());
+		}
+		SetBool(Self, TEXT("CtrlPressed"), false);
+		SetBool(Self, TEXT("AltPressed"), false);
+		SetBool(Self, TEXT("ShiftPressed"), false);
+		SetB(Self, TEXT("RepeatKey"), 0);
+		SetF(Self, TEXT("RepeatDelta"), 0.f);
+		SetF(Self, TEXT("RepeatTime"), 0.f);
+		SetBool(Self, TEXT("bIgnoreNextRelease"), false);
+		SetBool(Self, TEXT("bIgnoreUntilPress"), false);
+		SetBool(Self, TEXT("bForceMouseCheck"), false);
+		MenuStateChange(GetO(Self, TEXT("FocusedControl")), MSAT_Focused);
+		MenuStateChange(GetO(Self, TEXT("ActiveControl")), MSAT_Blurry);
+	}
+
 	US_NATIVE(EmptyStr) { USSkipNativeParms(Stack); if (Result) { US_RESULT(FString) = FString(); } }
 	US_NATIVE(ReturnFalse) { USSkipNativeParms(Stack); if (Result) { US_RESULT(uint32) = 0u; } }
 	US_NATIVE(Quiet) { USSkipNativeParms(Stack); }
@@ -1613,9 +1649,11 @@ namespace
 struct FUSGUI::FImpl
 {
 	FUSGUI& G;
+	/** Script delegates can change pages while drawing or dispatching an input event. */
+	uint32 InputRevision = 0;
 	FUSObject* Hover = nullptr;
 	FUSObject* Pressed = nullptr;
-	bool bPressedOver = false;
+	bool PendingDouble = false;
 	/** Multi-column lists' width when their columns were last set up. */
 	TMap<FUSObject*, float> MCWidths;
 	FUSObject* LastClicked = nullptr;
@@ -1627,6 +1665,7 @@ struct FUSGUI::FImpl
 	TArray<FUSObject*> PrevPopups;
 	int32 Frames = 0;
 	int32 Opened = 0;
+	bool bUsesMenuNotifications = false;
 	FString LastTop;
 
 	explicit FImpl(FUSGUI& InG) : G(InG) {}
@@ -2654,26 +2693,30 @@ struct FUSGUI::FImpl
 		}
 	}
 
-	void DrawAll()
+	void SyncTop(FUSObject* Top)
 	{
-		const FObjArray S = Stack();
-		FUSObject* Top = TopPage();
 		const FString TopName = Top ? Top->Class->GetPathName() : FString();
 		if (TopName != LastTop)
 		{
-			// a new page: the mouse state of the old one goes
+			// Returning to the parent is silent. Older controllers have no notifications at all.
 			LastTop = TopName;
-			Hover = nullptr;
-			Pressed = nullptr;
-			PrevPopups.Reset();
-			if (Top)
+			G.ResetPageInput();
+			if (Top && !bUsesMenuNotifications)
 			{
 				++Opened;
 			}
 		}
+	}
+
+	void DrawAll()
+	{
+		const FObjArray S = Stack();
+		FUSObject* Top = TopPage();
+		SyncTop(Top);
+		const uint32 Revision = InputRevision;
 		++Frames;
 		Popups.Reset();
-		for (int32 i = 0; i < S.Num(); ++i)
+		for (int32 i = 0; i < S.Num() && Revision == InputRevision; ++i)
 		{
 			FUSObject* Page = S[i];
 			if (!Page)
@@ -2681,6 +2724,10 @@ struct FUSGUI::FImpl
 				continue;
 			}
 			PreDraw(Page);
+			if (Revision != InputRevision)
+			{
+				return;
+			}
 			if (Page == Top && GetB(Page, TEXT("BackgroundRStyle")) == MSTY_Modulated && !GetO(Page, TEXT("Background")))
 			{
 				// a popup page darkens what is under it (UE2 modulates the world and the pages below by InactiveFadeColor)
@@ -2691,7 +2738,7 @@ struct FUSGUI::FImpl
 			GModulate = bLower ? FColor(170, 170, 170, 255) : FColor(255, 255, 255, 255);
 			const int32 PopupStart = Popups.Num();
 			Draw(Page);
-			for (int32 p = PopupStart; p < Popups.Num(); ++p)
+			for (int32 p = PopupStart; p < Popups.Num() && Revision == InputRevision; ++p)
 			{
 				Draw(Popups[p]);
 			}
@@ -2701,10 +2748,14 @@ struct FUSGUI::FImpl
 			}
 			GModulate = FColor(255, 255, 255, 255);
 		}
+		if (Revision != InputRevision)
+		{
+			return; // Never publish the old page's hit targets after a switch during drawing.
+		}
 		PrevPopups = Popups;
 		// the hovered control follows the layout of this frame
 		UpdateHover();
-		if (Top)
+		if (Top && Revision == InputRevision)
 		{
 			DrawToolTip();
 			DrawCursor();
@@ -2897,7 +2948,12 @@ struct FUSGUI::FImpl
 		}
 		if (Hover && GetB(Hover, TEXT("MenuState")) == MSAT_Watched)
 		{
+			const uint32 Revision = InputRevision;
 			MenuStateChange(Hover, GetBool(Hover, TEXT("bHasFocus")) ? MSAT_Focused : MSAT_Blurry);
+			if (Revision != InputRevision)
+			{
+				return;
+			}
 		}
 		Hover = H;
 		SetO(Ctl(), TEXT("ActiveControl"), H);
@@ -2935,7 +2991,8 @@ struct FUSGUI::FImpl
 
 	void Click(FUSObject* C, bool bDouble)
 	{
-		if (bDouble && CallDelegate(C, TEXT("OnDblClick"), [C](FUSParms& P) { P.Object(C); }))
+		const uint32 Revision = InputRevision;
+		if (bDouble && (CallDelegate(C, TEXT("OnDblClick"), [C](FUSParms& P) { P.Object(C); }) || Revision != InputRevision))
 		{
 			return;
 		}
@@ -2953,6 +3010,7 @@ struct FUSGUI::FImpl
 
 	bool MousePress()
 	{
+		SyncTop(TopPage());
 		FUSObject* C = HitTop(G.MouseX, G.MouseY);
 		if (!C || Is(C, K().Page))
 		{
@@ -2962,9 +3020,10 @@ struct FUSGUI::FImpl
 			{
 				CallDelegate(F, TEXT("OnInvalidate"), [Page](FUSParms& P) { P.Object(Page); });
 			}
-			for (FUSObject* Pop : PrevPopups)
+			// OnInvalidate can open or close a page, clearing PrevPopups.
+			for (int32 i = 0; i < PrevPopups.Num(); ++i)
 			{
-				if (FUSObject* L = GetO(Pop, TEXT("MyList")))
+				if (FUSObject* L = GetO(PrevPopups[i], TEXT("MyList")))
 				{
 					CallDelegate(L, TEXT("OnInvalidate"), [Page](FUSParms& P) { P.Object(Page); });
 				}
@@ -2975,27 +3034,34 @@ struct FUSGUI::FImpl
 		{
 			return true;
 		}
+		const uint32 Revision = InputRevision;
 		SetFocusTo(C);
+		if (Revision != InputRevision)
+		{
+			return true;
+		}
 		const bool bDouble = C == LastClicked && Now - LastClickTime < FMath::Max(0.2f, GetF(Ctl(), TEXT("DblClickWindow"), 0.5f));
 		Pressed = C;
-		bPressedOver = true;
 		NextRepeat = Now + FMath::Max(0.1f, GetF(Ctl(), TEXT("ButtonRepeatDelay"), 0.25f));
 		MenuStateChange(C, MSAT_Pressed);
-		CallDelegate(C, TEXT("OnMousePressed"), [C](FUSParms& P) { P.Object(C).Bool(false); });
-		if (GetBool(C, TEXT("bRepeatClick")) && !C->IsPendingKill())
+		if (Pressed == C)
 		{
-			Click(C, false);
+			CallDelegate(C, TEXT("OnMousePressed"), [C](FUSParms& P) { P.Object(C).Bool(false); });
+		}
+		if (Pressed != C || C->IsPendingKill())
+		{
+			return true;
 		}
 		LastClicked = C;
 		LastClickTime = bDouble ? -10.0 : Now;
-		if (bDouble && !GetBool(C, TEXT("bRepeatClick")))
+		const bool bRepeat = GetBool(C, TEXT("bRepeatClick"));
+		PendingDouble = bDouble && !bRepeat;
+		if (bRepeat)
 		{
-			PendingDouble = true;
+			Click(C, false);
 		}
 		return true;
 	}
-
-	bool PendingDouble = false;
 
 	bool MouseRelease()
 	{
@@ -3008,7 +3074,12 @@ struct FUSGUI::FImpl
 			return true;
 		}
 		const bool bOver = BoundsOf(C).Contains(G.MouseX, G.MouseY);
+		const uint32 Revision = InputRevision;
 		CallDelegate(C, TEXT("OnMouseRelease"), [C](FUSParms& P) { P.Object(C); });
+		if (Revision != InputRevision)
+		{
+			return true;
+		}
 		if (GetBool(Ctl(), TEXT("bIgnoreNextRelease")))
 		{
 			SetBool(Ctl(), TEXT("bIgnoreNextRelease"), false);
@@ -3017,7 +3088,7 @@ struct FUSGUI::FImpl
 		{
 			Click(C, bDouble);
 		}
-		if (!C->IsPendingKill() && GetB(C, TEXT("MenuState")) == MSAT_Pressed)
+		if (Revision == InputRevision && !C->IsPendingKill() && GetB(C, TEXT("MenuState")) == MSAT_Pressed)
 		{
 			MenuStateChange(C, bOver ? MSAT_Watched : (GetBool(C, TEXT("bHasFocus")) ? MSAT_Focused : MSAT_Blurry));
 		}
@@ -3027,13 +3098,15 @@ struct FUSGUI::FImpl
 	/** OnKeyEvent along a chain (the control, then its owners up to the page). */
 	bool KeyChain(FUSObject* From, uint8 Key, uint8 Action, float Delta)
 	{
+		const uint32 Revision = InputRevision;
 		for (FUSObject* C = From; C; C = GetO(C, TEXT("MenuOwner")))
 		{
 			if (GetB(C, TEXT("MenuState")) == MSAT_Disabled)
 			{
 				continue;
 			}
-			if (CallDelegate(C, TEXT("OnKeyEvent"), [Key, Action, Delta](FUSParms& P) { P.Byte(Key).Byte(Action).Float(Delta); }))
+			if (CallDelegate(C, TEXT("OnKeyEvent"), [Key, Action, Delta](FUSParms& P) { P.Byte(Key).Byte(Action).Float(Delta); })
+				|| Revision != InputRevision)
 			{
 				return true;
 			}
@@ -3090,11 +3163,16 @@ struct FUSGUI::FImpl
 		{
 			// the wheel goes to what is under the mouse, then to the focused control
 			FUSObject* H = HitTop(G.MouseX, G.MouseY);
+			const uint32 Revision = InputRevision;
 			for (uint8 A : { uint8(IST_Press), uint8(IST_Release) })
 			{
 				if (!KeyChain(H, InKey, A, Delta))
 				{
 					KeyChain(Focused(), InKey, A, Delta);
+				}
+				if (Revision != InputRevision)
+				{
+					break;
 				}
 			}
 			return true;
@@ -3135,9 +3213,10 @@ struct FUSGUI::FImpl
 		{
 			return false;
 		}
+		const uint32 Revision = InputRevision;
 		for (FUSObject* C = Focused(); C; C = GetO(C, TEXT("MenuOwner")))
 		{
-			if (CallDelegate(C, TEXT("OnKeyType"), [InKey, &Unicode](FUSParms& P) { P.Byte(InKey).Str(Unicode); }))
+			if (CallDelegate(C, TEXT("OnKeyType"), [InKey, &Unicode](FUSParms& P) { P.Byte(InKey).Str(Unicode); }) || Revision != InputRevision)
 			{
 				return true;
 			}
@@ -3274,6 +3353,7 @@ bool FUSGUI::Init(FUSObject* Viewport, FUSObject* InteractionMaster, FString& Ou
 		OutError = TEXT("cannot create the GUIController");
 		return false;
 	}
+	Controller->InitExecution();
 	USGUI::InstanceSubobjects(Controller);
 	SetO(Controller, TEXT("ViewportOwner"), Viewport);
 	SetO(Controller, TEXT("Master"), InteractionMaster);
@@ -3328,6 +3408,30 @@ bool FUSGUI::Init(FUSObject* Viewport, FUSObject* InteractionMaster, FString& Ou
 bool FUSGUI::IsOpen() const
 {
 	return Controller && Impl->TopPage() != nullptr;
+}
+
+void FUSGUI::ResetPageInput()
+{
+	++Impl->InputRevision;
+	Impl->Hover = nullptr;
+	Impl->Pressed = nullptr;
+	Impl->LastClicked = nullptr;
+	Impl->PendingDouble = false;
+	Impl->TipFor = nullptr;
+	Impl->PrevPopups.Reset();
+}
+
+void FUSGUI::NotifyMenuStatus(bool bOpen, const FString& MenuName)
+{
+	// PushMenu announces the class before assigning MenuStack[Index]. Even a same-class replacement
+	// must release capture now, and the last close may never get another DrawAll.
+	ResetPageInput();
+	Impl->bUsesMenuNotifications = true;
+	Impl->LastTop = bOpen ? MenuName : FString();
+	if (bOpen)
+	{
+		++Impl->Opened;
+	}
 }
 
 FString FUSGUI::TopMenuName() const
@@ -3385,6 +3489,7 @@ void FUSGUI::CloseAll()
 {
 	if (Controller && IsOpen())
 	{
+		GCurrent = this;
 		CallEvent(Controller, TEXT("CloseAll"), [](FUSParms& P) { P.Bool(true).Bool(true); });
 	}
 }
@@ -3568,7 +3673,8 @@ namespace USNatives
 			{ TEXT("GUIMultiComponent"), TEXT("FindComponentIndex"), &FindComponentIndex },
 			{ TEXT("GUIController"), TEXT("GetMenuFont"), &GetMenuFont }, { TEXT("GUIController"), TEXT("GetStyle"), &GetStyle },
 			{ TEXT("GUIController"), TEXT("GetCurrentRes"), &GetCurrentRes }, { TEXT("GUIController"), TEXT("SetRenderDevice"), &ReturnFalse },
-			{ TEXT("GUIController"), TEXT("ResetDesigner"), &Quiet }, { TEXT("GUIController"), TEXT("ResetInput"), &Quiet },
+			{ TEXT("GUIController"), TEXT("ResetDesigner"), &Quiet }, { TEXT("GUIController"), TEXT("ResetInput"), &ResetGUIInput },
+			{ TEXT("GUIController"), TEXT("NotifyMenuStatus"), &NotifyMenuStatus },
 			{ TEXT("GUIController"), TEXT("GetProfileList"), &Quiet }, { TEXT("GUIController"), TEXT("ResetKeyboard"), &Quiet },
 			{ TEXT("GUIController"), TEXT("GetOGGList"), &Quiet }, { TEXT("GUIController"), TEXT("PlayInterfaceSound"), &PlayInterfaceSoundNative },
 			{ TEXT("GUIController"), TEXT("SetMoveControl"), &SetMoveControl }, { TEXT("GUIController"), TEXT("Profile"), &Quiet },
@@ -3592,6 +3698,8 @@ namespace USNatives
 		{
 			if (Obj && USGUI::IsGUIClass(Obj->Class))
 			{
+				// The native menu holds focus, timers and widget caches outside script storage.
+				Obj->Flags &= ~USF_ScriptOwned;
 				USGUI::InstanceSubobjects(Obj);
 			}
 		};

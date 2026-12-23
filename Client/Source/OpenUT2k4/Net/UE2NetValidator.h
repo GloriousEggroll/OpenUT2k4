@@ -8,8 +8,8 @@ struct FUE2NetActor;
 /**
  * The client side of the OpenUT2k4 Validator (Server/Docs/Validator.md, Docs/UE2Net.md "OpenUT2k4 Validator").
  *
- * - Honest identification: every login URL carries ?OpenUT2k4=<version>. Our client never claims to be the stock
- *   client and never runs, answers or imitates any third-party anti-cheat.
+ * - Every login URL identifies the client with ?OpenUT2k4=<version>. Server-side AntiTCC checks run
+ *   independently of the OpenUT2k4 validator.
  * - The player key: an RSA-2048 key made silently on first start (in the background, no prompt) and kept in the
  *   player's profile (<Saved>/Identity/PlayerKey.txt, mode 0600 where the OS has it). A missing or damaged file is
  *   replaced by a new key. It proves "the same player as before" to servers that run the validator; it says nothing

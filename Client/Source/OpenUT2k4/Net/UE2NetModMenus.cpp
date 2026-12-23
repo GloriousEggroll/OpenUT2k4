@@ -11,10 +11,15 @@
 #include "Engine/Console.h"
 #include "Engine/Engine.h"
 #include "Engine/GameViewportClient.h"
+#include "Engine/LocalPlayer.h"
+#include "Engine/World.h"
+#include "EnhancedActionKeyMapping.h"
+#include "EnhancedPlayerInput.h"
 #include "Framework/Application/IInputProcessor.h"
 #include "Framework/Application/SlateApplication.h"
 #include "GameFramework/HUD.h"
 #include "HAL/IConsoleManager.h"
+#include "InputAction.h"
 
 namespace UE2NetModMenusLocal
 {
@@ -403,6 +408,116 @@ uint8 UE2NetModMenus::KeyCode(const FKey& K)
 		}
 	}
 	return 0;
+}
+
+namespace UE2NetModMenusLocal
+{
+	struct FBindingCodes
+	{
+		uint8 First;
+		uint8 Second = 0; // UE5 2D keys span two UE2 axes.
+	};
+
+	// SDL2Viewport.cpp gameplay keys and Interactions.EInputKey. Keep these separate
+	// from KeyCode so the snapshot doesn't change the keys delivered to open menus.
+	TMap<FKey, FBindingCodes> MakeBindingCodes()
+	{
+		TMap<FKey, FBindingCodes> Codes = {
+			{ EKeys::NumLock, { 0x90 } }, { EKeys::ScrollLock, { 0x91 } },
+			{ EKeys::LeftShift, { 0xA0 } }, { EKeys::RightShift, { 0xA1 } },
+			{ EKeys::LeftControl, { 0xA2 } }, { EKeys::RightControl, { 0xA3 } },
+			{ EKeys::ThumbMouseButton, { 0xC1 } }, { EKeys::ThumbMouseButton2, { 0xC2 } },
+			{ EKeys::MouseX, { 0xE4 } }, { EKeys::MouseY, { 0xE5 } }, { EKeys::Mouse2D, { 0xE4, 0xE5 } },
+			{ EKeys::MouseWheelAxis, { 0xE6 } },
+
+			// Joy1..Joy16 start at 0xC8. Start is Escape and Joy10 is unused.
+			{ EKeys::Gamepad_RightTrigger, { 0xC8 } }, { EKeys::Gamepad_RightTriggerAxis, { 0xC8 } },
+			{ EKeys::Gamepad_FaceButton_Bottom, { 0xC9 } },
+			{ EKeys::Gamepad_LeftTrigger, { 0xCA } }, { EKeys::Gamepad_LeftTriggerAxis, { 0xCA } },
+			{ EKeys::Gamepad_FaceButton_Right, { 0xCB } }, { EKeys::Gamepad_FaceButton_Left, { 0xCC } },
+			{ EKeys::Gamepad_FaceButton_Top, { 0xCD } }, { EKeys::Gamepad_Special_Left, { 0xCE } },
+			{ EKeys::Gamepad_Special_Right, { 0x1B } },
+			{ EKeys::Gamepad_LeftThumbstick, { 0xCF } }, { EKeys::Gamepad_RightThumbstick, { 0xD0 } },
+			{ EKeys::Gamepad_LeftShoulder, { 0xD2 } }, { EKeys::Gamepad_RightShoulder, { 0xD3 } },
+			{ EKeys::Gamepad_DPad_Up, { 0xD4 } }, { EKeys::Gamepad_DPad_Right, { 0xD5 } },
+			{ EKeys::Gamepad_DPad_Down, { 0xD6 } }, { EKeys::Gamepad_DPad_Left, { 0xD7 } },
+
+			// Left stick -> JoyX/Y, right stick -> JoyV/Slider1.
+			{ EKeys::Gamepad_LeftX, { 0xF0 } }, { EKeys::Gamepad_LeftY, { 0xF1 } },
+			{ EKeys::Gamepad_Left2D, { 0xF0, 0xF1 } },
+			{ EKeys::Gamepad_RightX, { 0xE9 } }, { EKeys::Gamepad_RightY, { 0xEA } },
+			{ EKeys::Gamepad_Right2D, { 0xE9, 0xEA } },
+			{ EKeys::Gamepad_LeftStick_Left, { 0xF0 } }, { EKeys::Gamepad_LeftStick_Right, { 0xF0 } },
+			{ EKeys::Gamepad_LeftStick_Up, { 0xF1 } }, { EKeys::Gamepad_LeftStick_Down, { 0xF1 } },
+			{ EKeys::Gamepad_RightStick_Left, { 0xE9 } }, { EKeys::Gamepad_RightStick_Right, { 0xE9 } },
+			{ EKeys::Gamepad_RightStick_Up, { 0xEA } }, { EKeys::Gamepad_RightStick_Down, { 0xEA } },
+		};
+		TArray<FKey> Keys;
+		EKeys::GetAllKeys(Keys);
+		for (const FKey& Key : Keys)
+		{
+			if (const uint8 Code = UE2NetModMenus::KeyCode(Key); Code && !Codes.Contains(Key))
+			{
+				Codes.Add(Key, FBindingCodes{ Code });
+			}
+		}
+		return Codes;
+	}
+}
+
+void UE2NetModMenus::GetInputBindings(UWorld* World, TArray<FString>& Out)
+{
+	using namespace UE2NetModMenusLocal;
+	Out.Init(FString(), 255);
+	ULocalPlayer* LocalPlayer = World ? World->GetFirstLocalPlayerFromController() : nullptr;
+	const APlayerController* PC = LocalPlayer ? LocalPlayer->GetPlayerController(World) : nullptr;
+	if (!PC)
+	{
+		return;
+	}
+
+	// Cache only the key translation. Re-read the player's mappings and commands on every call.
+	static const TMap<FKey, FBindingCodes> Codes = MakeBindingCodes();
+	TMap<uint8, TArray<FString>> Bindings;
+	auto Add = [&Bindings](const FBindingCodes& Key, const FString& Name)
+	{
+		if (!Name.IsEmpty())
+		{
+			Bindings.FindOrAdd(Key.First).AddUnique(Name);
+			if (Key.Second)
+			{
+				Bindings.FindOrAdd(Key.Second).AddUnique(Name);
+			}
+		}
+	};
+	if (const UEnhancedPlayerInput* Input = Cast<UEnhancedPlayerInput>(PC->PlayerInput))
+	{
+		for (const FEnhancedActionKeyMapping& Mapping : Input->GetEnhancedActionMappingsView())
+		{
+			if (const FBindingCodes* Key = Codes.Find(Mapping.Key); Key && Mapping.Action)
+			{
+				Add(*Key, Mapping.Action->GetName());
+			}
+		}
+	}
+
+	// Mod-only keys also count. Only HandleKeyDownEvent looks up mod commands.
+	// Tilde goes to the console, and pointer and analog events take separate paths.
+	if (const FUE2NetScriptHUD* S = FUE2NetScriptHUD::Get())
+	{
+		for (const auto& Pair : Codes)
+		{
+			const FKey& Key = Pair.Key;
+			if (Key != EKeys::Tilde && !Key.IsMouseButton() && !Key.IsAnalog())
+			{
+				Add(Pair.Value, S->GetModBind(Key.GetFName().ToString()));
+			}
+		}
+	}
+	for (const auto& Pair : Bindings)
+	{
+		Out[Pair.Key] = FString::Join(Pair.Value, TEXT(" | "));
+	}
 }
 
 bool UE2NetModMenus::IsOpen()

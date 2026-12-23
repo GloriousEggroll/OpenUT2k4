@@ -120,6 +120,7 @@ namespace ArenaRuntimePrivate
 		/** What Session / Permanent hold (an object is kept once). */
 		TSet<FObjectKey> SessionKeys;
 		TSet<FObjectKey> PermanentKeys;
+		TMap<FObjectKey, FString> SourcePaths;
 		TMap<FString, ArenaRuntimeContent::FLoader> Loaders;
 		/** Replacement package checks: package path -> exists */
 		TMap<FString, bool> Replacements;
@@ -324,6 +325,29 @@ UObject* ArenaRuntimePrivate::AssetOuter()
 	return GetTransientPackage();
 }
 
+void ArenaRuntimePrivate::RememberSource(UObject* Object, const FString& ObjectPath)
+{
+	check(IsInGameThread());
+	if (Object && ObjectPath.Contains(TEXT("."))) Objects().SourcePaths.Add(FObjectKey(Object), ObjectPath);
+}
+
+TArray<FString> ArenaRuntimeContent::LoadedPackageAssets()
+{
+	check(IsInGameThread());
+	const auto& C = ArenaRuntimePrivate::Objects();
+	TSet<FString> Paths;
+	for (const auto& Pair : C.SourcePaths)
+	{
+		if ((C.SessionKeys.Contains(Pair.Key) || C.PermanentKeys.Contains(Pair.Key)) && Pair.Key.ResolveObjectPtr())
+		{
+			Paths.Add(Pair.Value);
+		}
+	}
+	ArenaRuntimePrivate::AppendLoadedFontSources(Paths);
+	ArenaRuntimePrivate::AppendLoadedSkeletalSources(Paths);
+	return Paths.Array();
+}
+
 void ArenaRuntimePrivate::Keep(UObject* Object, bool bPermanent)
 {
 	if (!Object)
@@ -463,7 +487,9 @@ UTexture2D* ArenaRuntimeContent::LoadTextureByObjectPath(const FString& ObjectPa
 		{
 			return Rep;
 		}
-		return BuildTexture(ObjectPath, MipSkip);
+		UTexture2D* Texture = BuildTexture(ObjectPath, MipSkip);
+		RememberSource(Texture, ObjectPath);
+		return Texture;
 	});
 }
 
@@ -557,7 +583,9 @@ UStaticMesh* ArenaRuntimeContent::LoadStaticMeshByObjectPath(const FString& Obje
 		{
 			return Rep;
 		}
-		return BuildCacheStaticMesh(ObjectPath);
+		UStaticMesh* Mesh = BuildCacheStaticMesh(ObjectPath);
+		RememberSource(Mesh, ObjectPath);
+		return Mesh;
 	});
 }
 
@@ -614,7 +642,9 @@ USoundBase* ArenaRuntimeContent::LoadSoundByObjectPath(const FString& ObjectPath
 		{
 			return Rep;
 		}
-		return BuildSound(ObjectPath);
+		USoundBase* Sound = BuildSound(ObjectPath);
+		RememberSource(Sound, ObjectPath);
+		return Sound;
 	});
 }
 
@@ -744,6 +774,10 @@ void ArenaRuntimeContent::TrimCache()
 	const int32 Released = C.Session.Num();
 	C.Session.Reset();
 	C.SessionKeys.Reset();
+	for (auto It = C.SourcePaths.CreateIterator(); It; ++It)
+	{
+		if (!It.Key().ResolveObjectPtr()) It.RemoveCurrent();
+	}
 	C.Misses.Reset();
 	for (auto It = C.Objects.CreateIterator(); It; ++It)
 	{

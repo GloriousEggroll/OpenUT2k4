@@ -8,7 +8,7 @@ class FConvPackageManager;
 struct FConvReader;
 
 /** Loads one package's script objects (UE2 ULinkerLoad). */
-class FUSLinker
+class FUSLinker final : public FUSObject
 {
 public:
 	FUSLinker(FUSRuntime* InRuntime, FConvPackage* InPkg);
@@ -21,15 +21,25 @@ public:
 	TArray<FName> Names;
 
 	/** Object for a compact package index (>0 export, <0 import). Creates shells; loads field bodies when bLoad. */
-	FUSObject* IndexToObject(int32 Index, bool bLoad = false);
+	FUSObject* IndexToObject(int32 PackageIndex, bool bLoad = false);
+	/** ULinker::Serialize retains the package root and the loaders supplying its imports. */
+	bool ReferencesObject(const FUSObject* Target) const;
+	/** Inspect serialized object operands without loading additional packages or executing script. */
+	bool ScriptReferences(const FUSStruct* Owner, const FUSObject* Target) const;
 	FUSObject* GetExport(int32 Ei, bool bLoad = false);
 	FUSObject* GetImport(int32 Ii);
 	/** Loads a field's body (class, struct, function, state, property, enum, const). */
 	bool LoadField(FUSField* Field);
 	/** Export index of a top-level class by name, or INDEX_NONE. */
 	int32 FindClassExport(FName ClassName) const;
+	/** A C++-only class of this package, absent from its script exports. */
+	FUSClass* FindNativeClass(FName ClassName);
+	/** Finish the native Core class defaults and build the process-wide System instance. */
+	void InitCoreClasses();
 	/** Export by relative path ("Group.Name") and class name. */
 	int32 FindExport(const FString& RelPath, const FString& ClassName) const;
+	/** DynamicLoadObject searches the top package by leaf name, including objects inside groups. */
+	int32 FindDynamicExport(FName Leaf, FUSClass* RequiredClass);
 	FName NameAt(int32 I) const { return Names.IsValidIndex(I) ? Names[I] : FName(); }
 	int32 NumExports() const { return Exports.Num(); }
 	/** True for exports that are top-level classes. */
@@ -39,8 +49,9 @@ public:
 	FString GetExportName(int32 Ei) const;
 	/** Makes references to export Ei resolve to Obj (map actors instantiated in a script world). */
 	void SetExportObject(int32 Ei, FUSObject* Obj);
+	void DetachExportObject(const FUSObject* Obj);
 	/** Reads the export's saved properties (map actors) into an instance of its class. */
-	bool LoadInstanceProperties(int32 Ei, FUSObject* Obj);
+	bool LoadInstanceProperties(int32 Ei, FUSObject* Obj, const TMap<int32, FUSObject*>* WorldExports = nullptr);
 
 	/** Errors while loading (for diagnostics / CanRun). */
 	TArray<FString> Errors;
@@ -49,13 +60,28 @@ private:
 	FUSObject* CreateExport(int32 Ei);
 	bool LoadStruct(FUSStruct* Struct, FConvReader& R);
 	bool LoadProperty(FUSProperty* Prop);
-	bool LoadClassBody(FUSClass* Class);
+	bool LoadClassBody(FUSClass* C);
+	void CreateDefaultObject(FUSClass* C);
+	void RegisterInputFields(FUSClass* Input);
 	bool SerializeScript(FConvReader& R, FUSStruct* Owner, int32 ScriptSize);
 	bool SerializeExpr(FConvReader& R, TArray<uint8>& Out, int32 Depth);
 	bool LinkStruct(FUSStruct* Struct);
 	TArray<FUSObject*> Exports;
 	TArray<FUSObject*> Imports;
 	TArray<bool> ImportResolved;
+	TSet<FUSLinker*> SourceLinkers;
+	TMultiMap<FName, int32> ExportsByName;
+};
+
+/** One resolved file per virtual leaf for DIR, every search path match for AllPackageFiles. */
+struct FUSGameFiles
+{
+	TMap<FString, FString> ByLeaf;
+	void MountInstall(const TArray<FString>& Matches, const TMap<FString, FString>& Resolved);
+	void AddFile(const FString& Path);
+	TArray<FString> Names(const FString& FileExt, const FString& Prefix) const;
+private:
+	TArray<FString> SearchLeaves;
 };
 
 /**
@@ -69,20 +95,23 @@ public:
 	~FUSRuntime();
 
 	/** Opens the package search paths of a UT2004 install. Safe to call again (no-op when initialised). */
-	bool Initialize(const FString& InGameDir, FString& OutError);
+	bool Initialize(const FString& InGameDir, const FString& Install, FString& OutError);
 	bool IsInitialized() const { return Packages != nullptr; }
-	/** Extra package folders (UserContent): searched after the install. */
-	void AddPackageFolder(const FString& Folder);
 	/** Extra package files (UserContent): "<Name>.int" files are used for localization. */
 	void AddPackageFiles(const TArray<FString>& Files);
 	const FString& GetGameDir() const { return GameDir; }
-	/** Folders added with AddPackageFolder (the install when the runtime runs from the content cache's scripts). */
+	/** Native iterator semantics of the mounted game packages. */
+	bool PreservesAllObjectsOutput() const { return bPreserveAllObjectsOutput; }
+	/** The original install when the runtime runs from the converted script cache. */
 	const TArray<FString>& GetExtraFolders() const { return ExtraFolders; }
 
 	/** Loads a package by name (no extension). Null when missing/unreadable (error in OutError). */
 	FUSLinker* LoadPackage(FName PackageName, FString* OutError = nullptr);
 	/** Opens a package from a file path (maps, user packages). */
 	FUSLinker* LoadPackageFile(const FString& Path, FString* OutError = nullptr);
+	/** Mount the install's optional System/Packages.md5 as a UE2 package at game startup. */
+	void LoadValidationPackage();
+	FUSLinker* GetValidationPackage() const { return ValidationPackage; }
 	/** "Package.Class" -> loaded class (null if missing / failed). */
 	FUSClass* FindClass(const FString& PathName, FString* OutError = nullptr);
 	/** "Package[.Group].Name" of any class, loading the package. */
@@ -104,6 +133,9 @@ public:
 	FUSClass* ActorClass = nullptr;
 	FUSClass* PawnClass = nullptr;
 	FUSClass* ControllerClass = nullptr;
+	/** Native Engine.Input fields are laid out using the installed EInputKey enum. */
+	FUSEnum* InputKeys = nullptr;
+	TArray<FUSProperty*> BindingProperties;
 
 	/** Placeholder for a non-script object (texture, sound, mesh ...) by full path. */
 	FUSObject* GetPlaceholder(const FString& PathName, FUSClass* ObjClass);
@@ -123,6 +155,10 @@ public:
 	TFunction<void(FUSObject*)> PlaceholderInit;
 	/** The package object (outermost) for a name. */
 	FUSObject* GetPackageObject(FName PackageName);
+	/** The outer of unowned objects, called "Package" by the 3374 runtime. */
+	FUSObject* GetTransientPackage() { return GetPackageObject(TEXT("Package")); }
+	/** Resolve a package used by a content reference, opening its export table when available. */
+	FUSObject* GetContentPackage(FName PackageName);
 
 	// ---- natives ----
 	/** Declaration of native function by index (for missing natives / inference). */
@@ -135,13 +171,37 @@ public:
 
 	/** Registers a metadata object (owned by the runtime). */
 	void AddMetadata(FUSObject* Obj);
+	/** Complete referenced fields in the given packages. The cursor belongs to one load session. */
+	void FinishLoadingFields(const TSet<FName>& PackageNames, int32& NextMetadata);
+	/** Shared objects (including System0 and LinkerLoad instances) occupy names in a world too. */
+	bool HasMetadataName(const FUSObject* Outer, FName Name) const;
+	/** Loaded fields, classes, packages and shared objects. Script calls can append entries. */
+	const TArray<FUSObject*>& GetMetadata() const { return Metadata; }
 
 	/** All loaded linkers by lower-case package name. */
 	TMap<FName, FUSLinker*> Linkers;
+	/** Loaded linkers in package-open order, matching UE2's global loader list ordering. */
+	const TArray<FUSLinker*>& GetLoadedLinkers() const { return OwnedLinkers; }
+	/** UE2 cache.ini view of the mounted cache, in load order. */
+	bool GetCacheEntry(int32 Index, FString& Guid, FString& Filename) const;
+	/** Resolves a bare package name through UT2004.ini package paths. */
+	FString FindPackageFile(const FString& PackageName) const;
+	/** Filename under the UE2 search paths, relative to the virtual System directory. */
+	static FString GamePackagePath(const FString& Filename);
+	/** The Unix file manager resolves directory and file paths exactly. */
+	static constexpr ESearchCase::Type FilePathCase = PLATFORM_LINUX ? ESearchCase::CaseSensitive : ESearchCase::IgnoreCase;
+	/** Supported UE2 content extensions and their public filenames, without host paths. */
+	static bool IsGamePackage(const FString& Filename);
+	TArray<FString> GetPackageFilenames(const FString& GameFolder, const FString& Pattern) const;
+	/** Snapshot the mounted game package names for Object.AllPackageFiles. */
+	TArray<FString> GetPackageNames(const FString& FileExt, const FString& Prefix) const { return GameFiles.Names(FileExt, Prefix); }
 
-	/** Reads a value: our own per-user copy first (what script saved: SaveConfig), then the player's UT2004 ini files
-	 *  (System/UT2004.ini then User.ini, read only). */
-	bool GetConfigValue(const FString& Section, const FString& Key, TArray<FString>& OutValues);
+	enum class EConfigSource { Combined, System, User };
+	/** Combined lookups check script overrides and both game ini files. ini: and usr: select a single source. */
+	bool GetConfigValue(const FString& Section, const FString& Key, TArray<FString>& OutValues,
+		EConfigSource Source = EConfigSource::Combined);
+	/** Resolve UE2 ini:Section.Key and usr:Section.Key references to game object names only. */
+	FString ResolveObjectName(const FString& Name);
 	/**
 	 * Object.SaveConfig / StaticSaveConfig: the config properties of Obj (or of the class defaults, Obj null) into our own
 	 * per-user ini (<Saved>/UE2Config/User.ini, sections as UT2004's: the class path, globalconfig ones under the declaring
@@ -170,9 +230,11 @@ private:
 	void WriteUserConfig(FIniFile* F);
 
 	FString GameDir;
+	bool bPreserveAllObjectsOutput = false;
 	TArray<FString> ExtraFolders;
 	/** Lower-case "<package>.int" -> file. */
 	TMap<FString, FString> ExtraIntFiles;
+	FUSGameFiles GameFiles;
 	FConvPackageManager* Packages = nullptr;
 	TArray<FName> Names;
 	TMap<FName, int32> NameLookup;
@@ -189,7 +251,10 @@ private:
 	TMap<FString, FUSObject*> Placeholders;
 	TMap<FName, FUSObject*> PackageObjects;
 	TArray<FUSObject*> Metadata;
+	TMultiMap<FName, const FUSObject*> SharedNames;
 	TArray<FUSLinker*> OwnedLinkers;
+	TArray<TPair<FString, FString>> CachedFiles;
+	FUSLinker* ValidationPackage = nullptr;
 	TSet<FString> MissingNatives;
 	TMap<FString, FIniFile> IniFiles;
 	friend class FUSLinker;

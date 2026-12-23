@@ -44,6 +44,8 @@ namespace ArenaConvUserContent
 	struct FOptions
 	{
 		FString InstallDir;
+		/** Server map matched by GUID that still needs a layout, even if indexed from the install. */
+		FString MatchedMapFile;
 		FString CacheDir;
 		FString UserDir;
 		/** Convert every custom map again. */

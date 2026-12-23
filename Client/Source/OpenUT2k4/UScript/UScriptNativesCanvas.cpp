@@ -800,6 +800,7 @@ namespace USCanvasNatives
 	US_NATIVE(InteractionInitialize)
 	{
 		USP_FINISH;
+		if (Self) Self->InitExecution();
 		if (FUSFunction* F = Self ? USVM::FindFunction(Self, TEXT("Initialized")) : nullptr)
 		{
 			FUSParms Parms(F);

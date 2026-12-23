@@ -7,14 +7,22 @@
 #include "UScriptWorld.h"
 #include "UScriptBridge.h"
 #include "UScriptPresentation.h"
+#include "../Convert/ArenaConvPackage.h"
 #include "../ArenaCharacter.h"
 #include "../ArenaGameMode.h"
 #include "Engine/World.h"
+#include "HAL/FileManager.h"
 #include "CollisionQueryParams.h"
 #include "GameFramework/Controller.h"
 #include "Kismet/GameplayStatics.h"
 #include "Sound/SoundBase.h"
 #include "../ArenaRuntimeContent.h"
+#include "../Net/UE2NetCDKey.h"
+#include "../Net/UE2NetModMenus.h"
+#include "../Net/UE2NetPackageMap.h"
+#include "Misc/SecureHash.h"
+#include "Misc/Paths.h"
+#include "Misc/Parse.h"
 
 namespace
 {
@@ -39,6 +47,65 @@ namespace
 
 	FUSVector Loc(FUSObject* O) { return USProps().Location.Get<FUSVector>(O); }
 
+	// ObjectPool is script on 3369 and native on 3374. Keep the actual Objects
+	// array in the reflected instance so script reads and collection see it.
+	static FUSScriptArray* PoolObjects(FUSObject* Self)
+	{
+		FUSProperty* P = Self && Self->Data ? Self->FindProperty(TEXT("Objects")) : nullptr;
+		return P && P->Type == EUSType::Array && P->Inner && P->Inner->Type == EUSType::Object
+			&& P->Inner->ElementSize == sizeof(FUSObject*) ? reinterpret_cast<FUSScriptArray*>(Self->Data + P->Offset) : nullptr;
+	}
+
+	US_NATIVE(AllocateObject)
+	{
+		USP_GET_OBJECT(ClassObj); USP_FINISH;
+		FUSScriptArray* Pool = PoolObjects(Self);
+		if (Result) US_RESULT(FUSObject*) = nullptr;
+		if (!Pool || !IsClass(ClassObj)) return;
+		FUSObject** Items = reinterpret_cast<FUSObject**>(Pool->Data);
+		// The patched engine reuses the most recently freed object of this class.
+		for (int32 I = Pool->Num - 1; I >= 0; --I)
+		{
+			FUSObject* Obj = Items[I];
+			if (!Obj || Obj->IsPendingKill() || Obj->Class != ClassObj) continue;
+			--Pool->Num;
+			FMemory::Memmove(Items + I, Items + I + 1, sizeof(FUSObject*) * (Pool->Num - I));
+			Items[Pool->Num] = nullptr;
+			if (Result) US_RESULT(FUSObject*) = Obj;
+			return;
+		}
+		FUSObject* Obj = USVM::ConstructScriptObject(Self, Stack, ClassObj, Self->Outer);
+		if (Result) US_RESULT(FUSObject*) = Obj;
+	}
+
+	US_NATIVE(FreeObject)
+	{
+		USP_GET_OBJECT(Obj); USP_FINISH;
+		FUSScriptArray* Pool = PoolObjects(Self);
+		if (!Obj)
+		{
+			USVM::ScriptWarn(&Stack, TEXT("ObjectPool.FreeObject: Tried to free None object."));
+			return;
+		}
+		if (!Pool || Pool->Num >= (1 << 24)) return;
+		if (Pool->Num == Pool->Max)
+		{
+			Pool->Max = FMath::Clamp(Pool->Max * 2, 4, 1 << 24);
+			Pool->Data = static_cast<uint8*>(FMemory::Realloc(Pool->Data, sizeof(FUSObject*) * Pool->Max, 16));
+		}
+		reinterpret_cast<FUSObject**>(Pool->Data)[Pool->Num++] = Obj;
+	}
+
+	US_NATIVE(ShrinkPool)
+	{
+		USP_FINISH;
+		if (FUSScriptArray* Pool = PoolObjects(Self))
+		{
+			FMemory::Free(Pool->Data);
+			*Pool = FUSScriptArray();
+		}
+	}
+
 	/** Runs an actor iterator over a snapshot of the world's actors. */
 	void IterateActors(FUSObject* Self, FUSFrame& Stack, FUSObject** Out, FUSClass* BaseClass, TFunctionRef<bool(FUSObject*)> Filter)
 	{
@@ -50,9 +117,10 @@ namespace
 		}
 		else if (W)
 		{
+			FUSObject* Level = (Self->Flags & USF_Actor) ? USProps().Level.Get<FUSObject*>(Self) : nullptr;
 			for (FUSObject* O : W->GetObjects())
 			{
-				if (O->Flags & USF_Actor)
+				if ((O->Flags & USF_Actor) && (!Level || USProps().Level.Get<FUSObject*>(O) == Level))
 				{
 					Snapshot.Add(O);
 				}
@@ -96,6 +164,535 @@ namespace
 
 namespace USEngineNatives
 {
+	US_NATIVE(GetStatsIdentifier)
+	{
+		USP_GET_OBJECT(Controller);
+		USP_FINISH;
+		// GameStats uses three tab-separated fields. Only our local controller
+		// has a login identity on this client. Keep stats credentials in the connection.
+		const bool bLocal = Controller && Controller->World && Controller->World->GetLocalPlayerController() == Controller;
+		US_RESULT(FString) = bLocal ? UE2NetCDKey::ComputeAuthHash() + TEXT("\t\t") : FString(TEXT("\t\t"));
+	}
+
+	void GetPlayerIDHash(FUSObject*, FUSFrame& Stack, void* Result)
+	{
+		USP_FINISH;
+		const FString AuthHash = UE2NetCDKey::ComputeAuthHash();
+		US_RESULT(FString) = FMD5::HashAnsiString(*(FString(TEXT("1230asadkgjk358dmvmbjt6838320yjkdhnchjg4958")) + AuthHash)).ToLower();
+	}
+
+	static void AppendMd5Int(FMD5& Md5, uint32 Value)
+	{
+		Md5.Update(reinterpret_cast<const uint8*>(&Value), sizeof(Value));
+	}
+
+	static FString PackageGuidString(const FConvPackage& Package)
+	{
+		if (!Package.Buf() || Package.Version < 68 || Package.BufSize() < 52)
+		{
+			return FString();
+		}
+		uint32 Guid[4];
+		FMemory::Memcpy(Guid, Package.Buf() + 36, sizeof(Guid));
+		return FString::Printf(TEXT("%08X%08X%08X%08X"), Guid[0], Guid[1], Guid[2], Guid[3]);
+	}
+
+	// A UE2 file command starts in the virtual System directory. A configured
+	// search path can end in a slash and a caller can add a second one.
+	// Accept redundant separators and "." only. Never resolve parent traversals
+	// against the host, including absolute paths and UNC names.
+	static bool NormalizeGameRequest(FString& Path)
+	{
+		Path.ReplaceInline(TEXT("\\"), TEXT("/"), ESearchCase::CaseSensitive);
+		if (Path.IsEmpty() || Path.Len() > 255 || Path.StartsWith(TEXT("/")) || Path.EndsWith(TEXT("/"))
+			|| Path.Contains(TEXT(":")) || Path.Contains(TEXT("\""))) return false;
+		if (!Path.Contains(TEXT("/"))) return Path != TEXT(".") && Path != TEXT("..");
+		TArray<FString> Parts;
+		Path.ParseIntoArray(Parts, TEXT("/"), true);
+		Parts.Remove(TEXT("."));
+		if (Parts.Num() == 1 && Parts[0] != TEXT(".."))
+		{
+			Path = TEXT("../System/") + Parts[0];
+			return true;
+		}
+		if (Parts.Num() != 3 || Parts[0] != TEXT("..") || Parts[1] == TEXT("..") || Parts[2] == TEXT("..")) return false;
+		Path = FString::Join(Parts, TEXT("/"));
+		return true;
+	}
+
+	static FString SecurityFilePath(const FString& RequestedPath, FUSRuntime& Runtime)
+	{
+		FString Normalized = RequestedPath;
+		if (!NormalizeGameRequest(Normalized)) return {};
+		// File queries open a filename relative to System. Only a package
+		// query searches all folders and supplies the extension.
+		if (!Normalized.Contains(TEXT("/"))) Normalized = TEXT("../System/") + Normalized;
+		// A downloaded script may request this operation. Only read files indexed as game packages.
+		const FString Base = FPaths::GetBaseFilename(Normalized);
+		const FString Extension = FPaths::GetExtension(Normalized, true);
+		if (Extension.IsEmpty()) return {};
+		if (Normalized.Equals(TEXT("../System/Packages.md5"), FUSRuntime::FilePathCase))
+		{
+			const FUSLinker* Database = Runtime.GetValidationPackage();
+			if (!Database || !Database->Pkg) return {};
+			FUE2PackageHeader Header;
+			const FString& Path = Database->Pkg->PathOnDisk;
+			return UE2ReadPackageHeader(Path, Header) ? Path : FString();
+		}
+		if (Extension.Equals(TEXT(".uxx"), ESearchCase::IgnoreCase))
+		{
+			FGuid Guid;
+			if (!UE2GuidFromString(Base, Guid) || !Guid.IsValid()) return FString();
+			for (const FUSLinker* L : Runtime.GetLoadedLinkers())
+			{
+				if (!L || !L->Pkg || !FUSRuntime::IsGamePackage(L->Pkg->PathOnDisk)) continue;
+				const FString& Path = L->Pkg->PathOnDisk;
+				if (!Normalized.Equals(FUSRuntime::GamePackagePath(Path), FUSRuntime::FilePathCase)) continue;
+				FUE2PackageHeader Header;
+				return UE2ReadPackageHeader(Path, Header) && Header.Guid == Guid ? Path : FString();
+			}
+			return FString();
+		}
+		// FindPackageFile prefers the live linker over any shadowed copy.
+		const FString Indexed = Runtime.FindPackageFile(Base);
+		if (!FUSRuntime::IsGamePackage(Indexed) || !Normalized.Equals(FUSRuntime::GamePackagePath(Indexed), FUSRuntime::FilePathCase))
+		{
+			return FString();
+		}
+		FUE2PackageHeader Header;
+		return UE2ReadPackageHeader(Indexed, Header) ? Indexed : FString();
+	}
+
+	static FString ReadGameFileDigest(const FString& Request)
+	{
+		const FString Path = SecurityFilePath(Request, FUSRuntime::Get());
+		if (Path.IsEmpty()) return {};
+		TUniquePtr<FArchive> Reader(IFileManager::Get().CreateFileReader(*Path));
+		if (!Reader || Reader->TotalSize() <= 0) return {};
+		// Stream large maps and textures without a second package-sized allocation.
+		const FMD5Hash Digest = FMD5Hash::HashFileFromArchive(Reader.Get());
+		return Digest.IsValid() && !Reader->IsError() ? BytesToHex(Digest.GetBytes(), Digest.GetSize()).ToLower() : FString();
+	}
+
+	static FConvPackage* FindSecurityPackage(FUSRuntime& Runtime, const FString& PackageName)
+	{
+		const FName Wanted(*PackageName);
+		for (FUSLinker* Linker : Runtime.GetLoadedLinkers())
+		{
+			if (Linker && Linker->Pkg && Linker->PackageName == Wanted)
+			{
+				return Linker->Pkg;
+			}
+		}
+		return nullptr;
+	}
+
+	static void ReadPackageValidation(FUSRuntime& Runtime, TArray<TPair<FString, FString>>& OutEntries)
+	{
+		FUSLinker* Linker = Runtime.GetValidationPackage();
+		if (!Linker || !Linker->Pkg) return;
+		FConvPackage& Database = *Linker->Pkg;
+		for (int32 ExportIndex : Database.ExportsOfClass({ TEXT("PackageCheckInfo") }))
+		{
+			FConvObject* Record = Database.GetObject(ExportIndex);
+			if (!Record)
+			{
+				continue;
+			}
+			FConvReader Reader = Record->NativeReader();
+			const FString Guid = Reader.FString_();
+			// UE2 serializes a TArray length as AR_INDEX, even when its elements are strings.
+			const int32 Count = Reader.Index();
+			if (Reader.bError || Count < 0 || Count > 4096)
+			{
+				continue;
+			}
+			for (int32 Index = 0; Index < Count && !Reader.bError; ++Index)
+			{
+				const FString AllowedId = Reader.FString_();
+				if (!Reader.bError)
+				{
+					OutEntries.Emplace(Guid, AllowedId);
+				}
+			}
+		}
+	}
+
+	static FString QuickPackageMd5(const FConvPackage& Package)
+	{
+		const uint8* Bytes = Package.Buf();
+		if (!Bytes || Package.BufSize() < 56 || Package.Version < 68)
+		{
+			return FString();
+		}
+		uint32 Header[13];
+		FMemory::Memcpy(Header, Bytes, sizeof(Header));
+		if (Header[3] > uint32(Package.Names.Num()))
+		{
+			return FString();
+		}
+		FMD5 Md5;
+		for (int32 I : { 0, 1, 2, 3, 4, 5, 6, 7, 8 })
+		{
+			AppendMd5Int(Md5, Header[I]);
+		}
+		for (int32 I = 0; I < 4; ++I)
+		{
+			uint32 GuidPart;
+			FMemory::Memcpy(&GuidPart, Bytes + 36 + I * 4, 4);
+			AppendMd5Int(Md5, GuidPart);
+		}
+		FConvReader Summary(Bytes, 52, Package.BufSize());
+		const int32 NumGenerations = Summary.I32();
+		if (NumGenerations < 0 || NumGenerations > 4096 || 56LL + int64(NumGenerations) * 8 > Package.BufSize())
+		{
+			return FString();
+		}
+		for (int32 I = 0; I < NumGenerations; ++I)
+		{
+			AppendMd5Int(Md5, Summary.U32());
+			AppendMd5Int(Md5, Summary.U32());
+		}
+		FConvReader Names(Bytes, Header[4], Package.BufSize());
+		for (int32 I = 0; I < int32(Header[3]); ++I)
+		{
+			Names.FString_();
+			const uint32 Flags = Names.U32();
+			if (Names.bError)
+			{
+				return FString();
+			}
+			AppendMd5Int(Md5, Flags);
+			const FString& Name = Package.Names[I];
+			for (int32 J = 0; J < 2; ++J)
+			{
+				const uint16 Ch = J < Name.Len() ? uint16(Name[J]) : 0;
+				Md5.Update(reinterpret_cast<const uint8*>(&Ch), sizeof(Ch));
+			}
+		}
+		uint8 Digest[16];
+		Md5.Final(Digest);
+		FString Out;
+		for (uint8 B : Digest)
+		{
+			Out += FString::Printf(TEXT("%02x"), B);
+		}
+		return Out;
+	}
+
+	static FString QuickPackageMd5FromDisk(const FConvPackage& Package, FString* OutGuid = nullptr)
+	{
+		if (Package.PathOnDisk.IsEmpty())
+		{
+			return FString();
+		}
+		FConvPackage DiskPackage(Package.PathOnDisk, Package.Manager);
+		FString Error;
+		if (!DiskPackage.Open(Error)) return {};
+		// A file can be updated while its previous generation is still mapped.
+		// Both parts of a disk query must describe the same open file.
+		if (OutGuid) *OutGuid = PackageGuidString(DiskPackage);
+		return QuickPackageMd5(DiskPackage);
+	}
+
+	static FUSFunction* FindLoadedSecurityFunction(const FUSRuntime& Runtime, const FString& Path)
+	{
+		int32 Dot = INDEX_NONE;
+		Path.FindLastChar(TEXT('.'), Dot);
+		const FName Name(*Path.Mid(Dot + 1), FNAME_Find);
+		if (Name.IsNone())
+		{
+			return nullptr;
+		}
+
+		// UE2 iterates existing objects. Even GetExport with loading disabled creates shells.
+		constexpr uint32 Required = USF_Field | USF_Loaded;
+		for (FUSObject* Obj : Runtime.GetMetadata())
+		{
+			if (Obj && Obj->Name == Name && (Obj->Flags & Required) == Required
+				&& !(Obj->Flags & (USF_LoadFailed | USF_PendingKill))
+				&& Obj->Class && Obj->Class->Name == TEXT("Function")
+				&& Obj->GetPathName().Equals(Path, ESearchCase::IgnoreCase))
+			{
+				return static_cast<FUSFunction*>(Obj);
+			}
+		}
+		return nullptr;
+	}
+
+	static FString SerializedFunctionMd5(FUSFunction* Function)
+	{
+		if (!Function || Function->Script.IsEmpty())
+		{
+			return FString();
+		}
+		const FString Digest = FMD5::HashBytes(Function->Script.GetData(), Function->Script.Num());
+		return Digest.ToLower();
+	}
+
+	static bool IsValidSecurityCallback(const FUSFunction& Callback)
+	{
+		if (!(Callback.Flags & USF_Loaded) || (Callback.Flags & USF_LoadFailed)
+			|| Callback.Parms.Num() != 2 || Callback.ReturnProperty || Callback.ParmsSize > Callback.PropertiesSize)
+		{
+			return false;
+		}
+
+		// ServerCallback(int, string) is positional. An override may rename either argument.
+		const FUSProperty* Type = Callback.Parms[0];
+		const FUSProperty* Data = Callback.Parms[1];
+		return Type && Data && Type->Type == EUSType::Int && Data->Type == EUSType::Str
+			&& !((Type->PropertyFlags | Data->PropertyFlags) & USFlags::CPF_OutParm)
+			&& Type->ArrayDim == 1 && Data->ArrayDim == 1
+			&& Type->ElementSize == sizeof(int32) && Data->ElementSize == sizeof(FString)
+			&& Type->Offset >= 0 && Type->Offset % alignof(int32) == 0
+			&& int64(Type->Offset) + Type->ElementSize <= Data->Offset && Data->Offset % alignof(FString) == 0
+			&& int64(Data->Offset) + Data->ElementSize <= Callback.ParmsSize;
+	}
+
+	void SecurityNativePerform(FUSObject* Self, FUSFrame& Stack, void*)
+	{
+		USP_GET_INT(SecType);
+		USP_GET_STR(Param1);
+		USP_GET_STR(Param2);
+		USP_FINISH;
+
+		FString Data;
+		bool bSuccess = false;
+		if (SecType == 2)
+		{
+			Data = ReadGameFileDigest(Param1);
+			bSuccess = !Data.IsEmpty();
+			if (!bSuccess) Data = TEXT("File was not found");
+		}
+		else if (SecType == 1)
+		{
+			Data = SerializedFunctionMd5(FindLoadedSecurityFunction(FUSRuntime::Get(), Param1));
+			bSuccess = !Data.IsEmpty();
+			if (!bSuccess)
+			{
+				Data = TEXT("Function Not Found");
+			}
+		}
+		else if (SecType == 0 || SecType == 5 || SecType == 6)
+		{
+			FUSRuntime& Runtime = FUSRuntime::Get();
+			FConvPackage* Package = FindSecurityPackage(Runtime, Param1);
+			if (Package)
+			{
+				if (SecType == 6)
+				{
+					Data = PackageGuidString(*Package);
+					bSuccess = !Data.IsEmpty();
+				}
+				else if (SecType == 0)
+				{
+					Data = QuickPackageMd5FromDisk(*Package);
+					bSuccess = !Data.IsEmpty();
+				}
+				else
+				{
+					Data = QuickPackageMd5(*Package);
+					bSuccess = !Data.IsEmpty();
+				}
+			}
+			if (!bSuccess)
+			{
+				Data = TEXT("Package Not Loaded");
+			}
+		}
+		else if (SecType == 3 || SecType == 4)
+		{
+			// UE2 keeps the last reported index. Op 3 restarts at the first package,
+			// and op 4 concatenates all remaining names in one callback.
+			static int32 CurrentLinker = 0;
+			const TArray<FUSLinker*>& Linkers = FUSRuntime::Get().GetLoadedLinkers();
+			if (SecType == 3) CurrentLinker = 0;
+			const int32 Start = SecType == 3 ? 0 : CurrentLinker + 1;
+			for (int32 I = Start; I < Linkers.Num(); ++I)
+			{
+				const FUSLinker* Linker = Linkers[I];
+				if (!Linker || !Linker->Pkg || !Linker->PackageObject) continue;
+				Data += Linker->PackageObject->GetName();
+				CurrentLinker = I;
+				if (SecType == 3) break;
+			}
+			bSuccess = true;
+		}
+		else
+		{
+			Data = FString::Printf(TEXT("Unsupported security operation %d"), SecType);
+		}
+
+		FUSFunction* Callback = USVM::FindFunction(Self, TEXT("ServerCallback"));
+		if (!Callback || !Self->World)
+		{
+			UE_LOG(LogUScript, Warning, TEXT("%s: Security.NativePerform cannot report result for operation %d"), *Stack.Describe(), SecType);
+			return;
+		}
+		if (!IsValidSecurityCallback(*Callback))
+		{
+			UE_LOG(LogUScript, Warning, TEXT("%s: Security.ServerCallback requires (int, string)"), *Stack.Describe());
+			return;
+		}
+		FUSParms Args(Callback);
+		Args.Int(bSuccess && SecType != 5 && SecType != 6 ? SecType : 255).Str(Data).Call(Self);
+	}
+
+	void SecurityLocalPerform(FUSObject* Self, FUSFrame& Stack, void*)
+	{
+		USP_GET_INT(SecType);
+		USP_GET_STR(Param1);
+		USP_GET_STR(Param2);
+		USP_GET_ARRAY_REF(Results, ResultsProp);
+		USP_FINISH;
+		TArray<FString> Values;
+		FUSRuntime& Runtime = FUSRuntime::Get();
+		if (SecType == 1)
+		{
+			const FString Hash = SerializedFunctionMd5(FindLoadedSecurityFunction(Runtime, Param1));
+			if (!Hash.IsEmpty()) Values.Add(Hash);
+		}
+		else if (SecType == 2)
+		{
+			FString Hash = ReadGameFileDigest(Param1);
+			if (!Hash.IsEmpty()) Values.Add(MoveTemp(Hash));
+		}
+		else if (SecType == 3)
+		{
+			for (FUSLinker* Linker : Runtime.GetLoadedLinkers())
+			{
+				FConvPackage* Package = Linker ? Linker->Pkg : nullptr;
+				if (Package)
+				{
+					const FString Hash = QuickPackageMd5(*Package);
+					const FString Guid = PackageGuidString(*Package);
+					if (!Hash.IsEmpty() && !Guid.IsEmpty())
+					{
+						bool bLinksToCode = false;
+						for (int32 Index = 0; Index < Package->Exports.Num(); ++Index)
+						{
+							if (Package->ExportClassName(Index).Equals(TEXT("Function"), ESearchCase::IgnoreCase))
+							{
+								bLinksToCode = true;
+								break;
+							}
+						}
+						Values.Add(FString::Printf(TEXT("%s:%s:%s:%d"), *Linker->PackageName.ToString(), *Guid, *Hash, int32(bLinksToCode)));
+					}
+				}
+			}
+		}
+		else if (SecType == 0 || SecType == 5 || SecType == 6)
+		{
+			FConvPackage* Package = FindSecurityPackage(Runtime, Param1);
+			if (Package)
+			{
+				if (SecType == 6)
+				{
+					const FString Guid = PackageGuidString(*Package);
+					if (!Guid.IsEmpty())
+					{
+						Values.Add(Guid);
+					}
+				}
+				else if (SecType == 0)
+				{
+					FString Guid;
+					const FString Hash = QuickPackageMd5FromDisk(*Package, &Guid);
+					if (!Hash.IsEmpty() && !Guid.IsEmpty()) Values.Add(Guid + Hash);
+				}
+				else
+				{
+					const FString Hash = QuickPackageMd5(*Package);
+					if (!Hash.IsEmpty()) Values.Add(Hash);
+				}
+			}
+		}
+		else if (SecType == 4 || SecType == 7)
+		{
+			TArray<TPair<FString, FString>> Entries;
+			ReadPackageValidation(Runtime, Entries);
+			if (SecType == 4)
+			{
+				for (const TPair<FString, FString>& Entry : Entries)
+				{
+					Values.Add(Entry.Key + TEXT(":") + Entry.Value);
+				}
+			}
+			else
+			{
+				FConvPackage* Package = FindSecurityPackage(Runtime, Param1);
+				const FString Guid = Package ? PackageGuidString(*Package) : FString();
+				if (!Guid.IsEmpty())
+				{
+					for (const TPair<FString, FString>& Entry : Entries)
+					{
+						if (Entry.Key.Equals(Guid, ESearchCase::IgnoreCase))
+						{
+							Values.Add(Entry.Value);
+						}
+					}
+				}
+			}
+		}
+		else if (SecType == 100)
+		{
+			// UInput exposes the complete alias array, including unused slots.
+			// Read the same device properties as GetPropertyText.
+			FUSObject* Device = FUSWorld::ForCall(Self, Stack).GetInputDevice();
+			FUSProperty* Array = Device && Device->Data ? Device->FindProperty(TEXT("Aliases")) : nullptr;
+			FUSStruct* Entry = Array && Array->Type == EUSType::Struct ? Array->Struct : nullptr;
+			FUSProperty* Name = Entry ? Entry->FindPropertyByName(TEXT("Alias")) : nullptr;
+			FUSProperty* Command = Entry ? Entry->FindPropertyByName(TEXT("Command")) : nullptr;
+			if (Name && Command && Name->Type == EUSType::Name && Command->Type == EUSType::Str)
+			{
+				for (int32 I = 0; I < Array->ArrayDim; ++I)
+				{
+					const uint8* Slot = Device->Data + Array->Offset + I * Array->ElementSize;
+					FString& Line = Values.AddDefaulted_GetRef();
+					Name->ExportText(Line, Slot + Name->Offset, true);
+					Line += TEXT(" = [");
+					Command->ExportText(Line, Slot + Command->Offset, true);
+					Line += TEXT("]");
+				}
+			}
+		}
+		else if (SecType == 101)
+		{
+			UE2NetModMenus::GetInputBindings(UW(Self), Values);
+		}
+		if (ResultsProp && ResultsProp->Type == EUSType::Array)
+		{
+			ResultsProp->DestroySingle(&ResultsTemp);
+			ResultsProp->DestroySingle(Results);
+		}
+		else if (Results->Data)
+		{
+			for (int32 I = 0; I < Results->Num; ++I) reinterpret_cast<FString*>(Results->Data)[I].~FString();
+			FMemory::Free(Results->Data);
+			*Results = FUSScriptArray();
+		}
+		if (!Values.IsEmpty())
+		{
+			Results->Data = static_cast<uint8*>(FMemory::Malloc(sizeof(FString) * Values.Num(), 16));
+			Results->Num = Results->Max = Values.Num();
+			for (int32 I = 0; I < Values.Num(); ++I) new (reinterpret_cast<FString*>(Results->Data) + I) FString(Values[I]);
+		}
+	}
+
+	US_NATIVE(InitWeaponFires)
+	{
+		USP_FINISH;
+		FUSProperty* Modes = Self && Self->Data ? Self->FindProperty(TEXT("FireMode")) : nullptr;
+		if (!Modes || Modes->Type != EUSType::Object) return;
+		for (int32 I = 0; I < Modes->ArrayDim; ++I)
+		{
+			FUSObject* Mode = *reinterpret_cast<FUSObject**>(Self->Data + Modes->Offset + I * Modes->ElementSize);
+			if (Live(Mode) && Mode->IsA(TEXT("WeaponFire"))) Mode->InitExecution();
+		}
+	}
+
 	// ---- spawning / destruction ----
 	US_NATIVE(Spawn)
 	{
@@ -222,34 +819,11 @@ namespace USEngineNatives
 		USP_FINISH;
 		USProps().Physics.Set<uint8>(Self, NewPhysics);
 	}
-	/** Actor.GainedChild / LostChild(Other) on Target, as UE2's AActor::SetOwner calls them. */
-	void OwnerEvent(FUSObject* Target, const TCHAR* Event, FUSObject* Child)
-	{
-		FUSFunction* F = Target && !Target->IsPendingKill() ? USVM::FindFunction(Target, FName(Event)) : nullptr;
-		if (!F || F->Parms.Num() < 1 || !F->Parms[0] || F->Parms[0]->Type != EUSType::Object)
-		{
-			return;
-		}
-		TArray<uint8, TInlineAllocator<64>> Buffer;
-		Buffer.SetNumZeroed(FMath::Max(F->ParmsSize, int32(sizeof(FUSObject*))) + 16);
-		*reinterpret_cast<FUSObject**>(Buffer.GetData() + F->Parms[0]->Offset) = Child;
-		USVM::ProcessEvent(Target, F, Buffer.GetData());
-	}
-
 	US_NATIVE(SetOwner)
 	{
 		USP_GET_OBJECT(NewOwner);
 		USP_FINISH;
-		FUSObject* Old = USProps().Owner.Get<FUSObject*>(Self);
-		if (Old == NewOwner)
-		{
-			return;
-		}
-		// UE2 AActor::SetOwner: the old owner's LostChild, the new one's GainedChild (PlayerController.GainedChild links
-		// its VotingReplicationInfo)
-		OwnerEvent(Old, TEXT("LostChild"), Self);
-		USProps().Owner.Set<FUSObject*>(Self, NewOwner);
-		OwnerEvent(NewOwner, TEXT("GainedChild"), Self);
+		USProps().SetActorOwner(Self, Live(NewOwner));
 	}
 	US_NATIVE(SetBase)
 	{
@@ -446,28 +1020,251 @@ namespace USEngineNatives
 	}
 
 	// ---- info ----
-	US_NATIVE(GetURLMap)
+	static const FUSWorld::FClientLevel* ClientLevel(FUSObject* Self)
+	{
+		return Self && Self->World ? Self->World->GetClientLevel() : nullptr;
+	}
+	US_NATIVE(GetEntryLevel)
 	{
 		USP_FINISH;
+		const auto* Travel = ClientLevel(Self);
+		US_RESULT(FUSObject*) = Travel ? Travel->Entry : nullptr;
+	}
+	US_NATIVE(GetServerNetworkAddress)
+	{
+		USP_FINISH;
+		const auto* Travel = ClientLevel(Self);
+		US_RESULT(FString) = Travel ? Travel->RemoteAddress : FString();
+	}
+	US_NATIVE(GetURLMap)
+	{
+		USP_GET_UBOOL_OPTX(bIncludeOptions, false);
+		USP_FINISH;
 		FUSGameWorld* G = GW(Self);
-		US_RESULT(FString) = G ? G->MapName : FString();
+		const auto* Travel = ClientLevel(Self);
+		US_RESULT(FString) = Travel ? Travel->Map : G ? G->MapName : FString();
+		if (bIncludeOptions && G && G->Game)
+		{
+			US_RESULT(FString) += TEXT("?Game=") + G->Game->Class->GetPathName();
+		}
 	}
 	US_NATIVE(GetLocalURL)
 	{
 		USP_FINISH;
+		if (const auto* Travel = ClientLevel(Self))
+		{
+			const FString Port = Travel->Port == 7777 ? FString() : FString::Printf(TEXT(":%d"), Travel->Port);
+			US_RESULT(FString) = Self == Travel->Entry ? FString(TEXT("Entry")) : Travel->Host + Port + TEXT("/") + Travel->Map;
+			return;
+		}
 		FUSGameWorld* G = GW(Self);
 		US_RESULT(FString) = G ? FString::Printf(TEXT("%s?Game=%s"), *G->MapName, G->Game ? *G->Game->Class->GetPathName() : TEXT("")) : FString();
 	}
-	US_NATIVE(GetAddressURL) { USP_FINISH; US_RESULT(FString) = TEXT("127.0.0.1:7777"); }
+	US_NATIVE(GetAddressURL)
+	{
+		USP_FINISH;
+		const auto* Travel = ClientLevel(Self);
+		US_RESULT(FString) = Travel && Self != Travel->Entry ? FString::Printf(TEXT("%s:%d"), *Travel->Host, Travel->Port) : FString(TEXT(":7777"));
+	}
+	// These engine queries also work in the standalone VM, before there is a viewport or HUD.
+	static bool RunInputQuery(const FString& Verb, const FString& Rest, FString& Out, FUSWorld& World, FUSObject* Self)
+	{
+		const bool bKeyName = Verb == TEXT("KEYNAME") || Verb == TEXT("LOCALIZEDKEYNAME");
+		const bool bByName = Verb == TEXT("KEYNUMBER") || Verb == TEXT("KEYBINDING");
+		const bool bCount = Verb == TEXT("COUNTBINDINGTOKEY");
+		const bool bFind = Verb == TEXT("FINDKEYBINDS");
+		if (!bKeyName && !bByName && !bCount && !bFind && Verb != TEXT("BINDINGTOKEY")) return false;
+		Out.Reset();
+		FUSRuntime& RT = FUSRuntime::Get();
+		FUSObject* Device = World.GetInputDevice();
+		if (!Self || !Device || !Device->Data || !RT.InputKeys || !World.GetViewport()) return true;
+		// A plain Actor sends commands directly to the engine. Only a
+		// controller with a local viewport (or an interaction) reaches UInput.
+		if (!Self->IsA(TEXT("Interaction")))
+		{
+			FUSPropRef Player;
+			if (!Self->IsA(TEXT("PlayerController")) || !Player.Resolve(Self->Class, TEXT("Player"))
+				|| Player.Prop->Type != EUSType::Object || Player.Get<FUSObject*>(Self) != World.GetViewport()) return true;
+		}
+		const auto& Keys = RT.InputKeys->Names;
+		const auto& Fields = RT.BindingProperties;
+		if (bKeyName)
+		{
+			const int32 Key = FCString::Atoi(*Rest);
+			if (!Fields.IsValidIndex(Key)) return true;
+			Out = Keys[Key].ToString().RightChop(3);
+			FString Localized;
+			if (Verb == TEXT("LOCALIZEDKEYNAME") && RT.GetLocalized(TEXT("Engine"), TEXT("KeyNames"), Out, Localized)
+				&& !Localized.IsEmpty() && Localized != TEXT("UNKNOWN"))
+			{
+				Out = MoveTemp(Localized);
+			}
+			return true;
+		}
+		auto Binding = [Device, &Fields](int32 Key) -> FString
+		{
+			const FUSProperty* P = Fields[Key];
+			return P && P->Outer == Device->Class ? *reinterpret_cast<const FString*>(Device->Data + P->Offset) : FString();
+		};
+		if (bByName)
+		{
+			const int32 Key = Keys.IndexOfByKey(FName(*(FString(TEXT("IK_")) + Rest), FNAME_Find));
+			if (!Fields.IsValidIndex(Key)) return true;
+			if (Verb == TEXT("KEYNUMBER")) Out = FString::FromInt(Key);
+			else
+			{
+				World.RefreshInputBindings();
+				Out = Binding(Key);
+			}
+			return true;
+		}
+		const TCHAR* Text = *Rest;
+		const FString Command = FParse::Token(Text, true);
+		if (Command.IsEmpty()) return true;
+		World.RefreshInputBindings();
+		TArray<FString> Matches;
+		for (int32 I = 0; I < Fields.Num(); ++I)
+		{
+			const FString Value = Binding(I);
+			if (bFind)
+			{
+				if (Value.StartsWith(Command, ESearchCase::IgnoreCase)) Matches.AddUnique(Value);
+			}
+			else if (Value.Equals(Command, ESearchCase::IgnoreCase))
+			{
+				Matches.Add(Keys[I].ToString().RightChop(3));
+			}
+		}
+		Out = bCount ? FString::FromInt(Matches.Num()) : FString::Join(Matches, TEXT(","));
+		return true;
+	}
+
+	static bool RunEngineQuery(const FString& InCmd, FString& Out, FUSObject* Self, FUSFrame& Stack)
+	{
+		FString Verb, Rest;
+		const FString Cmd = InCmd.TrimStartAndEnd();
+		if (!Cmd.Split(TEXT(" "), &Verb, &Rest))
+		{
+			Verb = Cmd;
+		}
+		Rest.TrimStartAndEndInline();
+		if (RunInputQuery(Verb, Rest, Out, FUSWorld::ForCall(Self, Stack), Self)) return true;
+		auto FindClassNamed = [](const FString& Name) -> FUSClass*
+		{
+			FUSRuntime& RT = FUSRuntime::Get();
+			FUSClass* C = Name.Contains(TEXT(".")) ? RT.FindClass(Name) : RT.FindLoadedClass(FName(*Name));
+			return C && C->EnsureLoaded() && C->Defaults.Num() >= C->PropertiesSize ? C : nullptr;
+		};
+		if (Verb.Equals(TEXT("obj"), ESearchCase::IgnoreCase) && Rest.Equals(TEXT("garbage"), ESearchCase::IgnoreCase))
+		{
+			FUSWorld::ForCall(Self, Stack).RequestGarbageCollection();
+			return true;
+		}
+		if (Verb.Equals(TEXT("obj"), ESearchCase::IgnoreCase) && Rest.Equals(TEXT("linkers"), ESearchCase::IgnoreCase))
+		{
+			// UE2's FStringOutputDevice concatenates records. Use the virtual game filenames and
+			// the storage actually used by our loader. This VM has no UE2 FLazyLoader objects.
+			Out = TEXT("Linkers:");
+			for (const FUSLinker* Linker : FUSRuntime::Get().GetLoadedLinkers())
+			{
+				const FConvPackage* P = Linker ? Linker->Pkg : nullptr;
+				if (!P || (Linker != FUSRuntime::Get().GetValidationPackage() && !FUSRuntime::IsGamePackage(P->PathOnDisk))) continue;
+				SIZE_T NameBytes = 0;
+				for (const FString& Name : P->Names)
+				{
+					NameBytes += Name.GetAllocatedSize();
+				}
+				FUE2PackageHeader Header;
+				UE2ParsePackageHeader(P->Buf(), P->BufSize(), Header);
+				Out += FString::Printf(TEXT("%s (Package %s): Names=%d (%dK/%dK) Imports=%d (%dK) Exports=%d (%dK) Gen=%d Lazy=0"),
+					*FUSRuntime::GamePackagePath(P->PathOnDisk), *Linker->PackageName.ToString(),
+					P->Names.Num(), int32(P->Names.GetAllocatedSize() / 1024), int32(NameBytes / 1024),
+					P->Imports.Num(), int32(P->Imports.GetAllocatedSize() / 1024),
+					P->Exports.Num(), int32(P->Exports.GetAllocatedSize() / 1024), Header.Generations.Num());
+			}
+			return true;
+		}
+		if (Verb.Equals(TEXT("dir"), ESearchCase::IgnoreCase))
+		{
+			// A UE2 search path such as ../System/*.u addresses a virtual package directory.
+			// Only compare against our index, never pass a script pattern to the filesystem.
+			Out.Reset();
+			if (!NormalizeGameRequest(Rest))
+			{
+				return true;
+			}
+			FString Folder = TEXT("System");
+			if (Rest.Contains(TEXT("/")))
+			{
+				FString Path;
+				if (!Rest.Split(TEXT("/"), &Path, &Rest, ESearchCase::CaseSensitive, ESearchDir::FromEnd) ||
+					!Path.RemoveFromStart(TEXT("../")) || Path.IsEmpty() || Path.Contains(TEXT("/")) || Path.Contains(TEXT("..")))
+				{
+					return true;
+				}
+				Folder = MoveTemp(Path);
+			}
+			if (Rest.IsEmpty() || Rest.Contains(TEXT(".."))) return true;
+			// The UE5 executable directory isn't part of the UE2 game filesystem.
+			TArray<FString> Files = FUSRuntime::Get().GetPackageFilenames(Folder, Rest);
+			Files.Sort();
+#if PLATFORM_LINUX
+			// UT2004's Unix file manager returns matches in both passes of DIR.
+			for (const FString& File : Files)
+			{
+				Out += TEXT("[") + File + TEXT("]");
+			}
+#endif
+			for (const FString& File : Files)
+			{
+				Out += File;
+			}
+			return true;
+		}
+		if (Verb.Equals(TEXT("get"), ESearchCase::IgnoreCase))
+		{
+			const TCHAR* Text = *Rest;
+			const FString Target = FParse::Token(Text, true);
+			const FString PropName = FParse::Token(Text, true);
+			if (FUSClass* C = FindClassNamed(Target))
+			{
+				if (FUSProperty* P = C->FindPropertyByName(FName(*PropName)))
+				{
+					FUSWorld& World = FUSWorld::ForCall(Self, Stack);
+					FUSObject* Device = World.GetInputDevice();
+					const uint8* Data = C->Defaults.GetData();
+					if (Device && Device->Class == C && Device->Data && P->Outer == C)
+					{
+						World.RefreshInputBindings();
+						Data = Device->Data;
+					}
+					P->ExportText(Out, Data + P->Offset, true);
+				}
+				else
+				{
+					Out = TEXT("Unrecognized property ") + PropName;
+				}
+			}
+			else
+			{
+				Out = TEXT("Unrecognized class ") + Target;
+			}
+			return true;
+		}
+		return false;
+	}
+
 	US_NATIVE(ConsoleCommand)
 	{
 		USP_GET_STR(Cmd);
 		USP_GET_UBOOL_OPTX(bLog, false);
 		USP_FINISH;
 		FString Out;
-		if (FUSRuntime::Get().ConsoleCommandHook && FUSRuntime::Get().ConsoleCommandHook(Self, Cmd, Out))
+		Cmd.LeftInline(1000);
+		if (RunEngineQuery(Cmd, Out, Self, Stack) || (FUSRuntime::Get().ConsoleCommandHook && FUSRuntime::Get().ConsoleCommandHook(Self, Cmd, Out)))
 		{
-			US_RESULT(FString) = Out;
+			// Commands redirected to the log do not also return console text.
+			US_RESULT(FString) = bLog ? FString() : Out;
 			return;
 		}
 		UE_LOG(LogUScript, Log, TEXT("%s: ConsoleCommand \"%s\" (ignored)"), *Stack.Describe(), *Cmd);
@@ -479,7 +1276,8 @@ namespace USEngineNatives
 		USP_GET_STR(Cmd);
 		USP_FINISH;
 		FString Out;
-		if (FUSRuntime::Get().ConsoleCommandHook && FUSRuntime::Get().ConsoleCommandHook(Self, Cmd, Out))
+		Cmd.LeftInline(1000);
+		if (RunEngineQuery(Cmd, Out, Self, Stack) || (FUSRuntime::Get().ConsoleCommandHook && FUSRuntime::Get().ConsoleCommandHook(Self, Cmd, Out)))
 		{
 			US_RESULT(uint32) = 1u;
 			return;
@@ -496,12 +1294,19 @@ namespace USEngineNatives
 		US_RESULT(FString) = Message.Replace(TEXT("%k"), *KillerName).Replace(TEXT("%o"), *VictimName);
 	}
 	US_NATIVE(GetNetworkNumber) { USP_FINISH; US_RESULT(FString) = TEXT("127.0.0.1"); }
+	US_NATIVE(GetCacheEntry)
+	{
+		USP_GET_INT(Index);
+		USP_GET_STR_REF(Guid);
+		USP_GET_STR_REF(Filename);
+		USP_FINISH;
+		US_RESULT(uint32) = FUSRuntime::Get().GetCacheEntry(Index, *Guid, *Filename) ? 1u : 0u;
+	}
 	US_NATIVE(GetPhysicsVolume)
 	{
 		USP_GET_VECTOR(L);
 		USP_FINISH;
-		FUSGameWorld* G = GW(Self);
-		US_RESULT(FUSObject*) = G ? G->DefaultPhysicsVolume : nullptr;
+		US_RESULT(FUSObject*) = USProps().PhysicsVolumeAt(Self, USUnits::FromUE2(L));
 	}
 
 	// ---- colours ----
@@ -517,6 +1322,52 @@ namespace USEngineNatives
 	US_NATIVE(Multiply_FloatColor) { USP_GET_FLOAT(F); USP_GET_STRUCT(FUSColor, A); USP_FINISH; US_RESULT(FUSColor) = ClampColor(int32(A.R * F), int32(A.G * F), int32(A.B * F), int32(A.A * F)); }
 
 	// ---- sound ----
+	static float SoundDuration(FUSObject* Sound)
+	{
+		// USoundGroup uses its first sound, and UProceduralSound the currently
+		// rendered pitch. Bound malformed or cyclic references in custom assets.
+		float Rate = 1.f;
+		for (int32 Depth = 0; Sound && Depth < 32; ++Depth)
+		{
+			if (!FUSRuntime::Get().MaterializePlaceholder(Sound) || !Sound->IsA(TEXT("Sound"))) return 0.f;
+			FUSPropRef Field;
+			if (Sound->IsA(TEXT("SoundGroup")))
+			{
+				if (!Field.Resolve(Sound->Class, TEXT("Sounds")) || Field.Prop->Type != EUSType::Array
+					|| !Field.Prop->Inner || Field.Prop->Inner->Type != EUSType::Object) return 0.f;
+				const auto* Items = Field.Ptr<FUSScriptArray>(Sound);
+				Sound = Items && Items->Num && Items->Data ? *reinterpret_cast<FUSObject**>(Items->Data) : nullptr;
+			}
+			else if (Sound->IsA(TEXT("ProceduralSound")))
+			{
+				if (Field.Resolve(Sound->Class, TEXT("RenderedPitchModification")) && Field.Prop->Type == EUSType::Float)
+				{
+					Rate *= Field.Get<float>(Sound);
+					if (!FMath::IsFinite(Rate) || Rate <= SMALL_NUMBER) return 0.f;
+				}
+				if (!Field.Resolve(Sound->Class, TEXT("BaseSound")) || Field.Prop->Type != EUSType::Object) return 0.f;
+				Sound = Field.Get<FUSObject*>(Sound);
+			}
+			else
+			{
+				if (Field.Resolve(Sound->Class, TEXT("Duration")) && Field.Prop->Type == EUSType::Float)
+				{
+					const float Seconds = Field.Get<float>(Sound);
+					if (Seconds > 0.f && FMath::IsFinite(Seconds)) return Seconds / Rate;
+				}
+				const USoundBase* Wave = ArenaRuntimeContent::LoadSoundByObjectPath(Sound->GetPathName());
+				return Wave ? FMath::Max(0.f, Wave->GetDuration()) / Rate : 0.f;
+			}
+		}
+		return 0.f;
+	}
+
+	US_NATIVE(GetSoundDuration)
+	{
+		USP_GET_OBJECT(Sound); USP_FINISH;
+		US_RESULT(float) = SoundDuration(Sound);
+	}
+
 	US_NATIVE(PlaySound)
 	{
 		USP_GET_OBJECT(Sound);
@@ -762,6 +1613,15 @@ void USNatives::RegisterEngine()
 	RegisterGUI();
 	using namespace USEngineNatives;
 	static const FUSNativeEntry Entries[] = {
+		{ TEXT("ObjectPool"), TEXT("AllocateObject"), &AllocateObject },
+		{ TEXT("ObjectPool"), TEXT("FreeObject"), &FreeObject },
+		{ TEXT("ObjectPool"), TEXT("Shrink"), &ShrinkPool },
+		{ TEXT("Security"), TEXT("NativePerform"), &SecurityNativePerform },
+		{ TEXT("Security"), TEXT("LocalPerform"), &SecurityLocalPerform },
+		{ TEXT("PlayerController"), TEXT("GetPlayerIDHash"), &GetPlayerIDHash },
+		{ TEXT("GameStats"), TEXT("GetStatsIdentifier"), &GetStatsIdentifier },
+		{ TEXT("PlayerController"), TEXT("GetEntryLevel"), &GetEntryLevel },
+		{ TEXT("PlayerController"), TEXT("GetServerNetworkAddress"), &GetServerNetworkAddress },
 		{ TEXT("Actor"), TEXT("Spawn"), &Spawn }, { TEXT("Actor"), TEXT("Destroy"), &Destroy }, { TEXT("Actor"), TEXT("Error"), &ActorError },
 		{ TEXT("Actor"), TEXT("SetTimer"), &SetTimer }, { TEXT("Actor"), TEXT("Sleep"), &Sleep }, { TEXT("Actor"), TEXT("FinishAnim"), &FinishAnim },
 		{ TEXT("Actor"), TEXT("FinishInterpolation"), &FinishInterpolation },
@@ -784,6 +1644,7 @@ void USNatives::RegisterEngine()
 		{ TEXT("PlayerController"), TEXT("ConsoleCommand"), &ConsoleCommand }, { TEXT("Interaction"), TEXT("ConsoleCommand"), &InteractionConsoleCommand },
 		{ TEXT("GameInfo"), TEXT("ParseKillMessage"), &ParseKillMessage }, { TEXT("GameInfo"), TEXT("GetNetworkNumber"), &GetNetworkNumber },
 		{ TEXT("LevelInfo"), TEXT("GetPhysicsVolume"), &GetPhysicsVolume },
+		{ TEXT("Actor"), TEXT("GetCacheEntry"), &GetCacheEntry },
 		{ TEXT("Actor"), TEXT("Add_ColorColor"), &Add_ColorColor }, { TEXT("Actor"), TEXT("Subtract_ColorColor"), &Subtract_ColorColor },
 		{ TEXT("Actor"), TEXT("Multiply_ColorFloat"), &Multiply_ColorFloat }, { TEXT("Actor"), TEXT("Multiply_FloatColor"), &Multiply_FloatColor },
 		{ TEXT("Actor"), TEXT("SetBoneScale"), &SetBoneScale },
@@ -793,6 +1654,7 @@ void USNatives::RegisterEngine()
 		// (the pose is our native pawn's: xPawn.AssignInitialPose's BoneRefresh after its bone setup does nothing here)
 		{ TEXT("Actor"), TEXT("BoneRefresh"), &Quiet },
 		// presentation / physics details without an effect on script logic yet
+		{ TEXT("Actor"), TEXT("GetSoundDuration"), &GetSoundDuration },
 		{ TEXT("Actor"), TEXT("PlaySound"), &PlaySound }, { TEXT("Actor"), TEXT("PlayOwnedSound"), &PlaySound }, { TEXT("Actor"), TEXT("DemoPlaySound"), &Quiet },
 		{ TEXT("Actor"), TEXT("MakeNoise"), &Quiet }, { TEXT("Actor"), TEXT("PlayAnim"), &PlayAnim }, { TEXT("Actor"), TEXT("LoopAnim"), &LoopAnim },
 		{ TEXT("Actor"), TEXT("TweenAnim"), &ReturnFalse }, { TEXT("Actor"), TEXT("IsAnimating"), &ReturnFalse }, { TEXT("Actor"), TEXT("HasAnim"), &HasAnim },
@@ -812,7 +1674,7 @@ void USNatives::RegisterEngine()
 		{ TEXT("LevelInfo"), TEXT("DetailChange"), &Quiet }, { TEXT("LevelInfo"), TEXT("IsSoftwareRendering"), &ReturnFalse },
 		{ TEXT("LevelInfo"), TEXT("IsPendingConnection"), &ReturnFalse }, { TEXT("LevelInfo"), TEXT("UpdateDistanceFogLOD"), &Quiet },
 		{ TEXT("LevelInfo"), TEXT("ForceLoadTexture"), &Quiet }, { TEXT("Pickup"), TEXT("AddToNavigation"), &Quiet },
-		{ TEXT("Pickup"), TEXT("RemoveFromNavigation"), &Quiet }, { TEXT("Weapon"), TEXT("InitWeaponFires"), &Quiet },
+		{ TEXT("Pickup"), TEXT("RemoveFromNavigation"), &Quiet }, { TEXT("Weapon"), TEXT("InitWeaponFires"), &InitWeaponFires },
 		{ TEXT("Volume"), TEXT("Encompasses"), &ReturnFalse }, { TEXT("Pawn"), TEXT("ReachedDestination"), &ReturnFalse },
 		{ TEXT("Controller"), TEXT("CanSee"), &ReturnFalse }, { TEXT("Controller"), TEXT("InLatentExecution"), &ReturnFalse },
 		{ TEXT("Controller"), TEXT("StopWaiting"), &Quiet }, { TEXT("PlayerController"), TEXT("ClientTravel"), &Quiet },

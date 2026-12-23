@@ -36,6 +36,7 @@
 #include "HAL/IConsoleManager.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
+#include "Misc/ScopeExit.h"
 #include "UE2NetActors.h"
 #include "UE2NetConnection.h"
 #include "UE2NetLog.h"
@@ -513,7 +514,7 @@ FUE2NetPlay::FUE2NetPlay(FUE2NetConnection& InConnection, UWorld* InWorld)
 
 FUE2NetPlay::~FUE2NetPlay()
 {
-	LogSummary();
+	LogSummary(true);
 	FWorldDelegates::OnWorldPostActorTick.Remove(PostTickHandle);
 	FWorldDelegates::OnWorldPreActorTick.Remove(PreTickHandle);
 	if (AUE2NetLocalPawn* P = LocalPawn.Get())
@@ -2496,6 +2497,23 @@ bool FUE2NetPlay::HandleInput(APlayerController* InPC, EInput Input, int32 Value
 	case EInput::AltFire:
 	{
 		const uint8 Mode = Input == EInput::Fire ? 0 : 1;
+		const bool bFireHeldBefore = bFireHeld[Mode];
+		ON_SCOPE_EXIT
+		{
+			// A genuine Fire/AltFire command just started holding the button. Deliver the player's real
+			// bound fire key as a UE2 key press into the viewport's interaction chain, so key-watching
+			// interactions (e.g. a server's input monitor) observe the real input the same way a native
+			// client's viewport does. Emitted only on a true not-held -> held transition driven by an
+			// actual fire command - never fabricated, so firing reached without a real command stays
+			// visible to the monitor.
+			if (!bFireHeldBefore && bFireHeld[Mode])
+			{
+				if (FUE2NetScriptHUD* SH = FUE2NetScriptHUD::Get())
+				{
+					SH->DispatchFireKey(Mode == 1, true);
+				}
+			}
+		};
 		if (WarheadChannel && WarheadChannel == OwnPawnChannel)
 		{
 			// RedeemerWarhead.Fire: ServerBlowUp
@@ -2561,6 +2579,19 @@ bool FUE2NetPlay::HandleInput(APlayerController* InPC, EInput Input, int32 Value
 	case EInput::AltFireRelease:
 	{
 		const uint8 Mode = Input == EInput::FireRelease ? 0 : 1;
+		const bool bFireHeldBefore = bFireHeld[Mode];
+		ON_SCOPE_EXIT
+		{
+			// Mirror of the press above: when a genuine release stops holding fire, deliver the real
+			// bound fire key release so the monitor's view of the held key matches our true state.
+			if (bFireHeldBefore && !bFireHeld[Mode])
+			{
+				if (FUE2NetScriptHUD* SH = FUE2NetScriptHUD::Get())
+				{
+					SH->DispatchFireKey(Mode == 1, false);
+				}
+			}
+		};
 		if (bFireHeld[Mode] && DrivingChannel)
 		{
 			bFireHeld[Mode] = false;
@@ -2712,6 +2743,13 @@ FString FUE2NetPlay::DescribeState() const
 // Tick, test script
 // -------------------------------------------------------------------------------------------------
 
+void FUE2NetPlay::RequestShortTimeout()
+{
+	if (bShortTimeoutSent || Connection->GetState() != FUE2NetConnection::EState::Joined || !PCChannel()) return;
+	bShortTimeoutSent = Send(PCChannel(), TEXT("ServerShortTimeout"), {});
+	UE_LOG(LogUE2Net, Log, TEXT("UE2NetPlay: ServerShortTimeout %s"), bShortTimeoutSent ? TEXT("sent") : TEXT("could not be sent"));
+}
+
 void FUE2NetPlay::Tick(float DeltaSeconds)
 {
 	const double Now = FPlatformTime::Seconds();
@@ -2719,7 +2757,11 @@ void FUE2NetPlay::Tick(float DeltaSeconds)
 	{
 		// UnrealPlayer.bReadyToStart (a UT2004 client sets it when its login menu closes), then join the match
 		bReadySent = true;
-		Send(PCChannel(), TEXT("ServerSetReadyToStart"), {});
+		const FUE2NetScriptHUD* Scripts = FUE2NetScriptHUD::Get();
+		if (!Scripts || !Scripts->HasSentStartupReady())
+		{
+			Send(PCChannel(), TEXT("ServerSetReadyToStart"), {});
+		}
 		RequestRestart();
 	}
 	// PlayerController.PlayerTick (3369): once the client has precached (ForcePrecacheTime, 1.2 s after its controller
@@ -2734,9 +2776,7 @@ void FUE2NetPlay::Tick(float DeltaSeconds)
 		}
 		else if (Now - ControllerArrivedTime > 1.2)
 		{
-			bShortTimeoutSent = true;
-			const bool bSent = Send(PCChannel(), TEXT("ServerShortTimeout"), {});
-			UE_LOG(LogUE2Net, Log, TEXT("UE2NetPlay: ServerShortTimeout %s"), bSent ? TEXT("sent") : TEXT("could not be sent"));
+			RequestShortTimeout();
 		}
 	}
 	if (OwnPawnChannel && !LocalPawn.IsValid())
@@ -2823,8 +2863,17 @@ void FUE2NetPlay::Tick(float DeltaSeconds)
 	}
 }
 
-void FUE2NetPlay::LogSummary()
+void FUE2NetPlay::LogSummary(bool bFinal)
 {
+	// A working HUD and a connected controller both precede actual player admission.
+	// Report only observable facts, even when the server closed before the first periodic summary.
+	const FUE2NetConnection::FAntiTCCSession& Session = Connection->AntiTCCSession;
+	if (Session.bSeen || Session.bIntegrityFailure)
+	{
+		UE_LOG(LogUE2Net, Log, TEXT("UE2NetPlay AntiTCC: playerJoin=%d scriptStarted=%d scriptError=%d scriptStopped=%d integrityFailure=%d spawns=%d final=%d"),
+			!Connection->GetSettings().bSpectator, Session.bStarted, Session.bScriptError, Session.bStopped,
+			Session.bIntegrityFailure, Spawns, bFinal);
+	}
 	UE_LOG(LogUE2Net, Log, TEXT("UE2NetPlay summary (%.0f s): moves sent %d (dual %d, short %d, packets %d); adjustments %d: corrections %d (average %.2f UU, max %.1f UU), already matching %d, spectator %d; replayed moves %d; jump presses %d, double jumps %d, dodges %d, corrections within 1 s after one %d; floor height offsets learned %d; spawns %d, deaths %d, fire commands %d, weapon switches %d; vehicle entries %d, drive updates %d (%.0f s driving); %s"),
 		FPlatformTime::Seconds() - StartTime, MovesSent, DualMoves, ShortMoves, PacketsWithMoves, Adjustments, Corrections, Corrections ? SumCorrection / Corrections : 0.0,
 		MaxCorrection, IgnoredAdjustments, SpectatorAdjustments, ReplayedMoves, NumJumps, NumDoubleJumps, NumDodges, CorrectionsAfterSpecial, FloorOffsets.Num(), Spawns, Deaths,

@@ -83,6 +83,7 @@ Command line (development and test hooks):
 | Option | Effect |
 |---|---|
 | `-UE2Connect=<address>` | joins once the game is up (same forms as `JoinServer`) |
+| `-UE2NetPackageReport` | at disconnect, log the script runtime's top-level package names and whether each has an open file and a verified server package table (non-shipping) |
 | `-UE2NetTrace` | logs every control message, every opened / closed actor, every replicated property value and every function call (`LogUE2Net: UE2NetTrace: ...`) |
 | `-UE2NetTraceBits` | also logs the raw bits of each actor bunch and every class's replicated field table (`UE2NetFields:`), for protocol work |
 | `-UE2NetCache=<dir>` | net cache folder for downloaded packages (default `<user data>/NetCache`) |
@@ -173,8 +174,10 @@ bunch   = bControl [bOpen bClose]  bReliable  ChIndex:ReadInt(1023)
 
 ## Control channel: the handshake
 
-Control bunches carry strings, one or more per bunch. The formats below are those of the 3369 server binary
-(its format strings), confirmed against the local server:
+Control bunches carry one or more strings. This example uses the retail 3369 package set.
+The client selects 3374 when the active `Build.ini` identifies that release and the mounted Core,
+Engine and IpDrv packages all have the added generations. Otherwise it selects 3369. The conversion cache
+tracks the script set so switching installs can refresh conformed packages with unchanged GUIDs.
 
 ```
 client: HELLO REVISION=0 MINVER=3180 VER=3369
@@ -208,7 +211,7 @@ WS3SPN / WSUTComp, the Vehicle CTF profile with NewNet weapons; see "Real client
 
 | Step | 3374 client | Ours |
 |---|---|---|
-| Hello | `HELLO REVISION=0 MINVER=3180 VER=3374` | `MINVER=3180 VER=3369` (the server answers `VER=3369` either way; a 3339 server answers `VER=3339`, and a MINVER above its version gets `UPGRADE`) |
+| Hello | `HELLO REVISION=0 MINVER=3180 VER=3374` | `MINVER=3180` with `VER=3369` or `VER=3374` according to the mounted package set |
 | Login | `AUTH`, `NETSPEED 20000`, `LOGIN RESPONSE=.. URL=:<port>/Index.ut2?Name=..?Class=Engine.Pawn?Character=..?team=255` in one packet | the same three; the URL carries our options without `Class=` |
 | After `WELCOME`, map loaded | every `HAVE` in USES order (one per package whose generation count differs from the server's, older or newer: 145 of 204 on DM-Rankin with the 3374 packages), then `PETE PKT=.. PKG=..`, two `REPEAT <scrambled text>`, `JOIN`, `OPENVOICE 1` | `SKIP` / `HAVE` in USES order, then `JOIN` |
 
@@ -345,18 +348,133 @@ ever loads, so a rejected join still screenshots and quits (`AutomationFallback`
 
 ## OpenUT2k4 identification and the validator
 
-Our client never pretends to be the stock client. Every `LOGIN` URL ends with `?OpenUT2k4=<version>` (the project
-version, `0.1.0`); stock servers ignore options they do not know, and the server log shows it in `Login request`. The
-client does not run, answer or imitate any third-party anti-cheat; servers that require one will not admit it.
+Every `LOGIN` URL includes `?OpenUT2k4=<version>` with the project version. Stock servers ignore
+unknown options and record the option in `Login request`.
 
-**AntiTCC** (`MutAntiTCCFinal`) lets the client log in, then holds the new player ("Please wait, Anti TCC is
-initializing...") until its client-side check answers, so `ServerReStartPlayer` never spawns us (reproduced on a local
-3369 server with `AntiTCC_2026r6`; without the mutator the same server spawns us at once). The client says so instead
-of "Press Fire to join the match": the spectator bar reads "The AntiTCC anti-cheat on this server does not let
-OpenUT2k4 play: you can only spectate" while the package map holds an `AntiTCC*` package and we have not spawned
-(`ArenaNet::FindSpawnBlockingAntiCheat`). The server browser asks before joining a server whose details name it
-(rules `Mutator MutAntiTCCFinal`, `Anti TCC version`): SPECTATE joins with `?SpectatorOnly=1` (spectating works),
-CANCEL does nothing. Test hook: `-AutoMenuScript` `BrowserJoinSelected` (the JOIN button's path).
+### AntiTCC compatibility
+
+**Player admission remains blocked in local Linux tests.** Both servers reported
+`Illegal DLL package` for ordinary game packages, including maps and textures. The original client ran
+separately as a control on each loopback server. The r7 tests covered the bundled rules and the
+[publisher's configuration update](https://github.com/OldUnreal/AntiTCC-Releases/releases/tag/2026r7).
+For the latter, the isolated server fetched an unchanged copy of the published configuration over loopback.
+
+| AntiTCC | Installed game data | OpenUT2k4 | Original Linux client |
+| --- | --- | --- | --- |
+| 2026r4 | 3374 preview 9 | Integrity failure, no pawn | Server confirmed validation |
+| 2026r7 | 3374 preview 23 | Integrity failure, no pawn | Server confirmed validation |
+| 2026r7 | 3374 RC3 | Integrity failure, no pawn | Server confirmed validation |
+
+The RC3 comparison used clean System directories following the
+[OldUnreal Linux installation instructions](https://github.com/OldUnreal/UT2004Patches#linux-installation).
+The server and both clients used the same 840 installed packages and validation files across System,
+Maps, Textures, Sounds, StaticMeshes and Animations. Of these, 804 were shared files and 36 were
+separate copies with identical contents. OpenUT2k4 loaded DM-Rankin and ran the mod without script errors.
+The server still rejected the player. The same build spawned a playable pawn and received all four
+replies on a separate local deathmatch server running a test mod for replication and controller callbacks.
+
+#### Package classification on Linux
+
+On 2026r4, the original client validated on each of the four maps below. OpenUT2k4 matched every
+package and generation the server requested. The server then logged `Illegal DLL package` for the
+following numbers of distinct names during the OpenUT2k4 joins.
+
+| Map | Server packages matched | Top-level packages in the script runtime | Names flagged | Flagged files identical to server copies |
+| --- | ---: | ---: | ---: | ---: |
+| DM-Corrugation | 214 / 214 | 230 | 222 | 221 |
+| DM-Rankin | 207 / 207 | 223 | 215 | 214 |
+| DM-Deck17 | 237 / 237 | 253 | 245 | 244 |
+| DM-DE-Grendelkeep | 206 / 206 | 222 | 214 | 213 |
+
+On each map the remaining flagged name was `Package`, the runtime's temporary container with no file.
+The eight names outside the rejection list matched native Linux libraries in the original installation.
+Changing maps changed the rejection list by exactly the names that changed in the runtime.
+Loading scripts directly from the install or from the converted cache produced the same 222 names
+on DM-Corrugation. All 41 cached script and map files matched the originals byte for byte.
+On DM-DE-Grendelkeep the server flagged the same 214 names with package reporting enabled and disabled.
+
+The staged Linux build also joined the local 2026r4 server with offscreen rendering enabled.
+Between the join and the final summary, the UnrealScript log had zero errors, warnings and ignored
+commands. The server still reported an integrity failure. The live log contained at least 211 distinct
+names at disconnect. That lower bound reflects complete lines available before the server flushed its log.
+
+The RC3 test with 2026r7 on DM-Rankin also produced 215 distinct names. Of those, 214 matched
+the server's files byte for byte. They included 114 textures, 28 static mesh packages, 25 sound packages,
+21 animation packages, 24 System files and two maps. The remaining name was the transient `Package` object.
+The original Linux RC3 client received a successful validation message on that server.
+The staged OpenUT2k4 build opened all 207 package tables, resolved 158 live map assets and ran the
+security actor with no script warnings, errors or ignored console commands. The complete server logs
+before and after the package loading and VM changes contained exactly the same 215 flagged names.
+In a separate stock RC3 deathmatch on the same map, the staged build received a pawn, acknowledged
+possession and sent two fire commands.
+
+This points to a compatibility problem in how loaded packages are classified. The logs cannot establish
+which operation causes it or whether the discrepancy originates in the runtime or the mod.
+For a local comparison, use `-UE2NetPackageReport` on a manual join and compare the recorded names
+with the server's log for that session after disconnect. The report reads existing metadata at teardown.
+It never opens packages or changes network traffic.
+
+#### Local admission test
+
+To check a staged Linux Development build against a local AntiTCC deathmatch server, run this from the repository root.
+
+```sh
+python3 Client/Scripts/test-antitcc-join.py --port 7787
+```
+
+The test connects to loopback, requests a player slot and presses Fire at intervals. It runs for 90 seconds
+by default. Use `--offscreen` to include the graphics device. It removes its temporary client log on exit.
+To include the local UCC server's rejection category in the same report, supply its console log.
+
+```sh
+python3 Client/Scripts/test-antitcc-join.py --port 7787 --offscreen \
+  --server-log Client/Saved/AntiTCCServer/System/server.log
+```
+
+This option generates a unique player name for the test and needs an existing, regular log file.
+It reads new, complete lines for that player and reports only an aggregate count. UCC may buffer its
+last writes, so the count is a lower bound. If the file disappears, rotates, shrinks or grows by
+over 8 MiB during the test, the reporter keeps the client result. A recorded rejection overrides
+an apparent successful spawn. Only an explicit validation message from the server confirms acceptance.
+
+For a complete player session the report also counts UnrealScript errors, warnings and ignored
+console commands between the join and the final summary. These are log records across all mods.
+One warning record may represent thousands of repetitions. The counts are diagnostic only and
+do not change the outcome.
+
+| Exit code | Observation |
+| --- | --- |
+| 0 | The AntiTCC script started cleanly and the client observed a local player spawn. No local integrity failure was reported. |
+| 1 | The client recorded a script problem, a server integrity failure or no player spawn during the test. |
+| 2 | Inconclusive. The test needs a single AntiTCC session as a player and a normal client exit. |
+
+During a manual join the client logs a `UE2NetPlay AntiTCC` summary every 30 seconds and at disconnect.
+The test requires a single disconnect summary (`final=1`) after any periodic records (`final=0`).
+Missing, malformed or contradictory records make the result inconclusive.
+It preserves the local player's integrity failure even if the HUD message fades. A working HUD or a player
+entry message can precede the server's decision.
+
+The client runs the downloaded AntiTCC `Security` script and implements UE2
+`NativePerform` operations 0–6 for package hashes, function hashes, file hashes, package enumeration, and GUID queries.
+`LocalPerform` reads the installed validation records from `System/Packages.md5`. The viewport exposes
+`Engine.Input` with key names from `Engine.Interactions.EInputKey`. The binding query, input properties
+and player controller's `KEYBINDING` command report active Enhanced Input actions and mod commands.
+The legacy alias slots are empty because Enhanced Input has no command aliases.
+Full-file queries read indexed game packages and the installed validation database. They start in the virtual
+`System` directory and respect Linux filename case. Disk queries read both the GUID and the digest from the same
+open file. `Actor.GetCacheEntry` enumerates mounted cache files whose package headers match their cache names.
+After downloads, the client stops the join if a required AntiTCC package is unavailable or
+if the script runtime already holds a conflicting version. The mirror opens the verified package tables before
+starting replicated actors. It finishes loading the fields referenced by those packages before the
+actors' script callbacks run. Script queries use the loaded files, the game's virtual paths and the active input bindings.
+
+Before the first spawn the spectator bar keeps the server's localized integrity failure visible for the
+local player. It can also report a local script failure if the runtime stops the security actor.
+The server browser asks before joining a server whose details name it
+(rules `Mutator MutAntiTCCFinal`, `Anti TCC version`). JOIN requests a player slot, SPECTATE adds `?SpectatorOnly=1`,
+and CANCEL returns to the browser. Test hook: `-AutoMenuScript` `BrowserJoinSelected` (the JOIN button's path).
+
+### Validator
 
 Servers that run the **OpenUT2k4 Validator** (`Server/Docs/Validator.md`: a mutator for stock servers, built into our
 own server) challenge clients that sent the option; the answer proves the player's identity (a key the client made on
@@ -392,10 +510,12 @@ object.
   (`FNAME="ONS-Torlan.ut2"`) and sends an empty `FNAME=""` for code packages that are not downloadable (those also
   have `FLAGS=32`, i.e. without the AllowDownload bit). `AddUses` strips the quotes and keeps an explicitly empty
   file name empty (an absent `FNAME` falls back to the package name).
-- **Matching**: the local file is found by package name in the player's install (`UT2004.ini` paths), then the
-  content cache's `scripts/` copies, then custom content. It must have the same **GUID** (the GUID is in the package
-  header; it changes whenever a package is rebuilt). Without a match, the net cache is searched by GUID
-  (packages downloaded from servers, `UE2NetDownload::FindCachedPackage`).
+- **Matching** uses the player's install (`UT2004.ini` paths), the cache's `scripts/` copies and custom content.
+  Once the VM is running, its active script files take precedence. A file must have the server's **GUID**.
+  Without a match the client looks for a downloaded file by GUID in `UE2NetDownload::FindCachedPackage`.
+  Conformed patch releases can share a GUID. The loader also checks the mounted generation against the file
+  used to number exports and names. If two script filenames in the same directory differ only by case and
+  share a GUID, the loader and converter both select the later generation.
 - **Generations**: each package header has a generation table, one `(ExportCount, NameCount)` per save. Both sides
   use the newer generation both have: `min(server GEN, our generation count)`. The client tells the server its count
   with `HAVE GUID=... GEN=...` before `JOIN`, so the server numbers that package the same way. Without `HAVE` the name
@@ -422,13 +542,14 @@ generation counts differ for 123 packages: the server's texture packages have on
 retail ones, and `XPickups_rc`, `XGame_rc` and `XWeapons_rc` have 42 server generations against 40 locally. `HAVE`
 takes care of that.
 
-Real UT2004 clients handle a GUID mismatch as a missing package: they try to download it, and a server never
-offers its stock code packages for download, so the client fails with a version mismatch. Net play therefore needs
-the same build of every stock package as the server. OldUnreal's 3374 is meant to keep the stock packages
-compatible with 3369 servers. That is not verified here: no 3374 server was available, and the user's install is
-3369. **Recommendation for the converter**: keep, for every package of the install (not only `.u`), its GUID,
-generation table, name table and export paths/classes in the content cache. The client would then not need the
-install to number objects. Today it opens the install's files for that, and the cache's `scripts/` for classes.
+Clients treat a GUID mismatch as a missing package. If the server disallows downloading it, the client needs
+a matching local copy. Local tests against a 3374 preview 9 server exercised both 3369 and 3374 script sets.
+The client reads the original package files for export and name tables. Passing the package negotiation
+alone does not guarantee [AntiTCC admission](#antitcc-compatibility).
+
+On a patch change, the converter refreshes every managed script even when an older file has the same length
+and a newer timestamp. The index stays incomplete until the copy finishes. A retry repeats the whole refresh.
+Displaced, unindexed scripts and retired files are preserved as `.previous` files outside `scripts/System`.
 
 ## Actor channels
 
@@ -796,8 +917,8 @@ them on our canvas, like the real client draws them:
   `GRI.PRIArray`, the controller's `GameReplicationInfo`, `Player` (viewport with an `InteractionMaster`) and
   `ViewTarget` (the pawn we watch), `Pawn.Weapon` (our current weapon), the weapons' fire mode objects and ammo classes
   (`Weapon.InitWeaponFires`), and the GameReplicationInfo's client `Timer` (elapsed / remaining time). Mirrored actors
-  are data, except the local PlayerController's `PostBeginPlay` (mods create their client settings objects there,
-  e.g. UTComp's `HUDSettings`), the GRI's `Timer` and the mods' client code (below, "Mods' client code").
+  include saved static and `bNoDelete` map actors. Their channels update the same objects that other scripts
+  may already reference. Closing such a channel preserves the map object.
 - **The HUD**: `ClientSetHUD` from the server runs on the mirrored controller, which spawns the HUD and scoreboard in
   the script world (their spawn events, timers, `Tick` and state code run there). Each frame `HUD.PostRender` draws on
   a script `Canvas` (the scoreboard when the scoreboard key is held: `bShowScoreBoard`), then the viewport's
@@ -834,19 +955,33 @@ them on our canvas, like the real client draws them:
   `-UE2ScriptHUD=all`. With a script HUD our HUD still draws the join / spectator notice and the mod status line; a stock HUD with a mod scoreboard (VCTF with the RezQ scoreboard) draws ours and runs only the scoreboard's
   `DrawScoreboard`. Per element (HUD, scoreboard) the script falls back to ours after 5 script errors, 120 (60) frames
   without a draw call or a runaway frame (over 5 M tokens); unsupported natives log once and return zero.
-- **Never run**: anti-cheat and client-check packages (`AntiTCC*`, `itsfake`, `UTSecure`, `ACE*`, ... and
-  `-UE2ScriptDeny=Pkg,Pkg`) are neither mirrored nor run, and nothing of them is emulated or answered (`ClientValidate`
-  and the like). Mutators and other `Info` actors, controllers and HUD classes do not run as client code (below);
-  mods' menus are not opened.
+- **Exclusions** apply to other anti-cheat packages (`itsfake`, `UTSecure`, `ACE*`, ...) and packages named in
+  `-UE2ScriptDeny=Pkg,Pkg`. These packages stay out of the script mirror.
 
 ### Mods' client code
 
-What a UE2 client runs of a mod's replicated actors runs in the client mirror (`Net/UE2NetScriptHUD.cpp`, `-UE2ScriptClient=0`
-turns it off): for every mirrored actor of a mod's package (not UT2004's own, whose actors our native code shows; not
-a controller or HUD, nor an `Info` other than a `ReplicationInfo`: a mod's GRI, PRI and linked infos run, BW's
-`BCReplicationInfo.InitClientVars` sets the client's weapon defaults from the server's) the spawn events (`PreBeginPlay` .. `SetInitialState`, `PostNetBeginPlay`), then each
-frame its timer, `Tick` and state code; `ClientTrigger` when `bClientTrigger` flips, `FlashMuzzleFlash` /
-`ThirdPersonEffects` when `FlashCount` changes, `PostNetReceive` with `bNetNotify`, `Destroyed` when its channel closes.
+The client mirror in `Net/UE2NetScriptHUD.cpp` runs the client code of replicated mod actors. The
+`-UE2ScriptClient=0` switch disables it. The mirror runs a mod's `ReplicationInfo` and `Security`
+subclasses. Other `Info` subclasses, including mutators, stay on the server. HUDs and the local controller
+have their own event paths. The local controller runs through `SetInitialState` before the initial properties
+arrive. It handles the opening calls, including `ClientSetHUD`, before `PostNetBeginPlay`. The viewport,
+console and GUI controller are then connected for `InitInputSystem`. A mod can rename the parameters in
+`ClientSetHUD` and other overrides. The mirror matches each argument by its position in the original declaration.
+The server-selected HUD and scoreboard remain available to script even when native drawing is active.
+If script sends `ServerSetReadyToStart` there, the native
+startup code skips the duplicate ready call and still requests a restart.
+
+The local controller receives `PlayerTick` with movement, mouse and fire input. The mirror then clears the
+axes, advances state code and runs the controller's timer. The native physics loop owns prediction and
+replication for the base `Engine.PlayerController.ReplicateMove` function. Script overrides still receive
+the call. Both paths share one `ServerShortTimeout` request. The local pawn's body and head volumes come
+from the map's physics brushes, falling back to the level's default volume.
+
+Replicated mod actors receive the spawn events from `PreBeginPlay` through `SetInitialState` before their initial
+properties. After applying those fields the client runs `PostNetReceive` for actors with `bNetNotify`, then
+`PostNetBeginPlay`. Each frame the client runs timers, `Tick` and state code. Changes to `bClientTrigger` and
+`FlashCount` trigger `ClientTrigger` and `FlashMuzzleFlash` or `ThirdPersonEffects` respectively.
+Replicated actors that belong to the channel receive `Destroyed` when the channel closes.
 The VM follows UE2's role rule (`USVM::IsSkippedOnProxy`): on a simulated proxy only simulated functions and the code
 of simulated states run (natives and static functions always). The mirror's actors are placed where ours show them
 each frame (their channel's component: a pawn, a vehicle's body or gun, a weapon attachment's third-person weapon), so
@@ -860,30 +995,32 @@ script reads the right `Location` / `Rotation` and `GetBoneCoords`.
   them. The presentation natives (`SetDrawType`, `SetStaticMesh`, `LinkMesh`, `SetDrawScale3D`, `SetRelative*`,
   `AttachToBone`, `DetachFromBone`, `GetBoneCoords`, `GetBoneRotation`) keep the actor's own UE2 properties;
   `PlaySound`, traces and `FastTrace` (world geometry) work in the mirror (the map's world).
-- **Budget**: per actor, three script errors or a call over a million tokens stop its client code (its data mirror and
-  our native parts stay); the summary line counts actors started, client-side actors spawned, stopped ones and time.
+- **Script budget**. Three script errors or a call exceeding its token budget stop the actor's client code.
+  A normal call has a million tokens. An incoming replicated call that walks the object table can use
+  up to 1,024 extra tokens per visited entry from a shared reserve of 128 million tokens per connection.
+  The reserve refills at 8 million tokens per second. Timer and tick callbacks use the normal limit.
+  The VM's recursion and runaway loop limits still apply. The log records the error count and the size
+  and limit of the last call.
 - **Stand-ins retired**: what the VM shows replaces a targeted stand-in when it is at least as good: an attachment a
   vehicle weapon's client code attaches (the Odin's ion cannon) removes the class-defaults stand-in
   (`FUE2NetWorld::RetireClientAttachmentStandIn`). Kept: Freeze Tag's frozen look (the mod's frozen skins are
   `Combiner`s made at run time, which our materials cannot draw) and the beacon's `bScriptPostRender` line.
-- **Calls to the server**: a replicated function client script calls on an actor our connection owns (its `Owner`
-  chain reaches our controller: our pawn, weapons, inventory) goes to the server only when its **replication
-  condition** holds here, as UE2's `AActor::ProcessRemoteFunction` decides: the loader keeps each function's
-  `RepOffset` (the condition's place in the declaring class's script, the replication block), and
-  `USVM::EvalNetCondition` evaluates it on the actor with our roles (`bNetOwner` set, as for its owner's connection).
-  `reliable if (Role < ROLE_Authority) ServerStartFire` holds and is sent, its parameters converted to the wire values
-  (objects to their channels, names to the package map's name index, structs other than vectors and rotators member
-  by member as UE2 serializes them); our PRI and the infos linked to it (`CustomReplicationInfo` ->
-  `NextReplicationInfo`, UTComp_PRI) count as ours too: their `Owner` is not replicated.
-  `reliable if (Role == ROLE_Authority) ClientSetHUD, StopZoom, ReceiveNewAim ...` does
-  not, and the call runs here (announcements, zoom resets, BW's `ServerSwitchStock`, which is server to client despite
-  its name). The other way, what the server calls on a mod actor running client code (`ClientWeaponSet`,
-  `ClientForceAmmoUpdate`, a mod's own client functions) and the menu calls on our controller run in the mirror
-  (`RunClientFunction`, `RunMenuFunction`), and are never sent back (that call is marked while it runs).
-- **Order in a bunch**: UE2 applies a bunch's properties before the calls in it act on them. The connection hands the
-  calls on after the actor's open / update (`FUE2NetConnection::ReceivedBunch`): a weapon's `ClientWeaponSet` in the
-  bunch that opens its channel finds its mirror (it arrived before it, so BW weapons stayed `WS_None` and never fired or
-  reloaded); its `Owner`, which comes in a later bunch, is waited for by the weapon's own `PendingClientWeaponSet` state.
+- **Replicated calls**. On a proxy with a live channel, `USVM::EvalNetCondition` evaluates the original
+  declaration's replication condition at `RepOffset` using the actor's actual role and `bNetOwner`.
+  A client has a single server connection. The server checks ownership on receipt, even when it omits
+  the proxy's `Owner` field. At the beginning of each bunch the client follows the owner chain to the top
+  player controller and checks for a local viewport. A replicated `bNetOwner` can then override that value.
+  A true condition sends the function to the server. Dynamic actors use channels,
+  classes and static objects use negotiated package exports, and names use the shared name table.
+  `RunClientFunction` delivers calls to mod actors and new replicated functions declared by a mod on the
+  local player controller. The native handlers keep responsibility for stock controller functions such as
+  movement. `RunMenuFunction` handles the menu calls. The mirror marks the call it is delivering to avoid
+  sending it back to the server.
+- **Order in a bunch** follows the order of fields on the wire. `FUE2NetConnection::ReceivedActorBunch` publishes
+  each group of properties and delivers the following call before applying any later fields. Actors with
+  `bNetNotify` also receive `PostNetReceive` before consecutive calls with no properties between them.
+  A weapon's `ClientWeaponSet` can therefore use its mirror in the opening bunch. The weapon's
+  `PendingClientWeaponSet` state waits for its `Owner` if it arrives later.
 - **Destroying and tearing off**: as UE2's `ULevel::DestroyActor`, client script cannot destroy a replicated actor it
   is not the authority of (only `bNetTemporary` ones and its own); a destroyed mirror leaves `Mirrors`, `ChannelOf` and
   every other map that keeps it before the world frees it (`Forget`, `ForgetDestroyed` before each `CleanupDestroyed`:
@@ -1061,11 +1198,14 @@ focus, every widget's `InitComponent`, value and key handling, the mod's pages a
   exec function of a mod's class (`mymenu` in the console); `ModBind <key> <command>` binds a key (`ModBind F5 mymenu`),
   and a mod's own `ConsoleCommand("set input F5 MyMenu")` does the same. The binds are kept in our per-user ini
   (`[OpenUT2k4.ModBinds]`) and run only while playing on a UT2004 server, not while typing or in our menus.
-- **ConsoleCommand from script** (menus and mods): `set input`, `set` / `get <class> <property>` (class defaults),
-  `mutate`, `say` / `teamsay`, `getcurrentres`; another command runs a mod exec function of that name, if any.
-- **The controller's info actors**: a controller property typed as a mod's `ReplicationInfo` subclass that is still
-  None (UTComp's `UTCompPRI`, which its client finds in `PlayerTick`; our mirror does not tick the controller) gets the
-  mirrored actor of that class linked from our PRI (`CustomReplicationInfo` chain), owned by us, or the only one.
+- **ConsoleCommand from script** supports `set input`, `set` / `get <class> <property>` (class defaults),
+  `mutate`, `say` / `teamsay`, `getcurrentres` and `isfullscreen`. Bare `FixedFPS` resumes real-time simulation
+  for the session. `Obj Garbage` requests collection at the next script cleanup. `Obj Linkers` lists the VM's active
+  packages and loader statistics. `DIR` accepts a basename pattern in the virtual game directories and mounted cache.
+  Both queries use game filenames and keep host paths private. Other commands can run a mod exec function.
+- **The controller's info actors** can be found by the mod's `PlayerTick`. When a controller property of a mod's
+  `ReplicationInfo` subclass is still empty, the mirror looks for an actor linked from our PRI
+  (`CustomReplicationInfo` chain), owned by us, or the only instance of its class.
 - Settings: what the pages save (`SaveConfig`) goes to our per-user ini (see "Mods' client code"), as before.
 - Not done: context menus, drag and drop between lists, animations (`Animate` / `Resize`), the 3D previews of the pages (`SpinnyWeap` actors: UTComp's skin / model preview),
   `GUIController.GetMapList` / `GetWeaponList` (empty: UE2 fills them from the install's .ucl files, which a
@@ -1257,7 +1397,7 @@ keeps ticking: keep-alives and acks go out, and the server waits for `JOIN`.
      `\`, `:`, leading dot or `..`.
    - The destination folder is the GUID's own folder, checked to be inside the net cache.
    - Sizes are capped, and redirect URLs must be http(s).
-   - `-UE2NetDownloadSelfTest` checks these rules and the `.uz2` decoder (16 checks).
+   - `-UE2NetDownloadSelfTest` checks these rules and the `.uz2` decoder (24 checks).
 
 ## Step 3: the server's game state in our world
 

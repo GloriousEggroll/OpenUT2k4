@@ -112,10 +112,14 @@ public:
 
 	/** Our own xPawn's channel: the world layer leaves it to us. */
 	bool IsOwnPawnChannel(int32 Channel) const { return Channel != 0 && Channel == OwnPawnChannel && !DrivingChannel; }
+	int32 GetAcknowledgedPawnChannel() const { return DrivingChannel ? DrivingChannel : AckedPawnChannel; }
 	/** True while we play (a pawn, dead or waiting to respawn) rather than spectate. */
 	bool IsPlaying() const;
 	/** A pawn was given to us at least once on this map. */
 	bool HasSpawned() const { return Spawns > 0; }
+	/** The prediction tick and the local controller's PlayerTick share one timeout transition. */
+	void RequestShortTimeout();
+	bool IsFireHeld(bool bAlt) const { return bFireHeld[bAlt ? 1 : 0]; }
 	/** Fire asked the server to start us (ServerReStartPlayer) since our last pawn: before the match begins that is our
 	 *  ready signal (PlayerController.ServerReStartPlayer: bReadyToPlay while bWaitingToStartMatch). */
 	bool HasRequestedRestart() const { return RestartsRequested > Spawns; }
@@ -245,7 +249,7 @@ private:
 	bool Send(int32 Channel, const TCHAR* Function, const TArray<FUE2NetValue>& Params);
 	int32 ViewInt(const FRotator& View) const;
 	void TickScript(double Now);
-	void LogSummary();
+	void LogSummary(bool bFinal = false);
 
 	FUE2NetConnection* Connection = nullptr;
 	TWeakObjectPtr<UWorld> World;

@@ -23,7 +23,7 @@ struct FUSEngineProps
 	// Actor
 	FUSPropRef Location, Rotation, Velocity, Acceleration, Owner, Tag, Event, Level, Instigator, Base, Physics, bDeleteMe,
 		TimerRate, TimerCounter, bTimerLoop, Role, RemoteRole, CollisionRadius, CollisionHeight, bHidden, bStatic, bNoDelete,
-		DrawScale, PhysicsVolume, LifeSpan, bGameRelevant, bScriptInitialized, XLevel;
+		DrawScale, PhysicsVolume, LifeSpan, bGameRelevant, bScriptInitialized, XLevel, bNetOwner, bPendingDelete;
 	// LevelInfo
 	FUSPropRef TimeSeconds, Game, ControllerList, PawnList, NetMode, TimeDilation, DefaultGravity, LevelTitle, GRI, bBegunPlay, NavigationPointList;
 	// GameInfo
@@ -36,7 +36,7 @@ struct FUSEngineProps
 	// Pawn
 	FUSPropRef Health, HealthMax, SuperHealthMax, PawnController, PawnPRI, NextPawn, JumpZ, GroundSpeed, AirSpeed, WaterSpeed,
 		AirControl, MaxFallSpeed, bCanDoubleJump, MultiJumpRemaining, MaxMultiJump, MultiJumpBoost, HeadScale, RequiredEquipment,
-		ShieldStrength, DamageScaling;
+		ShieldStrength, DamageScaling, HeadVolume;
 	// Controller
 	FUSPropRef ControllerPawn, ControllerPRI, NextController, bIsPlayer, bAdrenalineEnabled, Adrenaline, PlayerReplicationInfoClass;
 	// PlayerReplicationInfo
@@ -47,6 +47,12 @@ struct FUSEngineProps
 	FUSPropRef InventoryType, WeaponType, PickupClass;
 
 	void Resolve();
+	void SetInitialVolume(FUSObject* Actor, FUSObject* Volume) const;
+	FUSObject* PhysicsVolumeAt(FUSObject* LevelInfo, const FVector& Point) const;
+	/** UE2 computes ownership from the top controller's player before reading a bunch. */
+	void UpdateNetOwner(FUSObject* Actor) const;
+	void SetActorOwner(FUSObject* Actor, FUSObject* NewOwner) const;
+	void NotifyOwner(FUSObject* Child, FName EventName) const;
 };
 
 FUSEngineProps& USProps();
@@ -93,6 +99,7 @@ public:
 
 	// FUSWorld
 	virtual FUSGameWorld* AsGameWorld() override { return this; }
+	virtual UWorld* GetPresentationWorld() override { return World.Get(); }
 	virtual FUSObject* SpawnActor(FUSClass* Class, FUSObject* Owner, FName Tag, const FUSVector* Location, const FUSRotator* Rotation, FUSObject* Spawner) override;
 	virtual bool DestroyActor(FUSObject* Actor) override;
 
@@ -158,6 +165,7 @@ private:
 	FUSClass* LoadClass(const TCHAR* Path);
 
 	TWeakObjectPtr<UWorld> World;
+	FUSObject* LocalClient = nullptr;
 	TWeakObjectPtr<AArenaGameMode> GameMode;
 	TMap<TWeakObjectPtr<AActor>, FUSObject*> Proxies;
 	TMap<FUSObject*, FUSActorLink*> Links;

@@ -29,8 +29,8 @@ public:
 	float ReadFloat();
 	/** UE2 FCompactIndex (1 to 5 bytes). */
 	int32 ReadCompactIndex();
-	/** UE2 FString: compact length (negative: UTF-16), characters, terminating zero. */
-	FString ReadString();
+	/** Read display text, optionally retaining the original UE2 characters for script properties. */
+	FString ReadString(FString* OutScriptText = nullptr);
 	/** The next Count bits as a new reader. */
 	FUE2BitReader ReadBits(int64 Count);
 

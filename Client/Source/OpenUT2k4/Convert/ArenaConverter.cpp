@@ -432,10 +432,11 @@ bool FArenaConverter::Run(FOptions Options)
 		ArenaConvLocalization::CopyAll(Install, Out);
 	}
 	// the script packages the UnrealScript runtime loads (ArenaConvScripts.h)
-	if (!bCancel.Load())
+	bool bScriptsOK = true;
+	if (!bCancel.Load() && ArenaConvScripts::CanRefresh(Install))
 	{
 		SetStage(TEXT("Script packages"));
-		ArenaConvScripts::CopyAll(Install, Out, &bCancel);
+		bScriptsOK = ArenaConvScripts::CopyAll(Install, Out, &bCancel);
 	}
 	SetStage(TEXT("Finishing textures"));
 	Commit();
@@ -445,6 +446,8 @@ bool FArenaConverter::Run(FOptions Options)
 	{
 		return Finish(false, FString());
 	}
+
+	if (!bScriptsOK) return Finish(false, TEXT("Cannot update script packages in the content cache. See the converter log for details."));
 
 	// ---- cache-side material support and game data ----
 	SetStage(TEXT("Material data"));

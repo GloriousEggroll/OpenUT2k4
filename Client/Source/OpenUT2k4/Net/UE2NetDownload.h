@@ -112,6 +112,8 @@ public:
 	TArray<FString> StockMissing;
 	/** Maps converted by this pass (from the converter). */
 	TArray<FString> ConvertedMaps;
+	/** Reason this pass could not start converting the server's local map. */
+	FString MapConversionProblem;
 
 private:
 	/** Aborted: the join was cancelled (connection closed); never reports IsDone, so the join does not go on. */
@@ -134,7 +136,7 @@ private:
 	 * Gives the script runtime the net cache's code packages of this server (downloaded now or on an earlier join), so
 	 * imports between them resolve by name: a mod's classes extend another mod's (WS3SPN's player extends WSUTComp's).
 	 */
-	void RegisterScriptPackages();
+	void FinishPackageRegistration();
 	bool StartHttp(FItem& Item);
 	bool StartChannel(FItem& Item);
 	void OnFileData(int32 Channel, const TArray<uint8>& Data, bool bClose);

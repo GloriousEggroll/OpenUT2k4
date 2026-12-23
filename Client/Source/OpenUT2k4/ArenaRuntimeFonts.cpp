@@ -38,9 +38,17 @@ namespace ArenaRuntimeFontsLocal
 		}));
 	}
 
+	struct FFontVariant
+	{
+		TStrongObjectPtr<UFont> Font;
+		FString ObjectPath;
+		uint64 LastUsed = 0;
+	};
+
 	struct FFontCache
 	{
 		TMap<FString, TStrongObjectPtr<UFont>> Fonts;
+		TMap<FString, FFontVariant> Variants;
 		/** Lower-case object path -> time of the last failed attempt (retried after RetrySeconds). */
 		TMap<FString, double> Misses;
 		/** Lower-case "<pkg>/<name>.json" -> file, for case-insensitive lookups. */
@@ -176,6 +184,19 @@ namespace ArenaRuntimeFontsLocal
 		UE_LOG(LogOpenUT2k4, Log, TEXT("RuntimeContent: font %s (%d characters, %d pages, height %.0f)"), *ObjectPath, Font->Characters.Num(),
 			Font->Textures.Num(), Font->GetMaxCharHeight());
 		return Font;
+	}
+}
+
+void ArenaRuntimePrivate::AppendLoadedFontSources(TSet<FString>& Paths)
+{
+	const auto& C = ArenaRuntimeFontsLocal::Cache();
+	for (const auto& Font : C.Fonts)
+	{
+		if (Font.Value.Get()) Paths.Add(Font.Key);
+	}
+	for (const auto& Variant : C.Variants)
+	{
+		if (Variant.Value.Font.Get()) Paths.Add(Variant.Value.ObjectPath);
 	}
 }
 
@@ -556,12 +577,7 @@ UFont* ArenaRuntimeContent::LoadFontAtHeight(const FString& ObjectPath, int32 Pi
 	{
 		return nullptr;
 	}
-	struct FVariant
-	{
-		TStrongObjectPtr<UFont> Font;
-		uint64 LastUsed = 0;
-	};
-	static TMap<FString, FVariant> Variants;
+	auto& Variants = Cache().Variants;
 	static TMap<FString, double> VariantMisses;
 	static uint64 Clock = 0;
 	const int32 Cell = GetFontCellHeight(ObjectPath);
@@ -572,7 +588,7 @@ UFont* ArenaRuntimeContent::LoadFontAtHeight(const FString& ObjectPath, int32 Pi
 	const int32 Height = PixelHeight > 0 ? FMath::Clamp(PixelHeight, 4, 512) : Cell;
 	const FString Key = FString::Printf(TEXT("%s@%d"), *ObjectPath.ToLower(), Height);
 	++Clock;
-	if (FVariant* Found = Variants.Find(Key))
+	if (FFontVariant* Found = Variants.Find(Key))
 	{
 		Found->LastUsed = Clock;
 		return Found->Font.Get();
@@ -597,7 +613,7 @@ UFont* ArenaRuntimeContent::LoadFontAtHeight(const FString& ObjectPath, int32 Pi
 	{
 		FString Oldest;
 		uint64 OldestUse = MAX_uint64;
-		for (const TPair<FString, FVariant>& V : Variants)
+		for (const TPair<FString, FFontVariant>& V : Variants)
 		{
 			if (V.Value.LastUsed < OldestUse)
 			{
@@ -607,8 +623,9 @@ UFont* ArenaRuntimeContent::LoadFontAtHeight(const FString& ObjectPath, int32 Pi
 		}
 		Variants.Remove(Oldest);
 	}
-	FVariant& V = Variants.Add(Key);
+	FFontVariant& V = Variants.Add(Key);
 	V.Font = TStrongObjectPtr<UFont>(Font);
+	V.ObjectPath = ObjectPath.ToLower();
 	V.LastUsed = Clock;
 	return Font;
 }

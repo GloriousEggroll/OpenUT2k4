@@ -353,7 +353,8 @@ namespace ArenaConvUserContent
 			return true;
 		}
 		// and for the script packages (ArenaConvScripts)
-		if (ArenaConvScripts::NeedsUpdate(Options.CacheDir) && ArenaContent::IsUT2004Install(Options.InstallDir))
+		if (ArenaContent::IsUT2004Install(Options.InstallDir) && ArenaConvScripts::CanRefresh(Options.InstallDir)
+			&& ArenaConvScripts::NeedsUpdate(Options.CacheDir, Options.InstallDir))
 		{
 			return true;
 		}
@@ -650,6 +651,12 @@ namespace ArenaConvUserContent
 			const FString StockFile = Mgr.FindFile(Name);
 			const bool bSame = PF.FileSize(*F) == PF.FileSize(*StockFile);
 			const bool bMap = FPaths::GetExtension(F, true).ToLower() == TEXT(".ut2");
+			if (bMap && !Options.MatchedMapFile.IsEmpty() && FPaths::IsSamePath(F, Options.MatchedMapFile)
+				&& FPaths::IsSamePath(F, StockFile))
+			{
+				UserPkgs.Add(Name.ToLower(), &ByFile[FPaths::GetCleanFilename(F).ToLower()]);
+				continue;
+			}
 			if (bMap)
 			{
 				ShadowedMaps.Add(Name.ToLower());
@@ -1161,10 +1168,16 @@ namespace ArenaConvUserContent
 			ArenaConvLocalization::CopyAll(FPaths::ConvertRelativePathToFull(Options.InstallDir), Out);
 		}
 		// script packages missing from an older cache (ArenaConverterVersions::ScriptsVersion): copy only those
-		if (!Cancelled() && Options.bMaintenance && ArenaConvScripts::NeedsUpdate(Out) && ArenaContent::IsUT2004Install(Options.InstallDir))
+		if (!Cancelled() && Options.bMaintenance && ArenaContent::IsUT2004Install(Options.InstallDir)
+			&& ArenaConvScripts::CanRefresh(Options.InstallDir) && ArenaConvScripts::NeedsUpdate(Out, Options.InstallDir))
 		{
 			Report(TEXT("Updating script packages"), FString(), 0.2f);
-			ArenaConvScripts::CopyAll(FPaths::ConvertRelativePathToFull(Options.InstallDir), Out, Cancel);
+			if (!ArenaConvScripts::CopyAll(FPaths::ConvertRelativePathToFull(Options.InstallDir), Out, Cancel))
+			{
+				S.bCancelled = Cancelled();
+				if (!S.bCancelled) S.FatalError = TEXT("Cannot update script packages in the content cache. See the converter log for details.");
+				return false;
+			}
 		}
 		State.Set(TEXT("schema_failed"), SchemaFailed);
 		if (UpdatedMaps.Num())

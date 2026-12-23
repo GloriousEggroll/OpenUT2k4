@@ -4,6 +4,12 @@
 #include "Sound/SoundWave.h"
 #include "ArenaRuntimeAudio.generated.h"
 
+namespace ArenaRuntimeAudio
+{
+	/** Measure the original samples without decoding or starting playback. */
+	float WaveDuration(TConstArrayView<uint8> Bytes);
+}
+
 /** Sample data shared by every playing instance of a runtime sound. */
 struct FArenaRuntimeAudioData
 {

@@ -1,4 +1,5 @@
 #include "ArenaConvPackage.h"
+#include "ArenaConvScripts.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformFileManager.h"
 #include "Async/MappedFileHandle.h"
@@ -1508,9 +1509,12 @@ const TArray<int32>* FConvPackage::Children(int32 Ei)
 // ---------------------------------------------------------------------------------------------
 // manager
 
-FConvPackageManager::FConvPackageManager(const FString& InGameDir)
+FConvPackageManager::FConvPackageManager(const FString& InGameDir, TArray<FString>* OutSearchFiles)
 	: GameDir(FPaths::ConvertRelativePathToFull(InGameDir))
 {
+	if (OutSearchFiles) OutSearchFiles->Reset();
+	const FString& Root = GameDir;
+	TArray<TPair<FString, FString>> SearchPaths;
 	IFileManager& FM = IFileManager::Get();
 	// case-insensitive child lookup (Linux installs may mix cases)
 	auto FindChild = [&FM](const FString& Dir, const FString& Child) -> FString
@@ -1532,7 +1536,7 @@ FConvPackageManager::FConvPackageManager(const FString& InGameDir)
 		});
 		return Found;
 	};
-	const FString System = FindChild(GameDir, TEXT("System"));
+	const FString System = FindChild(Root, TEXT("System"));
 	FString Ini;
 	for (const TCHAR* Cand : { TEXT("UT2004.ini"), TEXT("Default.ini") })
 	{
@@ -1587,8 +1591,8 @@ FConvPackageManager::FConvPackageManager(const FString& InGameDir)
 			{ TEXT("Music"), TEXT(".umx") }, { TEXT("StaticMeshes"), TEXT(".usx") }, { TEXT("Animations"), TEXT(".ukx") }, { TEXT("Saves"), TEXT(".uvx") } };
 		for (const auto& D : Defaults)
 		{
-			const FString C = FindChild(GameDir, D.Key);
-			SearchPaths.Emplace(C.IsEmpty() ? GameDir / D.Key : C, D.Value);
+			const FString C = FindChild(Root, D.Key);
+			SearchPaths.Emplace(C.IsEmpty() ? Root / D.Key : C, D.Value);
 		}
 	}
 	for (const TPair<FString, FString>& SP : SearchPaths)
@@ -1599,17 +1603,30 @@ FConvPackageManager::FConvPackageManager(const FString& InGameDir)
 		}
 		TArray<FString> Files;
 		FM.FindFiles(Files, *(SP.Key / TEXT("*")), true, false);
-		Files.Sort();
+		Files.RemoveAll([&SP](const FString& F)
+		{
+			return !FPaths::GetExtension(F, true).Equals(SP.Value, ESearchCase::IgnoreCase);
+		});
+		const FString& Folder = SP.Key;
+		if (OutSearchFiles)
+		{
+			for (const FString& Leaf : Files) OutSearchFiles->Add(Folder / Leaf);
+		}
+		Files.Sort([](const FString& A, const FString& B) { return FCString::Strcmp(*A, *B) < 0; });
 		for (const FString& F : Files)
 		{
-			if (FPaths::GetExtension(F, true).ToLower() != SP.Value)
-			{
-				continue;
-			}
 			const FString Key = FPaths::GetBaseFilename(F).ToLower();
-			if (!FileIndex.Contains(Key))
+			if (FString* Current = FileIndex.Find(Key))
 			{
-				FileIndex.Add(Key, SP.Key / F);
+				// Preserve the search path order, including for shadowed user scripts.
+				if (F.EndsWith(TEXT(".u")) && Current->EndsWith(TEXT(".u"))
+					&& FPaths::GetPath(*Current).Equals(Folder, ESearchCase::CaseSensitive)
+					&& ArenaConvScripts::PreferScript(Folder / F, *Current))
+					*Current = Folder / F;
+			}
+			else
+			{
+				FileIndex.Add(Key, Folder / F);
 			}
 		}
 	}

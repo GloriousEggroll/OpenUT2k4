@@ -213,7 +213,7 @@ namespace ArenaRuntimeAudio
 	uint16 ReadU16(const uint8* P) { return uint16(P[0] | (P[1] << 8)); }
 
 	/** RIFF/WAVE with PCM 8/16/24/32 bit or float32 -> int16 interleaved. */
-	bool ParseWav(const TArray<uint8>& Bytes, FArenaRuntimeAudioData& Out)
+	bool ParseWav(TConstArrayView<uint8> Bytes, float& Duration, FArenaRuntimeAudioData* Out)
 	{
 		if (Bytes.Num() < 12 || FMemory::Memcmp(Bytes.GetData(), "RIFF", 4) != 0 || FMemory::Memcmp(Bytes.GetData() + 8, "WAVE", 4) != 0)
 		{
@@ -251,12 +251,14 @@ namespace ArenaRuntimeAudio
 			return false;
 		}
 		const int32 BytesPerSample = Bits / 8;
-		if (BytesPerSample <= 0 || (Format == 3 && Bits != 32))
+		if ((Bits != 8 && Bits != 16 && Bits != 24 && Bits != 32) || (Format == 3 && Bits != 32))
 		{
 			return false;
 		}
 		const int64 NumSamples = PcmBytes / BytesPerSample / Channels * Channels;
-		Out.Pcm.SetNumUninitialized(NumSamples);
+		Duration = float(NumSamples / Channels) / Rate;
+		if (!Out) return true;
+		Out->Pcm.SetNumUninitialized(NumSamples);
 		for (int64 i = 0; i < NumSamples; ++i)
 		{
 			const uint8* S = PcmData + i * BytesPerSample;
@@ -275,11 +277,17 @@ namespace ArenaRuntimeAudio
 			case 32: V = int32(ReadU32(S)) >> 16; break;
 			default: return false;
 			}
-			Out.Pcm[i] = int16(FMath::Clamp(V, -32768, 32767));
+			Out->Pcm[i] = int16(FMath::Clamp(V, -32768, 32767));
 		}
-		Out.NumChannels = Channels;
-		Out.SampleRate = Rate;
+		Out->NumChannels = Channels;
+		Out->SampleRate = Rate;
 		return true;
+	}
+
+	float WaveDuration(TConstArrayView<uint8> Bytes)
+	{
+		float Seconds = 0.f;
+		return ParseWav(Bytes, Seconds, nullptr) ? Seconds : 0.f;
 	}
 
 	UArenaRuntimeSoundWave* MakeWave(const FString& Name, FDataPtr Data, float Duration, bool bLooping)
@@ -411,14 +419,10 @@ USoundBase* ArenaRuntimePrivate::BuildSound(const FString& ObjectPath)
 		Duration = Info.Duration;
 		Data->Ogg = MoveTemp(Bytes);
 	}
-	else if (!ParseWav(Bytes, *Data))
+	else if (!ParseWav(Bytes, Duration, Data.Get()))
 	{
 		UE_LOG(LogOpenUT2k4, Warning, TEXT("RuntimeContent: unsupported wav %s"), *Path);
 		return nullptr;
-	}
-	else
-	{
-		Duration = float(Data->Pcm.Num() / Data->NumChannels) / Data->SampleRate;
 	}
 	bool bLoop = false;
 	const TSharedPtr<FJsonObject>* Loop = nullptr;

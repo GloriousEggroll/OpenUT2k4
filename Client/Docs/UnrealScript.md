@@ -94,7 +94,10 @@ result buffer if one is given; `Let` evaluates the left side for its address and
 * Function calls: script functions get a frame whose locals come from a bump-allocated VM stack; parameters are
   evaluated in the caller's context, out parameters are copied back. Natives read their own parameters from the
   bytecode stream (UE2 `P_GET_*` style), which also works for natives called from C++ (their script is a
-  `NativeParm` list).
+  `NativeParm` list). An array read on a returned struct can see an instance field after aliased
+  `out` arguments have been copied back. Assigning the struct first preserves its original value.
+  A temporary struct owns its data through the array read. This can retain a local string or array
+  where the original Linux runtime returns an empty value after the function exits.
 * Virtual calls look up the function by name in the current state (state inheritance chain), then the class chain
   (per-class/state hash maps). `Global.` calls skip states; `Super.` calls are final calls. Singular functions and
   `Enable`/`Disable` follow UE2; `ignores` of non-probe functions works (the compiler made them empty overrides),
@@ -106,6 +109,19 @@ result buffer if one is given; `Let` evaluates the left side for its address and
   `FinishInterpolation`, `MoveTo`/`MoveToward` complete on the next tick for now.
 * Iterators (`ForEach AllActors / DynamicActors / RadiusActors / VisibleActors / ...`) are natives looping over the
   body like UE2's `PRE_ITERATOR/POST_ITERATOR`.
+  `AllObjects` and `GetReferencers` visit shared metadata and the current world's objects in registration order.
+  Objects created by a loop can be visited later in that loop. On exhaustion `AllObjects` clears the output on
+  retail, 3374 preview 23 and RC3. Previews 9 and 17 preserve the variable. Breaking out of the loop keeps the current value.
+* [3374 preview 23](https://github.com/OldUnreal/UT2004Patches/releases/tag/3374-preview-23) added
+  `AllPackageFiles(out FileName, optional FileExt, optional Prefix)`. It enumerates mounted game files in search
+  order and returns names without paths or extensions. Filters are literal and case-insensitive. Use `ut2` for maps.
+  Matching files appear once for each configured search path, including repeated paths, case variants and
+  different extensions. Name lookup follows the first matching path. The runtime resolves the installation's
+  search paths before using cached copies of System scripts. An unmounted backup folder contributes no packages.
+  The VM limits the list to supported game content and keeps saved games and configuration files private.
+* Loading an asset also resolves its exported package group. Material properties come from the source export
+  when available, so texture dimensions and formats remain available to scripts with rendering disabled.
+  The network client registers live font, mesh, animation, sound and material assets from verified packages.
 * Timers (`SetTimer`), `Tick` (only for classes that define it), dynamic arrays, strings, structs, delegates,
   `new`, `Spawn`, casts, defaults, enums and consts are supported. Replication blocks are ignored (single player
   and listen server only for now: script runs on the server).
@@ -216,7 +232,10 @@ Game hooks (one line each, no-ops without script): `AArenaGameMode::InitGame` (`
 * Every token of the UT2004 set is implemented; all Core.Object natives (190) are implemented; 124 Engine natives
   that matter for gameplay script are still missing (Karma physics, skeletal animation queries, AI path finding
   `FindPathTo*`, music streams, `TraceActors`, `GetMapName/GetNextSkin`, savegames) — they log once and return zero.
-* `-UScriptTest`: 30 checks, all passing: struct layouts, natives called from C++, stock script functions with known
+* The staged Linux build passed all 945 `-UScriptTest` checks across five installations. Retail 3369 and
+  3374 previews 9 and 17 each ran 187 checks, preview 23 ran 189 and RC3 ran 195. The suite covers
+  package search paths, asset groups, fixed and dynamic array returns, struct layouts, natives called from C++,
+  stock script functions with known
   results (`Object.GetItemName/ReplaceText/RandRange`, `GameInfo.ParseOption/HasOption/GrabOption/GetKeyValue/
   ParseKillMessage`, `StreamBase.RevInStr/ParseDirectories`, `LocalMessage.GetLifeTime`, switch on strings with
   localized text (`MutInstaGib.GetDescriptionText`), class context + dynamic arrays (`UT2K4LadderInfo.LengthOfLadder`,

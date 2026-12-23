@@ -158,7 +158,10 @@ bool UE2Codec::WriteProperty(FUE2BitWriter& W, FUSProperty* Prop, const FUE2NetV
 		W.WriteFloat(Value ? (Value->Kind == FUE2NetValue::EKind::Float ? Value->F : float(Value->I)) : 0.f);
 		return true;
 	case EUSType::Str:
-		W.WriteString(Value ? Value->S : FString());
+		W.WriteString(Value ? Value->GetScriptText() : FString());
+		return true;
+	case EUSType::Array:
+		// UArrayProperty::NetSerializeItem succeeds without writing any bits.
 		return true;
 	case EUSType::Name:
 	{
@@ -276,8 +279,10 @@ bool UE2Codec::ReadProperty(FUE2BitReader& R, FUSProperty* Prop, FUE2NetValue& O
 		Out.F = R.ReadFloat();
 		break;
 	case EUSType::Str:
-		Out.Kind = FUE2NetValue::EKind::Str;
-		Out.S = R.ReadString();
+		Out.ReadText(R);
+		break;
+	case EUSType::Array:
+		Out.Kind = FUE2NetValue::EKind::Array;
 		break;
 	case EUSType::Name:
 	{
@@ -408,7 +413,8 @@ bool UE2Codec::WriteFunctionParams(FUE2BitWriter& W, FUSFunction* Function, cons
 			W.WriteBit(V && V->I != 0);
 			continue;
 		}
-		const bool bPresent = V && V->Kind != FUE2NetValue::EKind::None;
+		const bool bPresent = V && V->Kind != FUE2NetValue::EKind::None &&
+			(P->Type != EUSType::Array || V->I > 0);
 		W.WriteBit(bPresent);
 		if (bPresent && !WriteProperty(W, P, V, Ctx))
 		{

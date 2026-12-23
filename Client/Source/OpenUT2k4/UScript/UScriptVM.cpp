@@ -14,6 +14,7 @@ namespace USVM
 	FUSNativeFunc GNatives[4096] = {};
 	uint64 GStatCalls = 0;
 	uint64 GStatTokens = 0;
+	uint64 GStatObjectVisits = 0;
 	uint64 GStatAborts = 0;
 }
 
@@ -68,6 +69,37 @@ namespace
 		}
 	};
 	FUSVMStack GStack;
+
+	// Statement scratch is reused and only its first 64 bytes are cleared.
+	// Give nontrivial or large function results their own lifetime instead.
+	struct FDiscardedReturn
+	{
+		FUSVMStack::FMark Mark;
+		FUSProperty* Property = nullptr;
+		uint8* Data = nullptr;
+
+		bool Prepare(FUSFrame& Stack, FUSFunction* Function, void*& Result)
+		{
+			Property = Function ? Function->ReturnProperty : nullptr;
+			if (!Property || (!Property->NeedsDestruct() && Property->GetSize() <= 64)) return true;
+			Mark = GStack.Mark();
+			Data = GStack.Alloc(int64(Property->ElementSize) * Property->ArrayDim);
+			if (!Data)
+			{
+				USVM::ScriptError(&Stack, TEXT("Function return value too large"));
+				return false;
+			}
+			Result = Data;
+			return true;
+		}
+
+		~FDiscardedReturn()
+		{
+			if (!Data) return;
+			Property->DestroyComplete(Data);
+			GStack.Pop(Mark);
+		}
+	};
 
 	/** Typed temporary (zeroed, destroyed with its property when known). */
 	struct FTemp
@@ -165,15 +197,28 @@ void FUSFrame::Step(FUSObject* Context, void* Result)
 {
 	const uint8 B = *Code++;
 	++USVM::GStatTokens;
+	if (B >= USToken::ExtendedNative)
+	{
+		FDiscardedReturn Discard;
+		if (Result && Result == DiscardResult)
+		{
+			const int32 Index = B < USToken::FirstNative ? ((B - USToken::ExtendedNative) << 8) | *Code : B;
+			if (!Discard.Prepare(*this, GRT->NativeDecls[Index], Result)) return;
+		}
+		if (FUSNativeFunc F = USVM::GNatives[B]) F(Context, *this, Result);
+		else
+		{
+			extern void USCallMissingNativeByIndex(int32 Index, FUSObject* Self, FUSFrame& Stack, void* Result);
+			USCallMissingNativeByIndex(B, Context, *this, Result);
+		}
+		// The last argument's address is not the native's return value.
+		USVM::GProperty = nullptr;
+		USVM::GPropAddr = nullptr;
+		return;
+	}
 	if (FUSNativeFunc F = USVM::GNatives[B])
 	{
 		F(Context, *this, Result);
-		return;
-	}
-	extern void USCallMissingNativeByIndex(int32 Index, FUSObject* Self, FUSFrame& Stack, void* Result);
-	if (B >= USToken::FirstNative)
-	{
-		USCallMissingNativeByIndex(B, Context, *this, Result);
 		return;
 	}
 	USVM::ScriptError(this, FString::Printf(TEXT("Unknown token 0x%02X"), B));
@@ -204,6 +249,27 @@ void USVM::ScriptError(const FUSFrame* Stack, const FString& Message)
 // Missing natives
 // =============================================================================================
 
+namespace
+{
+	bool ReadExpr(FUSStruct* Node, const uint8*& Code, const uint8* End, FUSClass* Ctx, FUSExprType& Type);
+
+	bool ReadFrameExpr(FUSFrame& Stack, const uint8*& Code, FUSClass* Ctx, FUSExprType& Type, const uint8* End = nullptr)
+	{
+		const uint8* Begin = Stack.Node->Script.GetData();
+		const uint8* ScriptEnd = Begin + Stack.Node->Script.Num();
+		if (!End)
+		{
+			End = ScriptEnd;
+		}
+		if (Code >= Begin && Code < End && End <= ScriptEnd && ReadExpr(Stack.Node, Code, End, Ctx, Type))
+		{
+			return true;
+		}
+		USVM::ScriptError(&Stack, TEXT("Invalid or excessively nested script expression"));
+		return false;
+	}
+}
+
 static void USSkipParmsGeneric(FUSFrame& Stack, FUSFunction* Decl)
 {
 	int32 i = 0;
@@ -218,7 +284,10 @@ static void USSkipParmsGeneric(FUSFrame& Stack, FUSFunction* Decl)
 		else
 		{
 			const uint8* Peek = Stack.Code;
-			T.Type = USVM::InferExpr(Stack.Node, Peek, Stack.Object ? Stack.Object->Class : nullptr);
+			if (!ReadFrameExpr(Stack, Peek, Stack.Object ? Stack.Object->Class : nullptr, T.Type))
+			{
+				return;
+			}
 		}
 		Stack.Step(Stack.Object, T.Buffer);
 		++i;
@@ -262,6 +331,42 @@ void USCallMissingNativeByIndex(int32 Index, FUSObject* Self, FUSFrame& Stack, v
 // Token handlers
 // =============================================================================================
 
+FUSObject* USVM::ConstructScriptObject(FUSObject* Self, FUSFrame& Stack, FUSObject* ClassObj,
+	FUSObject* Outer, FName Name, uint32 ObjFlags)
+{
+	if (!ClassObj || !(ClassObj->Flags & USF_Field) || !ClassObj->Class || ClassObj->Class->Name != TEXT("Class"))
+	{
+		ScriptWarn(&Stack, TEXT("new: class is None"));
+		return nullptr;
+	}
+	FUSClass* Cls = static_cast<FUSClass*>(ClassObj);
+	if (!Cls->EnsureLoaded() || (Cls->ClassFlags & USFlags::CLASS_Abstract))
+	{
+		ScriptWarn(&Stack, FString::Printf(TEXT("new: cannot create %s"), *Cls->GetName()));
+		return nullptr;
+	}
+	if (GRT->ActorClass && Cls->IsChildOf(GRT->ActorClass))
+	{
+		ScriptWarn(&Stack, FString::Printf(TEXT("new: %s is an actor (use Spawn)"), *Cls->GetName()));
+		return nullptr;
+	}
+	if (ObjFlags & ~USFlags::RF_ScriptMask)
+	{
+		ScriptWarn(&Stack, TEXT("new: unsupported object flags"));
+	}
+	FUSObject* Obj = FUSWorld::ForCall(Self, Stack).ConstructObject(Cls, Outer, Name, ObjFlags & USFlags::RF_ScriptMask);
+	if (Obj)
+	{
+		Obj->Flags |= USF_ScriptOwned;
+		if (GOnNewObject) GOnNewObject(Obj);
+		if (FUSFunction* Created = FindFunction(Obj, TEXT("Created")))
+		{
+			ProcessEvent(Obj, Created, nullptr);
+		}
+	}
+	return Obj;
+}
+
 namespace USExec
 {
 	using namespace USVM;
@@ -281,6 +386,19 @@ namespace USExec
 	{
 		FUSProperty* P = static_cast<FUSProperty*>(Stack.ReadObject());
 		GProperty = P;
+		if (Self && !Self->Data)
+		{
+			if (const void* Field = Self->IdentityField(P))
+			{
+				// Metadata has no script instance layout. Never expose a writable pointer to its identity.
+				GPropAddr = nullptr;
+				if (Result)
+				{
+					P->CopySingle(Result, Field);
+				}
+				return;
+			}
+		}
 		if (Self && !Self->Data && (Self->Flags & USF_Placeholder))
 		{
 			GRT->MaterializePlaceholder(Self); // a texture's USize ... (the content behind it gives the values)
@@ -396,11 +514,16 @@ namespace USExec
 
 	US_NATIVE(execCase)
 	{
-		// fall through into the next case: skip its value
+		// Fall-through evaluates the case expression (including side effects).
 		const uint16 Next = Stack.ReadWord();
 		if (Next != 0xFFFF)
 		{
-			SkipExpr(Stack.Code);
+			FTemp Ignored;
+			const uint8* End = Stack.Code;
+			if (ReadFrameExpr(Stack, End, Self ? Self->Class : nullptr, Ignored.Type))
+			{
+				Stack.Step(Stack.Object, Ignored.Buffer);
+			}
 		}
 	}
 
@@ -480,7 +603,10 @@ namespace USExec
 			ScriptWarn(&Stack, TEXT("Attempt to assign variable through None"));
 			FTemp T;
 			const uint8* Peek = Stack.Code;
-			T.Type = InferExpr(Stack.Node, Peek, Self ? Self->Class : nullptr);
+			if (!ReadFrameExpr(Stack, Peek, Self ? Self->Class : nullptr, T.Type))
+			{
+				return;
+			}
 			Stack.Step(Stack.Object, T.Buffer);
 			return;
 		}
@@ -549,13 +675,86 @@ namespace USExec
 		}
 	}
 
+	// A returned struct may own an array or a string. Keep a temporary struct
+	// alive through the element read, without making a second copy of the array.
+	// Ordinary variables can supply the address directly.
+	struct FStructMemberValue
+	{
+		const FUSVMStack::FMark Mark = GStack.Mark();
+		FUSStruct* Owner = nullptr;
+		uint8* Buffer = nullptr;
+		bool bTemporary = false;
+
+		FStructMemberValue(FUSObject* Self, FUSFrame& Stack, bool bSelectArray)
+		{
+			if (bSelectArray)
+			{
+				++Stack.Code; // StructMember
+				++GStatTokens;
+			}
+			FUSProperty* P = static_cast<FUSProperty*>(Stack.ReadObject());
+			Owner = P && P->Outer && (P->Outer->Flags & USF_Field) ? static_cast<FUSStruct*>(P->Outer) : nullptr;
+			GProperty = nullptr;
+			GPropAddr = nullptr;
+			if (!Owner || P->Offset < 0 || P->ElementSize <= 0 || P->ArrayDim <= 0 ||
+				P->Offset + int64(P->ElementSize) * P->ArrayDim > Owner->PropertiesSize)
+			{
+				ScriptError(&Stack, TEXT("Invalid struct member"));
+				return;
+			}
+			const uint8 Op = *Stack.Code;
+			const bool bDirect = Op == USToken::InstanceVariable || Op == USToken::LocalVariable ||
+				Op == USToken::DefaultVariable || Op == USToken::NativeParm;
+			if (!bSelectArray || !bDirect)
+			{
+				Buffer = GStack.Alloc(Owner->PropertiesSize);
+				if (!Buffer)
+				{
+					ScriptError(&Stack, TEXT("Struct value too large"));
+					return;
+				}
+			}
+			TGuardValue<void*> ReadTarget(Stack.ArrayOwnerResult, bSelectArray ? Buffer : nullptr);
+			Stack.Step(Self, Buffer);
+			if (GAbort)
+			{
+				GProperty = nullptr;
+				GPropAddr = nullptr;
+				return;
+			}
+			if (GPropAddr)
+			{
+				GPropAddr += P->Offset;
+			}
+			else if (bSelectArray && Buffer)
+			{
+				GPropAddr = Buffer + P->Offset;
+				bTemporary = true;
+			}
+			GProperty = P;
+		}
+
+		~FStructMemberValue()
+		{
+			if (bTemporary)
+			{
+				GProperty = nullptr;
+				GPropAddr = nullptr;
+			}
+			if (Buffer) Owner->DestroyValue(Buffer);
+			GStack.Pop(Mark);
+		}
+	};
+
 	US_NATIVE(execArrayElement)
 	{
 		USP_GET_INT(Index);
 		GProperty = nullptr;
 		GPropAddr = nullptr;
-		Stack.Step(Self, nullptr);
-		if (GPropAddr && GProperty)
+		TOptional<FStructMemberValue> Member;
+		if (Result && *Stack.Code == USToken::StructMember) Member.Emplace(Self, Stack, true);
+		else Stack.Step(Self, nullptr);
+		if (!GAbort && GProperty && GPropAddr)
 		{
 			if (Index >= GProperty->ArrayDim || Index < 0)
 			{
@@ -563,19 +762,69 @@ namespace USExec
 				Index = FMath::Clamp(Index, 0, GProperty->ArrayDim - 1);
 			}
 			GPropAddr += Index * GProperty->ElementSize;
-			if (Result)
-			{
-				GProperty->CopySingle(Result, GPropAddr);
-			}
+			if (Result) GProperty->CopySingle(Result, GPropAddr);
 		}
 	}
+
+	// Plain variables can be indexed in place. A function can return an array
+	// stored in a local or a temporary struct. Own that result until the final
+	// element has been copied, without exporting an address into a dead frame.
+	struct FArrayOperand
+	{
+		TOptional<FStructMemberValue> Member;
+		FUSScriptArray Value;
+		FUSProperty* TempProp = nullptr;
+		bool bUsingTemp = false;
+
+		FArrayOperand(FUSObject* Self, FUSFrame& Stack, bool bRead)
+		{
+			GProperty = nullptr;
+			GPropAddr = nullptr;
+			const uint8 Op = *Stack.Code;
+			if (bRead && Op == USToken::StructMember)
+			{
+				Member.Emplace(Self, Stack, true);
+				return;
+			}
+			if (!bRead || Op == USToken::LocalVariable || Op == USToken::InstanceVariable ||
+				Op == USToken::DefaultVariable || Op == USToken::NativeParm)
+			{
+				Stack.Step(Self, nullptr);
+				return;
+			}
+			FUSExprType T;
+			const uint8* End = Stack.Code;
+			if (!ReadFrameExpr(Stack, End, Self ? Self->Class : nullptr, T)) return;
+			if (!T.Prop || T.Type != EUSType::Array || !T.Prop->Inner)
+			{
+				ScriptError(&Stack, TEXT("Invalid array operand"));
+				return;
+			}
+			TempProp = T.Prop;
+			Stack.Step(Self, &Value);
+			if (!GPropAddr || GProperty != TempProp)
+			{
+				bUsingTemp = true;
+				GProperty = TempProp;
+				GPropAddr = reinterpret_cast<uint8*>(&Value);
+			}
+		}
+
+		~FArrayOperand()
+		{
+			if (bUsingTemp)
+			{
+				GProperty = nullptr;
+				GPropAddr = nullptr;
+			}
+			if (TempProp) TempProp->DestroySingle(&Value);
+		}
+	};
 
 	US_NATIVE(execDynArrayElement)
 	{
 		USP_GET_INT(Index);
-		GProperty = nullptr;
-		GPropAddr = nullptr;
-		Stack.Step(Self, nullptr);
+		FArrayOperand Operand(Self, Stack, Result != nullptr);
 		if (!GProperty || !GPropAddr || GProperty->Type != EUSType::Array)
 		{
 			GPropAddr = nullptr;
@@ -591,6 +840,7 @@ namespace USExec
 			{
 				ScriptWarn(&Stack, FString::Printf(TEXT("Accessed array '%s' out of bounds (%d/%d)"), *ArrayProp->GetName(), Index, A->Num));
 				GPropAddr = nullptr;
+				ZeroResult(Result, FUSExprType{Inner->Type, Inner});
 				return;
 			}
 			// assignment past the end grows the array
@@ -613,10 +863,8 @@ namespace USExec
 
 	US_NATIVE(execDynArrayLength)
 	{
-		GProperty = nullptr;
-		GPropAddr = nullptr;
-		Stack.Step(Self, nullptr);
-		FUSScriptArray* A = reinterpret_cast<FUSScriptArray*>(GPropAddr);
+		FArrayOperand Operand(Self, Stack, Result != nullptr);
+		FUSScriptArray* A = GProperty && GProperty->Type == EUSType::Array ? reinterpret_cast<FUSScriptArray*>(GPropAddr) : nullptr;
 		if (Result)
 		{
 			*static_cast<int32*>(Result) = A ? A->Num : 0;
@@ -640,10 +888,15 @@ namespace USExec
 		{
 			return;
 		}
-		if (Count < 0 || Index < 0 || Index > A->Num || Count > (1 << 24))
+		if (Count < 0 || Count > (1 << 24) - A->Num)
 		{
 			ScriptWarn(&Stack, FString::Printf(TEXT("Attempt to insert %d items at %d in an array of %d"), Count, Index, A->Num));
 			return;
+		}
+		if (Index < 0 || Index > A->Num)
+		{
+			ScriptWarn(&Stack, FString::Printf(TEXT("Attempt to insert %d items at %d in an array of %d"), Count, Index, A->Num));
+			Index = FMath::Clamp(Index, 0, A->Num);
 		}
 		const int32 ES = Prop->Inner->ElementSize;
 		const int32 NewNum = A->Num + Count;
@@ -670,10 +923,13 @@ namespace USExec
 		{
 			return;
 		}
-		if (Count < 0 || Index < 0 || Index + Count > A->Num)
+		if (Count < 0 || Index < 0 || Index >= A->Num || Count > A->Num - Index)
 		{
 			ScriptWarn(&Stack, FString::Printf(TEXT("Attempt to remove %d items at %d from an array of %d"), Count, Index, A->Num));
-			return;
+			if (Count < 0) return;
+			Index = FMath::Clamp(Index, 0, A->Num);
+			Count = FMath::Min(Count, A->Num - Index);
+			if (Count == 0) return;
 		}
 		FUSProperty* Inner = Prop->Inner;
 		const int32 ES = Inner->ElementSize;
@@ -694,48 +950,42 @@ namespace USExec
 		USP_GET_STR(NameStr);
 		USP_GET_INT(ObjFlags);
 		USP_GET_OBJECT(ClassObj);
-		FUSClass* Cls = static_cast<FUSClass*>(ClassObj);
-		if (!Cls || !(Cls->Flags & USF_Field))
-		{
-			ScriptWarn(&Stack, TEXT("new: class is None"));
-			return;
-		}
-		if (!Cls->EnsureLoaded() || (Cls->ClassFlags & USFlags::CLASS_Abstract))
-		{
-			ScriptWarn(&Stack, FString::Printf(TEXT("new: cannot create %s"), *Cls->GetName()));
-			return;
-		}
-		if (GRT->ActorClass && Cls->IsChildOf(GRT->ActorClass))
-		{
-			ScriptWarn(&Stack, FString::Printf(TEXT("new: %s is an actor (use Spawn)"), *Cls->GetName()));
-			return;
-		}
-		FUSWorld* W = (Self && Self->World) ? Self->World : &FUSWorld::Transient();
-		FUSObject* Obj = W->ConstructObject(Cls, Outer ? Outer : Self, NameStr.IsEmpty() ? NAME_None : FName(*NameStr));
-		if (Obj && USVM::GOnNewObject)
-		{
-			USVM::GOnNewObject(Obj);
-		}
-		if (Result)
-		{
-			*static_cast<FUSObject**>(Result) = Obj;
-		}
-		if (FUSFunction* Created = Obj ? FindFunction(Obj, TEXT("Created")) : nullptr)
-		{
-			ProcessEvent(Obj, Created, nullptr);
-		}
+		FUSObject* Obj = ConstructScriptObject(Self, Stack, ClassObj, Outer,
+			NameStr.IsEmpty() ? NAME_None : FName(*NameStr), uint32(ObjFlags));
+		if (Result) US_RESULT(FUSObject*) = Obj;
 	}
 
-	static void ContextSkip(FUSObject* Self, FUSFrame& Stack, void* Result, FUSClass* StaticClass)
+	static void ContextSkip(FUSFrame& Stack, void* Result, FUSClass* StaticClass)
 	{
-		ScriptWarn(&Stack, TEXT("Accessed None"));
-		const uint16 Skip = Stack.ReadWord();
-		Stack.Code++; // UE2 result size (our layout differs: the type is inferred instead)
-		const uint8* Inner = Stack.Code;
-		Stack.Code += Skip;
+		FString Message = TEXT("Accessed None");
+		if (GProperty)
+		{
+			Message += FString::Printf(TEXT(" '%s'"), *GProperty->GetName());
+			if (StaticClass)
+			{
+				Message += FString::Printf(TEXT(" (expected %s)"), *StaticClass->GetPathName());
+			}
+		}
+		ScriptWarn(&Stack, Message);
 		GPropAddr = nullptr;
 		GProperty = nullptr;
-		if (!Result)
+		const uint8* End = Stack.Node->Script.GetData() + Stack.Node->Script.Num();
+		if (End - Stack.Code < 3)
+		{
+			ScriptError(&Stack, TEXT("Incomplete context skip"));
+			return;
+		}
+		const uint16 Skip = Stack.ReadWord();
+		const uint8 ResultSize = *Stack.Code++;
+		const uint8* Inner = Stack.Code;
+		if (Skip > End - Inner)
+		{
+			ScriptError(&Stack, FString::Printf(TEXT("Context skip extends beyond script (%u bytes, %d remaining)"),
+				uint32(Skip), int32(End - Inner)));
+			return;
+		}
+		Stack.Code += Skip;
+		if (!Result || ResultSize == 0)
 		{
 			return;
 		}
@@ -748,7 +998,10 @@ namespace USExec
 		else
 		{
 			const uint8* P = Inner;
-			T = InferExpr(Stack.Node, P, StaticClass);
+			if (!ReadFrameExpr(Stack, P, StaticClass, T, Stack.Code))
+			{
+				return;
+			}
 			GTypeCache.Add(Inner, T);
 		}
 		ZeroResult(Result, T);
@@ -759,6 +1012,10 @@ namespace USExec
 		FUSObject* NewContext = nullptr;
 		GProperty = nullptr;
 		Stack.Step(Self, &NewContext);
+		if (GAbort)
+		{
+			return;
+		}
 		FUSProperty* CtxProp = GProperty;
 		if (LiveObject(NewContext))
 		{
@@ -768,15 +1025,21 @@ namespace USExec
 		else
 		{
 			FUSClass* StaticClass = (CtxProp && CtxProp->Type == EUSType::Object) ? CtxProp->PropertyClass : nullptr;
-			ContextSkip(Self, Stack, Result, StaticClass);
+			ContextSkip(Stack, Result, StaticClass);
 		}
 	}
 
 	US_NATIVE(execClassContext)
 	{
 		FUSObject* ClassObj = nullptr;
-		Stack.Step(Self, &ClassObj);
-		FUSClass* C = (ClassObj && (ClassObj->Flags & USF_Field)) ? static_cast<FUSClass*>(ClassObj) : nullptr;
+		GProperty = nullptr;
+		Stack.Step(Stack.Object, &ClassObj);
+		if (GAbort)
+		{
+			return;
+		}
+		FUSClass* C = (ClassObj && (ClassObj->Flags & USF_Field) && ClassObj->Class && ClassObj->Class->Name == TEXT("Class"))
+			? static_cast<FUSClass*>(ClassObj) : nullptr;
 		FUSObject* DO = C ? C->GetDefaultObject() : nullptr;
 		if (DO)
 		{
@@ -785,7 +1048,7 @@ namespace USExec
 		}
 		else
 		{
-			ContextSkip(Self, Stack, Result, nullptr);
+			ContextSkip(Stack, Result, nullptr);
 		}
 	}
 
@@ -939,23 +1202,49 @@ namespace USExec
 
 	US_NATIVE(execBoolVariable)
 	{
+		// VM booleans occupy a whole uint32. Read the value directly, including
+		// a member of a struct returned by value which has no lvalue address.
 		GPropAddr = nullptr;
-		Stack.Step(Self, nullptr);
-		if (Result)
-		{
-			*static_cast<uint32*>(Result) = (GPropAddr && *reinterpret_cast<uint32*>(GPropAddr)) ? 1u : 0u;
-		}
+		uint32 Value = 0;
+		Stack.Step(Self, Result ? &Value : nullptr);
+		if (Result) *static_cast<uint32*>(Result) = Value ? 1u : 0u;
 	}
 
 	US_NATIVE(execIterator)
 	{
+		const uint8* CallStart = Stack.Code;
 		const int32 Before = GIteratorRuns;
 		Stack.Step(Stack.Object, Result);
 		if (GIteratorRuns == Before && !GAbort)
 		{
-			// The iterator did not run (missing native / None context): skip the loop body.
-			const uint16 End = Stack.ReadWord();
-			Stack.Code = Stack.Node->Script.GetData() + End + 1;
+			// The end offset follows the iterator call. A None context can skip the whole
+			// loop, in which case Stack.Code already points at the next statement.
+			const uint8* EndField = CallStart;
+			FUSExprType Ignored;
+			if (!ReadFrameExpr(Stack, EndField, Self ? Self->Class : nullptr, Ignored))
+			{
+				return;
+			}
+			const TArray<uint8>& Script = Stack.Node->Script;
+			if (Script.GetData() + Script.Num() - EndField < 2)
+			{
+				ScriptError(&Stack, TEXT("Missing iterator end offset"));
+				return;
+			}
+			uint16 End;
+			FMemory::Memcpy(&End, EndField, sizeof(End));
+			if (!Script.IsValidIndex(End) || Script[End] != USToken::IteratorPop || Script.GetData() + End < EndField + sizeof(End))
+			{
+				ScriptError(&Stack, TEXT("Invalid iterator end offset"));
+				return;
+			}
+			const uint8* Pop = Script.GetData() + End;
+			if (Stack.Code != EndField && Stack.Code != Pop && Stack.Code != Pop + 1)
+			{
+				ScriptError(&Stack, TEXT("Iterator call ended outside its expected boundaries"));
+				return;
+			}
+			Stack.Code = Pop + 1;
 		}
 	}
 
@@ -993,32 +1282,16 @@ namespace USExec
 
 	US_NATIVE(execStructMember)
 	{
-		FUSProperty* P = static_cast<FUSProperty*>(Stack.ReadObject());
-		FUSStruct* S = (P && P->Outer && (P->Outer->Flags & USF_Field)) ? static_cast<FUSStruct*>(P->Outer) : nullptr;
-		const int32 Size = S ? FMath::Max(S->PropertiesSize, 16) : TempBufferSize;
-		const FUSVMStack::FMark Mark = GStack.Mark();
-		uint8* Buffer = GStack.Alloc(Size);
-		GPropAddr = nullptr;
-		Stack.Step(Self, Buffer);
-		if (GPropAddr && P)
+		FStructMemberValue Value(Self, Stack, false);
+		if (Result && GProperty && Value.Buffer)
 		{
-			GPropAddr += P->Offset;
+			GProperty->CopyComplete(Result, Value.Buffer + GProperty->Offset);
 		}
-		GProperty = P;
-		if (Result && P)
-		{
-			P->CopyComplete(Result, Buffer + P->Offset);
-		}
-		if (S)
-		{
-			S->DestroyValue(Buffer);
-		}
-		GStack.Pop(Mark);
 	}
 
 	US_NATIVE(execSwitch)
 	{
-		Stack.Code++; // UE2 size byte
+		const uint8 EncodedSize = *Stack.Code++;
 		const uint8* ExprCode = Stack.Code;
 		FUSExprType T;
 		if (FUSExprType* Cached = GTypeCache.Find(ExprCode))
@@ -1028,15 +1301,31 @@ namespace USExec
 		else
 		{
 			const uint8* P = ExprCode;
-			T = InferExpr(Stack.Node, P, Self ? Self->Class : nullptr);
+			if (!ReadFrameExpr(Stack, P, Self ? Self->Class : nullptr, T))
+			{
+				return;
+			}
 			GTypeCache.Add(ExprCode, T);
 		}
+		// A zero width denotes a string. For other values prefer the VM's layout
+		// (notably its pointers and names), falling back to the encoded UE2 width.
+		if (T.IsKnown() && ((EncodedSize == 0) != (T.Type == EUSType::Str) || T.Size() > TempBufferSize))
+		{
+			ScriptError(&Stack, TEXT("Invalid switch expression type or size"));
+			return;
+		}
+		if (!EncodedSize) T = FUSExprType{EUSType::Str};
 		FTemp SwitchValue;
 		SwitchValue.Type = T;
 		Stack.Step(Stack.Object, SwitchValue.Buffer);
 		for (int32 Guard = 0; Guard < 100000 && !GAbort; ++Guard)
 		{
-			Stack.Code++; // EX_Case
+			const int32 Offset = Stack.CodeOffset();
+			if (Offset < 0 || Offset > Stack.Node->Script.Num() - 3 || *Stack.Code++ != USToken::Case)
+			{
+				ScriptError(&Stack, TEXT("Invalid switch case"));
+				return;
+			}
 			const uint16 Next = Stack.ReadWord();
 			if (Next == 0xFFFF)
 			{
@@ -1046,7 +1335,12 @@ namespace USExec
 			CaseValue.Type = T;
 			Stack.Step(Stack.Object, CaseValue.Buffer);
 			bool bEqual;
-			if (T.Prop)
+			if (T.Type == EUSType::Str)
+			{
+				bEqual = reinterpret_cast<const FString*>(SwitchValue.Buffer)->Equals(
+					*reinterpret_cast<const FString*>(CaseValue.Buffer), ESearchCase::IgnoreCase);
+			}
+			else if (T.Prop)
 			{
 				bEqual = T.Prop->IdenticalSingle(SwitchValue.Buffer, CaseValue.Buffer);
 			}
@@ -1054,17 +1348,21 @@ namespace USExec
 			{
 				switch (T.Type)
 				{
-				case EUSType::Str: bEqual = reinterpret_cast<FString*>(SwitchValue.Buffer)->Equals(*reinterpret_cast<FString*>(CaseValue.Buffer), ESearchCase::CaseSensitive); break;
 				case EUSType::Name: bEqual = *reinterpret_cast<FName*>(SwitchValue.Buffer) == *reinterpret_cast<FName*>(CaseValue.Buffer); break;
 				case EUSType::Byte: bEqual = SwitchValue.Buffer[0] == CaseValue.Buffer[0]; break;
 				case EUSType::Object: case EUSType::Class: case EUSType::Pointer:
 					bEqual = *reinterpret_cast<void**>(SwitchValue.Buffer) == *reinterpret_cast<void**>(CaseValue.Buffer); break;
-				default: bEqual = FMemory::Memcmp(SwitchValue.Buffer, CaseValue.Buffer, FMath::Max(1, T.Size())) == 0; break;
+				default: bEqual = FMemory::Memcmp(SwitchValue.Buffer, CaseValue.Buffer, T.Size() ? T.Size() : EncodedSize) == 0; break;
 				}
 			}
 			if (bEqual)
 			{
 				break;
+			}
+			if (Next <= Offset || !Stack.Node->Script.IsValidIndex(Next))
+			{
+				ScriptError(&Stack, TEXT("Invalid switch case offset"));
+				return;
 			}
 			Stack.Code = Stack.Node->Script.GetData() + Next;
 		}
@@ -1167,7 +1465,7 @@ namespace USExec
 		case 0x56: { USP_GET_OBJECT(O); if (Result) { *static_cast<FString*>(Result) = O ? O->GetPathName() : FString(TEXT("None")); } return; }
 		case 0x57: { USP_GET_NAME(N); if (Result) { *static_cast<FString*>(Result) = N.ToString(); } return; }
 		case 0x58: { USP_GET_VECTOR(V); if (Result) { *static_cast<FString*>(Result) = FString::Printf(TEXT("%.2f,%.2f,%.2f"), V.X, V.Y, V.Z); } return; }
-		case 0x59: { USP_GET_ROTATOR(R); if (Result) { *static_cast<FString*>(Result) = FString::Printf(TEXT("%d,%d,%d"), R.Pitch, R.Yaw, R.Roll); } return; }
+		case 0x59: { USP_GET_ROTATOR(R); if (Result) { *static_cast<FString*>(Result) = FString::Printf(TEXT("%d,%d,%d"), R.Pitch & 65535, R.Yaw & 65535, R.Roll & 65535); } return; }
 		default:
 			ScriptError(&Stack, FString::Printf(TEXT("unknown cast 0x%02X"), Cast));
 			return;
@@ -1216,11 +1514,21 @@ static void USProcessInternal(FUSObject* Self, FUSFrame& Stack, void* Result)
 	{
 		return;
 	}
+	// UE2NetPlay saves and transmits movement at physics-step frequency. Do
+	// not start a second saved-move queue from the controller's frame tick.
+	// Only the Engine base implementation belongs to native movement. A
+	// mod's overrides and its calls around Super still run normally.
+	if (F->Name == TEXT("ReplicateMove") && Self->World && Self->World->ReplicatesLocalMovement(Self)
+		&& F->Outer && F->Outer->Name == TEXT("PlayerController") && F->Outer->GetPackageName() == TEXT("Engine"))
+	{
+		return;
+	}
 	if (bSingular)
 	{
 		Self->Flags |= USF_InSingular;
 	}
 	alignas(16) uint8 Buffer[TempBufferSize];
+	TGuardValue<void*> Statements(Stack.DiscardResult, Buffer);
 	const uint8* End = F->Script.GetData() + F->Script.Num();
 	while (!USVM::GAbort && Stack.Code && Stack.Code < End && *Stack.Code != USToken::Return)
 	{
@@ -1230,6 +1538,8 @@ static void USProcessInternal(FUSObject* Self, FUSFrame& Stack, void* Result)
 	if (!USVM::GAbort && Stack.Code && Stack.Code < End)
 	{
 		Stack.Code++;
+		USVM::GProperty = nullptr;
+		USVM::GPropAddr = nullptr;
 		Stack.Step(Self, Result);
 	}
 	if (bSingular)
@@ -1276,14 +1586,7 @@ bool USVM::EvalNetCondition(FUSObject* Self, const FUSFunction* Function)
 	{
 		return false;
 	}
-	// UE2 tests it with the actor's net flags as for its owner's connection
-	FUSProperty* NetOwner = Self->FindProperty(TEXT("bNetOwner"));
-	uint32* NetOwnerAddr = NetOwner && NetOwner->Type == EUSType::Bool ? reinterpret_cast<uint32*>(Self->Data + NetOwner->Offset) : nullptr;
-	const uint32 OldNetOwner = NetOwnerAddr ? *NetOwnerAddr : 0;
-	if (NetOwnerAddr)
-	{
-		*NetOwnerAddr = 1;
-	}
+	// The condition reads the proxy's actual state, including the replicated bNetOwner.
 	const bool bOldAbort = GAbort;
 	GAbort = false;
 	uint32 Value = 0;
@@ -1291,10 +1594,6 @@ bool USVM::EvalNetCondition(FUSObject* Self, const FUSFunction* Function)
 	Frame.Step(Self, &Value);
 	const bool bFailed = GAbort;
 	GAbort = bOldAbort;
-	if (NetOwnerAddr)
-	{
-		*NetOwnerAddr = OldNetOwner;
-	}
 	return !bFailed && Value != 0;
 }
 
@@ -1318,6 +1617,8 @@ bool USVM::IsProxy(const FUSObject* Self)
 void USVM::CallFunction(FUSObject* Self, FUSFrame& Stack, void* Result, FUSFunction* Function)
 {
 	++GStatCalls;
+	FDiscardedReturn Discard;
+	if (Result && Result == Stack.DiscardResult && !Discard.Prepare(Stack, Function, Result)) return;
 	// a replicated function the world sends to the other side (the UE2 client mirror: ServerStartFire ... on actors our
 	// connection owns) instead of running it here
 	const bool bRemote = Self && Self->World && IsNetFunction(Function) && Self->World->IsRemoteCall(Self, Function);
@@ -1336,11 +1637,14 @@ void USVM::CallFunction(FUSObject* Self, FUSFrame& Stack, void* Result, FUSFunct
 		{
 			USCallMissingNative(Function, Self, Stack, Result);
 		}
+		GProperty = nullptr;
+		GPropAddr = nullptr;
 		return;
 	}
-	if (!Self || !Self->Data)
+	if (!Self || (!Self->Data && !(Function->FunctionFlags & USFlags::FUNC_Static)))
 	{
-		// non-script objects (materials, textures ... referenced by script) have no script state: calls do nothing
+		// A final static helper can be called through any object, including a
+		// package or class. Only instance functions require property storage.
 		USSkipParmsGeneric(Stack, Function);
 		return;
 	}
@@ -1371,7 +1675,10 @@ void USVM::CallFunction(FUSObject* Self, FUSFrame& Stack, void* Result, FUSFunct
 			// extra argument: evaluate and drop
 			FTemp T;
 			const uint8* Peek = Stack.Code;
-			T.Type = InferExpr(Stack.Node, Peek, Stack.Object ? Stack.Object->Class : nullptr);
+			if (!ReadFrameExpr(Stack, Peek, Stack.Object ? Stack.Object->Class : nullptr, T.Type))
+			{
+				break;
+			}
 			Stack.Step(Stack.Object, T.Buffer);
 			++ParmIndex;
 			continue;
@@ -1388,6 +1695,8 @@ void USVM::CallFunction(FUSObject* Self, FUSFrame& Stack, void* Result, FUSFunct
 		++ParmIndex;
 	}
 	Stack.Code++;
+	FUSProperty* ReturnedField = nullptr;
+	int32 ReturnedOffset = INDEX_NONE;
 	if (bRemote)
 	{
 		if (!GAbort)
@@ -1398,22 +1707,44 @@ void USVM::CallFunction(FUSObject* Self, FUSFrame& Stack, void* Result, FUSFunct
 	else if (!GAbort)
 	{
 		FUSFrame NewStack(Self, Function, Function->Script.GetData(), Locals, &Stack);
+		if (Result && Stack.ArrayOwnerResult == Result) NewStack.ArrayOwnerResult = Result;
+		GPropAddr = nullptr;
+		GProperty = nullptr;
 		++GCallDepth;
 		USProcessInternal(Self, NewStack, Result);
 		--GCallDepth;
-		for (const FUSOutParm& O : Outs)
+		// Only a live field inside this instance can be borrowed for the
+		// immediate array read. A local or other temporary always uses the copy.
+		if (NewStack.ArrayOwnerResult && !GAbort && Self->Data && Self->Class && GPropAddr && GProperty
+			&& GProperty->Type == EUSType::Struct && GProperty->Struct && GProperty->ArrayDim == 1
+			&& Function->ReturnProperty && Function->ReturnProperty->Type == EUSType::Struct
+			&& Function->ReturnProperty->Struct == GProperty->Struct)
 		{
+			const UPTRINT Offset = reinterpret_cast<UPTRINT>(GPropAddr) - reinterpret_cast<UPTRINT>(Self->Data);
+			if (Offset < UPTRINT(Self->Class->PropertiesSize) && GProperty->ElementSize <= Self->Class->PropertiesSize - int32(Offset))
+			{
+				ReturnedField = GProperty;
+				ReturnedOffset = int32(Offset);
+			}
+		}
+		// UE2 copies out parameters back in reverse declaration order, which
+		// determines the final value when several of them alias one variable.
+		for (int32 Index = Outs.Num() - 1; Index >= 0; --Index)
+		{
+			const FUSOutParm& O = Outs[Index];
 			O.Prop->CopyComplete(O.Addr, Locals + O.Prop->Offset);
 		}
 	}
 	Function->DestroyValue(Locals);
 	GStack.Pop(Mark);
-	GProperty = nullptr;
-	GPropAddr = nullptr;
+	GProperty = ReturnedField;
+	GPropAddr = ReturnedField && Self->Data ? Self->Data + ReturnedOffset : nullptr;
 }
 
 void USVM::ProcessEvent(FUSObject* Self, FUSFunction* Function, void* Parms)
 {
+	TGuardValue<FUSProperty*> SavedProperty(GProperty, nullptr);
+	TGuardValue<uint8*> SavedAddress(GPropAddr, nullptr);
 	if (!Self || !Function || Self->IsPendingKill() || !IsProbing(Self, Function->Name))
 	{
 		return;
@@ -1440,28 +1771,28 @@ void USVM::ProcessEvent(FUSObject* Self, FUSFunction* Function, void* Parms)
 	}
 	++GStatCalls;
 	uint8* ParmBytes = static_cast<uint8*>(Parms);
-	void* ResultAddr = (ParmBytes && Function->ReturnProperty) ? ParmBytes + Function->ReturnValueOffset : nullptr;
-	++GCallDepth;
-	if (Function->FunctionFlags & USFlags::FUNC_Native)
+	const bool bNative = (Function->FunctionFlags & USFlags::FUNC_Native) != 0;
+	const FUSVMStack::FMark Mark = GStack.Mark();
+	uint8* Locals = bNative && ParmBytes ? ParmBytes : GStack.Alloc(Function->PropertiesSize);
+	FUSFrame Stack(Self, Function, Function->Script.GetData(), Locals);
+	if (!Locals)
 	{
-		const FUSVMStack::FMark Mark = GStack.Mark();
-		uint8* Locals = ParmBytes ? ParmBytes : GStack.Alloc(Function->PropertiesSize);
-		FUSFrame Stack(Self, Function, Function->Script.GetData(), Locals);
-		alignas(16) uint8 Dummy[TempBufferSize] = {};
-		if (Function->Func)
-		{
-			Function->Func(Self, Stack, ResultAddr ? ResultAddr : Dummy);
-		}
-		else
-		{
-			USCallMissingNative(Function, Self, Stack, ResultAddr ? ResultAddr : Dummy);
-		}
-		GStack.Pop(Mark);
+		ScriptError(&Stack, TEXT("Function locals too large"));
+		if (bTop) GAbort = false;
+		return;
+	}
+	// LinkStruct includes the return property in the function's layout.
+	// When the host supplies no parameter block, the frame owns that value.
+	alignas(16) uint8 Dummy[TempBufferSize] = {};
+	void* ResultAddr = Function->ReturnProperty ? (ParmBytes ? ParmBytes : Locals) + Function->ReturnValueOffset : Dummy;
+	++GCallDepth;
+	if (bNative)
+	{
+		if (Function->Func) Function->Func(Self, Stack, ResultAddr);
+		else USCallMissingNative(Function, Self, Stack, ResultAddr);
 	}
 	else
 	{
-		const FUSVMStack::FMark Mark = GStack.Mark();
-		uint8* Locals = GStack.Alloc(Function->PropertiesSize);
 		if (ParmBytes)
 		{
 			for (FUSProperty* P : Function->Parms)
@@ -1469,9 +1800,7 @@ void USVM::ProcessEvent(FUSObject* Self, FUSFunction* Function, void* Parms)
 				P->CopyComplete(Locals + P->Offset, ParmBytes + P->Offset);
 			}
 		}
-		FUSFrame Stack(Self, Function, Function->Script.GetData(), Locals);
-		alignas(16) uint8 Dummy[TempBufferSize] = {};
-		USProcessInternal(Self, Stack, ResultAddr ? ResultAddr : Dummy);
+		USProcessInternal(Self, Stack, ResultAddr);
 		if (ParmBytes)
 		{
 			for (FUSProperty* P : Function->Parms)
@@ -1482,9 +1811,9 @@ void USVM::ProcessEvent(FUSObject* Self, FUSFunction* Function, void* Parms)
 				}
 			}
 		}
-		Function->DestroyValue(Locals);
-		GStack.Pop(Mark);
 	}
+	if (Locals != ParmBytes) Function->DestroyValue(Locals);
+	GStack.Pop(Mark);
 	--GCallDepth;
 	if (bTop)
 	{
@@ -1679,6 +2008,7 @@ void USVM::ProcessState(FUSObject* Self, float DeltaSeconds)
 	int32 NumStates = 0;
 	FUSStruct* OldNode = Stack.Node;
 	alignas(16) uint8 Buffer[TempBufferSize];
+	Stack.DiscardResult = Buffer;
 	while (!Self->IsPendingKill() && Stack.Code && !SF->LatentAction && !GAbort)
 	{
 		FMemory::Memzero(Buffer, 64);
@@ -1731,30 +2061,63 @@ namespace
 		return (F && F->ReturnProperty) ? TypeOfProp(F->ReturnProperty) : FUSExprType();
 	}
 
-	FUSObject* PeekObject(const uint8*& Code)
+	// A failed read leaves Code at End. Recursive operands and parameter lists share this cursor.
+	struct FExprReader
 	{
-		int32 I;
-		FMemory::Memcpy(&I, Code, 4);
-		Code += 4;
-		return GRT->ResolveRef(I);
-	}
+		FUSStruct* Node;
+		const uint8* Code;
+		const uint8* End;
+		bool bFailed = false;
 
-	FName PeekName(const uint8*& Code)
-	{
-		int32 I;
-		FMemory::Memcpy(&I, Code, 4);
-		Code += 4;
-		return GRT->GetName(I);
-	}
-
-	void SkipParms(FUSStruct* Node, const uint8*& Code, FUSClass* Ctx)
-	{
-		for (int32 G = 0; G < 256 && *Code != USToken::EndFunctionParms; ++G)
+		bool Take(int32 Count)
 		{
-			USVM::InferExpr(Node, Code, Ctx);
+			if (Count > End - Code)
+			{
+				Code = End;
+				bFailed = true;
+				return false;
+			}
+			Code += Count;
+			return true;
 		}
-		Code++;
-	}
+
+		template<typename T> T Read()
+		{
+			T Value{};
+			if (Take(sizeof(T)))
+			{
+				FMemory::Memcpy(&Value, Code - sizeof(T), sizeof(T));
+			}
+			return Value;
+		}
+
+		FUSObject* ReadObject()
+		{
+			const int32 Index = Read<int32>();
+			return bFailed ? nullptr : GRT->ResolveRef(Index);
+		}
+
+		FName ReadName()
+		{
+			const int32 Index = Read<int32>();
+			return bFailed ? NAME_None : GRT->GetName(Index);
+		}
+		FUSExprType Expr(FUSClass* Ctx, int32 Depth);
+
+		void SkipParms(FUSClass* Ctx, int32 Depth)
+		{
+			for (int32 I = 0; I < 256 && !bFailed && Code < End; ++I)
+			{
+				if (*Code == USToken::EndFunctionParms)
+				{
+					++Code;
+					return;
+				}
+				Expr(Ctx, Depth + 1);
+			}
+			bFailed = true;
+		}
+	};
 
 	/** ForEachCall's visitors while it walks GCallWalkNode (null otherwise: InferExpr is also used by the interpreter). */
 	TFunctionRef<void(const USVM::FCallSite&)>* GCallVisit = nullptr;
@@ -1794,40 +2157,43 @@ namespace
 	}
 }
 
-FUSExprType USVM::InferExpr(FUSStruct* Node, const uint8*& Code, FUSClass* Ctx)
+FUSExprType FExprReader::Expr(FUSClass* Ctx, int32 Depth)
 {
 	using namespace USToken;
-	const uint8 T = *Code++;
+	if (bFailed || Depth > 512 || Code == End)
+	{
+		bFailed = true;
+		return {};
+	}
+	const uint8 T = Read<uint8>();
 	switch (T)
 	{
 	case LocalVariable: case InstanceVariable: case DefaultVariable: case NativeParm:
-		return TypeOfProp(static_cast<FUSProperty*>(PeekObject(Code)));
+		return TypeOfProp(static_cast<FUSProperty*>(ReadObject()));
 	case Return: case GotoLabel: case EatString:
-		InferExpr(Node, Code, Ctx);
+		Expr(Ctx, Depth + 1);
 		return FUSExprType();
 	case Switch:
-		Code++;
-		InferExpr(Node, Code, Ctx);
+		Take(1);
+		Expr(Ctx, Depth + 1);
 		return FUSExprType();
-	case Jump: Code += 2; return FUSExprType();
-	case JumpIfNot: Code += 2; InferExpr(Node, Code, Ctx); return FUSExprType();
-	case Assert: Code += 2; InferExpr(Node, Code, Ctx); return FUSExprType();
+	case Jump: Take(2); return FUSExprType();
+	case JumpIfNot: Take(2); Expr(Ctx, Depth + 1); return FUSExprType();
+	case Assert: Take(2); Expr(Ctx, Depth + 1); return FUSExprType();
 	case Case:
 	{
-		uint16 Off;
-		FMemory::Memcpy(&Off, Code, 2);
-		Code += 2;
+		const uint16 Off = Read<uint16>();
 		if (Off != 0xFFFF)
 		{
-			InferExpr(Node, Code, Ctx);
+			Expr(Ctx, Depth + 1);
 		}
 		return FUSExprType();
 	}
 	case LabelTable:
 		for (int32 G = 0; G < 4096; ++G)
 		{
-			const FName N = PeekName(Code);
-			Code += 4;
+			const FName N = ReadName();
+			Take(4);
 			if (N == NAME_None)
 			{
 				break;
@@ -1835,96 +2201,88 @@ FUSExprType USVM::InferExpr(FUSStruct* Node, const uint8*& Code, FUSClass* Ctx)
 		}
 		return FUSExprType();
 	case Let: case LetBool: case LetDelegate:
-		InferExpr(Node, Code, Ctx);
-		InferExpr(Node, Code, Ctx);
+		Expr(Ctx, Depth + 1);
+		Expr(Ctx, Depth + 1);
 		return FUSExprType();
 	case DynArrayElement:
 	{
-		InferExpr(Node, Code, Ctx);
-		FUSExprType A = InferExpr(Node, Code, Ctx);
+		Expr(Ctx, Depth + 1);
+		FUSExprType A = Expr(Ctx, Depth + 1);
 		return (A.Prop && A.Prop->Type == EUSType::Array) ? TypeOfProp(A.Prop->Inner) : FUSExprType();
 	}
 	case ArrayElement:
-		InferExpr(Node, Code, Ctx);
-		return InferExpr(Node, Code, Ctx);
+		Expr(Ctx, Depth + 1);
+		return Expr(Ctx, Depth + 1);
 	case USToken::New:
-		InferExpr(Node, Code, Ctx); InferExpr(Node, Code, Ctx); InferExpr(Node, Code, Ctx); InferExpr(Node, Code, Ctx);
+		Expr(Ctx, Depth + 1); Expr(Ctx, Depth + 1); Expr(Ctx, Depth + 1); Expr(Ctx, Depth + 1);
 		return Prim(EUSType::Object);
 	case ClassContext: case Context:
 	{
-		FUSExprType O = InferExpr(Node, Code, Ctx);
-		Code += 3;
+		FUSExprType O = Expr(Ctx, Depth + 1);
+		Take(3);
 		FUSClass* Inner = (O.Prop && (O.Prop->Type == EUSType::Object)) ? O.Prop->PropertyClass
 			: (O.Prop && O.Prop->Type == EUSType::Class) ? O.Prop->MetaClass : nullptr;
-		return InferExpr(Node, Code, Inner ? Inner : Ctx);
+		return Expr(Inner ? Inner : Ctx, Depth + 1);
 	}
-	case MetaCast: PeekObject(Code); InferExpr(Node, Code, Ctx); return Prim(EUSType::Class);
-	case DynamicCast: PeekObject(Code); InferExpr(Node, Code, Ctx); return Prim(EUSType::Object);
+	case MetaCast: ReadObject(); Expr(Ctx, Depth + 1); return Prim(EUSType::Class);
+	case DynamicCast: ReadObject(); Expr(Ctx, Depth + 1); return Prim(EUSType::Object);
 	case EndFunctionParms: case Nothing: case Stop: case IteratorPop: case IteratorNext: case EndOfScript:
 		return FUSExprType();
 	case Self: case NoObject: return Prim(EUSType::Object);
-	case Skip: Code += 2; return InferExpr(Node, Code, Ctx);
+	case Skip: Take(2); return Expr(Ctx, Depth + 1);
 	case VirtualFunction: case GlobalFunction:
 	{
-		const FName N = PeekName(Code);
+		const FName N = ReadName();
 		FUSFunction* F = FindFunctionAnywhere(N, Ctx);
 		NoteCall(Node, F, N, Ctx, INDEX_NONE);
-		SkipParms(Node, Code, Ctx);
+		SkipParms(Ctx, Depth);
 		return FunctionReturn(F);
 	}
 	case FinalFunction:
 	{
-		FUSFunction* F = static_cast<FUSFunction*>(PeekObject(Code));
+		FUSFunction* F = static_cast<FUSFunction*>(ReadObject());
 		NoteCall(Node, F, NAME_None, Ctx, INDEX_NONE);
-		SkipParms(Node, Code, Ctx);
+		SkipParms(Ctx, Depth);
 		return FunctionReturn(F);
 	}
-	case IntConst: Code += 4; return Prim(EUSType::Int);
-	case FloatConst: Code += 4; return Prim(EUSType::Float);
+	case IntConst: Take(4); return Prim(EUSType::Int);
+	case FloatConst: Take(4); return Prim(EUSType::Float);
 	case StringConst:
-		while (*Code)
-		{
-			Code++;
-		}
-		Code++;
+		while (Read<uint8>() != 0) {}
 		return Prim(EUSType::Str);
 	case UnicodeStringConst:
-		while (Code[0] || Code[1])
-		{
-			Code += 2;
-		}
-		Code += 2;
+		while (Read<uint16>() != 0) {}
 		return Prim(EUSType::Str);
 	case ObjectConst:
 	{
-		FUSObject* O = PeekObject(Code);
+		FUSObject* O = ReadObject();
 		if (GObjectVisit && O && Node == GCallWalkNode)
 		{
 			(*GObjectVisit)(O);
 		}
 		return Prim(EUSType::Object);
 	}
-	case NameConst: Code += 4; return Prim(EUSType::Name);
-	case RotationConst: Code += 12; { FUSExprType R = Prim(EUSType::Struct); return R; }
-	case VectorConst: Code += 12; return Prim(EUSType::Struct);
-	case ByteConst: Code += 1; return Prim(EUSType::Byte);
-	case IntConstByte: Code += 1; return Prim(EUSType::Int);
+	case NameConst: Take(4); return Prim(EUSType::Name);
+	case RotationConst: Take(12); { FUSExprType R = Prim(EUSType::Struct); return R; }
+	case VectorConst: Take(12); return Prim(EUSType::Struct);
+	case ByteConst: Take(1); return Prim(EUSType::Byte);
+	case IntConstByte: Take(1); return Prim(EUSType::Int);
 	case IntZero: case IntOne: return Prim(EUSType::Int);
 	case True: case False: return Prim(EUSType::Bool);
-	case BoolVariable: InferExpr(Node, Code, Ctx); return Prim(EUSType::Bool);
-	case Iterator: InferExpr(Node, Code, Ctx); Code += 2; return FUSExprType();
-	case StructCmpEq: case StructCmpNe: PeekObject(Code); InferExpr(Node, Code, Ctx); InferExpr(Node, Code, Ctx); return Prim(EUSType::Bool);
+	case BoolVariable: Expr(Ctx, Depth + 1); return Prim(EUSType::Bool);
+	case Iterator: Expr(Ctx, Depth + 1); Take(2); return FUSExprType();
+	case StructCmpEq: case StructCmpNe: ReadObject(); Expr(Ctx, Depth + 1); Expr(Ctx, Depth + 1); return Prim(EUSType::Bool);
 	case StructMember:
 	{
-		FUSProperty* P = static_cast<FUSProperty*>(PeekObject(Code));
-		InferExpr(Node, Code, Ctx);
+		FUSProperty* P = static_cast<FUSProperty*>(ReadObject());
+		Expr(Ctx, Depth + 1);
 		return TypeOfProp(P);
 	}
-	case DynArrayLength: InferExpr(Node, Code, Ctx); return Prim(EUSType::Int);
+	case DynArrayLength: Expr(Ctx, Depth + 1); return Prim(EUSType::Int);
 	case PrimitiveCast:
 	{
-		const uint8 C = *Code++;
-		InferExpr(Node, Code, Ctx);
+		const uint8 C = Read<uint8>();
+		Expr(Ctx, Depth + 1);
 		switch (C)
 		{
 		case 0x39: return Prim(EUSType::Struct);
@@ -1937,24 +2295,24 @@ FUSExprType USVM::InferExpr(FUSStruct* Node, const uint8*& Code, FUSClass* Ctx)
 		}
 	}
 	case DynArrayInsert: case DynArrayRemove:
-		InferExpr(Node, Code, Ctx); InferExpr(Node, Code, Ctx); InferExpr(Node, Code, Ctx);
+		Expr(Ctx, Depth + 1); Expr(Ctx, Depth + 1); Expr(Ctx, Depth + 1);
 		return FUSExprType();
 	case DelegateFunction:
 	{
-		FUSProperty* P = static_cast<FUSProperty*>(PeekObject(Code));
-		const FName N = PeekName(Code);
+		FUSProperty* P = static_cast<FUSProperty*>(ReadObject());
+		const FName N = ReadName();
 		NoteCall(Node, FindFunctionAnywhere(N, Ctx), N, Ctx, INDEX_NONE);
-		SkipParms(Node, Code, Ctx);
+		SkipParms(Ctx, Depth);
 		return P ? FunctionReturn(P->DelegateFunction) : FUSExprType();
 	}
-	case DelegateProperty: Code += 4; return Prim(EUSType::Delegate);
+	case DelegateProperty: Take(4); return Prim(EUSType::Delegate);
 	default:
 		break;
 	}
 	int32 Index = -1;
 	if (T >= ExtendedNative && T < FirstNative)
 	{
-		Index = ((T - ExtendedNative) << 8) | *Code++;
+		Index = ((T - ExtendedNative) << 8) | Read<uint8>();
 	}
 	else if (T >= FirstNative)
 	{
@@ -1963,15 +2321,43 @@ FUSExprType USVM::InferExpr(FUSStruct* Node, const uint8*& Code, FUSClass* Ctx)
 	if (Index >= 0)
 	{
 		NoteCall(Node, GRT->NativeDecls[Index], NAME_None, Ctx, Index);
-		SkipParms(Node, Code, Ctx);
+		SkipParms(Ctx, Depth);
 		return FunctionReturn(GRT->NativeDecls[Index]);
 	}
+	bFailed = true;
 	return FUSExprType();
 }
 
-void USVM::SkipExpr(const uint8*& Code)
+namespace
 {
-	InferExpr(nullptr, Code, nullptr);
+	bool ReadExpr(FUSStruct* Node, const uint8*& Code, const uint8* End, FUSClass* Ctx, FUSExprType& Type)
+	{
+		FExprReader Reader{Node, Code, End};
+		Type = Reader.Expr(Ctx, 0);
+		Code = Reader.Code;
+		if (Reader.bFailed)
+		{
+			Type = {};
+			return false;
+		}
+		return true;
+	}
+}
+
+FUSExprType USVM::InferExpr(FUSStruct* Node, const uint8*& Code, FUSClass* Ctx)
+{
+	if (!Node || Node->Script.IsEmpty())
+	{
+		return {};
+	}
+	FUSExprType Type;
+	const uint8* End = Node->Script.GetData() + Node->Script.Num();
+	if (Code < Node->Script.GetData() || Code >= End || !ReadExpr(Node, Code, End, Ctx, Type))
+	{
+		Code = End;
+		return {};
+	}
+	return Type;
 }
 
 void USVM::ForEachCall(FUSStruct* Node, FUSClass* SelfClass, TFunctionRef<void(const FCallSite&)> Visit, TFunctionRef<void(FUSObject*)> VisitObject)
@@ -2143,7 +2529,10 @@ void USFinishParms(FUSFrame& Stack)
 	{
 		FTemp T;
 		const uint8* Peek = Stack.Code;
-		T.Type = USVM::InferExpr(Stack.Node, Peek, Stack.Object ? Stack.Object->Class : nullptr);
+		if (!ReadFrameExpr(Stack, Peek, Stack.Object ? Stack.Object->Class : nullptr, T.Type))
+		{
+			return;
+		}
 		Stack.Step(Stack.Object, T.Buffer);
 	}
 	Stack.Code++;
@@ -2161,6 +2550,7 @@ void USRunIterator(FUSFrame& Stack, TFunctionRef<bool()> Next)
 	const uint16 EndOffset = Stack.ReadWord();
 	const uint8* StartCode = Stack.Code;
 	alignas(16) uint8 Buffer[TempBufferSize];
+	TGuardValue<void*> IteratorResult(Stack.DiscardResult, Buffer);
 	for (;;)
 	{
 		if (GAbort || !Next())

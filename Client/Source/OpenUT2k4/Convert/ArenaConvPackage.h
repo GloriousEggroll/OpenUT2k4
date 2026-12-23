@@ -258,7 +258,8 @@ private:
 class FConvPackageManager
 {
 public:
-	explicit FConvPackageManager(const FString& InGameDir);
+	/** Optionally collect every search match in directory order, before resolving duplicate package names. */
+	explicit FConvPackageManager(const FString& InGameDir, TArray<FString>* OutSearchFiles = nullptr);
 	~FConvPackageManager();
 
 	FString GameDir;
@@ -301,7 +302,6 @@ private:
 	FConvProps ScanDefaults(FConvPackage* Pkg, int32 Ei);
 	bool StructOf(FConvPackage* Pkg, int32 PropEi, FConvPackage*& OutPkg, int32& OutEi);
 
-	TArray<TPair<FString, FString>> SearchPaths;
 	TMap<FString, TUniquePtr<FConvPackage>> Packages;
 	TSet<FString> Missing;
 	TMap<FString, TArray<FString>> ClassChainCache;

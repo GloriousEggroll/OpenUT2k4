@@ -312,8 +312,9 @@ protocol is described in `Docs/UE2Net.md`.
   and only its MD5 is sent, like the unique key the OldUnreal client makes for itself. The stats account goes only to
   servers that track stats, with Track Stats on, and the password is encrypted the same way. Keys, ids and hashes are
   never logged. Details in `Docs/UE2Net.md` "CD key and AUTH".
-- Every login says honestly that it is OpenUT2k4 (`?OpenUT2k4=<version>`); the client never imitates the stock client
-  or any anti-cheat. Servers that run the opt-in OpenUT2k4 Validator get a signature from the player key the game
+- Every login identifies the client with `?OpenUT2k4=<version>`. The downloaded AntiTCC script can run, but
+  [local admission tests](Docs/UE2Net.md#antitcc-compatibility) still fail the server's integrity check.
+  Servers that run the opt-in OpenUT2k4 Validator get a signature from the player key the game
   makes silently on first start (`<Saved>/Identity/PlayerKey.txt`, private, mode 0600): a stable player id for bans
   and whitelists, nothing about the build. Test hooks: `-UE2ValidatorSelfTest` (crypto test vectors), `-UE2PlayerKey=<file>`,
   `-UE2ValidatorTest=badsig|wrongkey|nokey|silent|record=<file>|replay=<file>|dialport=<n>|relaydialed=<ip:port>`. Details in `../Server/Docs/Validator.md`
@@ -1552,12 +1553,12 @@ script packages through the UnrealScript runtime (cached per damage type), befor
 `Engine.DamageType`'s "%o was killed by %k.". Telefrags use `XWeapons.DamTypeTeleFrag`, `Engine.DamTypeTelefragged`
 and `Engine.Gibbed` as UT2004's `UnrealPawn.gibbedBy` picks them.
 
-**Localization files in the cache.** The converter copies every `.int` and `.ucl` file (and, since localization
-version 2, the `.upl` character lists the single player tournament reads) of the install's `System`
-folder to `<cache>/localization/` (with `index.json`, `ArenaConverterVersions::LocalizationVersion`,
-`Convert/ArenaConvLocalization.*`), so the HUD, message, scoreboard, menu and script texts keep working when the install
-is moved or deleted after converting, or when the game cannot find it. Caches converted before get them from the
-startup content pass (stage "Updating language files", copies only these files) while an install is found.
+**Localization files in the cache.** Version 3 of the localization index covers `.int`, `.ucl` and `.upl`
+files in both `System` and OldUnreal's `SystemLocalized/int`. A file in `System` takes precedence when the
+same name appears in both folders. The converter saves these files and `index.json` in
+`<cache>/localization/` so the HUD, menus and scripts can still display their text after the install moves.
+When the game finds an older index and a UT2004 installation, the startup step "Updating language files"
+refreshes the localization cache without reconverting the maps.
 `ArenaContent::FindLocalizationFile` (case-insensitive) looks in the cache first, then in the install; it is used by
 `ArenaLocalMessages::Localize` (HUD, messages, scoreboards, menu captions) and the UnrealScript runtime's localized
 text; custom content `.int` files are still read from the UserContent folder. The files stay in the player's cache and

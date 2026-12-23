@@ -73,16 +73,16 @@ namespace ArenaConverterVersions
 	constexpr int32 FontsVersion = 1;
 
 	/**
-	 * "version" of <cache>/localization/index.json (ArenaConvLocalization.h; 1: the install's System .int / .ucl files, 2: also the .upl character lists).
+	 * Version 3 includes SystemLocalized/int in the language and character file index.
 	 * An older or missing index gets the files copied by the next conversion or the next startup content pass.
 	 */
-	constexpr int32 LocalizationVersion = 2;
+	constexpr int32 LocalizationVersion = 3;
 
 	/**
 	 * "version" of <cache>/scripts/index.json (ArenaConvScripts.h; 1: System .u / .ini files and the maps that define
-	 * script classes). An older or missing index gets them copied by the next conversion or startup content pass.
+	 * script classes, 2: build label and script set fingerprint). A missing or stale index triggers a refresh.
 	 */
-	constexpr int32 ScriptsVersion = 1;
+	constexpr int32 ScriptsVersion = 2;
 }
 
 class OPENUT2K4_API FArenaConverter

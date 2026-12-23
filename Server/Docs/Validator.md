@@ -2,11 +2,11 @@
 
 An **opt-in** tool for server admins. It gives OpenUT2k4 players a stable, unforgeable id (a fingerprint of a key their
 game made on its own), so admins can ban, whitelist and put new keys on probation. It also runs conservative
-server-side sanity checks. It is honest identification, not an anti-cheat bypass:
+server-side sanity checks. Each server's anti-cheat rules still apply.
 
-- OpenUT2k4 always tells every server what it is: its login URL carries `?OpenUT2k4=<version>` (stock servers ignore
-  unknown options). It never claims to be the stock client, and it never runs, answers, emulates or imitates any
-  third-party anti-cheat (AntiTCC, itsfake, ...). Servers that require such a tool will not admit OpenUT2k4.
+- Every OpenUT2k4 login URL carries `?OpenUT2k4=<version>`. Stock servers ignore unknown options.
+  The client's [AntiTCC support](../../Client/Docs/UE2Net.md#antitcc-compatibility) is experimental.
+  The validator cannot grant admission on AntiTCC's behalf.
 - Players do nothing: no registration, no prompt, no account, no service. The key is made silently on first start.
 - Nothing secret ships in any build. The validator proves **player identity** (the same player as before, and a key
   nobody else can use), **not build integrity**: a modified OpenUT2k4 identifies just as well. Cheat detection is the

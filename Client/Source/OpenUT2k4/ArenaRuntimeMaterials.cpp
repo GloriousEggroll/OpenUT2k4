@@ -1235,6 +1235,7 @@ UMaterialInterface* ArenaRuntimePrivate::BuildMaterial(const FString& ObjectPath
 		}
 	}
 	++Stats().Materials;
+	if (Info.bFound) RememberSource(MID, ObjectPath);
 	return MID;
 }
 

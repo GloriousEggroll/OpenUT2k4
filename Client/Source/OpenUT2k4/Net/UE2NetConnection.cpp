@@ -15,11 +15,6 @@ DEFINE_LOG_CATEGORY(LogUE2Net);
 
 namespace UE2NetConnectionLocal
 {
-	/** Engine version we announce. 3369 is the last retail patch; OldUnreal's 3374 servers accept it too. */
-	constexpr int32 ClientVersion = 3369;
-	/** The oldest server version we join, as stock clients announce it (ENGINE_MIN_NET_VERSION): a server rejects
-	 *  clients whose MINVER is above its own version, so 3369 here shut out 3339 servers. */
-	constexpr int32 ClientMinVersion = 3180;
 	/** Seconds without any packet from the server before we give up (UT2004 ConnectionTimeout is 20). */
 	constexpr double ReceiveTimeout = 20.0;
 	/** After LOGIN, give up if WELCOME or a rejection has not arrived in this time. */
@@ -147,6 +142,7 @@ namespace UE2NetConnectionLocal
 			return true;
 		case FUE2NetValue::EKind::Byte:
 		case FUE2NetValue::EKind::Int:
+		case FUE2NetValue::EKind::Array:
 		case FUE2NetValue::EKind::Bool:
 			return V.I == 0;
 		case FUE2NetValue::EKind::Float:
@@ -156,7 +152,7 @@ namespace UE2NetConnectionLocal
 		case FUE2NetValue::EKind::Name:
 			return V.N.IsNone();
 		case FUE2NetValue::EKind::Str:
-			return V.S.IsEmpty();
+			return V.GetScriptText().IsEmpty();
 		case FUE2NetValue::EKind::Vector:
 			return V.V.X == 0.f && V.V.Y == 0.f && V.V.Z == 0.f;
 		case FUE2NetValue::EKind::Rotator:
@@ -186,6 +182,11 @@ FString FUE2NetConnection::GetRemoteIP() const
 	return RemoteAddr.IsValid() ? RemoteAddr->ToString(false) : FString();
 }
 
+FString FUE2NetConnection::GetRemoteAddress() const
+{
+	return RemoteAddr.IsValid() ? RemoteAddr->ToString(true) : FString();
+}
+
 FUE2NetConnection::~FUE2NetConnection()
 {
 	UE2NetValidator::ConnectionClosed(*this);
@@ -207,6 +208,11 @@ FUE2NetConnection::~FUE2NetConnection()
 bool FUE2NetConnection::Connect(const FSettings& InSettings, FString& OutError)
 {
 	Settings = InSettings;
+	bScriptDisconnect = false;
+	LastScreenMessage.Reset();
+	AdmissionNotice.Reset();
+	AntiTCCSession = {};
+	ScreenMessageTime = 0.0;
 #if !UE_BUILD_SHIPPING
 	{
 		// test hook: -UE2NetLag=<ms> adds that much round trip time (half to each direction)
@@ -265,6 +271,7 @@ bool FUE2NetConnection::Connect(const FSettings& InSettings, FString& OutError)
 	const double Now = FPlatformTime::Seconds();
 	ConnectTime = Now;
 	LastReceiveTime = Now;
+	ClientVersion = UE2LocalProtocolVersion();
 	State = EState::Connecting;
 	UE_LOG(LogUE2Net, Log, TEXT("Connecting to %s (UE2 protocol, version %d)"), *GetAddressString(), ClientVersion);
 	// the client opens the control channel with its first reliable bunch
@@ -374,10 +381,49 @@ FString FUE2NetConnection::DescribeStatus() const
 // Tick / packets
 // =================================================================================================
 
+void FUE2NetConnection::RememberScreenMessage(const FString& Message, const FString& ClassPath, int32 Switch, int32 SubjectPRI, int32 LocalPRI)
+{
+	// A broadcast about another player is neither our join status nor
+	// a reason to put on our disconnect dialog.
+	const bool bAntiTCC = ClassPath.StartsWith(TEXT("AntiTCC"), ESearchCase::IgnoreCase)
+		&& ClassPath.EndsWith(TEXT(".AntiTCCClientScreenMessage"), ESearchCase::IgnoreCase);
+	if (bAntiTCC && SubjectPRI && SubjectPRI != LocalPRI) return;
+	LastScreenMessage = Message.Left(1024);
+	ScreenMessageTime = FPlatformTime::Seconds();
+	if (bAntiTCC && LocalPRI > 0 && SubjectPRI == LocalPRI)
+	{
+		// In 2026r4 and 2026r7 switch 4 announces the player's failed
+		// integrity check. Keep its localized text after the HUD fades.
+		if (Switch == 4)
+		{
+			// The transient HUD message can be replaced before the next play summary.
+			AntiTCCSession.bIntegrityFailure = true;
+			if (AdmissionNotice.IsEmpty()) UE_LOG(LogUE2Net, Log, TEXT("The server reported a failed integrity check for the local player"));
+			AdmissionNotice = LastScreenMessage;
+		}
+		else
+		{
+			AdmissionNotice.Reset();
+		}
+	}
+}
+
 void FUE2NetConnection::Tick(double Now)
 {
 	if (!IsOpen() || !Socket)
 	{
+		return;
+	}
+	if (bScriptDisconnect)
+	{
+		// A server-supplied script can request a close after showing the reason
+		// on screen. Preserve the recent notice when the HUD goes away.
+		FString Reason = TEXT("The server's client script requested a disconnect.");
+		if (!LastScreenMessage.IsEmpty() && Now - ScreenMessageTime < 15.0)
+		{
+			Reason += TEXT("\n") + LastScreenMessage;
+		}
+		Close(Reason);
 		return;
 	}
 	while (DelayedOut.Num() > 0 && DelayedOut[0].Key <= Now)
@@ -1254,8 +1300,11 @@ bool FUE2NetConnection::ReadProperty(FUE2BitReader& R, FUSProperty* Prop, FUE2Ne
 		break;
 	}
 	case EUSType::Str:
-		Out.Kind = FUE2NetValue::EKind::Str;
-		Out.S = R.ReadString();
+		Out.ReadText(R);
+		break;
+	case EUSType::Array:
+		// UE2's UArrayProperty::NetSerializeItem consumes no element data.
+		Out.Kind = FUE2NetValue::EKind::Array;
 		break;
 	case EUSType::Struct:
 		if (!Prop->Struct || !ReadStruct(R, Prop->Struct, Out, Depth))
@@ -1264,7 +1313,7 @@ bool FUE2NetConnection::ReadProperty(FUE2BitReader& R, FUSProperty* Prop, FUE2Ne
 		}
 		break;
 	default:
-		// dynamic arrays, delegates and pointers do not replicate in UE2
+		// delegates and pointers do not replicate in UE2
 		return false;
 	}
 	return !R.IsError();
@@ -1275,9 +1324,6 @@ void FUE2NetConnection::ReceivedActorBunch(FInBunch& Bunch)
 	FUE2BitReader& R = Bunch.Data;
 	FUE2NetActor* Actor = Actors.Find(Bunch.Channel);
 	bool bJustOpened = false;
-	// UE2 applies a bunch's properties before the function calls in it act on them: the calls are handed on after the
-	// actor's open / update (a weapon's ClientWeaponSet in the bunch that opens its channel finds its mirror and values)
-	TArray<TPair<FUSFunction*, TArray<TPair<FName, FUE2NetValue>>>> Calls;
 	if (!Actor)
 	{
 		if (!Bunch.bOpen)
@@ -1365,6 +1411,35 @@ void FUE2NetConnection::ReceivedActorBunch(FInBunch& Bunch)
 	}
 
 	TArray<FString> Changed;
+	// UE2 receives a run of properties, notifies the actor and executes the
+	// following function before reading any later fields in the same bunch.
+	// A callback can close the connection, so reacquire the actor each time.
+	const bool bOpeningBunch = bJustOpened;
+	Actor->bFirstFieldBlock = true;
+	auto Publish = [&](bool bBeforeCall) -> bool
+	{
+		if (!IsOpen() || !Actor) return false;
+		if (bJustOpened || !Changed.IsEmpty())
+		{
+			UE2NetValidator::ActorChanged(*this, *Actor);
+			Actor = IsOpen() ? Actors.Find(Bunch.Channel) : nullptr;
+			if (!Actor) return false;
+		}
+		if (bJustOpened)
+		{
+			bJustOpened = false;
+			Actor->bInitialFields = bBeforeCall || !Changed.IsEmpty();
+			if (OnActorOpened) OnActorOpened(*Actor);
+		}
+		else if ((bBeforeCall || !Changed.IsEmpty()) && OnActorUpdated)
+		{
+			OnActorUpdated(*Actor, Changed);
+		}
+		Changed.Reset();
+		Actor = IsOpen() ? Actors.Find(Bunch.Channel) : nullptr;
+		if (Actor) Actor->bFirstFieldBlock = false;
+		return Actor != nullptr;
+	};
 	const FUE2ClassNetCache* Cache = Actor->NetCache;
 	if (Settings.bTraceBits)
 	{
@@ -1454,7 +1529,10 @@ void FUE2NetConnection::ReceivedActorBunch(FInBunch& Bunch)
 				break;
 			}
 			++FunctionsReceived;
-			Calls.Emplace(Function, MoveTemp(Params));
+			if (!Publish(true)) return;
+			HandleFunction(*Actor, Function, Params);
+			Actor = IsOpen() ? Actors.Find(Bunch.Channel) : nullptr;
+			if (!Actor) return;
 		}
 		else
 		{
@@ -1462,34 +1540,9 @@ void FUE2NetConnection::ReceivedActorBunch(FInBunch& Bunch)
 			break;
 		}
 	}
-	if (!IsOpen())
+	if (Publish(false) && bOpeningBunch && OnInitialBunchComplete)
 	{
-		return;
-	}
-	if (bJustOpened || Changed.Num() > 0)
-	{
-		// OpenUT2k4Validator's challenge actor (Net/UE2NetValidator.h)
-		UE2NetValidator::ActorChanged(*this, *Actor);
-	}
-	if (bJustOpened)
-	{
-		if (OnActorOpened)
-		{
-			OnActorOpened(*Actor);
-		}
-	}
-	else if (Changed.Num() > 0 && OnActorUpdated)
-	{
-		OnActorUpdated(*Actor, Changed);
-	}
-	for (TPair<FUSFunction*, TArray<TPair<FName, FUE2NetValue>>>& Call : Calls)
-	{
-		FUE2NetActor* Live = IsOpen() ? Actors.Find(Bunch.Channel) : nullptr;
-		if (!Live)
-		{
-			break;
-		}
-		HandleFunction(*Live, Call.Key, Call.Value);
+		OnInitialBunchComplete(*Actor);
 	}
 }
 
@@ -1566,7 +1619,10 @@ bool FUE2NetConnection::WriteProperty(FUE2BitWriter& W, FUSProperty* Prop, const
 		W.WriteFloat(Value.F);
 		return true;
 	case EUSType::Str:
-		W.WriteString(Value.S);
+		W.WriteString(Value.GetScriptText());
+		return true;
+	case EUSType::Array:
+		// SendFunction has already written the presence bit.
 		return true;
 	case EUSType::Object:
 	case EUSType::Class:
@@ -1736,6 +1792,7 @@ FString FUE2NetConnection::ValueToString(const FUE2NetValue& Value)
 			return FString::Printf(TEXT("<ch %d%s%s>"), Value.Obj.Channel, A && A->Class ? TEXT(" ") : TEXT(""), A && A->Class ? *A->Class->GetName() : TEXT(""));
 		}
 		return PackageMap.GetObjectPath(Value.Obj);
+	case FUE2NetValue::EKind::Array: return TEXT("(dynamic array)");
 	case FUE2NetValue::EKind::Struct:
 	{
 		TArray<FString> Parts;

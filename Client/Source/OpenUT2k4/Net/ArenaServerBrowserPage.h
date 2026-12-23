@@ -69,12 +69,12 @@ private:
 	void DrawPassword(ArenaGUI2K4::FGUI& G);
 	/** UT2K4StatsPrompt: the server rejected the join with NEEDSTATS. */
 	void DrawStatsPrompt(ArenaGUI2K4::FGUI& G);
-	/** Before joining a server whose details name an anti-cheat that never lets OpenUT2k4 play (AntiTCC): spectate or cancel. */
+	/** Offers player and spectator joins when the server advertises AntiTCC. */
 	void DrawAntiCheatPrompt(ArenaGUI2K4::FGUI& G);
 	/** After a join started: when the client gives up, show the right dialog for its fail code. */
 	void WatchJoin();
 	void Join(const FString& Address);
-	/** Joins S, or first asks (DrawAntiCheatPrompt) when its details name an anti-cheat that never lets OpenUT2k4 play. */
+	/** Joins S after any applicable server browser prompt. */
 	void JoinOrAsk(const ArenaServerBrowser::FServer& S);
 	void AddFavourite(const FString& Address);
 	void RemoveFavourite(const FString& Address);

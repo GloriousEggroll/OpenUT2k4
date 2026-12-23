@@ -136,8 +136,9 @@ int32 FUE2BitReader::ReadCompactIndex()
 	return (B0 & 0x80) ? -Value : Value;
 }
 
-FString FUE2BitReader::ReadString()
+FString FUE2BitReader::ReadString(FString* OutScriptText)
 {
+	if (OutScriptText) OutScriptText->Reset();
 	const int32 Len = ReadCompactIndex();
 	// strings in the protocol are short; anything this long is a decoding error
 	constexpr int32 MaxLen = 65536;
@@ -152,6 +153,18 @@ FString FUE2BitReader::ReadString()
 		TArray<uint8> Chars;
 		Chars.SetNumUninitialized(Len);
 		ReadBytes(Chars.GetData(), Len);
+		if (bError) return FString();
+		if (OutScriptText)
+		{
+			// UE2 FromAnsi widens each unsigned byte independently. Browser text
+			// decoding would change valid UTF-8 pairs and incomplete colour escapes.
+			OutScriptText->Reserve(Len);
+			for (uint8 Byte : Chars)
+			{
+				if (!Byte) break;
+				OutScriptText->AppendChar(TCHAR(Byte));
+			}
+		}
 		// like the server browser: colour codes removed, UTF-8 when valid, else Windows-1252; replacement characters
 		// that a server's own text holds (colour codes mangled by a UTF-8 editor) are dropped
 		Out = ArenaServerBrowser::DecodeBytes(Chars.GetData(), Len, true);
@@ -176,6 +189,7 @@ FString FUE2BitReader::ReadString()
 			}
 			Out.AppendChar(C);
 		}
+		if (OutScriptText) *OutScriptText = Out;
 	}
 	const TCHAR Replacement[] = { TCHAR(0xFFFD), 0 };
 	Out.ReplaceInline(Replacement, TEXT(""));

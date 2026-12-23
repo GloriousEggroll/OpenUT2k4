@@ -77,13 +77,31 @@ namespace USFlags
 	// Class flags
 	constexpr uint32 CLASS_Abstract = 0x00000001;
 	constexpr uint32 CLASS_Config = 0x00000004;
+	constexpr uint32 CLASS_Transient = 0x00000008;
 	constexpr uint32 CLASS_Localized = 0x00000020;
+	constexpr uint32 CLASS_SafeReplace = 0x00000040;
+	constexpr uint32 CLASS_RuntimeStatic = 0x00000080;
 	constexpr uint32 CLASS_Placeable = 0x00000200;
 	constexpr uint32 CLASS_PerObjectConfig = 0x00000400;
+	constexpr uint32 CLASS_CollapseCategories = 0x00002000;
 
-	// Object (export) flags
+	// UE2 Core.Object.ObjectFlags. These are independent of the VM's EUSObjectFlags.
+	constexpr uint32 RF_Transactional = 0x00000001;
+	constexpr uint32 RF_Unreachable = 0x00000002;
+	constexpr uint32 RF_Public = 0x00000004;
+	constexpr uint32 RF_TagGarbage = 0x00000040;
+	constexpr uint32 RF_NeedLoad = 0x00000200;
+	constexpr uint32 RF_Transient = 0x00004000;
+	constexpr uint32 RF_LoadForClient = 0x00010000;
+	constexpr uint32 RF_Standalone = 0x00080000;
+	constexpr uint32 RF_NotForClient = 0x00100000;
+	constexpr uint32 RF_NeedPostLoad = 0x01000000;
 	constexpr uint32 RF_HasStack = 0x02000000;
 	constexpr uint32 RF_Native = 0x04000000;
+	constexpr uint32 RF_DebugPostLoad = 0x20000000;
+	constexpr uint32 RF_DebugSerialize = 0x40000000;
+	constexpr uint32 RF_LoadMask = 0x067f09a5; // flags serialized in an export
+	constexpr uint32 RF_ScriptMask = 0x00784085; // flags allowed on UnrealScript new
 }
 
 /** VM object flags (FUSObject::Flags). */
@@ -100,6 +118,9 @@ enum EUSObjectFlags : uint32
 	USF_LoadFailed = 1 << 8,
 	USF_Intrinsic = 1 << 9,     // C++-only metaclass (Class, Function, ...)
 	USF_Transient = 1 << 10,    // created at runtime (instances)
+	USF_Linker = 1 << 11,       // package loader with native references
+	USF_ScriptOwned = 1 << 12,  // created by UnrealScript new, eligible for collection
+	USF_TransientName = 1 << 13, // UE2 NAME_Transient, class name for display only
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -218,7 +239,11 @@ struct FUSObject
 	FUSClass* Class = nullptr;
 	FName Name;
 	FUSObject* Outer = nullptr;
+	/** Package owning this export, if any. Map instances only hold this binding while alive. */
+	FUSLinker* Linker = nullptr;
+	int32 ExportIndex = INDEX_NONE;
 	uint32 Flags = 0;
+	uint32 ObjectFlags = 0;
 	/** Instance property memory (Class->PropertiesSize bytes). Null for metadata objects. */
 	uint8* Data = nullptr;
 	FUSStateFrame* StateFrame = nullptr;
@@ -226,8 +251,10 @@ struct FUSObject
 	FUSWorld* World = nullptr;
 	/** Bridge link (FUSActorLink, owned by the world). */
 	void* Link = nullptr;
-	/** Index in FUSRuntime::Objects (metadata) or the world's object list. */
+	/** Index in FUSRuntime::Metadata or the world's object list. */
 	int32 Index = INDEX_NONE;
+	/** Number of shared metadata entries when this world object was registered. */
+	int32 MetadataAtCreation = 0;
 
 	bool IsA(const FUSClass* SomeBase) const;
 	bool IsA(FName ClassName) const;
@@ -242,6 +269,12 @@ struct FUSObject
 
 	/** Property memory accessors by name (slow: use FUSPropRef for hot paths). */
 	FUSProperty* FindProperty(FName PropName) const;
+	/** Core.Object's read-only fields exist on metadata and resources even without instance storage. */
+	const void* IdentityField(const FUSProperty* Property) const;
+	/** Refresh the read-only Core.Object fields after initializing a property's backing storage. */
+	void InitIdentityFields();
+	/** Start state execution for an actor, initialized interaction or weapon fire mode. */
+	void InitExecution();
 };
 
 /** Field: linked in a struct's Children list. */
@@ -249,9 +282,6 @@ struct FUSField : FUSObject
 {
 	FUSField* Next = nullptr;
 	FUSField* SuperField = nullptr;
-	/** Package location (for lazy loading). */
-	FUSLinker* Linker = nullptr;
-	int32 ExportIndex = INDEX_NONE;
 };
 
 struct FUSProperty : FUSField
@@ -278,6 +308,8 @@ struct FUSProperty : FUSField
 	bool NeedsDestruct() const;
 	/** True when values contain object references (objects, classes, delegates, arrays/structs of those). */
 	bool HasReferences() const;
+	/** Walk the instance's stored references, including fixed and dynamic arrays. False for invalid storage. */
+	bool VisitReferences(const uint8* Value, TFunctionRef<void(FUSObject*)> Visit, int32 Depth = 0) const;
 
 	// value operations on ONE element
 	void CopySingle(void* Dst, const void* Src) const;
@@ -319,6 +351,9 @@ struct FUSStruct : FUSField
 	FUSField* Children = nullptr;
 	/** Bytecode in UE2 in-memory layout (object refs and names are 4-byte table indices). */
 	TArray<uint8> Script;
+	/** Range of object operands appended to the runtime reference table when this body was loaded. */
+	int32 FirstScriptRef = 0;
+	int32 EndScriptRef = 0;
 	int32 PropertiesSize = 0;
 	int32 MinAlignment = 1;
 	FName FriendlyName;
@@ -381,6 +416,8 @@ struct FUSClass : FUSState
 {
 	uint32 ClassFlags = 0;
 	FUSClass* ClassWithin = nullptr;
+	/** Class dependencies serialized by UClass, including ones only named in code. */
+	TArray<FUSClass*> Dependencies;
 	FName ConfigName;
 	/** Default property values (PropertiesSize bytes). */
 	TArray<uint8> Defaults;
@@ -453,6 +490,10 @@ struct FUSFrame
 	uint8* Locals = nullptr;
 	FUSFrame* PrevFrame = nullptr;
 	FUSOutParm* OutParms = nullptr;
+	/** A struct result whose array member is being read immediately by the caller. */
+	void* ArrayOwnerResult = nullptr;
+	/** Scratch space for a statement whose result the script ignores. */
+	void* DiscardResult = nullptr;
 
 	FUSFrame(FUSObject* InObject, FUSStruct* InNode, const uint8* InCode, uint8* InLocals, FUSFrame* InPrev = nullptr)
 		: Node(InNode), Object(InObject), Code(InCode), Locals(InLocals), PrevFrame(InPrev) {}
@@ -481,6 +522,9 @@ namespace USVM
 	extern bool GAbort;
 	/** Called for every object script makes with `new` (UScriptGUI: UE2's instanced GUI subobjects). */
 	extern void (*GOnNewObject)(FUSObject*);
+	/** Script new and the 3374 native object pool share validation, ownership and Created. */
+	FUSObject* ConstructScriptObject(FUSObject* Self, FUSFrame& Stack, FUSObject* ClassObj,
+		FUSObject* Outer, FName Name = NAME_None, uint32 ObjFlags = 0);
 
 	/** Token/native dispatch table. */
 	extern FUSNativeFunc GNatives[4096];
@@ -519,12 +563,12 @@ namespace USVM
 	/** Number of script calls / tokens executed (perf counters). */
 	extern uint64 GStatCalls;
 	extern uint64 GStatTokens;
+	/** Entries visited by Object.AllObjects, including the classes and fields shared across worlds. */
+	extern uint64 GStatObjectVisits;
 	/** Script calls aborted by ScriptError (runaway loops, fatal errors) since startup. */
 	extern uint64 GStatAborts;
 	/** Infers the value type of the expression at Code (does not execute). Code advances past it. */
 	FUSExprType InferExpr(FUSStruct* Node, const uint8*& Code, FUSClass* ContextClass);
-	/** Skips one expression without executing it. */
-	void SkipExpr(const uint8*& Code);
 
 	/** A function call found in bytecode (static analysis, see ForEachCall). */
 	struct FCallSite

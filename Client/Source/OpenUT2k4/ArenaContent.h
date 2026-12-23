@@ -62,10 +62,10 @@ namespace ArenaContent
 	 */
 	OPENUT2K4_API FString FindUT2004Install();
 
-	/**
-	 * A UT2004 localization file (e.g. "XInterface.int"): <cache>/localization/<File> (copied there by the converter,
-	 * ArenaConvLocalization.h), else the install's System/<File>; matched case-insensitively. Empty when neither has it.
-	 */
+	/** System, then the patch's SystemLocalized/int folder, preserving the on-disk case. */
+	OPENUT2K4_API TArray<FString> LocalizationDirectories(const FString& Install);
+
+	/** Look up an .int file in the content cache, then the install's localization directories. */
 	OPENUT2K4_API FString FindLocalizationFile(const FString& FileName);
 
 	/** True if Dir looks like a UT2004 install (System/ and Maps/ folders). */

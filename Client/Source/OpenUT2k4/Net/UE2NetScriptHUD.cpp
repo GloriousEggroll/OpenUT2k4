@@ -1,11 +1,13 @@
 #include "UE2NetScriptHUD.h"
 
+#include "UE2NetModMenus.h"
 #include "../ArenaArt.h"
 #include "../ArenaContent.h"
 #include "../ArenaHUD.h"
 #include "../ArenaHudFonts.h"
 #include "../ArenaRuntimeContent.h"
 #include "../ArenaRuntimeMap.h"
+#include "../Convert/ArenaConvPackage.h"
 #include "../UScript/ArenaUScript.h"
 #include "../UScript/UScriptBridge.h"
 #include "../UScript/UScriptCanvas.h"
@@ -19,7 +21,9 @@
 #include "Camera/PlayerCameraManager.h"
 #include "Dom/JsonObject.h"
 #include "Engine/Canvas.h"
+#include "Engine/Engine.h"
 #include "Engine/Font.h"
+#include "Engine/GameViewportClient.h"
 #include "Engine/Texture2D.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "UObject/StrongObjectPtr.h"
@@ -28,14 +32,17 @@
 #include "Kismet/GameplayStatics.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
+#include "Misc/App.h"
 #include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Parse.h"
+#include "Misc/Paths.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "TextureResource.h"
 #include "UE2NetConnection.h"
 #include "UE2NetLog.h"
+#include "UE2NetPackageMap.h"
 #include "UE2NetModContent.h"
 #include "UE2NetPlay.h"
 #include "UE2NetScriptVisuals.h"
@@ -63,11 +70,9 @@ namespace UE2NetScriptHUDLocal
 	// ENetMode
 	constexpr uint8 UE2_NM_Client = 3;
 
-	/**
-	 * Packages that are never mirrored nor run: anti-cheat and client checks (they inspect or report the client; nothing
-	 * of them is emulated or answered). More with -UE2ScriptDeny=Pkg,Pkg (prefixes, case-insensitive).
-	 */
-	const TCHAR* const DeniedPrefixes[] = { TEXT("AntiTCC"), TEXT("itsfake"), TEXT("UTSecure"), TEXT("ACEv"), TEXT("AnthChecker"), TEXT("UTDC"),
+	/** Packages kept out of the script mirror. AntiTCC uses its stock Security client path; other anti-cheat packages
+	 * remain excluded until their check APIs are implemented. More with -UE2ScriptDeny=Pkg,Pkg. */
+	const TCHAR* const DeniedPrefixes[] = { TEXT("itsfake"), TEXT("UTSecure"), TEXT("ACEv"), TEXT("AnthChecker"), TEXT("UTDC"),
 		TEXT("SafeGame"), TEXT("TCCv"), TEXT("CheatGuard"), TEXT("AntiCheat") };
 
 	/** Script packages of the game itself: their HUD classes are drawn by our native HUD (ArenaHUDUT). */
@@ -204,6 +209,66 @@ class FUE2NetMirrorWorld : public FUSWorld
 {
 public:
 	FUSObject* Level = nullptr;
+	/** Actor.Level is the LevelInfo. Actor.XLevel and GameEngine.GLevel refer to the level itself. */
+	FUSObject* XLevel = nullptr;
+	// The UE2 socket, channel management and package map live in our one
+	// FUE2NetConnection. Give its live components their UE2 object identities.
+	const FUE2NetConnection* Network = nullptr;
+	FUSObject* DriverObj = nullptr;
+	FUSObject* ConnectionObj = nullptr;
+	FUSObject* PackageMapObj = nullptr;
+
+	void BindNetwork(const FUE2NetConnection& Connection)
+	{
+		if (!Connection.IsOpen()) return;
+		FUSRuntime& RT = FUSRuntime::Get();
+		Network = &Connection;
+		DriverObj = ConstructObject(RT.FindClass(TEXT("IpDrv.TcpNetDriver")));
+		ConnectionObj = ConstructObject(RT.FindClass(TEXT("IpDrv.TcpipConnection")));
+		if (!ConnectionObj) return;
+		PackageMapObj = ConstructObject(RT.FindClass(TEXT("Engine.PackageMapLevel")), ConnectionObj);
+		FUSPropRef Speed;
+		if (Speed.Resolve(ConnectionObj->Class, TEXT("CurrentNetSpeed")) && Speed.Prop->Type == EUSType::Int)
+		{
+			Speed.Set<int32>(ConnectionObj, Connection.GetSettings().NetSpeed);
+		}
+	}
+
+	virtual void VisitNativeReferences(const FUSObject* Source, TFunctionRef<void(FUSObject*)> Visit) const override
+	{
+		FUSWorld::VisitNativeReferences(Source, Visit);
+		// Native Serialize edges are not stored in UnrealScript property data.
+		// Walk the actual connection on demand, including package removals.
+		if (!Source || !Network || !Network->IsOpen()) return;
+		if (Source == XLevel)
+		{
+			if (DriverObj) Visit(DriverObj);
+			for (FUSObject* Actor : GetObjects())
+			{
+				if ((Actor->Flags & USF_Actor) && !Actor->IsPendingKill() && USProps().XLevel.Get<FUSObject*>(Actor) == XLevel)
+				{
+					Visit(Actor);
+				}
+			}
+		}
+		else if (Source == DriverObj)
+		{
+			if (ConnectionObj) Visit(ConnectionObj);
+			if (USProps().Role.Prop) Visit(USProps().Role.Prop);
+			if (USProps().RemoteRole.Prop) Visit(USProps().RemoteRole.Prop);
+		}
+		else if (Source == ConnectionObj)
+		{
+			if (PackageMapObj) Visit(PackageMapObj);
+		}
+		else if (Source == PackageMapObj)
+		{
+			Network->GetPackageMap().VisitScriptReferences(Visit);
+		}
+	}
+
+	FClientLevel Travel;
+	virtual const FClientLevel* GetClientLevel() const override { return &Travel; }
 	/** Our PlayerController's mirror (Level.GetLocalPlayerController). */
 	FUSObject* LocalPC = nullptr;
 	/** Actors spawned on our side (HUD, scoreboard, their helpers): ticked, timers, state code. */
@@ -223,6 +288,11 @@ public:
 	virtual FUSObject* GetLocalPlayerController() override
 	{
 		return LocalPC && !LocalPC->IsPendingKill() ? LocalPC : nullptr;
+	}
+
+	virtual bool ReplicatesLocalMovement(const FUSObject* PC) const override
+	{
+		return PC == LocalPC && FUE2NetPlay::Get() != nullptr;
 	}
 
 	virtual UWorld* GetPresentationWorld() override
@@ -299,17 +369,19 @@ public:
 			return nullptr;
 		}
 		FUSEngineProps& P = USProps();
-		FUSObject* A = ConstructObject(Class, Level, NAME_None);
+		// Actors spawned through GetEntryLevel() belong to the menu level, separate from the match.
+		FUSObject* SpawnLevel = Travel.Entry && Spawner && P.Level.Get<FUSObject*>(Spawner) == Travel.Entry ? Travel.Entry : Level;
+		FUSObject* A = ConstructObject(Class, SpawnLevel->Outer, NAME_None);
 		NoScriptShadows(A);
 		if (!A)
 		{
 			return nullptr;
 		}
-		P.Level.Set<FUSObject*>(A, Level);
-		P.Owner.Set<FUSObject*>(A, Owner);
-		P.Tag.Set<FName>(A, Tag != NAME_None ? Tag : Class->Name);
+		P.Level.Set<FUSObject*>(A, SpawnLevel);
+		P.XLevel.Set<FUSObject*>(A, P.XLevel.Get<FUSObject*>(SpawnLevel));
+		P.SetInitialVolume(A, P.PhysicsVolume.Get<FUSObject*>(SpawnLevel));
+		P.Tag.Set<FName>(A, Class->Name);
 		P.Role.Set<uint8>(A, UE2_ROLE_Authority);
-		P.RemoteRole.Set<uint8>(A, 0);
 		if (Location)
 		{
 			P.Location.Set<FUSVector>(A, *Location);
@@ -318,13 +390,16 @@ public:
 		{
 			P.Rotation.Set<FUSRotator>(A, *Rotation);
 		}
+		P.SetActorOwner(A, Owner);
+		if (A->IsPendingKill()) return nullptr;
+		if (Spawner) P.Instigator.Set<FUSObject*>(A, P.Instigator.Get<FUSObject*>(Spawner));
 		LocalActors.Add(A);
 		if (bClientScope && OnClientSpawn)
 		{
 			OnClientSpawn(A);
 		}
 		// UE2 SpawnActor's events
-		static const TCHAR* const Events[] = { TEXT("Spawned"), TEXT("PreBeginPlay"), TEXT("BeginPlay"), TEXT("PostBeginPlay"), TEXT("SetInitialState"),
+		static const TCHAR* const Events[] = { TEXT("PreBeginPlay"), TEXT("BeginPlay"), TEXT("PostBeginPlay"), TEXT("SetInitialState"),
 			TEXT("PostNetBeginPlay") };
 		for (const TCHAR* E : Events)
 		{
@@ -334,7 +409,9 @@ public:
 			}
 			CallEvent(A, E);
 		}
-		return A->IsPendingKill() ? nullptr : A;
+		if (A->IsPendingKill()) return nullptr;
+		if (!Tag.IsNone()) P.Tag.Set<FName>(A, Tag);
+		return A;
 	}
 
 	/** Called when script destroys an actor (before it is freed): the client mirror forgets it (Mirrors, ChannelOf ...). */
@@ -342,13 +419,15 @@ public:
 
 	virtual bool DestroyActor(FUSObject* Actor) override
 	{
-		if (!Actor || Actor->IsPendingKill())
+		if (!Actor || Actor == Level || Actor == Travel.Entry || Actor->IsPendingKill())
 		{
 			return false;
 		}
 		// UE2 ULevel::DestroyActor: a client cannot destroy a replicated actor it does not own the authority of (a torn off
 		// one became ROLE_Authority; bNetTemporary ones are the client's to destroy)
 		FUSEngineProps& P = USProps();
+		if (P.bStatic.Get<uint32>(Actor) || P.bNoDelete.Get<uint32>(Actor)) return false;
+		if (P.bPendingDelete.Get<uint32>(Actor)) return true;
 		if (P.Role.Get<uint8>(Actor) < UE2_ROLE_Authority)
 		{
 			FUSProperty* Temp = Actor->FindProperty(TEXT("bNetTemporary"));
@@ -357,7 +436,11 @@ public:
 				return false;
 			}
 		}
+		P.bPendingDelete.Set<uint32>(Actor, 1u);
+		CallEvent(Actor, TEXT("EndState"));
 		CallEvent(Actor, TEXT("Destroyed"));
+		P.NotifyOwner(Actor, TEXT("LostChild"));
+		P.bDeleteMe.Set<uint32>(Actor, 1u);
 		if (OnDestroyed)
 		{
 			OnDestroyed(Actor);
@@ -367,7 +450,7 @@ public:
 		return true;
 	}
 
-	static void CallEvent(FUSObject* Obj, const TCHAR* Name)
+	static bool CallEvent(FUSObject* Obj, const TCHAR* Name)
 	{
 		if (FUSFunction* F = Obj ? USVM::FindFunction(Obj, FName(Name)) : nullptr)
 		{
@@ -375,8 +458,10 @@ public:
 			{
 				FUSParms Parms(F);
 				Parms.Call(Obj);
+				return true;
 			}
 		}
+		return false;
 	}
 };
 
@@ -575,21 +660,24 @@ public:
 		{
 			return;
 		}
-		const FMatInfo& M = Resolve(Obj);
-		for (const TCHAR* Key : { TEXT("USize"), TEXT("UClamp") })
+		// Converted textures can be resized. Prefer each original UE2 dimension
+		// and clamp, and consult the renderer only for unavailable values.
+		auto FillMissing = [&](const TCHAR* Key, bool bWidth)
 		{
-			if (FUSProperty* P = Obj->FindProperty(FName(Key)))
+			if (FUSProperty* P = Obj->FindProperty(FName(Key)); P && P->Type == EUSType::Int)
 			{
-				*reinterpret_cast<int32*>(Obj->Data + P->Offset) = int32(M.W);
+				int32& Value = *reinterpret_cast<int32*>(Obj->Data + P->Offset);
+				if (Value <= 0)
+				{
+					const FMatInfo& M = Resolve(Obj);
+					Value = int32(bWidth ? M.W : M.H);
+				}
 			}
-		}
-		for (const TCHAR* Key : { TEXT("VSize"), TEXT("VClamp") })
-		{
-			if (FUSProperty* P = Obj->FindProperty(FName(Key)))
-			{
-				*reinterpret_cast<int32*>(Obj->Data + P->Offset) = int32(M.H);
-			}
-		}
+		};
+		FillMissing(TEXT("USize"), true);
+		FillMissing(TEXT("UClamp"), true);
+		FillMissing(TEXT("VSize"), false);
+		FillMissing(TEXT("VClamp"), false);
 	}
 
 	FString Describe() const
@@ -824,6 +912,7 @@ struct FUE2NetScriptHUD::FImpl
 	TUniquePtr<FUE2NetMirrorWorld> Script;
 	FUE2NetCanvasBackend Backend;
 	bool bReady = false;
+	bool bResumeFixedStep = false;
 	/** -UE2ScriptHUD: 1 mod classes (default), 2 stock classes too, 0 off */
 	int32 Mode = 1;
 
@@ -835,13 +924,14 @@ struct FUE2NetScriptHUD::FImpl
 	FUSObject* CanvasObj = nullptr;
 	FUSObject* PlayerObj = nullptr;
 	FUSObject* InteractionMaster = nullptr;
-	/** Player.Console: the viewport's console (UT2004.ini [Engine.Engine] Console), a global interaction. */
-	FUSObject* ConsoleObj = nullptr;
 	FUSObject* GRI = nullptr;
 	int32 PCChannel = 0;
 	bool bPCInitialised = false;
+	bool bOpeningPC = false;
 	bool bPRIsDirty = true;
 	/** ClientSetHUD(HUD class, scoreboard class) waiting for the controller's mirror. */
+	FUSFunction* PendingHUDDeclaration = nullptr;
+	int32 PendingHUDChannel = 0;
 	TArray<TPair<FName, FUE2NetValue>> PendingSetHUD;
 	bool bHaveSetHUD = false;
 	FString HudClassName, ScoreboardClassName;
@@ -860,6 +950,8 @@ struct FUE2NetScriptHUD::FImpl
 	// ---- mods' client-side code (Docs/UE2Net.md "Mod client-side code": phase 2) ----
 	/** -UE2ScriptClient=0: the mirror stays data only (mods' simulated code is not run). */
 	bool bClientCode = true;
+	TSet<FName> VerifiedPackages;
+	int32 NextMetadata = 0;
 	/** A mod actor running its client code: a mirrored (replicated) one, or one its code spawned on our side. */
 	struct FClientRun
 	{
@@ -872,6 +964,14 @@ struct FUE2NetScriptHUD::FImpl
 		bool bNativeBody = false;
 	};
 	TMap<FUSObject*, FClientRun> ClientRuns;
+	// The controller receives mod calls and PlayerTick. UE2NetPlay owns movement prediction.
+	FClientRun ControllerCalls;
+	// Object inventories can be spread across many received events. A single
+	// connection-wide reserve limits bursts and refills at a fixed real-time rate.
+	static constexpr uint32 MaxRpcReserve = 128000000;
+	static constexpr uint32 RpcRefillPerSecond = 8000000;
+	uint32 ExtraRpcTokens = MaxRpcReserve;
+	double LastRpcRefill = FPlatformTime::Seconds();
 	/** Mirror -> its channel (every mirrored actor). */
 	TMap<FUSObject*, int32> ChannelOf;
 	TUniquePtr<FUE2NetScriptVisuals> Visuals;
@@ -918,12 +1018,137 @@ struct FUE2NetScriptHUD::FImpl
 			return;
 		}
 		USProps().Resolve();
+		FUE2PackageMap& Map = Connection.GetPackageMap();
+		const TArray<FUE2PackageInfo>& Packages = Map.GetList();
+		// UE2 opens all negotiated package tables before loading the level.
+		// Renderer-only content also has a real package and linker in the VM.
+		// Loading the tables does not run any map or mod code.
+		TArray<FUSLinker*> Tables;
+		Tables.SetNumZeroed(Packages.Num());
+		FUSObject* MapPackage = nullptr;
+		int32 MapIndex = INDEX_NONE;
+		int32 Opened = 0;
+		for (int32 Index = 0; Index < Packages.Num(); ++Index)
+		{
+			const FUE2PackageInfo& Info = Packages[Index];
+			if (!Info.bGuidMatch || !FUSRuntime::IsGamePackage(Info.LocalPath) || IsDeniedPackage(Info.Name)) continue;
+			FUSLinker* L = Map.GetVerifiedLinker(Index);
+			if (!L) continue;
+			Tables[Index] = L;
+			VerifiedPackages.Add(L->PackageName);
+			++Opened;
+			if (Info.Name.Equals(Connection.GetMapName(), ESearchCase::IgnoreCase) && Info.LocalPath.EndsWith(TEXT(".ut2")))
+			{
+				MapPackage = L->PackageObject;
+				MapIndex = Index;
+			}
+		}
+		// UE2 verifies each package's import roots before bringing up MyLevel.
+		// Keep the source linker relationships even for assets rendered by UE5.
+		for (FUSLinker* L : Tables)
+		{
+			if (!L) continue;
+			const TArray<FConvImport>& Imports = L->Pkg->Imports;
+			for (int32 I = 0; I < Imports.Num(); ++I)
+			{
+				const FConvImport& Item = Imports[I];
+				if (Item.PackageIndex == 0)
+				{
+					if (Item.ClassName == TEXT("Package") && VerifiedPackages.Contains(FName(*Item.Name))) L->GetImport(I);
+					continue;
+				}
+				if (Item.PackageIndex > 0) continue;
+				const int32 Owner = -(Item.PackageIndex + 1);
+				if (!Imports.IsValidIndex(Owner) || Imports[Owner].PackageIndex != 0
+					|| !VerifiedPackages.Contains(FName(*Imports[Owner].Name))) continue;
+				if (Item.ClassName == TEXT("Class") && IsStockPackage(Imports[Owner].Name))
+				{
+					L->IndexToObject(-I - 1, true);
+				}
+				else if (L->PackageObject == MapPackage && Item.ClassName == TEXT("Package"))
+				{
+					L->GetImport(I);
+				}
+			}
+		}
+		// Native class registrations are visible before instances appear. Ordinary
+		// script classes load through imports, the map and channel references. Eagerly
+		// instantiating every unused class also constructs all its default subobjects.
+		int32 Loaded = 0;
+		for (int32 Index = 0; Index < Packages.Num(); ++Index)
+		{
+			const FUE2PackageInfo& Info = Packages[Index];
+			FUSLinker* Linker = Tables[Index];
+			if (!Linker || !IsStockPackage(Info.Name)) continue;
+			const int32 Count = FMath::Min(Info.ObjectCount, Linker->NumExports());
+			for (int32 I = 0; I < Count; ++I)
+			{
+				if (!Linker->IsTopLevelClass(I) || !(Linker->Pkg->Exports[I].Flags & USFlags::RF_Native)) continue;
+				FUE2ObjectRef Ref;
+				Ref.PackageIndex = Index;
+				Ref.ExportIndex = I;
+				if (Map.GetClass(Ref)) ++Loaded;
+			}
+		}
+		UE_LOG(LogUE2Net, Verbose, TEXT("UE2NetScriptHUD: opened %d of %d package tables, loaded %d native class declarations"),
+			Opened, Packages.Num(), Loaded);
 		Script = MakeUnique<FUE2NetMirrorWorld>();
-		Level = Script->ConstructObject(LevelClass, nullptr, FName(TEXT("LevelInfo0")));
+		if (!MapPackage)
+		{
+			MapPackage = Connection.GetMapName().IsEmpty() ? RT.GetTransientPackage() : RT.GetPackageObject(FName(*Connection.GetMapName()));
+		}
+		Script->XLevel = Script->ConstructObject(RT.FindClass(TEXT("Engine.Level")), MapPackage, TEXT("MyLevel"));
+		Level = Script->ConstructObject(LevelClass, MapPackage, FName(TEXT("LevelInfo0")));
 		Level->Flags |= USF_Actor;
 		Script->Level = Level;
 		USProps().Level.Set<FUSObject*>(Level, Level);
+		USProps().XLevel.Set<FUSObject*>(Level, Script->XLevel);
 		USProps().NetMode.Set<uint8>(Level, UE2_NM_Client);
+		FUSWorld::FClientLevel& Travel = Script->Travel;
+		Travel.Map = Connection.GetMapName();
+		Travel.Host = Connection.GetSettings().Host;
+		Travel.Port = Connection.GetSettings().Port;
+		Travel.RemoteAddress = Connection.GetRemoteAddress();
+		FUSObject* EntryPackage = RT.GetContentPackage(TEXT("Entry"));
+		FUSObject* EntryLevel = Script->ConstructObject(RT.FindClass(TEXT("Engine.Level")), EntryPackage, TEXT("MyLevel"));
+		Travel.Entry = Script->ConstructObject(LevelClass, EntryPackage, TEXT("LevelInfo0"));
+		if (Travel.Entry)
+		{
+			USProps().Level.Set<FUSObject*>(Travel.Entry, Travel.Entry);
+			USProps().XLevel.Set<FUSObject*>(Travel.Entry, EntryLevel);
+			USProps().NetMode.Set<uint8>(Travel.Entry, 0); // NM_Standalone
+		}
+		// Each UE2 level has its own fallback volume. A newly spawned actor
+		// starts there until the engine assigns a more specific volume.
+		if (FUSClass* VolumeClass = RT.FindClass(TEXT("Engine.DefaultPhysicsVolume")))
+		{
+			for (FUSObject* Info : { Level, Travel.Entry })
+			{
+				if (!Info) continue;
+				FUSObject* Volume = Script->ConstructObject(VolumeClass, Info->Outer, TEXT("DefaultPhysicsVolume0"));
+				if (!Volume) continue;
+				USProps().Level.Set<FUSObject*>(Volume, Info);
+				USProps().XLevel.Set<FUSObject*>(Volume, USProps().XLevel.Get<FUSObject*>(Info));
+				USProps().PhysicsVolume.Set<FUSObject*>(Volume, Volume);
+				USProps().PhysicsVolume.Set<FUSObject*>(Info, Volume);
+			}
+		}
+		if (Tables.IsValidIndex(MapIndex)) LoadMapActors(*Tables[MapIndex], MapIndex);
+		// LevelInfo and HELLO use the same UE2 version constants. Include the actual
+		// runtime in the display string, as well as our normal OpenUT2k4 LOGIN option.
+		for (FUSObject* Info : { Level, Travel.Entry })
+		{
+			if (!Info) continue;
+			if (FUSProperty* Version = Info->FindProperty(TEXT("EngineVersion")); Version && Version->Type == EUSType::Str)
+			{
+				*reinterpret_cast<FString*>(Info->Data + Version->Offset) = FString::Printf(
+					TEXT("%d (OpenUT2k4 UE2 compatibility on UE %d.%d)"), Connection.GetClientVersion(), ENGINE_MAJOR_VERSION, ENGINE_MINOR_VERSION);
+			}
+			if (FUSProperty* Minimum = Info->FindProperty(TEXT("MinNetVersion")); Minimum && Minimum->Type == EUSType::Str)
+			{
+				*reinterpret_cast<FString*>(Info->Data + Minimum->Offset) = FString::FromInt(FUE2NetConnection::ClientMinVersion);
+			}
+		}
 		// the map's LevelInfo.DefaultGameType (a real client has the map loaded; LevelInfo.GetGameClass falls back on it
 		// until the GRI arrives: AnnouncerVoice.PrecacheAnnouncements in the controller's PostBeginPlay): the server's game
 		if (FUSProperty* P = Level->FindProperty(TEXT("DefaultGameType")); P && P->Type == EUSType::Str && !Connection.GetGameClass().IsEmpty())
@@ -935,13 +1160,45 @@ struct FUE2NetScriptHUD::FImpl
 			*reinterpret_cast<float*>(Level->Data + P->Offset) = 1.1f;
 		}
 		CanvasObj = Script->ConstructObject(CanvasClass, nullptr, FName(TEXT("Canvas0")));
-		PlayerObj = PlayerClass ? Script->ConstructObject(PlayerClass, nullptr, FName(TEXT("Viewport0"))) : nullptr;
+		// The viewport belongs to the client that also owns the interaction master.
+		FUSObject* Client = Script->ConstructObject(RT.FindClass(TEXT("Engine.Client")), nullptr, TEXT("Client0"));
+		if (FUSObject* Engine = Script->ConstructObject(RT.FindClass(TEXT("Engine.GameEngine")), nullptr, TEXT("GameEngine0")))
+		{
+			SetObj(Engine, TEXT("Client"), Client);
+			SetObj(Engine, TEXT("GLevel"), Script->XLevel);
+			SetObj(Engine, TEXT("GEntry"), EntryLevel);
+			if (FUSProperty* URL = Engine->FindProperty(TEXT("LastURL")); URL && URL->Type == EUSType::Struct && URL->Struct)
+			{
+				uint8* Data = Engine->Data + URL->Offset;
+				auto SetField = [URL, Data](FName Name, EUSType Type, const auto& Value)
+				{
+					if (FUSProperty* Field = URL->Struct->FindPropertyByName(Name); Field && Field->Type == Type && Field->ArrayDim == 1 && Field->ElementSize == sizeof(Value))
+					{
+						Field->CopyComplete(Data + Field->Offset, reinterpret_cast<const uint8*>(&Value));
+					}
+				};
+				SetField(TEXT("Protocol"), EUSType::Str, FString(TEXT("unreal")));
+				SetField(TEXT("Host"), EUSType::Str, Travel.Host);
+				SetField(TEXT("Port"), EUSType::Int, Travel.Port);
+				SetField(TEXT("Map"), EUSType::Str, Travel.Map);
+				SetField(TEXT("Valid"), EUSType::Int, int32(!Travel.Map.IsEmpty()));
+			}
+			if (FUSProperty* Sound = Engine->FindProperty(TEXT("UseSound")); Sound && Sound->Type == EUSType::Bool)
+			{
+				*reinterpret_cast<uint32*>(Engine->Data + Sound->Offset) = GEngine && GEngine->UseSound();
+			}
+		}
+		PlayerObj = PlayerClass ? Script->ConstructObject(PlayerClass, Client, FName(TEXT("Viewport0"))) : nullptr;
+		Script->BindLocalViewport(PlayerObj, CanvasObj);
+		Script->BindNetwork(Connection);
 		if (FUSClass* IMClass = RT.FindClass(TEXT("Engine.InteractionMaster")); IMClass && PlayerObj)
 		{
 			InteractionMaster = Script->ConstructObject(IMClass, nullptr, FName(TEXT("InteractionMaster0")));
+			SetObj(InteractionMaster, TEXT("Client"), Client);
 			SetObj(PlayerObj, TEXT("InteractionMaster"), InteractionMaster);
 		}
 		InitCanvasFonts();
+		Script->bMakeNames = FParse::Param(FCommandLine::Get(), TEXT("MakeNames"));
 		{
 			FString C;
 			if (FParse::Value(FCommandLine::Get(), TEXT("UE2ScriptClient="), C))
@@ -1005,8 +1262,9 @@ struct FUE2NetScriptHUD::FImpl
 			{
 				return !ArenaRuntimeContent::FindCacheFileByObjectPath(Kind, Path, TEXT(".json")).IsEmpty();
 			}
+			if (ClassName != TEXT("Texture") && ClassName != TEXT("Material")) return false;
 			return !ArenaRuntimeContent::FindCacheFileByObjectPath(TEXT("textures"), Path, TEXT(".json")).IsEmpty()
-				|| !ArenaRuntimeContent::FindCacheFileByObjectPath(TEXT("materials"), Path, TEXT(".json")).IsEmpty();
+				|| (ClassName == TEXT("Material") && !ArenaRuntimeContent::FindCacheFileByObjectPath(TEXT("materials"), Path, TEXT(".json")).IsEmpty());
 		};
 		// LevelInfo.Title (not replicated; the scoreboards show it): the converted map's title, else its name
 		{
@@ -1025,11 +1283,39 @@ struct FUE2NetScriptHUD::FImpl
 				*reinterpret_cast<FString*>(Level->Data + P->Offset) = Title;
 			}
 		}
+		// The map loader can build assets before any script touches them.
+		// Resolve their package exports for FindObject and the object iterators.
+		int32 BoundAssets = 0;
+		for (const FString& Path : ArenaRuntimeContent::LoadedPackageAssets())
+		{
+			FString Package, Relative;
+			if (!Path.Split(TEXT("."), &Package, &Relative)) continue;
+			const FName Key(*Package, FNAME_Find);
+			if (!VerifiedPackages.Contains(Key)) continue;
+			FUSLinker* L = RT.Linkers.FindRef(Key);
+			if (!L) continue;
+			const int32 Ei = L->FindExport(Relative, FString());
+			if (Ei == INDEX_NONE) continue;
+			const uint32 Flags = L->Pkg->Exports[Ei].Flags;
+			if ((Flags & (USFlags::RF_LoadForClient | USFlags::RF_NotForClient)) != USFlags::RF_LoadForClient) continue;
+			FUSClass* C = L->GetExportClass(Ei);
+			if (!C || IsDeniedPackage(C->GetPackageName().ToString()) || !C->EnsureLoaded()) continue;
+			if ((ChainHas(C, TEXT("Material")) || ChainHas(C, TEXT("StaticMesh")) || ChainHas(C, TEXT("Sound"))
+				|| ChainHas(C, TEXT("Mesh")) || ChainHas(C, TEXT("MeshAnimation")) || ChainHas(C, TEXT("Font")))
+				&& L->GetExport(Ei)) ++BoundAssets;
+		}
+		UE_LOG(LogUE2Net, Verbose, TEXT("UE2NetScriptHUD: resolved %d live map assets in verified packages"), BoundAssets);
+		// As in UE2 LoadMap, finish the object graph and collect before
+		// replicated actors enter the world and their scripts can query it.
+		RT.FinishLoadingFields(VerifiedPackages, NextMetadata);
+		Script->RequestGarbageCollection();
+		Script->CleanupDestroyed();
 		bReady = true;
 	}
 
 	~FImpl()
 	{
+		if (bResumeFixedStep) FApp::SetUseFixedTimeStep(true);
 		USCanvas::SetBackend(nullptr);
 		if (bReady)
 		{
@@ -1178,21 +1464,106 @@ struct FUE2NetScriptHUD::FImpl
 		return Result;
 	}
 
+	// Load the client side of MyLevel's actor table. No map events run here.
+	// The level can refer forward to any actor, so establish the identities
+	// first and then load their saved fields using this world's bindings.
+	void LoadMapActors(FUSLinker& L, int32 PackageIndex)
+	{
+		FConvPackage& Map = *L.Pkg;
+		const TArray<int32> Levels = Map.ExportsOfClass({ TEXT("Level") });
+		if (Levels.IsEmpty() || !Script->XLevel) return;
+		FConvObject* LevelObject = Map.GetObject(Levels[0]);
+		if (!LevelObject) return;
+		FConvReader Reader = LevelObject->NativeReader();
+		const int32 Count = Reader.I32();
+		Reader.I32(); // capacity
+		if (Reader.bError || Count < 0 || Count > Reader.Remaining()) return;
+		TArray<int32> Indices;
+		TBitArray<> Seen(false, Map.Exports.Num());
+		for (int32 I = 0; I < Count && !Reader.bError; ++I)
+		{
+			const int32 Ref = Reader.Index();
+			if (Ref > 0 && Map.Exports.IsValidIndex(Ref - 1) && !Seen[Ref - 1])
+			{
+				Seen[Ref - 1] = true;
+				Indices.Add(Ref - 1);
+			}
+		}
+		if (Reader.bError) return;
+		FUSEngineProps& P = USProps();
+		FUSObject* Volume = P.PhysicsVolume.Get<FUSObject*>(Level);
+		TMap<int32, FUSObject*> Bindings;
+		Bindings.Add(Levels[0], Script->XLevel);
+		int64 RemainingBytes = 128 * 1024 * 1024;
+		for (int32 Ei : Indices)
+		{
+			if (Bindings.Contains(Ei)) continue;
+			FUSObject*& Obj = Bindings.Add(Ei, nullptr);
+			const FConvExport& Export = Map.Exports[Ei];
+			if ((Export.Flags & (USFlags::RF_LoadForClient | USFlags::RF_NotForClient)) != USFlags::RF_LoadForClient) continue;
+			FUSClass* C = L.GetExportClass(Ei);
+			if (!C || IsDeniedPackage(C->GetPackageName().ToString()) || !C->EnsureLoaded() || !C->IsChildOf(RTActor())) continue;
+			if (C == Level->Class) Obj = Level;
+			else if (Volume && C == Volume->Class) Obj = Volume;
+			else
+			{
+				const int64 Size = sizeof(FUSObject) + int64(C->PropertiesSize);
+				if (Size > RemainingBytes) continue;
+				RemainingBytes -= Size;
+				Obj = Script->ConstructObject(C, Level->Outer, FName(*Export.Name));
+			}
+		}
+		FUSPropRef ClientAuthority;
+		ClientAuthority.Resolve(RTActor(), TEXT("bClientAuthoritative"));
+		for (const auto& Item : Bindings)
+		{
+			FUSObject* O = Item.Value;
+			if (!O) continue;
+			O->Linker = &L;
+			O->ExportIndex = Item.Key;
+			if (O == Level || O == Script->XLevel || O == Volume) continue;
+			if (!L.LoadInstanceProperties(Item.Key, O, &Bindings)
+				|| (!P.bStatic.Get<uint32>(O) && !P.bNoDelete.Get<uint32>(O) && !ChainHas(O->Class, TEXT("xEmitter"))))
+			{
+				Script->MarkPendingKill(O);
+				continue;
+			}
+			O->ObjectFlags = (Map.Exports[Item.Key].Flags & USFlags::RF_LoadMask) | USFlags::RF_HasStack;
+			O->InitIdentityFields();
+			P.Level.Set<FUSObject*>(O, Level);
+			P.XLevel.Set<FUSObject*>(O, Script->XLevel);
+			P.SetInitialVolume(O, Volume);
+			if (!ClientAuthority.Get<uint32>(O))
+			{
+				const uint8 Role = P.Role.Get<uint8>(O);
+				P.Role.Set<uint8>(O, P.RemoteRole.Get<uint8>(O));
+				P.RemoteRole.Set<uint8>(O, Role);
+			}
+			FUE2NetMirrorWorld::NoScriptShadows(O);
+			++MapCopies;
+		}
+		for (const auto& Item : Bindings)
+		{
+			const uint64 Key = (uint64(uint32(PackageIndex)) << 32) | uint32(Item.Key);
+			StaticRefs.Add(Key, Item.Value && !Item.Value->IsPendingKill() ? Item.Value : nullptr);
+		}
+		Script->CleanupDestroyed();
+	}
+
 	FUSObject* MapActorCopy(const FUE2ObjectRef& R)
 	{
-		const TArray<FUE2PackageInfo>& List = Connection.GetPackageMap().GetList();
-		const FString File = List.IsValidIndex(R.PackageIndex) ? List[R.PackageIndex].LocalPath : FString();
-		FUSLinker* L = File.IsEmpty() ? nullptr : FUSRuntime::Get().LoadPackageFile(File);
+		FUSLinker* L = Connection.GetPackageMap().GetVerifiedLinker(R.PackageIndex);
 		FUSClass* C = L ? L->GetExportClass(R.ExportIndex) : nullptr;
 		if (!C || !C->EnsureLoaded() || !RTActor() || !C->IsChildOf(RTActor()) || IsDeniedPackage(C->GetPackageName().ToString()))
 		{
 			return nullptr;
 		}
-		FUSObject* O = Script->ConstructObject(C, Level, FName(*L->GetExportName(R.ExportIndex)));
+		FUSObject* O = Script->ConstructObject(C, Level->Outer, FName(*L->GetExportName(R.ExportIndex)));
 		if (O)
 		{
 			L->LoadInstanceProperties(R.ExportIndex, O);
 			USProps().Level.Set<FUSObject*>(O, Level);
+			USProps().XLevel.Set<FUSObject*>(O, Script->XLevel);
 			++MapCopies;
 		}
 		return O;
@@ -1208,7 +1579,8 @@ struct FUE2NetScriptHUD::FImpl
 		case EUSType::Bool: *reinterpret_cast<uint32*>(Addr) = V.I != 0 ? 1u : 0u; return true;
 		case EUSType::Float: *reinterpret_cast<float*>(Addr) = V.Kind == EK::Float ? V.F : float(V.I); return true;
 		case EUSType::Name: *reinterpret_cast<FName*>(Addr) = V.Kind == EK::Name ? V.N : FName(*V.S); return true;
-		case EUSType::Str: *reinterpret_cast<FString*>(Addr) = V.S; return true;
+		case EUSType::Str: *reinterpret_cast<FString*>(Addr) = V.GetScriptText(); return true;
+		case EUSType::Array: return true; // UE2 does not send the contents of a dynamic array.
 		case EUSType::Object:
 		case EUSType::Class:
 			*reinterpret_cast<FUSObject**>(Addr) = ResolveRef(V.Obj, OwnerChannel, Key);
@@ -1299,14 +1671,25 @@ struct FUE2NetScriptHUD::FImpl
 			++Skipped;
 			return;
 		}
+		// Record the actor before construction and startup callbacks can fail.
+		const bool bAntiTCCSecurity = IsAntiTCCSecurity(A.Class);
+		if (bAntiTCCSecurity) Connection.AntiTCCSession.bSeen = true;
+		FUSRuntime::Get().FinishLoadingFields(VerifiedPackages, NextMetadata);
 		FUSObject* O = nullptr;
+		if (A.bStatic && A.Archetype.IsStatic())
+		{
+			const uint64 Key = (uint64(uint32(A.Archetype.PackageIndex)) << 32) | uint32(A.Archetype.ExportIndex);
+			FUSObject* Existing = StaticRefs.FindRef(Key);
+			if (Existing && Existing->Class == A.Class && !Existing->IsPendingKill() && !ChannelOf.Contains(Existing)) O = Existing;
+		}
+		const bool bFromMap = O != nullptr;
 		if (ChainHas(A.Class, TEXT("LevelInfo")))
 		{
 			O = Level; // the level's replicated values go into our Level
 		}
-		else
+		else if (!O)
 		{
-			O = Script->ConstructObject(A.Class, Level, NAME_None);
+			O = Script->ConstructObject(A.Class, Level->Outer, NAME_None);
 			FUE2NetMirrorWorld::NoScriptShadows(O);
 		}
 		if (!O)
@@ -1316,6 +1699,12 @@ struct FUE2NetScriptHUD::FImpl
 		}
 		++Mirrored;
 		Mirrors.Add(A.Channel, O);
+		if (A.bStatic && A.Archetype.IsStatic())
+		{
+			// Replace a cached miss if the actor became available with this channel.
+			const uint64 Key = (uint64(uint32(A.Archetype.PackageIndex)) << 32) | uint32(A.Archetype.ExportIndex);
+			StaticRefs.Add(Key, O);
+		}
 		if (O != Level && ChainHas(A.Class, TEXT("GameReplicationInfo")) && !GetObj(Level, TEXT("GRI")))
 		{
 			// GameReplicationInfo.PostBeginPlay: Level.GRI (stock GRIs run no client code here; the announcer's
@@ -1323,10 +1712,15 @@ struct FUE2NetScriptHUD::FImpl
 			SetObj(Level, TEXT("GRI"), O);
 		}
 		FUSEngineProps& P = USProps();
-		if (O != Level)
+		if (O != Level && !bFromMap)
 		{
 			P.Level.Set<FUSObject*>(O, Level);
-			P.Role.Set<uint8>(O, UE2_ROLE_SimulatedProxy);
+			P.XLevel.Set<FUSObject*>(O, Script->XLevel);
+			P.Tag.Set<FName>(O, A.Class->Name);
+			P.SetInitialVolume(O, P.PhysicsVolume.Get<FUSObject*>(Level));
+			// SpawnActor exchanges the roles on a remotely spawned instance.
+			// Replicated fields can replace these defaults after spawn events.
+			P.Role.Set<uint8>(O, A.bStatic ? UE2_ROLE_SimulatedProxy : P.RemoteRole.Get<uint8>(O));
 			P.RemoteRole.Set<uint8>(O, UE2_ROLE_Authority);
 			if (!A.bStatic)
 			{
@@ -1334,6 +1728,37 @@ struct FUE2NetScriptHUD::FImpl
 				P.Rotation.Set<FUSRotator>(O, FUSRotator(A.SpawnRotation.X, A.SpawnRotation.Y, A.SpawnRotation.Z));
 			}
 		}
+		ChannelOf.Add(O, A.Channel);
+		// As in UActorChannel, the controller is a remotely spawned actor
+		// before it becomes the local viewport's player. Keep the same order
+		// of spawn callbacks, initial properties and PostNetBeginPlay.
+		const bool bController = bClientCode && !PCChannel && ChainHas(A.Class, TEXT("PlayerController"))
+			&& Connection.FindPlayerControllerChannel() == A.Channel;
+		const bool bRun = bController || (bClientCode && O != Level && ShouldRunClient(A.Class));
+		if (bRun)
+		{
+			if (bController)
+			{
+				PCChannel = A.Channel;
+				bOpeningPC = true;
+				ControllerCalls = {};
+			}
+			else
+			{
+				ClientRuns.Add(O).bMirrored = true;
+				++ClientStarted;
+			}
+			SyncClientLocations();
+			// PreBeginPlay through SetInitialState run before the initial property block.
+			for (const TCHAR* E : { TEXT("PreBeginPlay"), TEXT("BeginPlay"), TEXT("PostBeginPlay"), TEXT("SetInitialState") })
+			{
+				CallClientEvent(O, E);
+				if (O->IsPendingKill()) return;
+			}
+		}
+		P.UpdateNetOwner(O);
+		const uint32* Trigger = bRun ? PropPtr<uint32>(O, TEXT("bClientTrigger")) : nullptr;
+		const uint32 OldTrigger = Trigger ? *Trigger : 0;
 		for (const TPair<FString, FUE2NetValue>& KV : A.Properties)
 		{
 			WriteKey(O, A, KV.Key);
@@ -1373,19 +1798,35 @@ struct FUE2NetScriptHUD::FImpl
 		{
 			bPRIsDirty = true;
 		}
-		ChannelOf.Add(O, A.Channel);
-		if (bClientCode && O != Level && ShouldRunClient(A.Class))
+		bool bCalledPostNetBeginPlay = false;
+		if (bRun)
 		{
-			// what a UE2 client runs for a new replicated actor: SpawnActor's events (simulated ones only, the role rule
-			// in the VM), then PostNetBeginPlay once the initial properties are in
-			ClientRuns.Add(O).bMirrored = true;
-			++ClientStarted;
-			SyncClientLocations();
-			for (const TCHAR* E : { TEXT("Spawned"), TEXT("PreBeginPlay"), TEXT("BeginPlay"), TEXT("PostBeginPlay"), TEXT("SetInitialState"), TEXT("PostNetBeginPlay") })
-			{
-				CallClientEvent(O, E);
-			}
+			if (A.bInitialFields || !A.Properties.IsEmpty()) NotifyReceive(O, OldTrigger);
+			// In 3374 the initial ClientSetHUD can precede the controller's
+			// PostNetBeginPlay. HandleClientPlayer attaches the viewport last.
+			if (bController && A.bFirstFieldBlock && Connection.OnInitialBunchComplete) return;
+			bCalledPostNetBeginPlay = CallClientEvent(O, TEXT("PostNetBeginPlay"));
 		}
+		if (ChainHas(A.Class, TEXT("Security")))
+		{
+			const FClientRun* Run = ClientRuns.Find(O);
+			if (bAntiTCCSecurity)
+			{
+				Connection.AntiTCCSession.bStarted |= bCalledPostNetBeginPlay && Run && !Run->bOff && !Run->Errors;
+			}
+			UE_LOG(LogUE2Net, Log, TEXT("UE2NetScriptHUD: Security actor on channel %d, PostNetBeginPlay %s, client script %s, startup errors %d"),
+				A.Channel, bCalledPostNetBeginPlay ? TEXT("called") : TEXT("not called"),
+				!Run ? TEXT("inactive") : Run->bOff ? TEXT("stopped") : TEXT("active"), Run ? Run->Errors : 0);
+		}
+		if (bController) bOpeningPC = false;
+		CheckPlayerController();
+	}
+
+	void InitialBunchComplete(const FUE2NetActor& A)
+	{
+		if (!bOpeningPC || A.Channel != PCChannel) return;
+		CallClientEvent(GetPC(), TEXT("PostNetBeginPlay"));
+		bOpeningPC = false;
 		CheckPlayerController();
 	}
 
@@ -1418,6 +1859,11 @@ struct FUE2NetScriptHUD::FImpl
 		return C && ScriptVotingTest() && ChainHas(C, TEXT("VotingReplicationInfoBase"));
 	}
 
+	static bool IsAntiTCCSecurity(FUSClass* C)
+	{
+		return C && C->GetPackageName().ToString().StartsWith(TEXT("AntiTCC"), ESearchCase::IgnoreCase) && ChainHas(C, TEXT("Security"));
+	}
+
 	static bool ShouldRunClient(FUSClass* C)
 	{
 		if (IsScriptVotingInfo(C))
@@ -1425,9 +1871,10 @@ struct FUE2NetScriptHUD::FImpl
 			return true;
 		}
 		const FString Pkg = C ? C->GetPackageName().ToString() : FString();
-		// a mod's replication infos run their client code too (UTComp_PRI receives the map list for UTComp's voting page,
-		// UT2Vote's info drives its menus); other Info classes (game, mutators: server side) do not
-		return C && !IsStockPackage(Pkg) && !IsDeniedPackage(Pkg) && (!ChainHas(C, TEXT("Info")) || ChainHas(C, TEXT("ReplicationInfo")))
+		// ReplicationInfo and Security have client callbacks. Other Info classes
+		// (game types and mutators) are generally server-side.
+		return C && !IsStockPackage(Pkg) && !IsDeniedPackage(Pkg)
+			&& (!ChainHas(C, TEXT("Info")) || ChainHas(C, TEXT("ReplicationInfo")) || ChainHas(C, TEXT("Security")))
 			&& !ChainHas(C, TEXT("Controller")) && !ChainHas(C, TEXT("HUD"));
 	}
 
@@ -1439,44 +1886,74 @@ struct FUE2NetScriptHUD::FImpl
 		return NW ? NW->GetChannelComponent(*Ch) : nullptr;
 	}
 
-	/**
-	 * Runs Fn for a client-code actor within its budget: an actor whose code errs three times (script errors, a million
-	 * tokens in one call) stops running (UE2's data mirror and our native parts stay; the per-element fallback).
-	 */
+	FClientRun* CallBudget(FUSObject* O)
+	{
+		return bClientCode && O && O == GetPC() ? &ControllerCalls : ClientRuns.Find(O);
+	}
+
+	/** Stop an actor after three script errors or one call exceeding the remaining token budget. */
 	bool RunGuarded(FUSObject* O, TFunctionRef<void()> Fn)
 	{
-		FClientRun* R = ClientRuns.Find(O);
+		FClientRun* R = CallBudget(O);
 		if (!R || R->bOff || !O || O->IsPendingKill())
 		{
 			return false;
 		}
 		const uint64 Tokens = USVM::GStatTokens, Aborts = USVM::GStatAborts;
+		const uint64 VisitsBefore = USVM::GStatObjectVisits;
 		const double T0 = FPlatformTime::Seconds();
 		const bool bWasClient = Script->bClientScope;
 		Script->bClientScope = true;
 		Fn();
 		Script->bClientScope = bWasClient;
 		ClientSeconds += FPlatformTime::Seconds() - T0;
-		R = ClientRuns.Find(O);
+		R = CallBudget(O);
 		if (!R)
 		{
 			return true;
 		}
 		R->Errors += USVM::GStatAborts != Aborts ? 1 : 0;
-		R->Errors += USVM::GStatTokens - Tokens > 1000000 ? 3 : 0;
-		if (R->Errors >= 3 && !R->bOff)
+		const uint64 Used = USVM::GStatTokens - Tokens;
+		constexpr uint64 CallLimit = 1000000;
+		const uint64 Extra = Used > CallLimit ? Used - CallLimit : 0;
+		const uint64 Visits = USVM::GStatObjectVisits - VisitsBefore;
+		uint64 Available = 0;
+		if (Extra && Visits && DeliveringActor == O)
+		{
+			// Refill at the start time of this event. Neither the number of actors
+			// nor the frame rate changes the rate. Tick and ordinary RPCs retain
+			// their original limit, as do the VM's recursion and runaway guards.
+			const double Elapsed = FMath::Clamp(T0 - LastRpcRefill, 0.0, double(MaxRpcReserve) / RpcRefillPerSecond);
+			LastRpcRefill = FMath::Max(LastRpcRefill, T0);
+			ExtraRpcTokens = FMath::Min(MaxRpcReserve, ExtraRpcTokens + uint32(Elapsed * RpcRefillPerSecond));
+			Available = FMath::Min<uint64>(ExtraRpcTokens, Visits * 1024);
+		}
+		if (Extra && Extra <= Available)
+		{
+			ExtraRpcTokens -= uint32(Extra);
+			UE_LOG(LogUE2Net, Verbose, TEXT("UE2NetScriptHUD: %s received event used %llu tokens, %llu object visits, %u extra tokens remain"),
+				*O->GetName(), Used, Visits, ExtraRpcTokens);
+		}
+		if ((R->Errors >= 3 || Extra > Available) && !R->bOff)
 		{
 			R->bOff = true;
 			++ClientStopped;
-			UE_LOG(LogUE2Net, Warning, TEXT("UE2NetScriptHUD: the client code of %s (%s) stopped after %d script errors or overlong calls: its data mirror and our native parts stay"),
-				*O->GetName(), *O->Class->GetPathName(), R->Errors);
+			UE_LOG(LogUE2Net, Warning, TEXT("UE2NetScriptHUD: stopped %s (%s), %d script errors, last call %llu tokens (limit %llu), %llu object visits"),
+				*O->GetName(), *O->Class->GetPathName(), R->Errors, Used, CallLimit + Available, Visits);
+		}
+		if ((R->Errors || R->bOff) && IsAntiTCCSecurity(O->Class))
+		{
+			Connection.AntiTCCSession.bScriptError |= R->Errors > 0;
+			Connection.AntiTCCSession.bStopped |= R->bOff;
 		}
 		return true;
 	}
 
-	void CallClientEvent(FUSObject* O, const TCHAR* Name)
+	bool CallClientEvent(FUSObject* O, const TCHAR* Name)
 	{
-		RunGuarded(O, [&]() { FUE2NetMirrorWorld::CallEvent(O, Name); });
+		bool bCalled = false;
+		RunGuarded(O, [&]() { bCalled = FUE2NetMirrorWorld::CallEvent(O, Name); });
+		return bCalled;
 	}
 
 	/** Forgets client-code actors that are gone (before the world frees them). */
@@ -1504,6 +1981,7 @@ struct FUE2NetScriptHUD::FImpl
 				if (*Ch == PCChannel)
 				{
 					PCChannel = 0;
+					bOpeningPC = false;
 					bPCInitialised = false;
 					Script->LocalPC = nullptr;
 				}
@@ -1590,22 +2068,16 @@ struct FUE2NetScriptHUD::FImpl
 
 	// ---- calls to the server (UE2's replicated functions) ----
 	TMap<FName, int32> ServerCallsSent;
+	bool bSentStartupReady = false;
 
-	/**
-	 * A replicated function client script calls on an actor our connection owns (our controller, our pawn, our weapons and
-	 * the rest of our inventory: their Owner chain reaches our controller) goes to the server, as UE2's
-	 * ProcessRemoteFunction sends it; the server-to-client ones (ClientXxx by UE2's naming, and any with a return value)
-	 * run here. UE2 decides by the function's replication condition; the naming stands in for it.
-	 */
-	/**
-	 * UE2 AActor::ProcessRemoteFunction on a client: a replicated function goes to the server when the actor belongs to our
-	 * controller (its owner chain reaches it: GetTopPlayerController) and the function's replication condition holds here,
-	 * with our roles (`reliable if (Role < ROLE_Authority) ServerStartFire` holds; `reliable if (Role == ROLE_Authority)
-	 * ClientSetHUD, ReceiveNewAim, StopZoom` does not: those run here). A call the server just sent us is never sent back.
-	 */
+	/** UE2 AActor::ProcessRemoteFunction checks the top player to select a connection on the authority.
+	 *  A client proxy already has its server connection. Evaluate the declaration's condition with the
+	 *  replicated flags as received. The server checks ownership on receipt (UActorChannel::ReceivedBunch).
+	 *  Owner is not always replicated, even for an actor owned by this connection. */
 	bool IsServerCall(FUSObject* A, FUSFunction* F) const
 	{
-		if (!bClientCode || !A || !F || F->ReturnProperty || !ChannelOf.Contains(A))
+		if (!bClientCode || !A || A->IsPendingKill() || !F || (F->FunctionFlags & USFlags::FUNC_Static)
+			|| !ChannelOf.Contains(A) || USProps().Role.Get<uint8>(A) == UE2_ROLE_Authority)
 		{
 			return false;
 		}
@@ -1617,25 +2089,7 @@ struct FUE2NetScriptHUD::FImpl
 		{
 			return true; // dropped in SendServerCall: the native map vote talks to the server
 		}
-		FUSObject* PC = Script ? Script->GetLocalPlayerController() : nullptr;
-		bool bOurs = false;
-		int32 Guard = 0;
-		for (FUSObject* O = A; O && Guard < 8 && !bOurs; O = USProps().Owner.Get<FUSObject*>(O), ++Guard)
-		{
-			bOurs = O == PC;
-		}
-		// our PlayerReplicationInfo and the infos linked to it (CustomReplicationInfo -> NextReplicationInfo: UTComp_PRI's
-		// ServerSendMapList): their Owner (our controller) is not replicated, the server knows it
-		FUSObject* MyPRI = PC ? GetObj(PC, TEXT("PlayerReplicationInfo")) : nullptr;
-		Guard = 0;
-		for (FUSObject* L = MyPRI; L && !bOurs && Guard < 16; L = GetObj(L, Guard == 0 ? TEXT("CustomReplicationInfo") : TEXT("NextReplicationInfo")), ++Guard)
-		{
-			bOurs = L == A;
-		}
-		const bool bCondition = bOurs && USVM::EvalNetCondition(A, F);
-		UE_CLOG(!bCondition, LogUE2Net, Verbose, TEXT("UE2NetScriptHUD: %s on %s runs here (%s)"), *F->GetName(), *A->GetName(),
-			bOurs ? TEXT("its replication condition does not hold") : TEXT("not ours"));
-		return bCondition;
+		return USVM::EvalNetCondition(A, F);
 	}
 
 	/** The server's call being run here (RunClientFunction / RunMenuFunction): never sent back. */
@@ -1655,13 +2109,44 @@ struct FUE2NetScriptHUD::FImpl
 		case EUSType::Float: V.Kind = FUE2NetValue::EKind::Float; V.F = *reinterpret_cast<const float*>(Addr); break;
 		case EUSType::Name: V.Kind = FUE2NetValue::EKind::Name; V.N = *reinterpret_cast<const FName*>(Addr); break;
 		case EUSType::Str: V.Kind = FUE2NetValue::EKind::Str; V.S = *reinterpret_cast<const FString*>(Addr); break;
+		case EUSType::Array: V.Kind = FUE2NetValue::EKind::Array; V.I = reinterpret_cast<const FUSScriptArray*>(Addr)->Num; break;
 		case EUSType::Object:
 		case EUSType::Class:
 		{
 			FUSObject* O = *reinterpret_cast<FUSObject* const*>(Addr);
-			const int32* OC = O ? ChannelOf.Find(O) : nullptr;
 			V.Kind = FUE2NetValue::EKind::Object;
-			V.Obj.Channel = OC ? *OC : 0;
+			if (!O || O->IsPendingKill())
+			{
+				break;
+			}
+			// UE2 uses a channel for a dynamic actor and a negotiated package export for a
+			// class, resource or map object. An unshared object has no wire identity.
+			FUE2PackageMap& Map = Connection.GetPackageMap();
+			if (const int32* Ch = ChannelOf.Find(O))
+			{
+				const FUE2NetActor* Actor = Connection.GetActors().Find(*Ch);
+				if (Actor && Actor->bStatic)
+				{
+					V.Obj = Actor->Archetype;
+				}
+				else if (Actor)
+				{
+					V.Obj.Channel = *Ch;
+				}
+			}
+			else if (O->Flags & USF_Field)
+			{
+				Map.IndexToObject(Map.ObjectToIndex(static_cast<FUSField*>(O)), V.Obj);
+			}
+			else if (O->Flags & USF_Placeholder)
+			{
+				Map.FindObjectByPath(O->GetPathName(), V.Obj);
+			}
+			else if (const uint64* Key = StaticRefs.FindKey(O))
+			{
+				V.Obj.PackageIndex = int32(*Key >> 32);
+				V.Obj.ExportIndex = int32(uint32(*Key));
+			}
 			break;
 		}
 		case EUSType::Struct:
@@ -1714,6 +2199,14 @@ struct FUE2NetScriptHUD::FImpl
 		{
 			return;
 		}
+		if (A == GetPC() && F->Name == TEXT("ServerShortTimeout"))
+		{
+			if (FUE2NetPlay* Play = FUE2NetPlay::Get())
+			{
+				Play->RequestShortTimeout();
+				return;
+			}
+		}
 		TArray<FUE2NetValue> Values;
 		for (FUSProperty* P : F->Parms)
 		{
@@ -1723,7 +2216,14 @@ struct FUE2NetScriptHUD::FImpl
 			}
 			Values.Add(NetValueOf(P, Parms + P->Offset));
 		}
-		Connection.SendFunction(*Ch, F->Name, Values);
+		if (!Connection.SendFunction(*Ch, F->Name, Values))
+		{
+			return;
+		}
+		if (A == GetPC() && F->Name == TEXT("ServerSetReadyToStart"))
+		{
+			bSentStartupReady = true;
+		}
 		int32& N = ServerCallsSent.FindOrAdd(F->Name);
 		if (N++ == 0)
 		{
@@ -1824,6 +2324,25 @@ struct FUE2NetScriptHUD::FImpl
 				}
 			}
 		}
+		TickTimer(A, DeltaSeconds, P);
+		if (A->IsPendingKill())
+		{
+			return;
+		}
+		if (A->Class->bHasTick)
+		{
+			if (FUSFunction* F = USVM::FindFunction(A, TEXT("Tick")))
+			{
+				FUSParms Parms(F);
+				Parms.Float(DeltaSeconds);
+				Parms.Call(A);
+			}
+		}
+		USVM::ProcessState(A, DeltaSeconds);
+	}
+
+	static void TickTimer(FUSObject* A, float DeltaSeconds, FUSEngineProps& P)
+	{
 		float* Rate = P.TimerRate.Ptr<float>(A);
 		float* Counter = P.TimerCounter.Ptr<float>(A);
 		if (Rate && Counter && *Rate > 0.f)
@@ -1840,20 +2359,85 @@ struct FUE2NetScriptHUD::FImpl
 				FUE2NetMirrorWorld::CallEvent(A, TEXT("Timer"));
 			}
 		}
-		if (A->IsPendingKill())
+	}
+
+	/** Feed the controller the last input sampled by the local UE player. */
+	void RunPlayerTick(FUSObject* PC, float DeltaSeconds, FUSEngineProps& P, FUE2NetPlay& Play)
+	{
+		APlayerController* Native = World.IsValid() ? World->GetFirstPlayerController() : nullptr;
+		UpdateViewTarget(PC, Native);
+		FUSObject* Pawn = GetObj(PC, TEXT("Pawn"));
+		const int32 Acknowledged = Play.GetAcknowledgedPawnChannel();
+		if (Pawn && Acknowledged && ChannelOf.FindRef(Pawn) == Acknowledged)
 		{
-			return;
-		}
-		if (A->Class->bHasTick)
-		{
-			if (FUSFunction* F = USVM::FindFunction(A, TEXT("Tick")))
+			SetObj(PC, TEXT("AcknowledgedPawn"), Pawn);
+			if (const AUE2NetLocalPawn* Local = Play.GetLocalPawn(); Play.IsOwnPawnChannel(Acknowledged) && Local && Pawn->IsA(TEXT("Pawn")))
 			{
-				FUSParms Parms(F);
-				Parms.Float(DeltaSeconds);
-				Parms.Call(A);
+				P.PhysicsVolume.Set<FUSObject*>(Pawn, P.PhysicsVolumeAt(Level, Local->GetActorLocation()));
+				P.HeadVolume.Set<FUSObject*>(Pawn, P.PhysicsVolumeAt(Level, Local->GetPawnViewLocation()));
 			}
 		}
-		USVM::ProcessState(A, DeltaSeconds);
+		FVector Input = FVector::ZeroVector;
+		float MouseX = 0.f, MouseY = 0.f;
+		if (Native)
+		{
+			const FRotator View = Native->GetControlRotation();
+			P.Rotation.Set<FUSRotator>(PC, USUnits::ToUE2(View));
+			Native->GetInputMouseDelta(MouseX, MouseY);
+			if (APawn* Controlled = Native->GetPawnOrSpectator())
+			{
+				Input = FRotator(0, View.Yaw, 0).UnrotateVector(Controlled->GetLastMovementInputVector());
+				P.Location.Set<FUSVector>(PC, USUnits::ToUE2(Controlled->GetActorLocation()));
+				P.Velocity.Set<FUSVector>(PC, USUnits::ToUE2(Controlled->GetVelocity()));
+			}
+		}
+		auto SetByte = [PC](FName Name, uint8 Value)
+		{
+			if (FUSProperty* Prop = PC->FindProperty(Name); Prop && Prop->Type == EUSType::Byte)
+			{
+				PC->Data[Prop->Offset] = Value;
+			}
+		};
+		SetByte(TEXT("bFire"), Play.IsFireHeld(false));
+		SetByte(TEXT("bAltFire"), Play.IsFireHeld(true));
+		// DefUser's movement speed is 300, mouse speed 2. UInput scales a
+		// held axis by 20 and mouse counts by 0.01 * 20 / DeltaSeconds.
+		const TPair<FName, float> Axes[] = {
+			{ TEXT("aBaseY"), float(Input.X * 6000.) }, { TEXT("aStrafe"), float(Input.Y * 6000.) },
+			{ TEXT("aUp"), float(Input.Z * 6000.) }, { TEXT("aMouseX"), MouseX * 0.4f / DeltaSeconds },
+			{ TEXT("aMouseY"), MouseY * 0.4f / DeltaSeconds }, { TEXT("aBaseX"), 0.f }, { TEXT("aBaseZ"), 0.f },
+			{ TEXT("aTurn"), 0.f }, { TEXT("aLookUp"), 0.f }, { TEXT("aForward"), 0.f }
+		};
+		TArray<float*, TInlineAllocator<10>> ActiveAxes;
+		for (const auto& Axis : Axes)
+		{
+			if (FUSProperty* Prop = PC->FindProperty(Axis.Key); Prop && Prop->Type == EUSType::Float)
+			{
+				float* Value = reinterpret_cast<float*>(PC->Data + Prop->Offset);
+				*Value = Axis.Value;
+				ActiveAxes.Add(Value);
+			}
+		}
+		FUSParms(USVM::FindFunction(PC, TEXT("PlayerTick"))).Float(DeltaSeconds).Call(PC);
+		for (float* Value : ActiveAxes) *Value = 0.f;
+	}
+
+	/** APlayerController.Tick runs input, state code and timers in that order. */
+	void TickController(float DeltaSeconds, FUSEngineProps& P)
+	{
+		FUSObject* PC = GetPC();
+		FUE2NetPlay* Play = FUE2NetPlay::Get();
+		if (!bClientCode || !PC || !PC->Data || !bPCInitialised || bOpeningPC || !Play || DeltaSeconds <= 0.f) return;
+		RunGuarded(PC, [&]()
+		{
+			if (PlayerObj && GetObj(PC, TEXT("Player")) == PlayerObj && ChainHas(PlayerObj->Class, TEXT("Viewport")))
+			{
+				if (!GetObj(PC, TEXT("PlayerInput"))) FUE2NetMirrorWorld::CallEvent(PC, TEXT("InitInputSystem"));
+				if (GetObj(PC, TEXT("PlayerInput"))) RunPlayerTick(PC, DeltaSeconds, P, *Play);
+			}
+			if (!PC->IsPendingKill()) USVM::ProcessState(PC, DeltaSeconds);
+			if (!PC->IsPendingKill()) TickTimer(PC, DeltaSeconds, P);
+		});
 	}
 
 	/** Skins of mirrored mod pawns their client code set, by object (the skin keys last applied). */
@@ -2734,6 +3318,30 @@ struct FUE2NetScriptHUD::FImpl
 		return false;
 	}
 
+	// The field cache identifies parameters by their names on the declaring
+	// function. UE2 resolves a virtual override by position, even if its
+	// parameters have different names. Unmapped arguments remain zero.
+	void UnpackArguments(int32 Channel, const FUSFunction* Decl, const FUSFunction* Implementation,
+		const TArray<TPair<FName, FUE2NetValue>>& Params, FUSParms& Args, FString* Menu = nullptr)
+	{
+		for (int32 Index = 0; Index < Implementation->Parms.Num(); ++Index)
+		{
+			FUSProperty* P = Implementation->Parms[Index];
+			const FUSProperty* Source = Decl->Parms.IsValidIndex(Index) ? Decl->Parms[Index] : P;
+			if (P == Implementation->ReturnProperty || Source->Type != P->Type) continue;
+			for (const TPair<FName, FUE2NetValue>& V : Params)
+			{
+				if (V.Key != Source->Name) continue;
+				WriteValue(P, Args.ParmAddr(Index), V.Value, Channel, P->Name.ToString());
+				if (Menu && P->Type == EUSType::Str && Menu->IsEmpty())
+				{
+					*Menu = Args.GetStr(Index);
+				}
+				break;
+			}
+		}
+	}
+
 	/**
 	 * A function the server calls on a mod actor that runs client code (ClientWeaponSet, ClientForceAmmoUpdate, a mod's own
 	 * client calls): it runs in the mirror, as on UE2's client.
@@ -2741,7 +3349,18 @@ struct FUE2NetScriptHUD::FImpl
 	bool RunClientFunction(const FUE2NetActor& A, FUSFunction* Function, const TArray<TPair<FName, FUE2NetValue>>& Params)
 	{
 		FUSObject* O = MirrorOfChannel(A.Channel);
-		const FClientRun* R = O ? ClientRuns.Find(O) : nullptr;
+		// The net cache contains the original declaration. Leave stock controller RPCs (including
+		// overrides of movement, HUD and messages) to the native handlers that already receive them.
+		if (O && A.Channel == PCChannel)
+		{
+			const FUSClass* Decl = Function->GetOwnerClass();
+			if (!bClientCode || !Decl || IsStockPackage(Decl->GetPackageName().ToString())
+				|| IsDeniedPackage(Decl->GetPackageName().ToString()) || !USVM::IsNetFunction(Function))
+			{
+				return false;
+			}
+		}
+		const FClientRun* R = O ? CallBudget(O) : nullptr;
 		FUSFunction* F = R && !R->bOff ? USVM::FindFunction(O, Function->Name) : nullptr;
 		UE_LOG(LogUE2Net, Verbose, TEXT("UE2NetScriptHUD: server call %s on %s: %s"), *Function->GetName(), O ? *O->GetName() : TEXT("(no mirror)"),
 			F ? TEXT("run") : (R ? TEXT("no such function") : TEXT("not running client code")));
@@ -2749,31 +3368,13 @@ struct FUE2NetScriptHUD::FImpl
 		{
 			return false;
 		}
-		const int32 Size = FMath::Max(F->PropertiesSize, 8);
-		uint8* Block = static_cast<uint8*>(FMemory::Malloc(Size, 16));
-		FMemory::Memzero(Block, Size);
-		for (FUSProperty* P : F->Parms)
-		{
-			if (P == F->ReturnProperty)
-			{
-				continue;
-			}
-			for (const TPair<FName, FUE2NetValue>& V : Params)
-			{
-				if (V.Key == P->Name)
-				{
-					WriteValue(P, Block + P->Offset, V.Value, A.Channel, P->Name.ToString());
-					break;
-				}
-			}
-		}
+		FUSParms Args(F);
+		UnpackArguments(A.Channel, Function, F, Params, Args);
 		{
 			TGuardValue<FUSObject*> GA(DeliveringActor, O);
 			TGuardValue<FUSFunction*> GF(DeliveringFunction, F);
-			RunGuarded(O, [&]() { USVM::ProcessEvent(O, F, Block); });
+			RunGuarded(O, [&]() { Args.Call(O); });
 		}
-		F->DestroyValue(Block);
-		FMemory::Free(Block);
 		return true;
 	}
 
@@ -2812,6 +3413,7 @@ struct FUE2NetScriptHUD::FImpl
 				continue;
 			}
 			FireObj = Script->ConstructObject(static_cast<FUSClass*>(C), Weapon, NAME_None);
+			if (FireObj) FireObj->InitExecution();
 			SetObj(FireObj, TEXT("Weapon"), Weapon);
 			SetObj(FireObj, TEXT("Level"), Level);
 			if (FUSProperty* TM = FireObj ? FireObj->FindProperty(TEXT("ThisModeNum")) : nullptr)
@@ -2829,6 +3431,20 @@ struct FUE2NetScriptHUD::FImpl
 		}
 	}
 
+	void NotifyReceive(FUSObject* O, uint32 OldTrigger)
+	{
+		if (const uint32* Notify = PropPtr<uint32>(O, TEXT("bNetNotify")); Notify && *Notify)
+		{
+			CallClientEvent(O, TEXT("PostNetReceive"));
+		}
+		// UE2 compares with the value saved before this property block, after
+		// PostNetReceive has run. Repeating an unchanged value does not trigger.
+		if (const uint32* Trigger = PropPtr<uint32>(O, TEXT("bClientTrigger")); Trigger && *Trigger != OldTrigger)
+		{
+			CallClientEvent(O, TEXT("ClientTrigger"));
+		}
+	}
+
 	void Update(const FUE2NetActor& A, const TArray<FString>& Changed)
 	{
 		FUSObject* const* Hit = Mirrors.Find(A.Channel);
@@ -2837,28 +3453,32 @@ struct FUE2NetScriptHUD::FImpl
 			Open(A);
 			return;
 		}
+		// SetNetMode runs once per bunch. A replicated bNetOwner overrides the
+		// computed value and remains in effect through subsequent calls in it.
+		if (A.bFirstFieldBlock) USProps().UpdateNetOwner(*Hit);
+		// The owning controller gets one receive notification for the
+		// opening properties. Consecutive calls before SetPlayer don't
+		// constitute further property updates.
+		if (bOpeningPC && A.Channel == PCChannel && Changed.IsEmpty()) return;
+		const bool bRun = CallBudget(*Hit) != nullptr;
+		const uint32* Trigger = bRun ? PropPtr<uint32>(*Hit, TEXT("bClientTrigger")) : nullptr;
+		const uint32 OldTrigger = Trigger ? *Trigger : 0;
 		for (const FString& Key : Changed)
 		{
 			WriteKey(*Hit, A, Key);
 		}
-		if (ClientRuns.Contains(*Hit))
+		if (bRun)
 		{
 			// UE2's replication callbacks: ClientTrigger when bClientTrigger flips, the weapon effects when FlashCount
 			// changes (ONSWeapon.FlashMuzzleFlash, WeaponAttachment.ThirdPersonEffects), PostNetReceive with bNetNotify
 			FUSObject* O = *Hit;
-			if (Changed.Contains(TEXT("bClientTrigger")))
-			{
-				CallClientEvent(O, TEXT("ClientTrigger"));
-			}
+			NotifyReceive(O, OldTrigger);
 			if (Changed.Contains(TEXT("FlashCount")))
 			{
 				CallClientEvent(O, USVM::FindFunction(O, TEXT("FlashMuzzleFlash")) ? TEXT("FlashMuzzleFlash") : TEXT("ThirdPersonEffects"));
 			}
-			if (FUSProperty* NN = O->FindProperty(TEXT("bNetNotify")); NN && NN->Type == EUSType::Bool && *reinterpret_cast<uint32*>(O->Data + NN->Offset))
-			{
-				CallClientEvent(O, TEXT("PostNetReceive"));
-			}
 		}
+		if (Changed.IsEmpty()) return;
 		if (A.Channel == PCChannel && GRI)
 		{
 			SetObj(*Hit, TEXT("GameReplicationInfo"), GRI);
@@ -2906,9 +3526,20 @@ struct FUE2NetScriptHUD::FImpl
 		{
 			return;
 		}
+		if (A.bStatic && O->Linker && (USProps().bStatic.Get<uint32>(O) || USProps().bNoDelete.Get<uint32>(O)))
+		{
+			// These belong to the map even while their channel is irrelevant.
+			ChannelOf.Remove(O);
+			ClientRuns.Remove(O);
+			return;
+		}
 		if (ClientRuns.Contains(O))
 		{
+			USProps().bPendingDelete.Set<uint32>(O, 1u);
+			CallClientEvent(O, TEXT("EndState"));
 			CallClientEvent(O, TEXT("Destroyed"));
+			USProps().NotifyOwner(O, TEXT("LostChild"));
+			USProps().bDeleteMe.Set<uint32>(O, 1u);
 			ClientRuns.Remove(O);
 		}
 		ChannelOf.Remove(O);
@@ -2920,6 +3551,7 @@ struct FUE2NetScriptHUD::FImpl
 		if (A.Channel == PCChannel)
 		{
 			PCChannel = 0;
+			bOpeningPC = false;
 			bPCInitialised = false;
 			Script->LocalPC = nullptr;
 		}
@@ -2947,7 +3579,7 @@ struct FUE2NetScriptHUD::FImpl
 
 	void CheckPlayerController()
 	{
-		if (PCChannel)
+		if (bOpeningPC || (PCChannel && bPCInitialised))
 		{
 			return;
 		}
@@ -2957,12 +3589,16 @@ struct FUE2NetScriptHUD::FImpl
 		{
 			return;
 		}
-		PCChannel = Ch;
+		if (PCChannel != Ch)
+		{
+			PCChannel = Ch;
+			ControllerCalls = {};
+		}
 		FUSObject* PC = *Hit;
 		Script->LocalPC = PC;
 		USProps().Role.Set<uint8>(PC, UE2_ROLE_AutonomousProxy);
 		SetObj(PC, TEXT("Player"), PlayerObj);
-		SetObj(PC, TEXT("ViewTarget"), PC);
+		if (!GetObj(PC, TEXT("ViewTarget"))) SetObj(PC, TEXT("ViewTarget"), PC);
 		if (GRI)
 		{
 			SetObj(PC, TEXT("GameReplicationInfo"), GRI);
@@ -2970,28 +3606,46 @@ struct FUE2NetScriptHUD::FImpl
 		if (PlayerObj)
 		{
 			SetObj(PlayerObj, TEXT("Actor"), PC);
+			SetObj(PlayerObj, TEXT("OldActor"), PC);
+			if (FUSProperty* Speed = PlayerObj->FindProperty(TEXT("CurrentNetSpeed")); Speed && Speed->Type == EUSType::Int)
+			{
+				*reinterpret_cast<int32*>(PlayerObj->Data + Speed->Offset) = Connection.GetSettings().NetSpeed;
+			}
 		}
 		SetObj(CanvasObj, TEXT("Viewport"), PlayerObj);
 		// Player.GUIController before the controller's own code runs (mods open their menus through it)
-		EnsureGui();
-		EnsureConsole();
+		{
+			// The viewport services have stable names across travel. We construct them
+			// lazily when the local controller arrives, after entering the map.
+			TGuardValue<bool> StartupNames(Script->bMakeNames, true);
+			EnsureGui();
+			EnsureConsole();
+		}
 		if (!bPCInitialised)
 		{
 			bPCInitialised = true;
-			// the client's own PlayerController.PostBeginPlay (UTComp: its client settings objects, which its HUD reads)
 			const double T0 = FPlatformTime::Seconds();
 			const uint64 Aborts = USVM::GStatAborts;
-			FUE2NetMirrorWorld::CallEvent(PC, TEXT("PostBeginPlay"));
-			UE_LOG(LogUE2Net, Log, TEXT("UE2NetScriptHUD: %s PostBeginPlay ran on our controller (%.1f ms%s)"), *PC->Class->GetPathName(),
+			// In HUD-only mode there was no client event sequence in Open.
+			if (!bClientCode) FUE2NetMirrorWorld::CallEvent(PC, TEXT("PostBeginPlay"));
+			// APlayerController::SetPlayer initializes the local controller's PlayerInput once.
+			if (PlayerObj && ChainHas(PlayerObj->Class, TEXT("Viewport")))
+			{
+				FUE2NetMirrorWorld::CallEvent(PC, TEXT("InitInputSystem"));
+			}
+			FUSObject* Input = GetObj(PC, TEXT("PlayerInput"));
+			UE_LOG(LogUE2Net, Log, TEXT("UE2NetScriptHUD: %s initialized with %s and %s (%.1f ms%s)"), *PC->Class->GetPathName(),
+				PlayerObj ? *PlayerObj->Class->GetPathName() : TEXT("no player"), Input ? *Input->Class->GetPathName() : TEXT("no player input"),
 				(FPlatformTime::Seconds() - T0) * 1000.0, USVM::GStatAborts != Aborts ? TEXT(", script error") : TEXT(""));
 			// PostBeginPlay spawned a default HUD (SpawnDefaultHUD): the server's ClientSetHUD replaces it
 			AddModInteractions(PC);
 		}
-		if (PendingSetHUD.Num())
+		if (PendingHUDDeclaration)
 		{
+			FUSFunction* Decl = PendingHUDDeclaration;
+			PendingHUDDeclaration = nullptr;
 			TArray<TPair<FName, FUE2NetValue>> Params = MoveTemp(PendingSetHUD);
-			PendingSetHUD.Reset();
-			RunSetHUD(Params);
+			if (PendingHUDChannel == PCChannel) RunSetHUD(Decl, Params);
 		}
 	}
 
@@ -3030,7 +3684,7 @@ struct FUE2NetScriptHUD::FImpl
 
 	/**
 	 * A mod's info actor its client code finds for itself in its PlayerTick (UTComp: BS_xPlayer.UTCompPRI, the
-	 * UTComp_PRI of our player, which its menu and HUD read; the mirrored controller does not tick): a controller
+	 * UTComp_PRI of our player, which its menu and HUD read): a controller
 	 * property typed as a mod's ReplicationInfo subclass that is still None gets the mirrored actor of that class owned by
 	 * our controller or our PlayerReplicationInfo (or the only one there is).
 	 */
@@ -3102,7 +3756,9 @@ struct FUE2NetScriptHUD::FImpl
 	 */
 	void EnsureConsole()
 	{
-		if (ConsoleObj || !PlayerObj || !InteractionMaster)
+		// Mods can replace the console. The viewport, master and interaction arrays
+		// own their live references, so a detached console can be collected.
+		if (!PlayerObj || !InteractionMaster || GetObj(PlayerObj, TEXT("Console")))
 		{
 			return;
 		}
@@ -3124,7 +3780,7 @@ struct FUE2NetScriptHUD::FImpl
 		FUSParms Parms(Add);
 		Parms.Str(C->GetPathName()).Object(nullptr);
 		Parms.Call(InteractionMaster);
-		ConsoleObj = Parms.ReturnObject();
+		FUSObject* ConsoleObj = Parms.ReturnObject();
 		if (!ConsoleObj)
 		{
 			UE_LOG(LogUE2Net, Warning, TEXT("UE2NetScriptHUD: no console (%s)"), *C->GetPathName());
@@ -3133,6 +3789,7 @@ struct FUE2NetScriptHUD::FImpl
 		SetObj(ConsoleObj, TEXT("ViewportOwner"), PlayerObj);
 		SetObj(PlayerObj, TEXT("Console"), ConsoleObj);
 		SetObj(InteractionMaster, TEXT("Console"), ConsoleObj);
+		FUE2NetMirrorWorld::CallEvent(ConsoleObj, TEXT("ViewportInitialized"));
 		UE_LOG(LogUE2Net, Log, TEXT("UE2NetScriptHUD: console %s"), *C->GetPathName());
 	}
 
@@ -3160,6 +3817,77 @@ struct FUE2NetScriptHUD::FImpl
 			*reinterpret_cast<float*>(Parms.ParmAddr(1)) = DeltaSeconds;
 		}
 		Parms.Call(InteractionMaster);
+	}
+
+	/**
+	 * Deliver the player's genuine bound Fire/AltFire key as a UE2 key event into the viewport's local
+	 * interaction chain, exactly as Engine.InteractionMaster.Process_KeyEvent does for a native client.
+	 * This lets key-watching interactions (a server's input monitor, mod overlays) observe the real
+	 * press/release. The key is resolved from the SAME binding source the monitor consults
+	 * (GetInputBindings - the player's Fire/AltFire action mapping), so a rebind is honoured and the two
+	 * agree. PlayerInput is not a local interaction, so this never re-executes Fire (no second shot): the
+	 * native fire was already sent by FUE2NetPlay::HandleInput. We report a key only when one is really
+	 * bound to the command, and HandleInput calls this only on a genuine fire press/release - so a fire
+	 * state reached without a real fire command still produces no key event and is still caught.
+	 */
+	void DispatchFireKeyImpl(bool bAlt, bool bPressed)
+	{
+		if (!bReady || !bPCInitialised || !PlayerObj || !PlayerObj->Data || !InteractionMaster)
+		{
+			return;
+		}
+		TArray<FString> Binds;
+		UE2NetModMenus::GetInputBindings(World.Get(), Binds);
+		const TCHAR* Action = bAlt ? TEXT("AltFire") : TEXT("Fire");
+		int32 KeyCode = INDEX_NONE;
+		for (int32 i = 0; i < Binds.Num(); ++i)
+		{
+			TArray<FString> Commands;
+			Binds[i].ParseIntoArray(Commands, TEXT(" | "));
+			if (Commands.ContainsByPredicate([Action](const FString& C) { return C.Equals(Action, ESearchCase::IgnoreCase); }))
+			{
+				KeyCode = i;
+				break;
+			}
+		}
+		if (KeyCode == INDEX_NONE)
+		{
+			return; // Nothing is bound to this command: we cannot name a genuine key, so report none.
+		}
+		FUSFunction* F = USVM::FindFunction(InteractionMaster, TEXT("Process_KeyEvent"));
+		if (!F || F->Parms.Num() < 3)
+		{
+			return;
+		}
+		// Deliver the key event through the InteractionMaster exactly as retail UT2004's native input path does:
+		// once for the global interaction list and once for the focused viewport's local list. A key-watching
+		// mod interaction (e.g. AntiTCC's input monitor) registers itself as a GLOBAL interaction
+		// (ViewportOwner == None) and ignores key events delivered to any viewport-owned instance, so
+		// dispatching only to the local list never reaches it.
+		auto Dispatch = [&](FUSObject* Owner, const TCHAR* ArrayName)
+		{
+			if (!Owner || !Owner->Data)
+			{
+				return;
+			}
+			FUSProperty* Arr = Owner->FindProperty(ArrayName);
+			if (!Arr || Arr->Type != EUSType::Array
+				|| reinterpret_cast<FUSScriptArray*>(Owner->Data + Arr->Offset)->Num == 0)
+			{
+				return;
+			}
+			FUSParms Parms(F);
+			Arr->CopyComplete(Parms.ParmAddr(0), Owner->Data + Arr->Offset);
+			*reinterpret_cast<int32*>(Parms.ParmAddr(1)) = KeyCode;           // EInputKey
+			*reinterpret_cast<uint8*>(Parms.ParmAddr(2)) = bPressed ? 1 : 3;  // EInputAction: IST_Press / IST_Release
+			if (F->Parms.Num() >= 4)
+			{
+				*reinterpret_cast<float*>(Parms.ParmAddr(3)) = 0.f;          // Delta
+			}
+			Parms.Call(InteractionMaster);
+		};
+		Dispatch(InteractionMaster, TEXT("GlobalInteractions"));
+		Dispatch(PlayerObj, TEXT("LocalInteractions"));
 	}
 
 	void RebuildPRIArray()
@@ -3199,28 +3927,19 @@ struct FUE2NetScriptHUD::FImpl
 
 	// ---- the HUD -----------------------------------------------------------------------------------
 
-	void RunSetHUD(const TArray<TPair<FName, FUE2NetValue>>& Params)
+	void RunSetHUD(const FUSFunction* Decl, const TArray<TPair<FName, FUE2NetValue>>& Params)
 	{
 		FUSObject* PC = GetPC();
 		FUSFunction* F = PC ? USVM::FindFunction(PC, TEXT("ClientSetHUD")) : nullptr;
-		if (!F)
+		if (!F || F->Parms.Num() < 2 || F->Parms[0]->Type != EUSType::Class || F->Parms[1]->Type != EUSType::Class)
 		{
-			PendingSetHUD = Params;
 			return;
 		}
-		bHaveSetHUD = true;
 		FUSParms Parms(F);
-		for (int32 i = 0; i < F->Parms.Num(); ++i)
-		{
-			FUSProperty* P = F->Parms[i];
-			for (const TPair<FName, FUE2NetValue>& KV : Params)
-			{
-				if (KV.Key == P->Name)
-				{
-					WriteValue(P, Parms.ParmAddr(i), KV.Value, 0, FString());
-				}
-			}
-		}
+		// The net cache uses the declaration's parameter names. An override
+		// may rename either parameter while keeping the same signature.
+		UnpackArguments(PCChannel, Decl, F, Params, Parms);
+		bHaveSetHUD = true;
 		FUSClass* HudClass = static_cast<FUSClass*>(Parms.GetObject(0));
 		FUSClass* ScoreClass = static_cast<FUSClass*>(Parms.GetObject(1));
 		HudClassName = HudClass ? HudClass->GetPathName() : FString(TEXT("None"));
@@ -3229,20 +3948,17 @@ struct FUE2NetScriptHUD::FImpl
 		bModScoreboard = ScoreClass && (Mode == 2 || !IsStockPackage(ScoreClass->GetPackageName().ToString()));
 		bHudFailed = bScoreboardFailed = false;
 		HudEmptyFrames = ScoreEmptyFrames = HudErrors = ScoreErrors = 0;
-		if (!bModHud && !bModScoreboard)
-		{
-			UE_LOG(LogUE2Net, Log, TEXT("UE2NetScriptHUD: the server's HUD %s and scoreboard %s are stock: our HUD draws them"), *HudClassName, *ScoreboardClassName);
-			return;
-		}
+		// Even when the native renderer draws both, scripts still need the
+		// server-selected HUD and scoreboard on the local controller.
 		const double T0 = FPlatformTime::Seconds();
 		const uint64 Aborts = USVM::GStatAborts;
 		Parms.Call(PC);
 		FUSObject* Hud = GetObj(PC, TEXT("myHUD"));
 		FUSObject* Score = Hud ? GetObj(Hud, TEXT("ScoreBoard")) : nullptr;
-		UE_LOG(LogUE2Net, Log, TEXT("UE2NetScriptHUD: ClientSetHUD(%s, %s) ran (%.1f ms%s): HUD %s, scoreboard %s; script draws the %s"), *HudClassName,
+		UE_LOG(LogUE2Net, Log, TEXT("UE2NetScriptHUD: ClientSetHUD(%s, %s) ran (%.1f ms%s): HUD %s, scoreboard %s, script drawing: %s"), *HudClassName,
 			*ScoreboardClassName, (FPlatformTime::Seconds() - T0) * 1000.0, USVM::GStatAborts != Aborts ? TEXT(", script error") : TEXT(""),
 			Hud ? *Hud->Class->GetPathName() : TEXT("none"), Score ? *Score->Class->GetPathName() : TEXT("none"),
-			bModHud && bModScoreboard ? TEXT("HUD and scoreboard") : (bModHud ? TEXT("HUD") : TEXT("scoreboard")));
+			bModHud && bModScoreboard ? TEXT("HUD and scoreboard") : (bModHud ? TEXT("HUD") : (bModScoreboard ? TEXT("scoreboard") : TEXT("none"))));
 	}
 
 	FUSObject* GetHud() const
@@ -3262,6 +3978,10 @@ struct FUE2NetScriptHUD::FImpl
 		RebuildPRIArray();
 		TimeSeconds += DeltaSeconds * 1.f;
 		USProps().TimeSeconds.Set<float>(Level, TimeSeconds);
+		if (Script->Travel.Entry)
+		{
+			USProps().TimeSeconds.Set<float>(Script->Travel.Entry, TimeSeconds);
+		}
 		{
 			// LevelInfo's clock (UE2 sets it from the system time every tick; scoreboards show the date)
 			const FDateTime Now = FDateTime::Now();
@@ -3280,6 +4000,7 @@ struct FUE2NetScriptHUD::FImpl
 		Backend.Time = TimeSeconds;
 		FUSEngineProps& P = USProps();
 		SyncClientLocations();
+		TickController(DeltaSeconds, P);
 		TArray<FUSObject*> Actors = Script->LocalActors;
 		const int32 NumLocal = Actors.Num();
 		for (FUSObject* T : Script->TimerOnly)
@@ -3303,22 +4024,7 @@ struct FUE2NetScriptHUD::FImpl
 				RunGuarded(A, [&]() { TickActor(A, DeltaSeconds, P); });
 				continue;
 			}
-			float* Rate = P.TimerRate.Ptr<float>(A);
-			float* Counter = P.TimerCounter.Ptr<float>(A);
-			if (Rate && Counter && *Rate > 0.f)
-			{
-				*Counter += DeltaSeconds;
-				if (*Counter >= *Rate)
-				{
-					const int32 Ticks = FMath::Max(1, int32(*Counter / *Rate));
-					*Counter -= *Rate * Ticks;
-					if (!P.bTimerLoop.Get<uint32>(A))
-					{
-						*Rate = 0.f;
-					}
-					FUE2NetMirrorWorld::CallEvent(A, TEXT("Timer"));
-				}
-			}
+			TickTimer(A, DeltaSeconds, P);
 			if (A->IsPendingKill() || Ai >= NumLocal)
 			{
 				continue;
@@ -3604,6 +4310,7 @@ struct FUE2NetScriptHUD::FImpl
 			bMenus = false;
 			return;
 		}
+		SetObj(InteractionMaster, TEXT("BaseMenu"), Gui->GetController());
 		// GUIController.PlayInterfaceSound: the controller's click / edit / hover sounds, heard by us alone
 		Gui->PlaySound = [this](FUSObject* Sound)
 		{
@@ -3649,39 +4356,17 @@ struct FUE2NetScriptHUD::FImpl
 		{
 			return false;
 		}
-		const int32 Size = FMath::Max(F->PropertiesSize, 8);
-		uint8* Block = static_cast<uint8*>(FMemory::Malloc(Size, 16));
-		FMemory::Memzero(Block, Size);
+		FUSParms Args(F);
 		FString Menu;
-		for (FUSProperty* P : F->Parms)
-		{
-			if (P == F->ReturnProperty)
-			{
-				continue;
-			}
-			for (const TPair<FName, FUE2NetValue>& V : Params)
-			{
-				if (V.Key == P->Name)
-				{
-					WriteValue(P, Block + P->Offset, V.Value, A.Channel, P->Name.ToString());
-					if (P->Type == EUSType::Str && Menu.IsEmpty())
-					{
-						Menu = *reinterpret_cast<const FString*>(Block + P->Offset);
-					}
-					break;
-				}
-			}
-		}
+		UnpackArguments(A.Channel, Function, F, Params, Args, &Menu);
 		const bool bRun = !IsNativeMenu(Menu);
 		if (bRun)
 		{
 			UE_LOG(LogUE2Net, Log, TEXT("UE2NetScriptHUD: the server's %s %s"), *N.ToString(), *Menu);
 			TGuardValue<FUSObject*> GA(DeliveringActor, PC);
 			TGuardValue<FUSFunction*> GF(DeliveringFunction, F);
-			USVM::ProcessEvent(PC, F, Block);
+			Args.Call(PC);
 		}
-		F->DestroyValue(Block);
-		FMemory::Free(Block);
 		return bRun;
 	}
 
@@ -3690,11 +4375,29 @@ struct FUE2NetScriptHUD::FImpl
 	{
 		FString Verb, Rest;
 		const FString Cmd = InCmd.TrimStartAndEnd();
+		if (Cmd.Equals(TEXT("disconnect"), ESearchCase::IgnoreCase))
+		{
+			Connection.RequestScriptDisconnect();
+			return true;
+		}
 		if (!Cmd.Split(TEXT(" "), &Verb, &Rest))
 		{
 			Verb = Cmd;
 		}
 		Rest.TrimStartAndEndInline();
+		// UE2's bare viewport FIXEDFPS command returns to real elapsed time.
+		// A remote script may release a fixed simulation step for this match,
+		// never impose a new clock rate or change the player's rendering cap.
+		if (Verb.Equals(TEXT("fixedfps"), ESearchCase::IgnoreCase) && (Rest.IsEmpty() || Rest == TEXT("0")))
+		{
+			if (FApp::UseFixedTimeStep())
+			{
+				if (GIsEditor) return false;
+				bResumeFixedStep = true;
+				FApp::SetUseFixedTimeStep(false);
+			}
+			return true;
+		}
 		auto FindClassNamed = [](const FString& Name) -> FUSClass*
 		{
 			FUSRuntime& RT = FUSRuntime::Get();
@@ -3716,8 +4419,7 @@ struct FUE2NetScriptHUD::FImpl
 				// a key bind (UE2's User.ini [Engine.Input]): kept in our per-user ini, run while playing on a UT2004 server
 				if (!PropName.IsEmpty())
 				{
-					ModBinds.Add(PropName.ToLower(), Value);
-					FUSRuntime::Get().SetUserConfigValue(ModBindsSection, PropName, Value);
+					SetModBind(PropName, Value);
 					UE_LOG(LogUE2Net, Log, TEXT("UE2NetScriptHUD: the server's mod binds %s to \"%s\""), *PropName, *Value);
 				}
 				return true;
@@ -3732,19 +4434,11 @@ struct FUE2NetScriptHUD::FImpl
 			}
 			return true;
 		}
-		if (Verb.Equals(TEXT("get"), ESearchCase::IgnoreCase))
+		if (Verb.Equals(TEXT("isfullscreen"), ESearchCase::IgnoreCase))
 		{
-			FString Target, PropName;
-			if (Rest.Split(TEXT(" "), &Target, &PropName))
-			{
-				if (FUSClass* C = FindClassNamed(Target))
-				{
-					if (FUSProperty* P = C->FindPropertyByName(FName(*PropName.TrimStartAndEnd())); P && P->Type != EUSType::Array)
-					{
-						P->ExportText(Out, C->Defaults.GetData() + P->Offset, true);
-					}
-				}
-			}
+			const UWorld* GameWorld = World.Get();
+			const UGameViewportClient* Viewport = GameWorld ? GameWorld->GetGameViewport() : nullptr;
+			Out = Viewport && Viewport->IsFullScreenViewport() ? TEXT("true") : TEXT("false");
 			return true;
 		}
 		if (Verb.Equals(TEXT("getcurrentres"), ESearchCase::IgnoreCase))
@@ -3811,6 +4505,14 @@ struct FUE2NetScriptHUD::FImpl
 		return Hit ? *Hit : FString();
 	}
 
+	void SetModBind(const FString& KeyName, const FString& Command)
+	{
+		if (Command.IsEmpty()) ModBinds.Remove(KeyName.ToLower());
+		else ModBinds.Add(KeyName.ToLower(), Command);
+		if (Script) Script->InvalidateInputBindings();
+		FUSRuntime::Get().SetUserConfigValue(ModBindsSection, KeyName, Command);
+	}
+
 	FString Describe() const
 	{
 		return FString::Printf(TEXT("script HUD %s%s, scoreboard %s%s; %d actors mirrored (%d skipped, %d anti-cheat left out, %d map actors copied); HUD %d frames %.2f ms avg (%llu tokens avg), scoreboard alone %d frames %.2f ms avg; tick %.1f ms total; %s"),
@@ -3840,6 +4542,30 @@ FUE2NetScriptHUD::~FUE2NetScriptHUD()
 	if (Impl->bReady || Impl->HudFrames || Impl->ScoreFrames)
 	{
 		UE_LOG(LogUE2Net, Log, TEXT("UE2NetScriptHUD summary: %s"), *Impl->Describe());
+#if !UE_BUILD_SHIPPING
+		// Read only the tables already present at disconnect. A lookup that loads
+		// a package here would change the inventory we are trying to measure.
+		if (FParse::Param(FCommandLine::Get(), TEXT("UE2NetPackageReport")))
+		{
+			const FUSRuntime& RT = FUSRuntime::Get();
+			int32 Roots = 0, WithFile = 0, Verified = 0;
+			for (const FUSObject* Root : RT.GetMetadata())
+			{
+				if (!Root || Root->Outer || !Root->Class || Root->Class->Name != TEXT("Package")
+					|| (Root->Flags & (USF_ClassDefault | USF_PendingKill | USF_LoadFailed))) continue;
+				const FUSLinker* L = RT.Linkers.FindRef(Root->Name);
+				const bool bFile = L && L->Pkg && L->PackageObject == Root;
+				const bool bVerified = bFile && Impl->VerifiedPackages.Contains(Root->Name);
+				++Roots;
+				WithFile += bFile;
+				Verified += bVerified;
+				UE_LOG(LogUE2Net, Log, TEXT("UE2NetPackageReport: file=%d negotiated=%d name=%s"),
+					bFile, bVerified, *Root->GetName().ReplaceCharWithEscapedChar());
+			}
+			UE_LOG(LogUE2Net, Log, TEXT("UE2NetPackageReport: roots=%d fileBacked=%d negotiated=%d"),
+				Roots, WithFile, Verified);
+		}
+#endif
 	}
 	if (GInstance == this)
 	{
@@ -3855,6 +4581,11 @@ FUE2NetScriptHUD* FUE2NetScriptHUD::Get()
 void FUE2NetScriptHUD::ActorOpened(const FUE2NetActor& Actor)
 {
 	Impl->Open(Actor);
+}
+
+void FUE2NetScriptHUD::InitialBunchComplete(const FUE2NetActor& Actor)
+{
+	Impl->InitialBunchComplete(Actor);
 }
 
 void FUE2NetScriptHUD::ActorUpdated(const FUE2NetActor& Actor, const TArray<FString>& Changed)
@@ -3886,22 +4617,21 @@ void FUE2NetScriptHUD::FunctionCall(const FUE2NetActor& Actor, FUSFunction* Func
 	{
 		return;
 	}
-	if (Function->Name != TEXT("ClientSetHUD"))
+	if (Function->Name != TEXT("ClientSetHUD") || !ChainHas(Actor.Class, TEXT("PlayerController")))
 	{
 		Impl->RunClientFunction(Actor, Function, Params);
 		return;
 	}
-	if (Function->Name == TEXT("ClientSetHUD"))
+	Impl->CheckPlayerController();
+	if (Impl->GetPC())
 	{
-		Impl->CheckPlayerController();
-		if (Impl->GetPC() && Actor.Channel == Impl->PCChannel)
-		{
-			Impl->RunSetHUD(Params);
-		}
-		else
-		{
-			Impl->PendingSetHUD = Params;
-		}
+		if (Actor.Channel == Impl->PCChannel) Impl->RunSetHUD(Function, Params);
+	}
+	else
+	{
+		Impl->PendingHUDChannel = Actor.Channel;
+		Impl->PendingHUDDeclaration = Function;
+		Impl->PendingSetHUD = Params;
 	}
 }
 
@@ -3913,6 +4643,26 @@ void FUE2NetScriptHUD::Tick(float DeltaSeconds)
 FUE2NetScriptHUD::FDrawResult FUE2NetScriptHUD::Draw(AHUD* Hud, UCanvas* Canvas, bool bShowScores)
 {
 	return Impl->Draw(Hud, Canvas, bShowScores);
+}
+
+bool FUE2NetScriptHUD::HasSentStartupReady() const
+{
+	return Impl->bSentStartupReady;
+}
+
+bool FUE2NetScriptHUD::HasStoppedAntiTCCSecurity() const
+{
+	if (Impl->ClientStopped)
+	{
+		for (const auto& Entry : Impl->ClientRuns)
+		{
+			if (Entry.Value.bOff && !Entry.Key->IsPendingKill() && FImpl::IsAntiTCCSecurity(Entry.Key->Class))
+			{
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 FString FUE2NetScriptHUD::Describe() const
@@ -3961,6 +4711,7 @@ FString FUE2NetScriptHUD::GetMenuName() const { return Impl->bReady && Impl->Gui
 bool FUE2NetScriptHUD::DrawMenus(AHUD* Hud, UCanvas* Canvas) { return Impl->bReady && Impl->DrawMenusImpl(Hud, Canvas); }
 bool FUE2NetScriptHUD::MenuKey(uint8 Key, uint8 Action, float Delta) { return Impl->bReady && Impl->Gui && Impl->Gui->KeyEvent(Key, Action, Delta); }
 bool FUE2NetScriptHUD::MenuType(uint8 Key, const FString& Unicode) { return Impl->bReady && Impl->Gui && Impl->Gui->KeyType(Key, Unicode); }
+void FUE2NetScriptHUD::DispatchFireKey(bool bAlt, bool bPressed) { if (Impl->bReady) { Impl->DispatchFireKeyImpl(bAlt, bPressed); } }
 void FUE2NetScriptHUD::MenuMouse(float X, float Y) { if (Impl->bReady && Impl->Gui) { Impl->Gui->MouseMove(X, Y); } }
 void FUE2NetScriptHUD::CloseMenus() { if (Impl->bReady && Impl->Gui) { Impl->Gui->CloseAll(); } }
 bool FUE2NetScriptHUD::OpenMenu(const FString& MenuClass)
@@ -3981,15 +4732,7 @@ void FUE2NetScriptHUD::SetModBind(const FString& KeyName, const FString& Command
 {
 	if (Impl->bReady && !KeyName.IsEmpty())
 	{
-		if (Command.IsEmpty())
-		{
-			Impl->ModBinds.Remove(KeyName.ToLower());
-		}
-		else
-		{
-			Impl->ModBinds.Add(KeyName.ToLower(), Command);
-		}
-		FUSRuntime::Get().SetUserConfigValue(FImpl::ModBindsSection, KeyName, Command);
+		Impl->SetModBind(KeyName, Command);
 	}
 }
 FString FUE2NetScriptHUD::DumpMenus() const { return Impl->bReady && Impl->Gui ? Impl->Gui->DumpTop() : FString(); }
@@ -4033,11 +4776,14 @@ FUE2NetScriptHUD::FUE2NetScriptHUD(FUE2NetConnection&, UWorld*) {}
 FUE2NetScriptHUD::~FUE2NetScriptHUD() {}
 FUE2NetScriptHUD* FUE2NetScriptHUD::Get() { return nullptr; }
 void FUE2NetScriptHUD::ActorOpened(const FUE2NetActor&) {}
+void FUE2NetScriptHUD::InitialBunchComplete(const FUE2NetActor&) {}
 void FUE2NetScriptHUD::ActorUpdated(const FUE2NetActor&, const TArray<FString>&) {}
 void FUE2NetScriptHUD::ActorClosed(const FUE2NetActor&) {}
 void FUE2NetScriptHUD::FunctionCall(const FUE2NetActor&, FUSFunction*, const TArray<TPair<FName, FUE2NetValue>>&) {}
 void FUE2NetScriptHUD::Tick(float) {}
 FUE2NetScriptHUD::FDrawResult FUE2NetScriptHUD::Draw(AHUD*, UCanvas*, bool) { return FDrawResult(); }
+bool FUE2NetScriptHUD::HasStoppedAntiTCCSecurity() const { return false; }
+bool FUE2NetScriptHUD::HasSentStartupReady() const { return false; }
 FString FUE2NetScriptHUD::Describe() const { return FString(); }
 bool FUE2NetScriptHUD::HasClientAttachment(int32, const FString&) const { return false; }
 bool FUE2NetScriptHUD::FeedMessage(int32, const FString&, const TArray<TPair<FName, FUE2NetValue>>&) { return false; }

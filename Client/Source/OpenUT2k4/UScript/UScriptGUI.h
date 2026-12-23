@@ -98,6 +98,10 @@ public:
 	TFunction<void(FUSObject* Sound)> PlaySound;
 	/** GUIController.PlayInterfaceSound(EClickSound): CS_Click, CS_Edit, CS_Up, CS_Down, CS_Drag, CS_Fade, CS_Hover. */
 	void PlayInterfaceSound(uint8 ClickSound);
+	/** GUIController.NotifyMenuStatus (3374) announces each push and the end of menu mode. */
+	void NotifyMenuStatus(bool bOpen, const FString& MenuName);
+	/** Discard the input and hit-test state held outside the script controller. */
+	void ResetPageInput();
 
 private:
 	struct FImpl;

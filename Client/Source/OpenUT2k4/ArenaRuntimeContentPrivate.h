@@ -36,6 +36,11 @@ namespace ArenaRuntimePrivate
 	UObject* AssetOuter();
 
 	void Keep(UObject* Object, bool bPermanent);
+	/** Record a successful conversion without retaining the UE5 object. */
+	void RememberSource(UObject* Object, const FString& ObjectPath);
+	/** Snapshot the assets held by the independent font and animation caches. Never start a load. */
+	void AppendLoadedFontSources(TSet<FString>& Paths);
+	void AppendLoadedSkeletalSources(TSet<FString>& Paths);
 
 	// ---- per-kind builders (game thread) ----
 	UTexture2D* BuildTexture(const FString& ObjectPath, int32 MipSkip);

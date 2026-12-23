@@ -7,7 +7,9 @@ class FUE2BitWriter;
 class FConvPackage;
 class FConvPackageManager;
 class FUE2NetConnection;
+class FUSLinker;
 struct FUSClass;
+struct FUSObject;
 struct FUSField;
 struct FUSFunction;
 struct FUSProperty;
@@ -43,6 +45,8 @@ struct FUE2PackageHeader
 /** Reads the header of a package file (only the first bytes). */
 bool UE2ReadPackageHeader(const FString& Path, FUE2PackageHeader& Out, FString* OutError = nullptr);
 bool UE2ParsePackageHeader(const uint8* Data, int64 Size, FUE2PackageHeader& Out, FString* OutError = nullptr);
+/** Local script protocol before negotiation. Independent of the remote address, server and mutators. */
+int32 UE2LocalProtocolVersion();
 /** UE2 GUID text (FGuid::String in UE2: four 8-digit upper-case hex words). */
 FString UE2GuidToString(const FGuid& Guid);
 bool UE2GuidFromString(const FString& Text, FGuid& Out);
@@ -74,6 +78,8 @@ struct FUE2PackageInfo
 	/** Opened lazily for names / export paths. */
 	FConvPackage* Pkg = nullptr;
 	bool bPkgTried = false;
+	/** This entry's actual VM loader, set only after the file and generation agree. */
+	FUSLinker* ScriptLinker = nullptr;
 };
 
 /** A replicated object reference: a static object (package + export) or an actor channel. */
@@ -117,6 +123,8 @@ class FUE2PackageMap
 public:
 	FUE2PackageMap();
 	~FUE2PackageMap();
+	/** UE2 UPackageMap::Serialize retains package parents, linkers and cached class keys. */
+	void VisitScriptReferences(TFunctionRef<void(FUSObject*)> Visit) const;
 
 	/** Adds a USES line ("GUID=... PKG=... FLAGS=... SIZE=... GEN=... FNAME=..."). */
 	void AddUses(const FString& Params);
@@ -165,6 +173,8 @@ public:
 	// ---- script classes ----
 	/** The script class of a static object that is a class (loads it through the UScript runtime), or null. */
 	FUSClass* GetClass(const FUE2ObjectRef& Ref, FString* OutError = nullptr);
+	/** Open this local package's tables and verify the loaded generation without executing any exports. */
+	FUSLinker* GetVerifiedLinker(int32 PackageIndex, FString* OutError = nullptr);
 	/** The class of a static object that is an instance (a map actor), or null. */
 	FUSClass* GetInstanceClass(const FUE2ObjectRef& Ref, FString* OutError = nullptr);
 	/** Replicated fields of a class (null when the class is not in the package map). */

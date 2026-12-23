@@ -3,6 +3,7 @@
 #include "ArenaHitchLog.h"
 #include "ArenaContent.h"
 #include "ArenaRuntimeContent.h"
+#include "ArenaRuntimeContentPrivate.h"
 #include "Algo/BinarySearch.h"
 #include "Algo/StableSort.h"
 #include "Animation/AnimationPoseData.h"
@@ -1354,6 +1355,23 @@ namespace ArenaRuntimeSkeletalPrivate
 // =================================================================================================
 // Public API
 // =================================================================================================
+
+void ArenaRuntimePrivate::AppendLoadedSkeletalSources(TSet<FString>& Paths)
+{
+	// State() inspects the existing cache. Index() would load the catalogue.
+	const auto& S = ArenaRuntimeSkeletalPrivate::State();
+	if (!S.bIndexed || S.CacheDir != ArenaContent::GetCacheDir()) return;
+	for (const auto& Mesh : S.Meshes)
+	{
+		if (!Mesh.Value.Get()) continue;
+		if (const auto* Info = S.MeshByObject.Find(Mesh.Key)) Paths.Add(Info->ObjectPath);
+	}
+	// A UE2 animation set is one export, even if several clips have been built.
+	for (const auto& Set : S.SetSequences)
+	{
+		if (!Set.Value.IsEmpty() && S.Sets.IsValidIndex(Set.Key)) Paths.Add(S.Sets[Set.Key].ObjectPath);
+	}
+}
 
 USkeletalMesh* ArenaRuntimeSkeletal::LoadSkeletalMesh(const FString& RelativePath)
 {

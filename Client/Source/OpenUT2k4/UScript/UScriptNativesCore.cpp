@@ -50,10 +50,11 @@ namespace
 	/** UE2 FString::Mid / Left / Right clamping. */
 	FString UMid(const FString& S, int32 Start, int32 Count)
 	{
-		int64 End = int64(Start) + Count;
-		Start = FMath::Clamp(Start, 0, S.Len());
-		End = FMath::Clamp<int64>(End, Start, S.Len());
-		return S.Mid(Start, int32(End - Start));
+		// UE2 clamps both endpoints as DWORDs. In particular, InStr's INDEX_NONE
+		// used as a start offset yields an empty substring.
+		const uint32 First = FMath::Min(uint32(Start), uint32(S.Len()));
+		const uint32 End = FMath::Clamp(uint32(Start) + uint32(Count), First, uint32(S.Len()));
+		return S.Mid(int32(First), int32(End - First));
 	}
 	FString ULeft(const FString& S, int32 N) { return S.Left(FMath::Clamp(N, 0, S.Len())); }
 	FString URight(const FString& S, int32 N) { return S.Right(FMath::Clamp(N, 0, S.Len())); }
@@ -151,6 +152,17 @@ namespace USCoreNatives
 	FLOAT_UNARY(Subtract_PreFloat, -A)
 	FLOAT_UNARY(Ceil, FMath::CeilToFloat(A))
 	FLOAT_UNARY(Round, float(FMath::RoundToInt(A)))
+	US_NATIVE(RoundWithFractionalCarry)
+	{
+		USP_GET_FLOAT(In);
+		USP_GET_FLOAT_REF(Fraction);
+		USP_FINISH;
+		// Newer PlayerController versions retain sub-unit rotation across frames.
+		const float Total = In + *Fraction;
+		const int32 Rounded = FMath::RoundToInt(Total);
+		*Fraction = Total - float(Rounded);
+		US_RESULT(int32) = Rounded;
+	}
 	US_NATIVE(Atan)
 	{
 		USP_GET_FLOAT(A);
@@ -159,6 +171,11 @@ namespace USCoreNatives
 		US_RESULT(float) = FMath::Atan2(A, B);
 	}
 	US_NATIVE(FRand) { USP_FINISH; US_RESULT(float) = FMath::FRand(); }
+	US_NATIVE(RandRange)
+	{
+		USP_GET_FLOAT(Min); USP_GET_FLOAT(Max); USP_FINISH;
+		US_RESULT(float) = Min + (Max - Min) * FMath::FRand();
+	}
 	US_NATIVE(FClamp) { USP_GET_FLOAT(V); USP_GET_FLOAT(A); USP_GET_FLOAT(B); USP_FINISH; US_RESULT(float) = FMath::Clamp(V, A, B); }
 	US_NATIVE(Lerp)
 	{
@@ -472,17 +489,26 @@ namespace USCoreNatives
 	US_NATIVE(Split)
 	{
 		USP_GET_STR(Src); USP_GET_STR(Div); USP_GET_ARRAY_REF(Parts, PartsProp); USP_FINISH;
+		// Reading an out array evaluates its current value into a deep copy.
+		// Release that copy as well as the old contents of the actual destination.
+		if (!PartsProp || PartsProp->Type != EUSType::Array || !PartsProp->Inner || PartsProp->Inner->Type != EUSType::Str)
+		{
+			US_RESULT(int32) = 0;
+			return;
+		}
+		PartsProp->DestroySingle(&PartsTemp);
 		TArray<FString> Out;
 		if (!Div.IsEmpty())
 		{
-			FString S = Src;
-			int32 I;
-			while ((I = S.Find(Div, ESearchCase::CaseSensitive)) != INDEX_NONE)
+			int32 Start = 0;
+			while (Start < Src.Len())
 			{
-				Out.Add(S.Left(I));
-				S = S.Mid(I + Div.Len());
+				const int32 I = Src.Find(Div, ESearchCase::CaseSensitive, ESearchDir::FromStart, Start);
+				if (I == INDEX_NONE) break;
+				Out.Add(Src.Mid(Start, I - Start));
+				Start = I + Div.Len();
 			}
-			Out.Add(S);
+			Out.Add(Src.Mid(Start));
 		}
 		else
 		{
@@ -498,9 +524,9 @@ namespace USCoreNatives
 	}
 	US_NATIVE(StrCmp)
 	{
-		USP_GET_STR(S); USP_GET_STR(T); USP_GET_INT_OPTX(Count, 0); USP_GET_UBOOL_OPTX(bCase, false); USP_FINISH;
+		USP_GET_STR(S); USP_GET_STR(T); USP_GET_INT_OPTX(Count, INDEX_NONE); USP_GET_UBOOL_OPTX(bCase, false); USP_FINISH;
 		int32 R;
-		if (Count > 0)
+		if (Count >= 0)
 		{
 			R = bCase ? FCString::Strncmp(*S, *T, Count) : FCString::Strnicmp(*S, *T, Count);
 		}
@@ -529,7 +555,8 @@ namespace USCoreNatives
 	US_NATIVE(Warn)
 	{
 		USP_GET_STR(S); USP_FINISH;
-		UE_LOG(LogUScript, Warning, TEXT("ScriptWarning: %s %s"), *Stack.Describe(), *S);
+		FUSWorld& World = Stack.Object && Stack.Object->World ? *Stack.Object->World : FUSWorld::Transient();
+		World.LogScriptWarning(Stack.Describe() + TEXT(" ") + S);
 	}
 	US_NATIVE(Localize)
 	{
@@ -577,10 +604,6 @@ namespace USCoreNatives
 					bIn = true;
 					break;
 				}
-				if (!S->Class || S->Class->Name != TEXT("State"))
-				{
-					break;
-				}
 			}
 		}
 		US_RESULT(uint32) = bIn ? 1u : 0u;
@@ -588,7 +611,7 @@ namespace USCoreNatives
 	US_NATIVE(GetStateName)
 	{
 		USP_FINISH;
-		US_RESULT(FName) = (Self && Self->StateFrame && Self->StateFrame->StateNode) ? Self->StateFrame->StateNode->Name : (Self && Self->Class ? Self->Class->Name : NAME_None);
+		US_RESULT(FName) = (Self && Self->StateFrame && Self->StateFrame->StateNode) ? Self->StateFrame->StateNode->Name : NAME_None;
 	}
 	US_NATIVE(Enable)
 	{
@@ -615,30 +638,79 @@ namespace USCoreNatives
 		const bool bClassB = B && (B->Flags & USF_Field) && B->Class && B->Class->Name == TEXT("Class");
 		US_RESULT(uint32) = (bClassA && bClassB && static_cast<FUSClass*>(A)->IsChildOf(static_cast<FUSClass*>(B))) ? 1u : 0u;
 	}
-	US_NATIVE(IsA) { USP_GET_NAME(N); USP_FINISH; US_RESULT(uint32) = (Self && Self->IsA(N)) ? 1u : 0u; }
+	US_NATIVE(IsA)
+	{
+		USP_GET_NAME(N); USP_FINISH;
+		const bool bIsA = Self && Self->IsA(N);
+		US_RESULT(uint32) = bIsA ? 1u : 0u;
+	}
 	US_NATIVE(GetPropertyText)
 	{
 		USP_GET_STR(Name); USP_FINISH;
 		FString Out;
-		if (FUSProperty* P = Self ? Self->FindProperty(FName(*Name)) : nullptr)
+		if (FUSProperty* P = Self ? Self->FindProperty(FName(*Name)) : nullptr; P && (P->ObjectFlags & USFlags::RF_Public))
 		{
+			// Match an instance-variable read. Identity alone never needs the asset.
+			if (!Self->Data && (Self->Flags & USF_Placeholder) && !Self->IdentityField(P))
+			{
+				FUSRuntime::Get().MaterializePlaceholder(Self);
+			}
+			if (Self->World && Self == Self->World->GetInputDevice() && P->Type == EUSType::Str)
+			{
+				Self->World->RefreshInputBindings();
+			}
 			if (Self->Data)
 			{
-				P->ExportText(Out, Self->Data + P->Offset, true);
+				for (int32 I = 0; I < P->ArrayDim; ++I)
+				{
+					if (I) Out += TEXT(",");
+					P->ExportText(Out, Self->Data + P->Offset + I * P->ElementSize, true);
+				}
+			}
+			else if (const void* Field = Self->IdentityField(P))
+			{
+				P->ExportText(Out, Field, true);
 			}
 		}
 		US_RESULT(FString) = Out;
 	}
+	static FUSObject* FindLiveObject(FUSWorld* World, const FString& Path, FUSClass* Class);
+
 	US_NATIVE(SetPropertyText)
 	{
 		USP_GET_STR(Name); USP_GET_STR(Value); USP_FINISH;
 		bool bOk = false;
-		if (FUSProperty* P = Self ? Self->FindProperty(FName(*Name)) : nullptr)
+		if (FUSProperty* P = Self ? Self->FindProperty(FName(*Name)) : nullptr;
+			P && (P->ObjectFlags & USFlags::RF_Public) && !(P->PropertyFlags & USFlags::CPF_Const))
 		{
 			if (Self->Data)
 			{
 				const TCHAR* In = *Value;
 				bOk = P->ImportText(In, Self->Data + P->Offset);
+				// UE2's SetPropertyText resolves an object reference against every live object, not only
+				// serialized package exports. ImportText only finds exports, so fall back to a live-object
+				// lookup when the reference names a runtime object (e.g. the local Engine.Viewport). As in
+				// retail there is no class filter: the named object binds and the script is trusted for the
+				// type. Reading a field that lies outside the bound object's own class layout yields zero
+				// (execInstanceVariable's bounds check), so a mod's Player-overlay proxy reads the real
+				// object where the layouts coincide and reads zero beyond it.
+				if (bOk && P->Type == EUSType::Object && !*reinterpret_cast<FUSObject**>(Self->Data + P->Offset))
+				{
+					FString Ref = Value.TrimStartAndEnd();
+					int32 Quote;
+					if (Ref.FindChar(TEXT('\''), Quote))
+					{
+						Ref = Ref.Mid(Quote + 1).Replace(TEXT("'"), TEXT(""));
+					}
+					if (!Ref.IsEmpty() && !Ref.Equals(TEXT("None"), ESearchCase::IgnoreCase))
+					{
+						const FString Path = FUSRuntime::Get().ResolveObjectName(Ref);
+						if (FUSObject* Live = FindLiveObject(&FUSWorld::ForCall(Self, Stack), Path, nullptr))
+						{
+							*reinterpret_cast<FUSObject**>(Self->Data + P->Offset) = Live;
+						}
+					}
+				}
 			}
 		}
 		US_RESULT(uint32) = bOk ? 1u : 0u;
@@ -657,30 +729,35 @@ namespace USCoreNatives
 		}
 		US_RESULT(FName) = N;
 	}
-	static FUSObject* LoadObjectByName(const FString& Path, FUSObject* ClassObj)
+	static FUSObject* LoadObjectByName(const FString& Name, FUSObject* ClassObj)
 	{
 		FUSRuntime& RT = FUSRuntime::Get();
-		FUSClass* C = (ClassObj && (ClassObj->Flags & USF_Field)) ? static_cast<FUSClass*>(ClassObj) : nullptr;
-		if (C && C->Name == TEXT("Class") && (C->Flags & USF_Intrinsic))
+		if (!ClassObj || !(ClassObj->Flags & USF_Field) || !ClassObj->Class || ClassObj->Class->Name != TEXT("Class")) return nullptr;
+		const FString Path = RT.ResolveObjectName(Name);
+		FString Package, Relative;
+		if (!Path.Split(TEXT("."), &Package, &Relative) || Package.IsEmpty() || Relative.IsEmpty() || Path.Contains(TEXT("%"))) return nullptr;
+		FUSClass* C = static_cast<FUSClass*>(ClassObj);
+		if (C->Name == TEXT("Class") && (C->Flags & USF_Intrinsic))
 		{
 			return RT.FindClass(Path);
 		}
-		FUSObject* O = RT.FindObject(Path, C);
-		if (O && C && (O->Flags & USF_Placeholder) && O->Class && O->Class->Name == TEXT("Package") && C->Name != TEXT("Package"))
+		FUSObject* O = nullptr;
+		if (FUSLinker* L = RT.LoadPackage(FName(*Package)))
 		{
-			// a group of the same name (a font's page textures are in a group named like the font): the object itself
+			int32 Dot = INDEX_NONE;
+			Relative.FindLastChar(TEXT('.'), Dot);
+			const FName Leaf(*Relative.Mid(Dot + 1), FNAME_Find);
+			const int32 Ei = L->FindDynamicExport(Leaf, C);
+			if (Ei != INDEX_NONE) O = L->GetExport(Ei, true);
+			else if (Dot == INDEX_NONE) O = L->FindNativeClass(Leaf);
+			if (!O) O = RT.FindObject(Path, C);
+		}
+		if (!O && RT.ContentObjectExists && RT.ContentObjectExists(Path, C->GetName()))
+		{
 			O = RT.GetPlaceholder(Path, C);
 		}
-		if (O && C && !(O->Flags & USF_Placeholder) && !O->IsA(C))
-		{
-			return nullptr;
-		}
-		if (!O && C && Path.Contains(TEXT(".")) && RT.ContentObjectExists && RT.ContentObjectExists(Path, C->GetName()))
-		{
-			// a texture / font / sound the game has (its package is content, not script)
-			O = RT.GetPlaceholder(Path, C);
-		}
-		return O;
+		// A requested type never changes the type of an existing package group or asset.
+		return O && O->IsA(C) ? O : nullptr;
 	}
 	US_NATIVE(DynamicLoadObject)
 	{
@@ -692,10 +769,85 @@ namespace USCoreNatives
 		}
 		US_RESULT(FUSObject*) = O;
 	}
+	// UE2's object iterator includes class metadata. This runtime has one shared metadata pool
+	// and separate instance pools for each script world. Never expose instances from another match.
+	static bool VisibleObject(FUSObject* O)
+	{
+		// Default__ objects are our storage for UStruct defaults. UE2 does not enumerate them.
+		return O && !(O->Flags & (USF_ClassDefault | USF_PendingKill | USF_LoadFailed));
+	}
+
+	// UE2's AllObjects and GetReferencers walk one object table. Merge the world's
+	// instances with shared metadata in registration order. Both arrays can grow
+	// during a script call, so keep indices instead of pointers into their storage.
+	struct FObjectCursor
+	{
+		const TArray<FUSObject*>& Objects;
+		const TArray<FUSObject*>& Metadata = FUSRuntime::Get().GetMetadata();
+		int32 ObjIndex = 0;
+		int32 MetaIndex = 0;
+
+		explicit FObjectCursor(FUSWorld& World) : Objects(World.GetObjects()) {}
+
+		FUSObject* Next()
+		{
+			while (ObjIndex < Objects.Num() || MetaIndex < Metadata.Num())
+			{
+				const bool bWorld = MetaIndex == Metadata.Num()
+					|| (ObjIndex < Objects.Num() && MetaIndex >= Objects[ObjIndex]->MetadataAtCreation);
+				FUSObject* O = bWorld ? Objects[ObjIndex++] : Metadata[MetaIndex++];
+				++USVM::GStatObjectVisits;
+				if (VisibleObject(O)) return O;
+			}
+			return nullptr;
+		}
+	};
+
+	static FUSObject* FindLiveObject(FUSWorld* World, const FString& Path, FUSClass* Class)
+	{
+		if (Path.IsEmpty())
+		{
+			return nullptr;
+		}
+		int32 Dot = INDEX_NONE;
+		Path.FindLastChar(TEXT('.'), Dot);
+		const FName Name(*Path.Mid(Dot + 1), FNAME_Find);
+		if (Name.IsNone())
+		{
+			return nullptr;
+		}
+		for (const TArray<FUSObject*>* Pool : { &World->GetObjects(), &FUSRuntime::Get().GetMetadata() })
+		{
+			// IsA may finish loading a class, adding more fields to the metadata pool.
+			const int32 Count = Pool->Num();
+			for (int32 I = 0; I < Count; ++I)
+			{
+				FUSObject* O = (*Pool)[I];
+				if (VisibleObject(O) && O->Name == Name && O->GetPathName().Equals(Path, ESearchCase::IgnoreCase)
+					&& (!Class || O->IsA(Class)))
+				{
+					// FindObject resolves a named path. A NAME_Transient display string isn't a
+					// unique path component, even if the final child has an explicit name.
+					const FUSObject* Part = O;
+					for (int32 Depth = 0; Part && Depth <= 64 && !(Part->Flags & USF_TransientName); ++Depth)
+					{
+						Part = Part->Outer;
+					}
+					if (!Part) return O;
+				}
+			}
+		}
+		return nullptr;
+	}
+
 	US_NATIVE(FindObject)
 	{
 		USP_GET_STR(Name); USP_GET_OBJECT(ClassObj); USP_FINISH;
-		US_RESULT(FUSObject*) = LoadObjectByName(Name, ClassObj);
+		FUSClass* C = ClassObj && (ClassObj->Flags & USF_Field) && ClassObj->Class && ClassObj->Class->Name == TEXT("Class")
+			? static_cast<FUSClass*>(ClassObj) : nullptr;
+		const FString Path = FUSRuntime::Get().ResolveObjectName(Name);
+		FUSObject* Found = ClassObj && !C ? nullptr : FindLiveObject(&FUSWorld::ForCall(Self, Stack), Path, C);
+		US_RESULT(FUSObject*) = Found;
 	}
 
 	// ---- config (never written: the player's install is read only) ----
@@ -731,29 +883,138 @@ namespace USCoreNatives
 		USP_GET_STR(Ini); USP_GET_STR_OPTX(Cls, FString()); USP_GET_INT_OPTX(Max, 1024); USP_FINISH;
 		// empty array result (zeroed by the caller)
 	}
+	static bool ObjectReferences(FUSObject* O, const FUSObject* Target)
+	{
+		// UE2's reference archive enters UObject::Serialize on every source,
+		// including objects with no matching references. Record the walk once.
+		if (!(O->ObjectFlags & USFlags::RF_DebugSerialize))
+		{
+			O->ObjectFlags |= USFlags::RF_DebugSerialize;
+			O->InitIdentityFields();
+		}
+		if (O->Class == Target || O->Outer == Target || O->Linker == Target || (O->StateFrame && (O->StateFrame->StateNode == Target
+			|| O->StateFrame->CodeNode == Target || O->StateFrame->LatentObject == Target)))
+		{
+			return true;
+		}
+		const FUSClass* Layout = O->Class;
+		const uint8* Data = O->Data;
+		if (O->Flags & USF_Linker)
+		{
+			return static_cast<const FUSLinker*>(O)->ReferencesObject(Target);
+		}
+		if (O->World)
+		{
+			bool bReferenced = false;
+			O->World->VisitNativeReferences(O, [&](FUSObject* Item) { bReferenced |= Item == Target; });
+			if (bReferenced) return true;
+		}
+		if (O->Flags & USF_Field)
+		{
+			const auto* Field = static_cast<const FUSField*>(O);
+			if (Field->SuperField == Target || Field->Next == Target) return true;
+			if (Field->IsA(TEXT("Property")))
+			{
+				const auto* P = static_cast<const FUSProperty*>(Field);
+				return P->Enum == Target || P->PropertyClass == Target || P->MetaClass == Target || P->Struct == Target
+					|| P->Inner == Target || P->DelegateFunction == Target;
+			}
+			if (Field->IsA(TEXT("Struct")))
+			{
+				const auto* S = static_cast<const FUSStruct*>(Field);
+				if (S->Children == Target || (S->Linker && S->Linker->ScriptReferences(S, Target))) return true;
+				if (Layout->Name == TEXT("Function"))
+				{
+					const auto* Fn = static_cast<const FUSFunction*>(S);
+					if ((Fn->FunctionFlags & USFlags::FUNC_Native) && Fn->Parms.Contains(Target)) return true;
+				}
+			}
+			if (Layout && Layout->Name == TEXT("Class"))
+			{
+				Layout = static_cast<const FUSClass*>(O);
+				if (Layout->ClassWithin == Target || Layout->Dependencies.Contains(Target)) return true;
+				Data = Layout->Defaults.Num() >= Layout->PropertiesSize ? Layout->Defaults.GetData() : nullptr;
+			}
+		}
+		if (Data && Layout)
+		{
+			for (FUSProperty* P : Layout->RefProps)
+			{
+				bool bFound = false;
+				P->VisitReferences(Data + P->Offset, [&](FUSObject* Item) { bFound |= Item == Target; });
+				if (bFound) return true;
+			}
+		}
+		return false;
+	}
+
 	US_NATIVE(GetReferencers)
 	{
 		USP_GET_OBJECT(Target); USP_GET_ARRAY_REF(Refs, RefsProp); USP_FINISH;
+		if (!RefsProp || RefsProp->Type != EUSType::Array || !RefsProp->Inner || RefsProp->Inner->Type != EUSType::Object)
+		{
+			return;
+		}
+		RefsProp->DestroySingle(&RefsTemp);
+		RefsProp->DestroySingle(Refs);
+		if (!Target)
+		{
+			return;
+		}
+		TArray<FUSObject*> Found;
+		FObjectCursor Cursor(FUSWorld::ForCall(Self, Stack));
+		while (FUSObject* O = Cursor.Next())
+		{
+			if (ObjectReferences(O, Target))
+			{
+				Found.Add(O);
+			}
+		}
+		if (Found.Num())
+		{
+			const SIZE_T Bytes = sizeof(FUSObject*) * Found.Num();
+			Refs->Data = static_cast<uint8*>(FMemory::Malloc(Bytes, 16));
+			FMemory::Memcpy(Refs->Data, Found.GetData(), Bytes);
+			Refs->Num = Refs->Max = Found.Num();
+		}
+	}
+	US_NATIVE(AllPackageFiles)
+	{
+		USP_GET_STR_REF(FileName); USP_GET_STR(FileExt); USP_GET_STR(Prefix); USP_FINISH;
+		const TArray<FString> Files = FUSRuntime::Get().GetPackageNames(FileExt, Prefix);
+		int32 Index = 0;
+		USRunIterator(Stack, [&]() -> bool
+		{
+			if (Files.IsValidIndex(Index))
+			{
+				*FileName = Files[Index++];
+				return true;
+			}
+			FileName->Reset();
+			return false;
+		});
 	}
 	US_NATIVE(AllObjects)
 	{
 		USP_GET_OBJECT(BaseClass); USP_GET_OBJECT_REF(Out); USP_FINISH;
 		FUSClass* C = static_cast<FUSClass*>(BaseClass);
-		FUSWorld* W = (Self && Self->World) ? Self->World : &FUSWorld::Transient();
-		TArray<FUSObject*> Snapshot = W->GetObjects();
-		int32 I = 0;
+		FObjectCursor Cursor(FUSWorld::ForCall(Self, Stack));
 		USRunIterator(Stack, [&]() -> bool
 		{
-			while (I < Snapshot.Num())
+			while (FUSObject* O = Cursor.Next())
 			{
-				FUSObject* O = Snapshot[I++];
-				if (Live(O) && (!C || O->IsA(C)))
+				if (!C || O->IsA(C))
 				{
 					*Out = O;
 					return true;
 				}
 			}
-			*Out = nullptr;
+			// Retail clears the output on exhaustion. In early 3374 previews AllObjects
+			// only writes on a match, even when no object matched at all.
+			if (!FUSRuntime::Get().PreservesAllObjectsOutput())
+			{
+				*Out = nullptr;
+			}
 			return false;
 		});
 	}
@@ -769,7 +1030,7 @@ void USNatives::RegisterCore()
 		N(LessEqual_FloatFloat), N(Greater_FloatFloat), N(Less_FloatFloat), N(Subtract_FloatFloat), N(Add_FloatFloat),
 		N(Multiply_FloatFloat), N(Divide_FloatFloat), N(Percent_FloatFloat), N(MultiplyMultiply_FloatFloat), N(FMin), N(FMax),
 		N(Abs), N(Sin), N(Asin), N(Cos), N(Acos), N(Tan), N(Atan), N(Exp), N(Loge), N(Sqrt), N(Square), N(Subtract_PreFloat),
-		N(Ceil), N(Round), N(FRand), N(FClamp), N(Lerp), N(Smerp),
+		N(Ceil), N(Round), N(RoundWithFractionalCarry), N(FRand), N(RandRange), N(FClamp), N(Lerp), N(Smerp),
 		N(Or_IntInt), N(Xor_IntInt), N(And_IntInt), N(GreaterGreaterGreater_IntInt), N(GreaterGreater_IntInt), N(LessLess_IntInt),
 		N(Subtract_IntInt), N(Add_IntInt), N(Multiply_IntInt), N(Min), N(Max), N(NotEqual_IntInt), N(EqualEqual_IntInt),
 		N(GreaterEqual_IntInt), N(LessEqual_IntInt), N(Greater_IntInt), N(Less_IntInt), N(Divide_IntInt), N(Clamp), N(Rand),
@@ -798,7 +1059,7 @@ void USNatives::RegisterCore()
 		N(Log), N(Warn), N(Localize), N(GotoState), N(IsInState), N(GetStateName), N(Enable), N(Disable),
 		N(ClassIsChildOf), N(IsA), N(GetPropertyText), N(SetPropertyText), N(GetEnum), N(DynamicLoadObject), N(FindObject),
 		N(StopWatch), N(PlatformIs64Bit), N(PlatformIsWindows), N(PlatformIsUnix), N(PlatformIsMacOS), N(GetPerObjectNames),
-		N(GetReferencers), N(AllObjects),
+		N(GetReferencers), N(AllObjects), N(AllPackageFiles),
 		{ TEXT("Object"), TEXT("SaveConfig"), &SaveConfig }, { TEXT("Object"), TEXT("StaticSaveConfig"), &StaticSaveConfig },
 		{ TEXT("Object"), TEXT("ResetConfig"), &NoOpStr }, { TEXT("Object"), TEXT("ClearConfig"), &NoOpStr },
 		{ TEXT("Object"), TEXT("StaticClearConfig"), &NoOpStr }, { TEXT("Object"), TEXT("IsOnConsole"), &ReturnFalse },

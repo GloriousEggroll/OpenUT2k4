@@ -26,9 +26,9 @@ struct FUSStruct;
 /** A replicated value decoded from a bunch (one element of a property, or a function parameter). */
 struct FUE2NetValue
 {
-	enum class EKind : uint8 { None, Byte, Int, Bool, Float, Object, Name, Str, Vector, Rotator, Plane, Struct };
+	enum class EKind : uint8 { None, Byte, Int, Bool, Float, Object, Name, Str, Vector, Rotator, Plane, Struct, Array };
 	EKind Kind = EKind::None;
-	/** Byte / Int / Bool. */
+	/** Byte / Int / Bool, or number of elements for an outgoing dynamic array. */
 	int32 I = 0;
 	float F = 0.f;
 	/** Vector (UE2 units, integer precision on the wire). */
@@ -38,6 +38,15 @@ struct FUE2NetValue
 	/** Plane. */
 	FVector4f P = FVector4f(0, 0, 0, 0);
 	FString S;
+	/** Only retained when UI text normalization changes the UE2 string. */
+	FString ScriptText;
+	const FString& GetScriptText() const { return ScriptText.IsEmpty() ? S : ScriptText; }
+	void ReadText(FUE2BitReader& Reader)
+	{
+		Kind = EKind::Str;
+		S = Reader.ReadString(&ScriptText);
+		if (ScriptText.Equals(S, ESearchCase::CaseSensitive)) ScriptText.Empty();
+	}
 	FName N;
 	FUE2ObjectRef Obj;
 	/** Struct members in serialization order. */
@@ -64,11 +73,20 @@ struct FUE2NetActor
 	/** The class could not be resolved: bunches of this channel are skipped. */
 	bool bBroken = false;
 	int32 NumBunches = 0;
+	/** True if the opening bunch had any replicated field, including a function. */
+	bool bInitialFields = false;
+	/** True during the first open/update callback for the current bunch. */
+	bool bFirstFieldBlock = false;
 };
 
 class FUE2NetConnection
 {
 public:
+	/** HELLO advertises the UE2 protocol of the local game packages. The LOGIN
+	 * option identifies the OpenUT2k4 executable and build separately. */
+	int32 GetClientVersion() const { return ClientVersion; }
+	static constexpr int32 ClientMinVersion = 3180;
+
 	struct FSettings
 	{
 		FString Host;
@@ -115,6 +133,21 @@ public:
 	void SendJoin();
 	/** Closes the control channel (the server logs the player out) and the socket. */
 	void Close(const FString& Reason);
+	/** A mod can issue DISCONNECT during packet processing. Wait until the next network tick to close. */
+	void RequestScriptDisconnect() { bScriptDisconnect = true; }
+	void RememberScreenMessage(const FString& Message, const FString& ClassPath, int32 Switch, int32 SubjectPRI, int32 LocalPRI);
+	/** Server-supplied text to display before the first spawn. Never used for gameplay decisions. */
+	const FString& GetAdmissionNotice() const { return AdmissionNotice; }
+	/** Observations for this connection's play summary. Keep them after the actor channel closes. */
+	struct FAntiTCCSession
+	{
+		bool bSeen = false;
+		bool bStarted = false;
+		bool bScriptError = false;
+		bool bStopped = false;
+		bool bIntegrityFailure = false;
+	};
+	FAntiTCCSession AntiTCCSession;
 	/** A crash's last resort: sends the control channel's close at once and leaves everything else as it is. */
 	void SendEmergencyClose();
 
@@ -124,6 +157,8 @@ public:
 	FString GetAddressString() const { return FString::Printf(TEXT("%s:%d"), *Settings.Host, Settings.Port); }
 	/** The server's resolved IP (the address we actually send to), empty before Connect. */
 	FString GetRemoteIP() const;
+	/** Resolved server endpoint, including the port (UE2 LowLevelGetRemoteAddress). */
+	FString GetRemoteAddress() const;
 	/** WELCOME LEVEL= / GAME=. */
 	const FString& GetMapName() const { return MapName; }
 	const FString& GetGameClass() const { return GameClass; }
@@ -132,6 +167,7 @@ public:
 	/** The server's FAILCODE on a rejected login (e.g. "NEEDSTATS", "LOCALBAN", "NEEDPW"), empty otherwise. */
 	const FString& GetCloseFailCode() const { return CloseFailCode; }
 	FUE2PackageMap& GetPackageMap() { return PackageMap; }
+	const FUE2PackageMap& GetPackageMap() const { return PackageMap; }
 	/** DLMGR lines of the server ("CLASS=IpDrv.HTTPDownload PARAMS=http://... COMPRESSION=1"), in its order of preference. */
 	const TArray<FString>& GetDownloadManagers() const { return DownloadManagers; }
 	const TMap<int32, FUE2NetActor>& GetActors() const { return Actors; }
@@ -170,6 +206,9 @@ public:
 	TFunction<void()> OnWelcome;
 	TFunction<void(const FString& Reason)> OnClosed;
 	TFunction<void(const FUE2NetActor&)> OnActorOpened;
+	/** The opening bunch has delivered all its property blocks and calls. */
+	TFunction<void(const FUE2NetActor&)> OnInitialBunchComplete;
+	/** An empty change list marks a function without preceding properties (still a net receive event). */
 	TFunction<void(const FUE2NetActor&, const TArray<FString>& ChangedProperties)> OnActorUpdated;
 	TFunction<void(const FUE2NetActor&)> OnActorClosed;
 	TFunction<void(const FUE2NetActor&, FUSFunction* Function, const TArray<TPair<FName, FUE2NetValue>>& Params)> OnFunctionCall;
@@ -188,6 +227,9 @@ public:
 	int32 FunctionsReceived = 0;
 
 private:
+	// Exercise the receive path with an in-memory actor channel, without a socket.
+	friend void USRunSelfTests(int32& OutPassed, int32& OutFailed);
+
 	// UE2 protocol limits (UnConn.h): ranges of the packet / channel / sequence fields
 	static constexpr uint32 MaxPacketId = 16384;
 	static constexpr uint32 MaxChannels = 1023;
@@ -269,10 +311,15 @@ private:
 	FString GameClass;
 	FString CloseReason;
 	FString CloseFailCode;
+	bool bScriptDisconnect = false;
+	FString LastScreenMessage;
+	FString AdmissionNotice;
+	double ScreenMessageTime = 0.0;
 	/** When LOGIN was sent (for the login timeout); 0 before login. */
 	double LoginTime = 0.0;
 	TArray<FString> DownloadManagers;
 	int32 Challenge = 0;
+	int32 ClientVersion = 3369;
 	int32 NegotiatedVersion = 0;
 	/** CHALLENGE STATS=: the server tracks stats (the stats account is only sent then). */
 	int32 ServerStats = 0;

@@ -201,6 +201,8 @@ namespace ArenaRuntimeContent
 	OPENUT2K4_API FString FindCacheFile(const FString& RelativePath, const TCHAR* Extension);
 	/** Same for an object path in a cache kind folder ("textures", "materials", "staticmeshes", "sounds", ...). */
 	OPENUT2K4_API FString FindCacheFileByObjectPath(const TCHAR* KindFolder, const FString& ObjectPath, const TCHAR* Extension);
+	/** UE2 source paths of converted assets currently held by the game. Game thread only. */
+	OPENUT2K4_API TArray<FString> LoadedPackageAssets();
 
 	// ---- extension points ----------------------------------------------------------------------
 

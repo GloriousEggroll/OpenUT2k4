@@ -65,8 +65,6 @@ namespace UE2NetJoinLocal
 	FString GCurrentURL;
 	/** Package downloads and their conversion between WELCOME and loading the map (Net/UE2NetDownload.h). */
 	TUniquePtr<FUE2NetDownloader> GDownloader;
-	/** Packages the last download pass of this join could not get (for the error when the map is among them). */
-	TArray<FString> LastDownloadFailed;
 	/** Step 3: the server's actors and game state in our world (created when the map has loaded and JOIN went out). */
 	TUniquePtr<FUE2NetWorld> GNetWorld;
 	/** Step 4: our own pawn, movement and input on the server (Net/UE2NetPlay.h); lives with GNetWorld. */
@@ -290,14 +288,11 @@ namespace UE2NetJoinLocal
 	void OnWelcome()
 	{
 		// missing packages are downloaded (and maps / resources converted) first; JOIN waits for them
-		LastDownloadFailed.Reset();
 		GDownloader = MakeUnique<FUE2NetDownloader>(*GConnection);
 		if (GDownloader->Start())
 		{
 			return; // Tick continues with ContinueWelcome when the downloader is done
 		}
-		LastDownloadFailed = GDownloader->Failed;
-		GDownloader.Reset();
 		ContinueWelcome();
 	}
 
@@ -389,6 +384,9 @@ namespace UE2NetJoinLocal
 
 	void ContinueWelcome()
 	{
+		const TArray<FString> Failed = MoveTemp(GDownloader->Failed);
+		const FString ConversionProblem = MoveTemp(GDownloader->MapConversionProblem);
+		GDownloader.Reset();
 		FUE2NetConnection& C = *GConnection;
 		FArenaLayoutInfo Info;
 		FString Mismatch;
@@ -402,10 +400,14 @@ namespace UE2NetJoinLocal
 		{
 			// no converted copy of the map: the converter could not make one (it says why), or the map could not be
 			// downloaded
-			const FString Problem = UE2NetDownload::GetMapProblem(C.GetMapName());
+			const FString Problem = ConversionProblem.IsEmpty() ? UE2NetDownload::GetMapProblem(C.GetMapName()) : ConversionProblem;
+			const FUE2PackageMap& Map = C.GetPackageMap();
+			const int32 Index = Map.FindPackage(C.GetMapName());
+			const bool bHaveMap = Map.GetList().IsValidIndex(Index) && Map.GetList()[Index].bGuidMatch;
 			const FString Why = !Problem.IsEmpty() ? Problem
+				: bHaveMap ? FString(TEXT("The matching map file is present, but its playable layout is unavailable."))
 				: FString::Printf(TEXT("The map is not in your UT2004 install and could not be downloaded from the server%s."),
-					LastDownloadFailed.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(" (%s)"), *FString::Join(LastDownloadFailed, TEXT(", "))));
+					Failed.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(" (%s)"), *FString::Join(Failed, TEXT(", "))));
 			JoinWithoutMap(C, FString::Printf(TEXT("Cannot show the server's map %s: %s"), *C.GetMapName(), *Why));
 			return;
 		}
@@ -520,8 +522,6 @@ namespace UE2NetJoinLocal
 					GDownloader->Tick(FPlatformTime::Seconds());
 					if (GDownloader->IsDone())
 					{
-						LastDownloadFailed = GDownloader->Failed;
-						GDownloader.Reset();
 						ContinueWelcome();
 					}
 				}
@@ -757,8 +757,18 @@ namespace ArenaNet
 				GMapVote->ActorOpened(Actor);
 			}
 		};
+		GConnection->OnInitialBunchComplete = [](const FUE2NetActor& Actor)
+		{
+			if (GNetScriptHUD) GNetScriptHUD->InitialBunchComplete(Actor);
+		};
 		GConnection->OnActorUpdated = [](const FUE2NetActor& Actor, const TArray<FString>& Changed)
 		{
+			if (Changed.IsEmpty())
+			{
+				// A function also gets a PostNetReceive callback in UE2.
+				if (GNetScriptHUD) GNetScriptHUD->ActorUpdated(Actor, Changed);
+				return;
+			}
 			if (GNetPlay)
 			{
 				GNetPlay->ActorUpdated(Actor, Changed);
@@ -837,25 +847,11 @@ namespace ArenaNet
 
 	FString FindSpawnBlockingAntiCheat(const FString& Text)
 	{
-		// AntiTCC keeps a new player waiting ("Anti TCC is initializing...") until its client side check answers, and
-		// names itself in the server details (Mutator MutAntiTCCFinal, "Anti TCC version"). OpenUT2k4 never runs,
-		// answers or imitates anti-cheat, so such a server never spawns us.
+		// AntiTCC names itself in the server details (Mutator MutAntiTCCFinal, "Anti TCC version") and holds new
+		// players until its client-side checks complete.
 		if (Text.Contains(TEXT("AntiTCC"), ESearchCase::IgnoreCase) || Text.Contains(TEXT("Anti TCC"), ESearchCase::IgnoreCase))
 		{
 			return TEXT("AntiTCC");
-		}
-		return FString();
-	}
-
-	FString FindSpawnBlockingAntiCheat(const FUE2PackageMap& PackageMap)
-	{
-		for (const FUE2PackageInfo& P : PackageMap.GetList())
-		{
-			const FString Name = FindSpawnBlockingAntiCheat(P.Name);
-			if (!Name.IsEmpty())
-			{
-				return Name;
-			}
 		}
 		return FString();
 	}
@@ -882,11 +878,13 @@ namespace ArenaNet
 			{
 				return FString();
 			}
-			const FString AntiCheat = ArenaNet::FindSpawnBlockingAntiCheat(GConnection->GetPackageMap());
-			if (!AntiCheat.IsEmpty())
+			if (!GConnection->GetAdmissionNotice().IsEmpty())
 			{
-				// one line: the bar is a single centred line at 1280 x 720
-				return FString::Printf(TEXT("The %s anti-cheat on this server does not let OpenUT2k4 play: you can only spectate"), *AntiCheat);
+				return GConnection->GetAdmissionNotice() + NoticeLine;
+			}
+			if (GNetScriptHUD && GNetScriptHUD->HasStoppedAntiTCCSecurity())
+			{
+				return FString(TEXT("AntiTCC's client script stopped. See the client log for details.")) + NoticeLine;
 			}
 			if (GPlayerAgreement && GPlayerAgreement->IsOpen())
 			{
