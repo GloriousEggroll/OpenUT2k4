@@ -1349,7 +1349,6 @@ void FUE2NetPlay::ClientAdjust(const TArray<TPair<FName, FUE2NetValue>>& Params,
 		return;
 	}
 	LastAdjustTimeStamp = TimeStamp;
-	UpdatePing(TimeStamp);
 	if (AArenaGuidedWarhead* WH = NetWarhead.Get(); WH && WarheadChannel == OwnPawnChannel)
 	{
 		// PlayerRocketing: the server's warhead at TimeStamp, then our moves since (ClientUpdatePosition)
@@ -1577,35 +1576,25 @@ void FUE2NetPlay::ClientAdjust(const TArray<TPair<FName, FUE2NetValue>>& Params,
 	ReplayMovesAfter(TimeStamp);
 }
 
-void FUE2NetPlay::UpdatePing(float TimeStamp)
+void FUE2NetPlay::UpdatePing()
 {
 	using namespace UE2NetPlayLocal;
-	// PlayerController.ClientAdjustPosition (3369): the move at TimeStamp went out that long ago; ExactPing follows it
-	// (smoothed, spikes capped) and every 4 s ServerUpdatePing(1000 * ExactPing), which sets our
-	// PlayerReplicationInfo.Ping to a quarter of it on the server (the scoreboards' ping; 0 until a client sends it)
-	if (!World.IsValid())
+	// Our ping is the real round trip to the server, timed from the connection's own packet acks (the value the UE2
+	// engine reports as GETPING). PlayerReplicationInfo.Ping is a quarter of it; every 4 s ServerUpdatePing(ms) sets
+	// it on the server, which is the ping the other players' scoreboards show.
+	// (3369 instead derives the round trip from ClientAdjustPosition's echoed move TimeStamp, but on OldUnreal
+	// servers that field is not where the stock scripts read it, so the timed round trip is the reliable source.)
+	if (!World.IsValid() || !Connection)
 	{
 		return;
 	}
-	const double Now = World->GetTimeSeconds();
-	float NewPing = FMath::Min(1.5f, float(Now) - TimeStamp);
-	if (NewPing < 0.f)
+	const float Rtt = Connection->GetPingSeconds();
+	if (Rtt < 0.f)
 	{
-		return;
+		return; // no round trip timed yet (no packet acked since we started playing)
 	}
-	if (ExactPing < 0.004f)
-	{
-		ExactPing = FMath::Min(0.3f, NewPing);
-	}
-	else
-	{
-		if (NewPing > 2.f * ExactPing)
-		{
-			NewPing = FMath::Min(NewPing, 3.f * ExactPing);
-		}
-		ExactPing = FMath::Min(0.99f, 0.99f * ExactPing + 0.008f * NewPing);
-	}
-	// PlayerReplicationInfo.Ping = Min(250 * ExactPing, 255) on the client itself (the server sends it to the others only)
+	// The connection already smooths the round trip across acks, so follow it directly.
+	ExactPing = Rtt;
 	const uint8 OwnPing = uint8(FMath::Min(250.f * ExactPing, 255.f));
 	if (AArenaPlayerController* PC = GetPC())
 	{
@@ -1618,9 +1607,11 @@ void FUE2NetPlay::UpdatePing(float TimeStamp)
 	{
 		SH->SetOwnPing(OwnPing);
 	}
+	const double Now = World->GetTimeSeconds();
 	if (Now - LastPingUpdate > 4.0 && PCChannel())
 	{
 		LastPingUpdate = Now;
+		UE_LOG(LogUE2Net, Verbose, TEXT("UE2NetPlay: reporting ping %d ms (round trip to the server)"), int32(1000.f * ExactPing));
 		Send(PCChannel(), TEXT("ServerUpdatePing"), { VInt(int32(1000.f * ExactPing)) });
 	}
 }
@@ -2753,6 +2744,12 @@ void FUE2NetPlay::RequestShortTimeout()
 void FUE2NetPlay::Tick(float DeltaSeconds)
 {
 	const double Now = FPlatformTime::Seconds();
+	// Keep our reported ping current: the connection times the real round trip to the server from its packet acks,
+	// and UpdatePing sends it on (ServerUpdatePing) so the other players' scoreboards show it.
+	if (Connection->GetState() == FUE2NetConnection::EState::Joined && PCChannel())
+	{
+		UpdatePing();
+	}
 	if (IsPlaying() && Connection->GetState() == FUE2NetConnection::EState::Joined && !bReadySent && PCChannel() && Now - StartTime > 1.0)
 	{
 		// UnrealPlayer.bReadyToStart (a UT2004 client sets it when its login menu closes), then join the match

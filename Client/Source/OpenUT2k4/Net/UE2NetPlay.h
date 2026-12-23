@@ -232,7 +232,8 @@ private:
 	void CallServerMove(const FMove* Pending, const FMove& Move, const FMove* Old);
 	void ClientAdjust(const TArray<TPair<FName, FUE2NetValue>>& Params, bool bHasVelocity, bool bVeryShort);
 	void ReplayMovesAfter(float TimeStamp);
-	void UpdatePing(float TimeStamp);
+	/** Report our true round trip to the server (timed from packet acks) as PlayerReplicationInfo.Ping. */
+	void UpdatePing();
 
 	void SetOwnPawnChannel(int32 Channel, const TCHAR* Why);
 	void ApplyOwnName(const FUE2NetActor& PRI);

@@ -582,6 +582,20 @@ void FUE2NetConnection::ReceivedRawPacket(const uint8* Data, int32 Count, double
 
 void FUE2NetConnection::ReceivedAck(int32 AckId)
 {
+	// time the round trip to the server from when we sent this packet: our reported ping (GetPingSeconds)
+	const double Sent = PacketSendTimes[AckId & 255];
+	if (Sent > 0.0)
+	{
+		double Rtt = FMath::Clamp(FPlatformTime::Seconds() - Sent, 0.0, 2.0);
+		// damp an occasional spike (a retransmitted or late-acked packet) the way UE2's ExactPing does, so one slow
+		// ack does not throw the reported ping
+		if (SmoothedRttS >= 0.0 && Rtt > 2.0 * SmoothedRttS)
+		{
+			Rtt = FMath::Min(Rtt, 3.0 * SmoothedRttS);
+		}
+		SmoothedRttS = SmoothedRttS < 0.0 ? Rtt : SmoothedRttS * 0.9 + Rtt * 0.1;
+		PacketSendTimes[AckId & 255] = 0.0;
+	}
 	OutReliableBunches.RemoveAll([AckId](const FOutBunch& B) { return B.PacketId == AckId; });
 }
 
@@ -711,6 +725,8 @@ void FUE2NetConnection::Flush(double Now)
 				OutReliableBunches.Add(MoveTemp(B));
 			}
 		}
+		// remember when this packet left so its ack times the round trip to the server (GetPingSeconds)
+		PacketSendTimes[ThisPacketId & 255] = FPlatformTime::Seconds();
 		SendPacket(Packet);
 		LastSendTime = Now;
 	}

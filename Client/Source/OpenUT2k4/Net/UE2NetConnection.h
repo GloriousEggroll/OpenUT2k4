@@ -153,6 +153,8 @@ public:
 
 	EState GetState() const { return State; }
 	bool IsOpen() const { return State != EState::Idle && State != EState::Closed; }
+	/** Smoothed round trip to the server in seconds (what the UE2 engine reports as GETPING), or < 0 before any ack is timed. */
+	float GetPingSeconds() const { return SmoothedRttS < 0.0 ? -1.f : float(SmoothedRttS); }
 	const FSettings& GetSettings() const { return Settings; }
 	FString GetAddressString() const { return FString::Printf(TEXT("%s:%d"), *Settings.Host, Settings.Port); }
 	/** The server's resolved IP (the address we actually send to), empty before Connect. */
@@ -340,6 +342,10 @@ private:
 	double LastReceiveTime = 0.0;
 	double LastSendTime = 0.0;
 	double ConnectTime = 0.0;
+	/** Round trip to the server (seconds), smoothed from packet acks; < 0 until the first ack is timed. */
+	double SmoothedRttS = -1.0;
+	/** When each outgoing packet left, by id modulo 256, for the round trip its ack measures (0 = already timed). */
+	double PacketSendTimes[256] = {};
 	double LastHelloTime = 0.0;
 	int32 HelloAttempts = 0;
 	bool bLoggedMissing = false;
