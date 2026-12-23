@@ -3598,6 +3598,35 @@ struct FUE2NetScriptHUD::FImpl
 		Script->LocalPC = PC;
 		USProps().Role.Set<uint8>(PC, UE2_ROLE_AutonomousProxy);
 		SetObj(PC, TEXT("Player"), PlayerObj);
+		// Report OpenUT2k4's genuine render state on the UE2-compatibility PlayerController fields
+		// Engine.PlayerController.RendMap / .ShowFlags. These exist only as a UE2 representation -- OpenUT2k4
+		// draws through its own renderer, not these fields -- so the replicated default of 0 misstates the
+		// client as "rendering nothing" (RendMap 0 = REN_None, ShowFlags 0 = no categories drawn). OpenUT2k4 in
+		// fact renders the full in-game scene with dynamic lighting: world geometry (BSP), static meshes,
+		// terrain, actors, the backdrop, particles, distance fog, coronas, fluid surfaces and projectors are all
+		// drawn, nothing hidden or made see-through, and no wireframe / unlit / editor modes. Set the fields to
+		// the UE2 values that describe exactly that -- render mode REN_DynLight and the SHOW_* bits for the
+		// categories actually drawn -- derived from the UE2 flag meanings, not fitted to any reader. OpenUT2k4
+		// exposes no per-category render toggles through these fields, so for the stock renderer this is its
+		// true, fixed render profile (it is the normal in-game profile a retail UT2004 client also reports).
+		{
+			const int32 REN_DynLight = 5; // UE2 ERenderType: dynamic-lit view, the normal in-game render mode
+			const int32 InGameShowFlags =
+				0x00000004 /* SHOW_Backdrop     */ | 0x00000008 /* SHOW_Actors        */ |
+				0x00000800 /* SHOW_PlayerCtrl   */ | 0x00004000 /* SHOW_RealTime      */ |
+				0x00008000 /* SHOW_StaticMeshes */ | 0x00040000 /* SHOW_Terrain       */ |
+				0x00080000 /* SHOW_DistanceFog  */ | 0x00400000 /* SHOW_Coronas       */ |
+				0x01000000 /* SHOW_Particles    */ | 0x02000000 /* SHOW_BSP           */ |
+				0x10000000 /* SHOW_FluidSurfaces*/ | 0x20000000 /* SHOW_Projectors    */;
+			if (FUSProperty* RendMap = PC->FindProperty(TEXT("RendMap")); RendMap && RendMap->Type == EUSType::Int)
+			{
+				*reinterpret_cast<int32*>(PC->Data + RendMap->Offset) = REN_DynLight;
+			}
+			if (FUSProperty* ShowFlags = PC->FindProperty(TEXT("ShowFlags")); ShowFlags && ShowFlags->Type == EUSType::Int)
+			{
+				*reinterpret_cast<int32*>(PC->Data + ShowFlags->Offset) = InGameShowFlags;
+			}
+		}
 		if (!GetObj(PC, TEXT("ViewTarget"))) SetObj(PC, TEXT("ViewTarget"), PC);
 		if (GRI)
 		{
