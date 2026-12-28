@@ -1,6 +1,7 @@
 #include "ArenaRuntimeContent.h"
 #include "ArenaGraphicsQuality.h"
 #include "ArenaHitchLog.h"
+#include "ArenaMaterialProgram.h"
 #include "ArenaRuntimeContentPrivate.h"
 #include "ArenaContent.h"
 #include "OpenUT2k4.h"
@@ -8,6 +9,7 @@
 #include "Engine/GameInstance.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/Texture2D.h"
+#include "Engine/TextureCube.h"
 #include "Engine/World.h"
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
@@ -225,6 +227,11 @@ namespace ArenaRuntimePrivate
 	{
 		const FString Base = FindByAssetName(KindFolder, Pkg, Name);
 		return Base.IsEmpty() ? FString() : ObjectPathOf(Base);
+	}
+
+	FString MaterialTextureKey(const FString& ObjectPath, int32 MipSkip = ArenaGraphicsQuality::MaterialMipSkip())
+	{
+		return FString::Printf(TEXT("bytes%d|%s"), MipSkip, *ObjectPath.ToLower());
 	}
 
 	FCriticalSection StatsLock;
@@ -472,25 +479,106 @@ UTexture2D* ArenaRuntimeContent::LoadTexture(const FString& RelativePath)
 	return ObjectPath.IsEmpty() ? nullptr : LoadTextureByObjectPath(ObjectPath);
 }
 
-UTexture2D* ArenaRuntimeContent::LoadTextureByObjectPath(const FString& ObjectPath, bool bMaterialTexture)
+UTexture2D* ArenaRuntimeContent::LoadTextureByObjectPath(const FString& ObjectPath, bool bMaterialTexture, bool bFullSize)
 {
 	using namespace ArenaRuntimePrivate;
 	if (!IsActive() || ObjectPath.IsEmpty() || ObjectPath == TEXT("None"))
 	{
 		return nullptr;
 	}
-	const int32 MipSkip = bMaterialTexture ? ArenaGraphicsQuality::MaterialMipSkip() : 0;
-	const FString CacheKey = MipSkip > 0 ? FString::Printf(TEXT("tex%d|%s"), MipSkip, *ObjectPath.ToLower()) : TEXT("tex|") + ObjectPath.ToLower();
+	const int32 MipSkip = bMaterialTexture && !bFullSize ? ArenaGraphicsQuality::MaterialMipSkip() : 0;
+	const FString CacheKey = bMaterialTexture ? MaterialTextureKey(ObjectPath, MipSkip) : TEXT("tex|") + ObjectPath.ToLower();
 	return FindOrBuild<UTexture2D>(CacheKey, [&]() -> UTexture2D*
 	{
 		if (UTexture2D* Rep = Cast<UTexture2D>(LoadReplacement(UTexture2D::StaticClass(), ObjectPathToRelative(TEXT("Textures"), ObjectPath))))
 		{
 			return Rep;
 		}
-		UTexture2D* Texture = BuildTexture(ObjectPath, MipSkip);
+		UTexture2D* Texture = BuildTexture(ObjectPath, MipSkip, bMaterialTexture);
 		RememberSource(Texture, ObjectPath);
 		return Texture;
 	});
+}
+
+FString ArenaRuntimeContent::GetSourcePath(const UObject* Asset)
+{
+	check(IsInGameThread());
+	const FString* Path = Asset ? ArenaRuntimePrivate::Objects().SourcePaths.Find(FObjectKey(Asset)) : nullptr;
+	return Path ? *Path : FString();
+}
+
+void ArenaRuntimeContent::ReplaceTexture(const FString& Path, TConstArrayView<const TCHAR*> Old, const FString& New)
+{
+	check(IsInGameThread());
+	UTexture2D* Texture = IsActive() ? LoadTextureByObjectPath(New, true) : nullptr;
+	if (!Texture)
+	{
+		return;
+	}
+	TArray<UMaterialInstanceDynamic*> Materials;
+	for (const TPair<FObjectKey, FString>& Pair : ArenaRuntimePrivate::Objects().SourcePaths)
+	{
+		if (Pair.Value.StartsWith(Path))
+		{
+			if (UMaterialInstanceDynamic* MID = Cast<UMaterialInstanceDynamic>(Pair.Key.ResolveObjectPtr()))
+			{
+				Materials.Add(MID);
+			}
+		}
+	}
+	for (UMaterialInstanceDynamic* MID : Materials)
+	{
+		const TArray<FTextureParameterValue> Values = MID->TextureParameterValues;
+		for (const FTextureParameterValue& Value : Values)
+		{
+			const FString Shown = GetSourcePath(Value.ParameterValue);
+			if (Value.ParameterValue != Texture && Old.ContainsByPredicate([&Shown](const TCHAR* Name) { return Shown.Equals(Name, ESearchCase::IgnoreCase); }))
+			{
+				SetMaterialTexture(*MID, Value.ParameterInfo.Name, Texture);
+			}
+		}
+	}
+}
+
+UTexture* ArenaRuntimeContent::GetMaterialTexture(UTexture* Texture, bool bFullSize)
+{
+	using namespace ArenaRuntimePrivate;
+	if (Texture && Texture->SRGB && IsActive())
+	{
+		if (const FString* Path = Objects().SourcePaths.Find(FObjectKey(Texture)))
+		{
+			if (UTexture2D* Bytes = LoadTextureByObjectPath(FString(*Path), true, bFullSize))
+			{
+				return Bytes;
+			}
+		}
+	}
+	return Texture;
+}
+
+void ArenaRuntimeContent::SetMaterialTexture(UMaterialInstanceDynamic& Material, FName Parameter, UTexture* Texture)
+{
+	// UE2_SRGB in Tools/GenerateContent.py
+	static const TMap<FName, int32> Bits = { { TEXT("Base"), 1 }, { TEXT("Base2"), 2 }, { TEXT("Layer1"), 4 }, { TEXT("Layer2"), 8 },
+		{ TEXT("Layer3"), 16 }, { TEXT("Layer4"), 32 }, { TEXT("Cube"), 64 }, { TEXT("Detail"), 128 } };
+	static const FName Flags(TEXT("SRGB"));
+	const int32* Bit = Bits.Find(Parameter);
+	float Value = 0.f;
+	if (Bit && Texture && Material.GetScalarParameterValue(FMaterialParameterInfo(Flags), Value))
+	{
+		Texture = GetMaterialTexture(Texture);
+		const int32 Old = FMath::RoundToInt(Value), New = Texture->SRGB ? Old | *Bit : Old & ~*Bit;
+		if (New != Old)
+		{
+			Material.SetScalarParameterValue(Flags, float(New));
+		}
+	}
+	Material.SetTextureParameterValue(Parameter, Texture);
+}
+
+UTextureCube* ArenaRuntimePrivate::LoadCube(const TArray<FString>& Faces)
+{
+	return FindOrBuild<UTextureCube>(TEXT("cube|") + FString::Join(Faces, TEXT("|")).ToLower(), [&]() { return BuildCube(Faces); });
 }
 
 UMaterialInterface* ArenaRuntimeContent::LoadMaterial(const FString& RelativePath, EMaterialVariant Variant)
@@ -544,6 +632,10 @@ UMaterialInterface* ArenaRuntimeContent::LoadMaterialByObjectPath(const FString&
 	{
 		return nullptr;
 	}
+	if (EnumHasAnyFlags(Variant, EMaterialVariant::Movable) && !FArenaMaterialProgram::AsksForSecondUV(ObjectPath))
+	{
+		Variant &= ~EMaterialVariant::Movable;
+	}
 	const FString Key = FString::Printf(TEXT("mat|%s|%d"), *ObjectPath.ToLower(), int32(Variant));
 	return FindOrBuild<UMaterialInterface>(Key, [&]() -> UMaterialInterface*
 	{
@@ -556,6 +648,24 @@ UMaterialInterface* ArenaRuntimeContent::LoadMaterialByObjectPath(const FString&
 		}
 		return BuildMaterial(ObjectPath, Variant);
 	});
+}
+
+UMaterialInterface* ArenaRuntimeContent::GetMovableMaterial(UMaterialInterface* Material)
+{
+	const FString Path = GetSourcePath(Material);
+	return !Path.IsEmpty() && FArenaMaterialProgram::AsksForSecondUV(Path) ? LoadMaterialByObjectPath(Path, EMaterialVariant::Movable) : Material;
+}
+
+UMaterialInterface* ArenaRuntimeContent::LoadMaterialWithInput(const FString& Path, const FString& Node, const FString& Input)
+{
+	using namespace ArenaRuntimePrivate;
+	FString Kind, Pkg, Name, InputKind, InputPkg, InputName;
+	if (!IsActive() || !SplitRelative(Path, Kind, Pkg, Name) || !SplitRelative(Input, InputKind, InputPkg, InputName))
+	{
+		return nullptr;
+	}
+	const FString Own = RelativeToObjectPath(TEXT("materials"), Pkg, Name), Below = RelativeToObjectPath(TEXT("textures"), InputPkg, InputName);
+	return Own.IsEmpty() || Below.IsEmpty() ? nullptr : LoadMaterialByObjectPath(Own + TEXT("?") + Node + TEXT("=") + Below);
 }
 
 UStaticMesh* ArenaRuntimeContent::LoadStaticMesh(const FString& RelativePath)
@@ -586,6 +696,19 @@ UStaticMesh* ArenaRuntimeContent::LoadStaticMeshByObjectPath(const FString& Obje
 		UStaticMesh* Mesh = BuildCacheStaticMesh(ObjectPath);
 		RememberSource(Mesh, ObjectPath);
 		return Mesh;
+	});
+}
+
+UStaticMesh* ArenaRuntimeContent::LoadParticleMeshByObjectPath(const FString& ObjectPath)
+{
+	using namespace ArenaRuntimePrivate;
+	UStaticMesh* Mesh = LoadStaticMeshByObjectPath(ObjectPath);
+	return !Mesh ? nullptr : FindOrBuild<UStaticMesh>(TEXT("particlemesh|") + ObjectPath.ToLower(), [&]() -> UStaticMesh*
+	{
+		// (a mesh of our own in its place stays as it is)
+		UStaticMesh* Own = LoadReplacement(UStaticMesh::StaticClass(), ObjectPathToRelative(TEXT("StaticMeshes"), ObjectPath)) ? nullptr : BuildParticleMesh(ObjectPath);
+		RememberSource(Own ? Own : Mesh, ObjectPath);
+		return Own ? Own : Mesh;
 	});
 }
 
@@ -646,6 +769,18 @@ USoundBase* ArenaRuntimeContent::LoadSoundByObjectPath(const FString& ObjectPath
 		RememberSource(Sound, ObjectPath);
 		return Sound;
 	});
+}
+
+USoundBase* ArenaRuntimeContent::LoadLoopByObjectPath(const FString& ObjectPath)
+{
+	using namespace ArenaRuntimePrivate;
+	USoundBase* Sound = LoadSoundByObjectPath(ObjectPath);
+	if (!Sound)
+	{
+		return nullptr;
+	}
+	USoundBase* Loop = FindOrBuild<USoundBase>(TEXT("loop|") + ObjectPath.ToLower(), [Sound]() { return BuildLoop(Sound); });
+	return Loop ? Loop : Sound;
 }
 
 USoundBase* ArenaRuntimeContent::LoadMusic(const FString& InName)
@@ -761,7 +896,7 @@ void ArenaRuntimeContent::PrefetchMaterials(const TArray<FString>& ObjectPaths)
 	TArray<FString> Textures = MaterialBaseTextures(ObjectPaths);
 	Textures.RemoveAll([](const FString& T)
 	{
-		const TWeakObjectPtr<UObject>* Found = Objects().Objects.Find(TEXT("tex|") + T.ToLower());
+		const TWeakObjectPtr<UObject>* Found = Objects().Objects.Find(MaterialTextureKey(T));
 		return Found && Found->IsValid();
 	});
 	PrefetchTextures(Textures);

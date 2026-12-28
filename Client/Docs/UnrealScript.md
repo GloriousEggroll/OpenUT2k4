@@ -128,6 +128,22 @@ result buffer if one is given; `Let` evaluates the left side for its address and
 * Errors never crash the game: runaway loops (10M tokens per call), recursion (250 frames), bad bytecode or a
   missing native abort the current script call with a log line; the game keeps running.
 
+### What the natives of the closed engine do
+
+Measured with test classes on UT2004's own server and client (OldUnreal 3374), because scripts depend on it:
+
+* `QuatFromRotator(R)` is the turn *back*: `QuatRotateVector(QuatFromRotator(R), V)` equals `V << R`. `QuatToRotator` is its
+  inverse, W is never negative. `QuatProduct`, `QuatInvert`, `QuatSlerp` and `QuatFromAxisAndAngle` are as in UE5.
+  `QuatFindBetween` goes by the arc sine of the cross product, so opposite directions give no turn at all.
+* `SaveConfig` and `StaticSaveConfig` write the config values and also make them the defaults of the class; other instances keep
+  theirs. A `globalconfig` value goes to the class that declares it and to everything derived from it. `ResetConfig` does
+  nothing here yet.
+* `SetPhysics(PHYS_None)` stops an actor at once. What is based on an actor goes along with it, by `SetLocation` too. A
+  `PHYS_Trailer` actor follows its owner only while it has no base.
+* `Trace` with an extent sweeps a box and reports a place 4 units before the surface; without one it is 0.5 units.
+* `%` gives a float, and `Spawn` sets the `Tag` to the name of the class.
+* `PlaySound` through a slot ends what the same actor plays in that slot (`ArenaSounds.h` has the exact rules).
+
 ## Bridge to the game
 
 A VM actor ("script actor") can be paired with a UE5 actor:
@@ -151,6 +167,18 @@ A VM actor ("script actor") can be paired with a UE5 actor:
   `TakeDamage`, `TriggerEvent`, `Timer`, state code) flow both ways through the world module's UE2 event system
   (`UArenaEventSubsystem`), so script triggers drive native movers and native triggers reach script actors.
   Kinds that are not supported yet keep the native stand-in for their stock base class.
+
+## Effects world
+
+`UArenaScriptEffects` (`ArenaScriptEffects.*`) keeps a script world of its own on every client and in own games, in which the
+stock classes' effect code runs: the end of a projectile (`HitWall`, `Explode`, ...), hit effects, marks, wounds, wrecks, the
+guns of vehicles and turrets. What a class spawns there is shown by our emitters, sprites and meshes and heard through
+`ArenaSounds`. Nothing in it counts for the game: no damage, no scores. The projectile or vehicle that it is about has a
+script actor only from the first event on, with the place, speed and values handed over; for the actors of a server only
+simulated functions run. The rules are in the header, what comes of it in `Docs/UE2Look.md`.
+
+The mirror of a UT2004 server (`Net/UE2NetScriptHUD.*`, `Docs/UE2Net.md`) is a third kind of world: there the actors are the
+server's, with their channels, and the code of mods and of what lasts (guns, turrets, pickups) runs as on any client.
 
 ## Canvas bridge
 
@@ -229,9 +257,9 @@ Game hooks (one line each, no-ops without script): `AArenaGameMode::InitGame` (`
 * All 2061 classes of the stock script packages (Core, Engine, UnrealGame, XGame, XWeapons, XPickups, XEffects,
   Onslaught, UT2k4Assault, XInterface, GUI2K4, Gameplay, Vehicles) load in ~100 ms with no failure; bytecode,
   defaults, config (read only from the player's UT2004.ini/User.ini) and `.int` localization.
-* Every token of the UT2004 set is implemented; all Core.Object natives (190) are implemented; 124 Engine natives
-  that matter for gameplay script are still missing (Karma physics, skeletal animation queries, AI path finding
-  `FindPathTo*`, music streams, `TraceActors`, `GetMapName/GetNextSkin`, savegames) — they log once and return zero.
+* Every token of the UT2004 set is implemented; all Core.Object natives (190) are implemented; some Engine natives
+  that matter for gameplay script are still missing (Karma physics, AI path finding `FindPathTo*`, music streams, `TraceActors`,
+  `GetMapName/GetNextSkin`, savegames) — they log once and return zero.
 * The staged Linux build passed all 945 `-UScriptTest` checks across five installations. Retail 3369 and
   3374 previews 9 and 17 each ran 187 checks, preview 23 ran 189 and RC3 ran 195. The suite covers
   package search paths, asset groups, fixed and dynamic array returns, struct layouts, natives called from C++,

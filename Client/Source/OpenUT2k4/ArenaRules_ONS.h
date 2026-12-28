@@ -112,6 +112,10 @@ protected:
 		FString Name;
 		FVector Location = FVector::ZeroVector;
 		float Yaw = 0.f;
+		/** Where the map has the actor (only of a UT2004 map). */
+		TOptional<FTransform> MapPlace;
+		/** Its own SoundVolume and SoundRadius, if it has any. */
+		float HumVolume = -1.f, HumRadius = -1.f;
 		bool bCore = false;
 		int32 Team = -1;
 	};

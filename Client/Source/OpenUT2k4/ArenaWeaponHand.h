@@ -28,6 +28,8 @@ namespace ArenaWeaponHand
 		int32 CenteredRoll = 0;
 		int32 CenteredYaw = 0;
 		float DisplayFOV = 60.f;
+		/** BobDamping: how much of the walking bob the gun has (1: as much as the eye). */
+		float BobDamping = 0.96f;
 	};
 	OPENUT2K4_API const FViewParams& GetViewParams(const UClass* WeaponClass);
 

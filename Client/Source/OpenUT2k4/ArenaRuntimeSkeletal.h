@@ -2,10 +2,23 @@
 
 #include "CoreMinimal.h"
 #include "Animation/AnimSequence.h"
+#include "ArenaUE2World.h"
 #include "ArenaRuntimeSkeletal.generated.h"
 
 class USkeletalMesh;
+class USkinnedAsset;
+class USkinnedMeshComponent;
 class USkeleton;
+
+/** What a UT2004 animation does on its way (AnimNotify): who plays it has to do that. */
+struct FArenaAnimNotify
+{
+	/** Seconds from the start of the sequence. */
+	float Time = 0.f;
+	/** Its class (AnimNotify_Effect, AnimNotify_Sound ...) and values. */
+	FName Class;
+	FArenaUE2Props Props;
+};
 
 /**
  * Runtime skeletal content: USkeletalMesh / USkeleton / animation sequences built from the content cache
@@ -58,6 +71,8 @@ public:
 	void InitRuntime(USkeleton* InSkeleton, float InLength, float InFrameRate, TArray<TArray<float>>&& InTimes, TArray<FTrack>&& InTracks);
 
 	int32 GetNumTracks() const { return Tracks.Num(); }
+	/** In the order of their times. */
+	TArray<FArenaAnimNotify> UE2Notifies;
 
 	// UAnimSequence / UAnimSequenceBase
 	virtual void GetAnimationPose(FAnimationPoseData& OutAnimationPoseData, const FAnimExtractContext& ExtractionContext) const override;
@@ -81,6 +96,36 @@ namespace ArenaRuntimeSkeletal
 	OPENUT2K4_API USkeletalMesh* LoadSkeletalMesh(const FString& RelativePath);
 	/** "Pkg.Name" (UT2004 SkeletalMesh / VertMesh object path). */
 	OPENUT2K4_API USkeletalMesh* LoadSkeletalMeshByObjectPath(const FString& ObjectPath);
+	/** Whether that is a VertMesh (which are kept as skeletal meshes with a bone per vertex). */
+	OPENUT2K4_API bool IsVertexMesh(const FString& ObjectPath);
+	/** Radius of the bounds UE2 stores with a mesh (Actor.GetRenderBoundingSphere at DrawScale 1), in UE2 units. */
+	OPENUT2K4_API double GetRenderRadius(const USkinnedAsset* Mesh);
+	/** Centre of these bounds in the space of the component (cm), from its root bone in the current pose. */
+	OPENUT2K4_API FVector GetRenderCenter(const USkinnedAsset* Mesh);
+	/**
+	 * The scale of a mesh itself (SkeletalMesh.MeshScale; .36 to .44 for players): what hangs on one of its bones is as far away
+	 * from it as RelativeLocation x this x the actor's DrawScale tell. (Measured with things on the hands of players.)
+	 */
+	OPENUT2K4_API double GetMeshScale(const USkinnedAsset* Mesh);
+	/** A box on a bone that shots meet (USkeletalMesh's collision boxes): in cm, in the frame of the bone. */
+	struct FHitBox
+	{
+		FName Bone;
+		FVector Center = FVector::ZeroVector, Half = FVector::ZeroVector;
+		/** It stops lines (bBlockZeroExtent), and what has a size (bBlockNonZeroExtent). */
+		bool bShots = true, bMovers = true;
+	};
+	OPENUT2K4_API TConstArrayView<FHitBox> GetHitBoxes(const USkinnedAsset* Mesh);
+	/**
+	 * Lets a component be drawn wherever its animation has taken it. Unreal decides by the bounds of a mesh whether it is hidden behind
+	 * something, and those are of the pose it is stored in: a sentinel's gun is folded up there, inside the ceiling it swings out of.
+	 * Call it when the pose has changed. (The light it gets goes by the bounds of the mesh as before.)
+	 */
+	OPENUT2K4_API void CoverPose(USkinnedMeshComponent& Mesh);
+	/** RelativeLocation of something on a component, or on a bone of it, relative to that: in cm, before the component's own scale. */
+	OPENUT2K4_API FVector GetAttachOffset(const FVector& RelativeLocation, const USceneComponent& Carrier, bool bOnBone);
+	/** Where a bone (or socket) of it is now. Its scale is what offsets from it are multiplied by: the mesh's and the component's own. */
+	OPENUT2K4_API FTransform GetBoneFrame(const USceneComponent& Carrier, FName Bone);
 	/** "SkeletalMeshes/<Pkg>/<Name>_Skeleton" or a mesh path -> the skeleton that mesh uses. */
 	OPENUT2K4_API USkeleton* LoadSkeleton(const FString& RelativePath);
 	/** "Animations/<Pkg>/<Set>_<Seq>" (builds the whole set on first use). */

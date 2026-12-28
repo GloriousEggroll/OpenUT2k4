@@ -18,8 +18,14 @@ namespace ArenaConvLevelLocal
 	// 7: static meshes re-exported with their "collision_model" primitive
 	// 8: sky (FakeBackdrop) surfaces as "collision_only" + "fake_backdrop" primitives
 	// 11: inverted terrain sectors with no saved BSP leaf coverage
+	// 12: UT2004's baked light: "lighting" (lighting.bin), "lightmap" + TEXCOORD_1 of BSP primitives, "baked_light" /
+	//     "ambient" / "unlit" of actors and terrains; class defaults of lights and projectors
+	// 13: "pre_pivot" and "skins" of actors also from their class, pickup bases at the scale they have in the game;
+	//     "index" and "matrix" of terrain layers; meshes with a second UV set and render_radius
+	// 17: sky surfaces of levels without a sky zone are drawn
+	// 21: "nodes" of BSP primitives that may be see-through
 	constexpr int32 SchemaVersion = ArenaConverterVersions::MapSchemaVersion;
-	constexpr int32 DT_StaticMesh = 8;
+	constexpr int32 DT_Mesh = 2, DT_StaticMesh = 8;
 
 	enum : uint32
 	{
@@ -108,6 +114,21 @@ namespace ArenaConvLevelLocal
 		FConvJson A = FConvJson::Array();
 		for (int32 i = 0; i < 3; ++i) A.Add(FConvJson::RoundTo(Rgb[i] / M, 4));
 		return A;
+	}
+
+	/**
+	 * Colour of a UE2 hue / saturation / brightness triple. The brightness curve was fitted to the texels of lightmaps no
+	 * light reaches (they hold half the zone's ambient light): 16 brightness / hue / saturation combinations of 15 maps.
+	 */
+	void LightHsv(int32 H, int32 Sat, double Brightness, double Out[3])
+	{
+		double C[3];
+		if (H < 86) { C[0] = (85 - H) / 85.0; C[1] = H / 85.0; C[2] = 0.0; }
+		else if (H < 171) { C[0] = 0.0; C[1] = (170 - H) / 85.0; C[2] = (H - 85) / 85.0; }
+		else { C[0] = (H - 170) / 85.0; C[1] = 0.0; C[2] = (255 - H) / 84.0; }
+		double B = Brightness * 1.4 / 255.0;
+		B = FMath::Clamp(B * 0.7 / (0.01 + FMath::Sqrt(B)), 0.0, 1.0);
+		for (int32 i = 0; i < 3; ++i) Out[i] = (C[i] + Sat / 255.0 * (1.0 - C[i])) * B;
 	}
 
 	/** Python str() of a scalar value for _s(). */
@@ -234,7 +255,8 @@ private:
 	FConvPackageManager& Mgr;
 	FString Name;
 	double S;
-	TMap<FString, FIntPoint> SizeCache;
+	TMap<FString, FIntPoint> SizeCache, SurfaceSizeCache;
+	TMap<FString, bool> MayBlendCache;
 	/** event graph: string outputs of ScriptedSequence actions per trigger marker (raw property strings) */
 	TMap<FString, TArray<FString>> ActionOuts;
 
@@ -300,6 +322,85 @@ private:
 		O.Set(TEXT("class_chain"), C);
 		return O;
 	}
+	/**
+	 * What a pickup shows: mesh and look by its properties (Get), "spin" in degrees per second (PHYS_Rotating; nothing else
+	 * moves an item in UT2004), "collision": radius and half the height of its cylinder in cm. "stand_up" (turns) and
+	 * "locker_offset" (cm) place a weapon in a WeaponLocker.
+	 */
+	FConvJson Item(TFunctionRef<const FConvProp*(const TCHAR*)> Get)
+	{
+		const auto Number = [&Get](const TCHAR* K, double Default) { const FConvProp* V = Get(K); return V ? V->Num() : Default; };
+		const auto Bool = [&Get](const TCHAR* K) { const FConvProp* V = Get(K); return V && V->Truthy(); };
+		const auto Vector = [&Get](const TCHAR* K, double Default, double Scale)
+		{
+			const FConvProp* V = Get(K);
+			FConvJson Out = FConvJson::Array();
+			for (int32 i = 0; i < 3; ++i) Out.Add(FConvJson::RoundTo((V && V->Kind == FConvProp::EKind::Vector ? double(V->V[i]) : Default) * Scale, 6));
+			return Out;
+		};
+		FConvJson I = FConvJson::Object();
+		const FConvProp* Mesh = Get(TEXT("StaticMesh"));
+		const bool bMesh = Mesh && Mesh->IsRef() && Mesh->Ref.IsSet();
+		I.Set(TEXT("static_mesh"), bMesh ? FConvJson(Ex.Canon(Mesh->Ref)) : FConvJson());
+		if (bMesh) Dep(Mesh->Ref);
+		I.Set(TEXT("draw_scale"), FConvJson::RoundTo(Number(TEXT("DrawScale"), 1.0), 6));
+		I.Set(TEXT("draw_scale3d"), Vector(TEXT("DrawScale3D"), 1.0, 1.0));
+		I.Set(TEXT("pre_pivot"), Vector(TEXT("PrePivot"), 0.0, S));
+		FConvJson Skins = FConvJson::Array();
+		if (const FConvProp* Sk = Get(TEXT("Skins")); Sk && Sk->IsArray())
+		{
+			for (const FConvProp& X : Sk->A)
+			{
+				const bool bSkin = X.IsRef() && X.Ref.IsSet();
+				Skins.Add(bSkin ? FConvJson(Ex.Canon(X.Ref)) : FConvJson());
+				if (bSkin) Dep(X.Ref);
+			}
+		}
+		I.Set(TEXT("skins"), Skins);
+		I.Set(TEXT("ambient_glow"), (int32)Number(TEXT("AmbientGlow"), 0.0));
+		I.Set(TEXT("unlit"), Bool(TEXT("bUnlit")));
+		I.Set(TEXT("cull_distance"), FConvJson::RoundTo(Number(TEXT("CullDistance"), 0.0) * S, 4));
+		const FConvProp* Rate = Get(TEXT("RotationRate"));
+		const bool bSpins = (int32)Number(TEXT("Physics"), 0.0) == 5 && Rate && Rate->Kind == FConvProp::EKind::Rotator; // PHYS_Rotating
+		I.Set(TEXT("spin"), FConvJson::RoundTo(bSpins ? Rate->R[1] * 360.0 / 65536.0 : 0.0, 4));
+		FConvJson Cylinder = FConvJson::Array();
+		Cylinder.Add(FConvJson::RoundTo(Number(TEXT("CollisionRadius"), 0.0) * S, 4));
+		Cylinder.Add(FConvJson::RoundTo(Number(TEXT("CollisionHeight"), 0.0) * S, 4));
+		I.Set(TEXT("collision"), Cylinder);
+		if (Get(TEXT("LockerOffset")))
+		{
+			I.Set(TEXT("stand_up"), Vector(TEXT("StandUp"), 0.0, 1.0));
+			I.Set(TEXT("locker_offset"), FConvJson::RoundTo(Number(TEXT("LockerOffset"), 0.0) * S, 4));
+		}
+		return I;
+	}
+	/** The item of a class<Pickup>, or of the pickup class of a class<Weapon>. */
+	FConvJson ItemOf(const FConvProp* Class, bool bWeapon = false)
+	{
+		if (!Class || !Class->IsRef() || !Class->Ref.IsSet()) return FConvJson();
+		const FConvProps Defaults = Mgr.ClassDefaults(Class->Ref.Pkg, Class->Ref.Index);
+		if (bWeapon) return ItemOf(ConvFindProp(Defaults, TEXT("PickupClass")));
+		FConvJson I = Item([&Defaults](const TCHAR* K) { return ConvFindProp(Defaults, K); });
+		I.Set(TEXT("class"), Class->Ref.Name());
+		return I;
+	}
+	/** The effect around the item of a pickup base (an Emitter class; none when the base is hidden). */
+	FConvJson Spiral(FConvObject* O)
+	{
+		const FConvProp* E = GB(O, TEXT("bHidden"), false) ? nullptr : G(O, TEXT("SpiralEmitter"));
+		return E && E->IsRef() && E->Ref.IsSet() ? FConvJson(Ex.Canon(E->Ref)) : FConvJson();
+	}
+	/** The item of a pickup base only appears some time after the match has started (xPickUpBase / xWeaponBase.PostBeginPlay). */
+	bool IsDelayed(FConvObject* O, const FConvProp* Weapon = nullptr)
+	{
+		if (Weapon && Weapon->IsRef() && Weapon->Ref.IsSet())
+		{
+			const FConvProps Defaults = Mgr.ClassDefaults(Weapon->Ref.Pkg, Weapon->Ref.Index);
+			const FConvProp* Group = ConvFindProp(Defaults, TEXT("InventoryGroup"));
+			if (!Group || (int32)Group->Num() == 0) return true; // (Redeemer, ion painter)
+		}
+		return GB(O, TEXT("bDelayedSpawn"), false);
+	}
 	FConvJson ActorLocation(const FConvProp* V)
 	{
 		if (!V || !V->IsRef() || !V->Ref.IsSet()) return FConvJson();
@@ -311,6 +412,10 @@ private:
 	void Dep(const FConvRef& R) { Ex.ExportRef(R); }
 	void WalkRefs(FConvObject* Obj, int32 Depth, TSet<FString>& Seen);
 	FIntPoint TexSize(const FString& MatPath);
+	/** Size of the texture a material shows with the coordinates of the surface; 0 if there is more than one (Combiner). */
+	FIntPoint SurfaceTexSize(const FString& MatPath);
+	/** Whether a surface may show what is behind it: all but textures without blending (the game decides by its materials). */
+	bool MayBlend(const FString& MatPath);
 	bool ReadLevel(FConvPackage* Pkg, TArray<int32>& OutActors, int32& OutModel);
 	FConvJson ActorRecord(FConvObject* O, int32 Idx);
 	/** Adds O's class to ClassDefaultsJson (merged UE2 class default properties) for world behaviour classes. */
@@ -325,8 +430,364 @@ private:
 	FConvJson Volume(FConvObject* O, const FConvJson& Rec);
 	FConvJson Terrain(FConvObject* O, const FConvJson& Rec);
 	FConvJson LevelInfo(FConvPackage* Pkg, const TArray<FConvObject*>& Objs, FConvJson& OutLevel, FConvJson& OutKillZ);
-	FConvJson ExportBsp(FConvPackage* Pkg, int32 ModelIdx, const FString& OutDir);
+	/** bHasSky: the level has a SkyZoneInfo, its sky surfaces show the sky zone. */
+	FConvJson ExportBsp(FConvPackage* Pkg, int32 ModelIdx, const FString& OutDir, bool bHasSky);
+
+	// ---- baked light (what UnrealEd's lighting build stored in the map) ----
+	/** The BSP render sections with their lightmap coordinates, read from the end of the level's Model. */
+	struct FBspLight
+	{
+		struct FSection
+		{
+			/** 40 bytes per vertex: position, texture UV (in repeats), lightmap UV (0..1 in the atlas), normal. */
+			const uint8* Vertices = nullptr;
+			int32 NumVerts = 0;
+			/** Index into "lighting".atlases, -1 = drawn without light (full bright). */
+			int32 Atlas = -1;
+		};
+		TArray<FSection> Sections;
+		/** The first entry of each leaf of the tree in LeafLights, -1 without any. */
+		TArray<int32> Leaves;
+		/** References to the lights UnrealEd found to reach into a leaf, 0 after the last one of each. */
+		TArray<int32> LeafLights;
+		int32 NumAtlases = 0;
+		bool bValid = false;
+
+		/** Position, lightmap UV and texture UV of one vertex. */
+		bool Vertex(int32 Section, int32 Index, float OutPos[3], float OutUV[2], float* OutTextureUV = nullptr) const
+		{
+			if (!Sections.IsValidIndex(Section) || Index < 0 || Index >= Sections[Section].NumVerts)
+			{
+				return false;
+			}
+			const uint8* V = Sections[Section].Vertices + int64(Index) * 40;
+			FMemory::Memcpy(OutPos, V, 12);
+			FMemory::Memcpy(OutUV, V + 20, 8);
+			if (OutTextureUV)
+			{
+				FMemory::Memcpy(OutTextureUV, V + 12, 8);
+			}
+			return true;
+		}
+	};
+	/** R stands after the Model's zones. Stores the lightmap atlases (LightMapTextures) in lighting.bin. */
+	bool ReadBspLight(FConvReader R, FBspLight& Out, FString& OutError);
+	/** Baked vertex colours of an actor's static mesh (StaticMeshInstance) in the vertex order of the exported mesh. */
+	FConvJson BakedMeshLight(FConvObject* O);
+	/** A light of a StaticMeshInstance's list that is not part of its colours: one bit per vertex it reaches. */
+	struct FPendingLight { FConvObject* Light = nullptr; const uint8* Reached = nullptr; int32 NumBytes = 0; };
+	/** Adds such lights to the colours (4 bytes per vertex of the mesh) as UnrealEd would have. */
+	void AddPendingLights(FConvObject* O, const FConvStaticMeshData& Mesh, const TArray<FPendingLight>& Lights, TArray<uint8>& Colors);
+	/** Baked vertex colours of a terrain (TerrainInfo), row by row like its height map. */
+	FConvJson BakedTerrainLight(FConvObject* O);
+	/** Appends to lighting.bin (4 byte aligned) and returns the offset. */
+	int64 AddLight(const void* Data, int64 Size);
+	/**
+	 * The ambient light of an actor's zone (1 = the texture at full brightness), null when black. Lightmaps contain it,
+	 * the baked mesh colours do not.
+	 */
+	FConvJson ZoneAmbient(FConvObject* O);
+	TArray<uint8> LightBin;
+	/** LevelInfo.Brightness */
+	double LevelBrightness = 1.0;
+	FConvJson LightAtlases = FConvJson::Array();
+	int32 LitMeshes = 0, LitTerrains = 0;
+	/** Reference of an actor of the level -> its place in "actors". */
+	TMap<int32, int32> ActorPlaces;
+	bool bBspLight = false;
+	/** Mesh path -> vertex indices in the order of the exported primitives, and the mesh's vertex count. */
+	TMap<FString, TPair<TArray<uint32>, int32>> MeshVertexOrder;
 };
+
+int64 FConvMapExporter::AddLight(const void* Data, int64 Size)
+{
+	if (LightBin.Num() == 0)
+	{
+		LightBin.Append((const uint8*)"ALT1", 4);
+	}
+	LightBin.AddZeroed((4 - LightBin.Num() % 4) % 4);
+	const int64 At = LightBin.Num();
+	LightBin.Append((const uint8*)Data, IntCastChecked<int32>(Size));
+	return At;
+}
+
+bool FConvMapExporter::ReadBspLight(FConvReader R, FBspLight& Out, FString& OutError)
+{
+	auto Count = [&R](int64 MinBytes) { const int32 N = R.Index(); if (N < 0 || int64(N) * MinBytes > R.Remaining()) R.Fail(FString::Printf(TEXT("bad count %d at %lld"), N, R.Pos)); return R.bError ? 0 : N; };
+	R.Index();                                                   // Polys
+	{ const int32 N = Count(25); R.Skip(int64(N) * 25); }        // Bounds
+	{ const int32 N = Count(4); R.Skip(int64(N) * 4); }          // LeafHulls
+	for (int32 i = 0, N = Count(11); i < N && !R.bError; ++i)    // Leaves
+	{
+		R.Index();                                               // iZone
+		Out.Leaves.Add(R.Index());                               // iPermeating
+		R.Index(); R.U64();                                      // iVolumetric, VisibleZones
+	}
+	for (int32 i = 0, N = Count(1); i < N && !R.bError; ++i) Out.LeafLights.Add(R.Index()); // Lights
+	R.I32();                                                     // RootOutside
+	R.I32();                                                     // Linked
+	const int32 NumSections = Count(18);
+	for (int32 i = 0; i < NumSections && !R.bError; ++i)
+	{
+		FBspLight::FSection& Sec = Out.Sections.AddDefaulted_GetRef();
+		Sec.NumVerts = Count(40);
+		Sec.Vertices = R.Bytes(int64(Sec.NumVerts) * 40);
+		R.I32();                                                 // Revision
+		R.Index();                                               // Material
+		R.I32();                                                 // NumNodes
+		R.U32();                                                 // PolyFlags
+		Sec.Atlas = R.I32();
+	}
+	// LightMaps: where every surface's lightmap sits in its atlas and which lights reach its texels; only needed to
+	// light the map again, the section vertices already carry the atlas coordinates
+	const int32 NumLightMaps = Count(64);
+	for (int32 i = 0; i < NumLightMaps && !R.bError; ++i)
+	{
+		for (int32 k = 0; k < 7; ++k) R.Index();                 // iLightMapTexture, iSurf, iZone, OffsetX, OffsetY, SizeX, SizeY
+		R.Skip(64 + 36);                                         // WorldToLightMap, Base, X, Y
+		for (int32 k = 0, N = Count(29); k < N && !R.bError; ++k)
+		{
+			R.Index();                                           // LightActor
+			const int32 Bytes = Count(1);
+			R.Skip(int64(Bytes) + 28);
+		}
+		R.Index();                                               // Level
+		R.I32();                                                 // Revision
+	}
+	// LightMapTextures: DXT compressed atlases, brightness 0..1 = half of the light UE2 multiplies the texture with
+	const int32 NumAtlases = Count(20);
+	for (int32 i = 0; i < NumAtlases && !R.bError; ++i)
+	{
+		R.Index();                                               // Level
+		{ const int32 N = Count(4); R.Skip(int64(N) * 4); }      // LightMaps
+		R.U64();                                                 // CacheId
+		R.I32();                                                 // Revision
+		const uint8* Mips[2] = { nullptr, nullptr };
+		int32 Sizes[2] = { 0, 0 };
+		for (int32 k = 0; k < 2; ++k)
+		{
+			R.I32();                                             // lazy array: file offset after the data
+			Sizes[k] = Count(1);
+			Mips[k] = R.Bytes(Sizes[k]);
+		}
+		const uint8 Format = R.U8();                             // ETextureFormat
+		const int32 W = R.I32(), H = R.I32();
+		R.I32();                                                 // Revision
+		if (R.bError) break;
+		const TCHAR* FormatName = Format == 3 ? TEXT("DXT1") : Format == 7 ? TEXT("DXT3") : Format == 8 ? TEXT("DXT5") : nullptr;
+		const int32 BlockBytes = Format == 3 ? 8 : 16;
+		FConvJson A = FConvJson::Object();
+		A.Set(TEXT("format"), FormatName ? FConvJson(FormatName) : FConvJson());
+		A.Set(TEXT("width"), W);
+		A.Set(TEXT("height"), H);
+		FConvJson Ms = FConvJson::Array();
+		for (int32 k = 0; k < 2 && FormatName && W > 0 && H > 0 && W <= 4096 && H <= 4096; ++k)
+		{
+			const int32 Mw = FMath::Max(1, W >> k), Mh = FMath::Max(1, H >> k);
+			if (Sizes[k] != ((Mw + 3) / 4) * ((Mh + 3) / 4) * BlockBytes) break;
+			FConvJson Mp = FConvJson::Array();
+			Mp.Add(AddLight(Mips[k], Sizes[k]));
+			Mp.Add(Sizes[k]);
+			Ms.Add(Mp);
+		}
+		A.Set(TEXT("mips"), Ms);
+		LightAtlases.Add(A);
+	}
+	if (R.bError)
+	{
+		OutError = R.Error;
+		LightAtlases = FConvJson::Array();
+		return false;
+	}
+	Out.NumAtlases = NumAtlases;
+	return true;
+}
+
+FConvJson FConvMapExporter::BakedMeshLight(FConvObject* O)
+{
+	const FConvProp* Si = O->Prop(TEXT("StaticMeshInstance"));
+	const FConvProp* Sm = G(O, TEXT("StaticMesh"));
+	if (!Si || !Si->IsRef() || !Si->Truthy() || !Sm || !Sm->IsRef() || !Sm->Truthy()) return FConvJson();
+	FConvObject* Inst = Si->Ref.Load();
+	FConvObject* Mesh = Sm->Ref.Load();
+	if (!Inst || !Mesh || Inst->ClassName() != TEXT("StaticMeshInstance") || Mesh->ClassName() != TEXT("StaticMesh")) return FConvJson();
+	FConvReader R = Inst->NativeReader();
+	const int32 N = R.Index();
+	const uint8* Colors = !R.bError && N > 0 ? R.Bytes(int64(N) * 4) : nullptr;
+	if (!Colors) return FConvJson();
+	const FString Path = Mesh->Path();
+	TPair<TArray<uint32>, int32>* Order = MeshVertexOrder.Find(Path);
+	if (!Order)
+	{
+		Order = &MeshVertexOrder.Add(Path);
+		FConvStaticMeshData Data;
+		FString ReadError;
+		if (Data.Read(Mesh, ReadError))
+		{
+			Order->Value = Data.NumVerts;
+			for (int32 i = 0; i < Data.Sections.Num(); ++i)
+			{
+				TArray<uint32> Used;
+				if (!Data.SectionVertices(i, Used))
+				{
+					Order->Value = 0;
+					break;
+				}
+				Order->Key.Append(Used);
+			}
+		}
+	}
+	// the mesh changed after the map was lit: UE2 lights such an actor anew, we treat it like one without baked light
+	if (Order->Value != N || Order->Key.Num() == 0) return FConvJson();
+	// The lights that were found to reach the mesh. Those UnrealEd has not added to the colours when the map was saved (a
+	// mesh or lamp that was changed after "build lighting": 608 meshes in 19 of 135 maps) UT2004 adds itself.
+	TArray<uint8> Lit;
+	TArray<FPendingLight> Pending;
+	R.I32();                                                     // Revision
+	const int32 NumLights = R.Index();
+	for (int32 i = 0; i < NumLights && !R.bError; ++i)
+	{
+		FConvRef Ref;
+		Ref.Pkg = Inst->Pkg;
+		Ref.Index = R.Index();
+		FPendingLight Light;
+		Light.NumBytes = R.Index();
+		Light.Reached = Light.NumBytes >= 0 ? R.Bytes(Light.NumBytes) : nullptr;
+		const bool bAdded = R.I32() != 0;
+		if (!R.bError && !bAdded && Light.Reached && Ref.IsSet() && (Light.Light = Ref.Load()) != nullptr) Pending.Add(Light);
+	}
+	if (Pending.Num())
+	{
+		FConvStaticMeshData Data;
+		FString ReadError;
+		if (Data.Read(Mesh, ReadError) && Data.NumVerts == N)
+		{
+			Lit.Append(Colors, N * 4);
+			AddPendingLights(O, Data, Pending, Lit);
+			Colors = Lit.GetData();
+		}
+	}
+	TArray<uint8> Out;
+	Out.SetNumUninitialized(Order->Key.Num() * 4);
+	for (int32 i = 0; i < Order->Key.Num(); ++i)
+	{
+		FMemory::Memcpy(&Out[i * 4], Colors + int64(Order->Key[i]) * 4, 4);
+	}
+	FConvJson D = FConvJson::Object();
+	D.Set(TEXT("offset"), AddLight(Out.GetData(), Out.Num()));
+	D.Set(TEXT("count"), Order->Key.Num());
+	++LitMeshes;
+	return D;
+}
+
+void FConvMapExporter::AddPendingLights(FConvObject* O, const FConvStaticMeshData& Mesh, const TArray<FPendingLight>& Lights, TArray<uint8>& Colors)
+{
+	const auto VectorOf = [this](FConvObject* Of, const TCHAR* Key, double Default)
+	{
+		const FConvProp* V = G(Of, Key);
+		return V && V->Kind == FConvProp::EKind::Vector ? FVector(V->V[0], V->V[1], V->V[2]) : FVector(Default);
+	};
+	const auto AxesOf = [this](FConvObject* Of, double Rows[3][3])
+	{
+		static const int32 None[3] = { 0, 0, 0 };
+		const FConvProp* V = G(Of, TEXT("Rotation"));
+		RotRows(V && V->Kind == FConvProp::EKind::Rotator ? V->R : None, Rows);
+	};
+	double Axes[3][3];
+	AxesOf(O, Axes);
+	const auto Turn = [&Axes](const FVector& V)
+	{
+		return FVector(V.X * Axes[0][0] + V.Y * Axes[1][0] + V.Z * Axes[2][0], V.X * Axes[0][1] + V.Y * Axes[1][1] + V.Z * Axes[2][1],
+			V.X * Axes[0][2] + V.Y * Axes[1][2] + V.Z * Axes[2][2]);
+	};
+	const FVector Location = VectorOf(O, TEXT("Location"), 0.0), Pivot = VectorOf(O, TEXT("PrePivot"), 0.0), Scale3D = VectorOf(O, TEXT("DrawScale3D"), 1.0);
+	const double Scale = GN(O, TEXT("DrawScale"), 1.0);
+	const FVector Shrink(Scale3D.X ? 1.0 / Scale3D.X : 0.0, Scale3D.Y ? 1.0 / Scale3D.Y : 0.0, Scale3D.Z ? 1.0 / Scale3D.Z : 0.0);
+	TArray<FVector> Points, Normals;
+	for (int32 i = 0; i < Mesh.NumVerts; ++i)
+	{
+		const float* V = Mesh.Vertices + int64(i) * 6;
+		Points.Add(Location + Turn((FVector(V[0], V[1], V[2]) - Pivot) * Scale3D * Scale));
+		Normals.Add(Turn(FVector(V[3], V[4], V[5]) * Shrink).GetSafeNormal());
+	}
+	for (const FPendingLight& L : Lights)
+	{
+		enum { LT_None = 0, LT_Pulse = 2, LT_SubtlePulse = 7, LE_StaticSpot = 8, LE_Spotlight = 12, LE_NonIncidence = 13, LE_Negative = 19, LE_Sunlight = 20, LE_QuadraticNonIncidence = 21 };
+		const int32 Type = (int32)GN(L.Light, TEXT("LightType"), 0), Effect = (int32)GN(L.Light, TEXT("LightEffect"), 0);
+		// (a light that pulses: its mean. UT2004 keeps what it was in the moment it was added)
+		const double Strength = GN(L.Light, TEXT("LightBrightness"), 0.0) * LevelBrightness * (Type == LT_Pulse ? 0.6 : Type == LT_SubtlePulse ? 0.9 : 1.0)
+			* (Effect == LE_Negative ? -2.0 : 2.0);
+		if (Type == LT_None || Strength == 0.0) continue;
+		double Color[3], Rows[3][3];
+		LightHsv((int32)GN(L.Light, TEXT("LightHue"), 0), (int32)GN(L.Light, TEXT("LightSaturation"), 0), 255.0, Color);
+		AxesOf(L.Light, Rows);
+		const FVector Place = VectorOf(L.Light, TEXT("Location"), 0.0), Forward(Rows[0][0], Rows[0][1], Rows[0][2]);
+		const double Reach = 25.0 * (GN(L.Light, TEXT("LightRadius"), 0.0) + 1.0), ConeSine = 1.0 - GN(L.Light, TEXT("LightCone"), 0.0) / 256.0;
+		for (int32 i = 0; i < Mesh.NumVerts; ++i)
+		{
+			if (i / 8 >= L.NumBytes || !(L.Reached[i / 8] >> (i & 7) & 1)) continue;
+			double Share;
+			if (Effect == LE_Sunlight)
+			{
+				Share = FMath::Max(0.0, -(Normals[i] | Forward));
+			}
+			else
+			{
+				FVector To = Place - Points[i];
+				const double Distance = To.Size(), X = Distance / Reach;
+				if (X >= 1.0) continue;
+				To /= FMath::Max(Distance, 1e-6);
+				Share = Effect == LE_QuadraticNonIncidence ? 1.0 - X * X : Effect == LE_NonIncidence ? FMath::Sqrt(1.02 - X)
+					: ((2.0 * X - 3.0) * X * X + 1.0) * FMath::Max(0.0, To | Normals[i]);
+				if (Effect == LE_StaticSpot || Effect == LE_Spotlight)
+				{
+					Share *= ConeSine < 1.0 ? FMath::Square(FMath::Max(0.0, (-(To | Forward) - ConeSine) / (1.0 - ConeSine))) : 0.0;
+				}
+			}
+			for (int32 k = 0; k < 3; ++k)
+			{
+				uint8& Byte = Colors[i * 4 + k];
+				Byte = uint8(FMath::Clamp(int32(Byte) + int32(Strength * Color[k] * Share), 0, 255)); // (each light by itself loses its fraction)
+			}
+		}
+	}
+}
+
+FConvJson FConvMapExporter::BakedTerrainLight(FConvObject* O)
+{
+	FConvReader R = O->NativeReader();
+	{ const int32 N = R.Index(); for (int32 i = 0; i < N && !R.bError; ++i) R.Index(); } // Sectors
+	const int32 Nv = R.Index();                                  // Vertices
+	if (R.bError || Nv <= 0 || int64(Nv) * 12 > R.Remaining()) return FConvJson();
+	R.Skip(int64(Nv) * 12 + 8);                                  // SectorsX, SectorsY
+	const int32 Nf = R.Index();                                  // FaceNormals (two per quad)
+	if (R.bError || Nf < 0) return FConvJson();
+	R.Skip(int64(Nf) * 24 + 96);                                 // ToWorld, ToHeightmap
+	const int32 Width = R.I32(), Height = R.I32();               // of the height map
+	const int64 Count = int64(Width) * Height;                   // (these lists do not shrink when a map gets a smaller one)
+	const int32 Nc = R.Index();
+	const uint8* Colors = !R.bError && Width > 0 && Height > 0 && Nc >= Count ? R.Bytes(Count * 4) : nullptr;
+	if (!Colors) return FConvJson();
+	FConvJson D = FConvJson::Object();
+	D.Set(TEXT("offset"), AddLight(Colors, Count * 4));
+	D.Set(TEXT("count"), Count);
+	++LitTerrains;
+	return D;
+}
+
+FConvJson FConvMapExporter::ZoneAmbient(FConvObject* O)
+{
+	const FConvProp* Region = O->Prop(TEXT("Region"));
+	const FConvProp* Zone = Region && Region->IsStruct() ? Region->Find(TEXT("Zone")) : nullptr;
+	FConvObject* Z = Zone && Zone->IsRef() && Zone->Ref.IsSet() ? Zone->Ref.Load() : nullptr;
+	const double Brightness = Z ? GN(Z, TEXT("AmbientBrightness"), 0.0) : 0.0;
+	if (Brightness <= 0.0) return FConvJson();
+	double Rgb[3];
+	LightHsv((int32)GN(Z, TEXT("AmbientHue"), 0), (int32)GN(Z, TEXT("AmbientSaturation"), 255), Brightness, Rgb);
+	FConvJson A = FConvJson::Array();
+	for (int32 i = 0; i < 3; ++i) A.Add(FConvJson::RoundTo(Rgb[i], 5));
+	return A;
+}
 
 void FConvMapExporter::WalkRefs(FConvObject* Obj, int32 Depth, TSet<FString>& Seen)
 {
@@ -379,21 +840,44 @@ FIntPoint FConvMapExporter::TexSize(const FString& MatPath)
 	return Out;
 }
 
+FIntPoint FConvMapExporter::SurfaceTexSize(const FString& MatPath)
+{
+	if (const FIntPoint* Hit = SurfaceSizeCache.Find(MatPath)) return *Hit;
+	FIntPoint Out(0, 0);
+	FConvObject* O = MatPath.IsEmpty() || MatPath == TEXT("None") ? nullptr : Mgr.ResolvePath(MatPath);
+	for (int32 Depth = 0; O && Depth < 8; ++Depth)
+	{
+		if (O->IsA(TEXT("BitmapMaterial")))
+		{
+			Out = Ex.TextureSize(O);
+			break;
+		}
+		const TCHAR* const Below = O->IsA(TEXT("Shader")) ? TEXT("Diffuse") : O->IsA(TEXT("Modifier")) ? TEXT("Material") : nullptr;
+		const FConvProp* P = Below ? O->GetProp(Below) : nullptr;
+		O = P && P->IsRef() && P->Ref.IsSet() ? P->Ref.Load() : nullptr;
+	}
+	SurfaceSizeCache.Add(MatPath, Out);
+	return Out;
+}
+
+bool FConvMapExporter::MayBlend(const FString& MatPath)
+{
+	if (const bool* Hit = MayBlendCache.Find(MatPath)) return *Hit;
+	FConvObject* O = MatPath.IsEmpty() || MatPath == TEXT("None") ? nullptr : Mgr.ResolvePath(MatPath);
+	const FConvProp* Alpha = O && O->IsA(TEXT("BitmapMaterial")) ? O->GetProp(TEXT("bAlphaTexture")) : nullptr;
+	return MayBlendCache.Add(MatPath, O && (!O->IsA(TEXT("BitmapMaterial")) || (Alpha && Alpha->Truthy())));
+}
+
 bool FConvMapExporter::ReadLevel(FConvPackage* Pkg, TArray<int32>& OutActors, int32& OutModel)
 {
 	OutModel = 0;
 	bool bHaveActors = false;
-	const TArray<int32> Lv = Pkg->ExportsOfClass({ TEXT("Level") });
-	if (Lv.Num())
+	if (Pkg->ExportsOfClass({ TEXT("Level") }).Num())
 	{
-		FConvObject* L = Pkg->GetObject(Lv[0]);
-		FConvReader R = L->NativeReader();
-		const int32 N = R.I32();
-		R.I32();
-		if (!R.bError && N >= 0 && N <= R.Remaining())
+		FConvReader R;
+		TArray<int32> A;
+		if (Pkg->ReadActors(A, R))
 		{
-			TArray<int32> A;
-			for (int32 i = 0; i < N; ++i) A.Add(R.Index());
 			for (int32 i = 0; i < 4; ++i) R.FString_();
 			const int32 No = R.Index();
 			for (int32 i = 0; i < No && !R.bError; ++i) R.FString_();
@@ -454,7 +938,15 @@ FConvJson FConvMapExporter::ActorRecord(FConvObject* O, int32 Idx)
 	FConvJson Raw = FConvJson::Array();
 	Raw.Add(R[0]); Raw.Add(R[1]); Raw.Add(R[2]);
 	Rec.Set(TEXT("rotation_raw"), Raw);
-	Rec.Set(TEXT("draw_scale"), GJ(O, TEXT("DrawScale"), FConvJson(1.0)));
+	const bool bHidden = GB(O, TEXT("bHidden"), false);
+	FConvJson Scale = GJ(O, TEXT("DrawScale"), FConvJson(1.0));
+	if (!bHidden && O->IsA(TEXT("xPickUpBase")))
+	{
+		// (xPickUpBase.PostBeginPlay sets it back to that of the class)
+		const FConvProp* Default = ConvFindProp(Mgr.ClassDefaults(O->Pkg, O->Export().ClassIndex), TEXT("DrawScale"));
+		Scale = Default ? Ex.Jsonify(*Default) : FConvJson(1.0);
+	}
+	Rec.Set(TEXT("draw_scale"), Scale);
 	const FConvProp* Ds3 = G(O, TEXT("DrawScale3D"));
 	FConvJson Ds = FConvJson::Array();
 	if (Ds3 && Ds3->Kind == FConvProp::EKind::Vector)
@@ -466,7 +958,7 @@ FConvJson FConvMapExporter::ActorRecord(FConvObject* O, int32 Idx)
 		Ds.Add(1.0); Ds.Add(1.0); Ds.Add(1.0);
 	}
 	Rec.Set(TEXT("draw_scale3d"), Ds);
-	const FConvProp* Pp = O->Prop(TEXT("PrePivot"));
+	const FConvProp* Pp = G(O, TEXT("PrePivot"));
 	Rec.Set(TEXT("pre_pivot"), Pp ? SvProp(Pp) : SvD(0, 0, 0));
 	const FConvProp* DtP = G(O, TEXT("DrawType"));
 	const int32 DrawType = DtP ? DtP->Int() : 1;
@@ -474,7 +966,7 @@ FConvJson FConvMapExporter::ActorRecord(FConvObject* O, int32 Idx)
 	Rec.Set(TEXT("static_mesh"), FConvJson());
 	Rec.Set(TEXT("tag"), GJ(O, TEXT("Tag"), FConvJson(O->ClassName())));
 	Rec.Set(TEXT("event"), GJ(O, TEXT("Event"), FConvJson(TEXT("None"))));
-	Rec.Set(TEXT("hidden"), GB(O, TEXT("bHidden"), false));
+	Rec.Set(TEXT("hidden"), bHidden);
 	Rec.Set(TEXT("collision_radius"), FConvJson::RoundTo(GN(O, TEXT("CollisionRadius"), 0.0) * S, 4));
 	Rec.Set(TEXT("collision_height"), FConvJson::RoundTo(GN(O, TEXT("CollisionHeight"), 0.0) * S, 4));
 	const FConvProp* B = O->Prop(TEXT("Base"));
@@ -484,12 +976,30 @@ FConvJson FConvMapExporter::ActorRecord(FConvObject* O, int32 Idx)
 		const FConvProp* Sm = G(O, TEXT("StaticMesh"));
 		if (Sm && Sm->Truthy() && Sm->IsRef()) Rec.Set(TEXT("static_mesh"), Ex.Canon(Sm->Ref));
 	}
-	const FConvProp* Skins = O->Prop(TEXT("Skins"));
+	if (DrawType == DT_Mesh)
+	{
+		const FConvProp* Mesh = G(O, TEXT("Mesh"));
+		if (Mesh && Mesh->Truthy() && Mesh->IsRef()) Rec.Set(TEXT("mesh"), Ex.Canon(Mesh->Ref));
+	}
+	const FConvProp* Skins = G(O, TEXT("Skins")); // (an empty array of its own: none, whatever the class has)
 	if (Skins && Skins->IsArray() && Skins->A.Num())
 	{
 		FConvJson Sk = FConvJson::Array();
 		for (const FConvProp& X : Skins->A) Sk.Add(X.IsRef() && X.Ref.IsSet() ? FConvJson(Ex.Canon(X.Ref)) : FConvJson());
 		Rec.Set(TEXT("skins"), Sk);
+	}
+	// the light of a drawn mesh: baked vertex colours, zone ambient, glow, or none at all (bUnlit)
+	if (Rec.Get(TEXT("static_mesh")).Truthy())
+	{
+		const FConvJson Baked = BakedMeshLight(O);
+		if (!Baked.IsNull()) Rec.Set(TEXT("baked_light"), Baked);
+		const FConvJson Ambient = ZoneAmbient(O);
+		if (!Ambient.IsNull()) Rec.Set(TEXT("ambient"), Ambient);
+		const int32 Glow = (int32)GN(O, TEXT("AmbientGlow"), 0);
+		if (Glow > 0) Rec.Set(TEXT("ambient_glow"), Glow);
+		if (GB(O, TEXT("bUnlit"), false)) Rec.Set(TEXT("unlit"), true);
+		const double CullDistance = GN(O, TEXT("CullDistance"), 0.0);
+		if (CullDistance > 0.0) Rec.Set(TEXT("cull_distance"), FConvJson::RoundTo(CullDistance * S, 4));
 	}
 	FConvJson Props = FConvJson::Object();
 	for (const TPair<FString, FConvProp>& KV : P)
@@ -532,8 +1042,10 @@ FConvJson FConvMapExporter::ActorRecord(FConvObject* O, int32 Idx)
 
 void FConvMapExporter::NoteDefaults(FConvObject* O)
 {
-	// world behaviour classes only (static meshes, lights, brushes and path nodes need no defaults)
-	if (!O->IsA(TEXT("Volume"), TEXT("ZoneInfo"), TEXT("Mover"), TEXT("Triggers")) && !O->IsA(TEXT("Teleporter"), TEXT("Emitter"), TEXT("xEmitter"), TEXT("Keypoint"))
+	// world behaviour classes only (static meshes, brushes and path nodes need no defaults)
+	const bool bLighting = O->IsA(TEXT("Light"), TEXT("Projector"));
+	if (!bLighting && !O->IsA(TEXT("Volume"), TEXT("ZoneInfo"), TEXT("Mover"), TEXT("Triggers"))
+		&& !O->IsA(TEXT("Teleporter"), TEXT("Emitter"), TEXT("xEmitter"), TEXT("Keypoint"))
 		&& !O->IsA(TEXT("ParticleEmitter"), TEXT("ScriptedAction"), TEXT("ScriptedSequence"), TEXT("Info")))
 	{
 		return;
@@ -541,6 +1053,13 @@ void FConvMapExporter::NoteDefaults(FConvObject* O)
 	const FString Cn = O->ClassName();
 	if (ClassDefaultsJson.Has(Cn)) return;
 	FConvJson Out = FConvJson::Object();
+	if (bLighting)
+	{
+		// a corona skin or projector texture set by the class: no actor refers to it
+		TArray<FConvRef> Refs;
+		Ex.CollectRefs(Mgr.ClassDefaults(O->Pkg, O->Export().ClassIndex), Refs);
+		for (const FConvRef& R : Refs) Dep(R);
+	}
 	for (const TPair<FString, FConvProp>& KV : Mgr.ClassDefaults(O->Pkg, O->Export().ClassIndex))
 	{
 		if (!SkipProps().Contains(BaseKey(KV.Key))) Out.O.Emplace(KV.Key, Ex.Jsonify(KV.Value));
@@ -586,6 +1105,10 @@ void FConvMapExporter::Marker(FConvObject* O, const FConvJson& Rec, FConvJson& M
 		FConvJson D = Base(Rec);
 		D.Set(TEXT("weapon_class"), Wt && Wt->Truthy() ? ClassRefInfo(Wt) : FConvJson());
 		D.Set(TEXT("weapon_class_property"), TEXT("WeaponType"));
+		D.Set(TEXT("item"), ItemOf(Wt, true));
+		D.Set(TEXT("spawn_height"), FConvJson::RoundTo(GN(O, TEXT("SpawnHeight"), 50.0) * S, 4));
+		D.Set(TEXT("spiral"), Spiral(O));
+		D.Set(TEXT("delayed"), IsDelayed(O, Wt));
 		Add(TEXT("weapon_bases"), D);
 	}
 	else if (O->IsA(TEXT("WeaponLocker")))
@@ -601,6 +1124,7 @@ void FConvMapExporter::Marker(FConvObject* O, const FConvJson& Rec, FConvJson& M
 				E.Set(TEXT("weapon_class"), ClassRefInfo(X.Find(TEXT("WeaponClass"))));
 				const FConvProp* Ea = X.Find(TEXT("ExtraAmmo"));
 				E.Set(TEXT("extra_ammo"), Ea ? Ex.Jsonify(*Ea) : FConvJson(0));
+				E.Set(TEXT("item"), ItemOf(X.Find(TEXT("WeaponClass")), true));
 				Ws.Add(E);
 			}
 		}
@@ -611,16 +1135,22 @@ void FConvMapExporter::Marker(FConvObject* O, const FConvJson& Rec, FConvJson& M
 	}
 	else if (O->IsA(TEXT("WildCardBase")))
 	{
-		FConvJson Cls = FConvJson::Array();
+		FConvJson Cls = FConvJson::Array(), Items = FConvJson::Array();
 		for (const auto* KV : SortedIndexed(P, TEXT("PickupClasses")))
 		{
-			if (KV->Value.IsRef() && KV->Value.Ref.IsSet()) Cls.Add(ClassRefInfo(&KV->Value));
+			if (!KV->Value.IsRef() || !KV->Value.Ref.IsSet()) continue;
+			Cls.Add(ClassRefInfo(&KV->Value));
+			Items.Add(ItemOf(&KV->Value));
 		}
 		FConvJson D = Base(Rec);
 		D.Set(TEXT("powerup"), FConvJson());
 		D.Set(TEXT("kind"), TEXT("wildcard"));
 		D.Set(TEXT("pickup_classes"), Cls);
 		D.Set(TEXT("powerup_property"), TEXT("PickupClasses[]"));
+		D.Set(TEXT("items"), Items);
+		D.Set(TEXT("spawn_height"), FConvJson::RoundTo(GN(O, TEXT("SpawnHeight"), 50.0) * S, 4));
+		D.Set(TEXT("spiral"), Spiral(O));
+		D.Set(TEXT("delayed"), IsDelayed(O));
 		Add(TEXT("pickup_bases"), D);
 	}
 	else if (O->IsA(TEXT("xPickUpBase")))
@@ -638,6 +1168,10 @@ void FConvMapExporter::Marker(FConvObject* O, const FConvJson& Rec, FConvJson& M
 		D.Set(TEXT("powerup"), Info);
 		D.Set(TEXT("kind"), Kind);
 		D.Set(TEXT("powerup_property"), TEXT("PowerUp"));
+		D.Set(TEXT("item"), ItemOf(Pu));
+		D.Set(TEXT("spawn_height"), FConvJson::RoundTo(GN(O, TEXT("SpawnHeight"), 50.0) * S, 4));
+		D.Set(TEXT("spiral"), Spiral(O));
+		D.Set(TEXT("delayed"), IsDelayed(O));
 		Add(TEXT("pickup_bases"), D);
 	}
 	else if (O->IsA(TEXT("Pickup")))
@@ -646,6 +1180,7 @@ void FConvMapExporter::Marker(FConvObject* O, const FConvJson& Rec, FConvJson& M
 		FConvJson D = Base(Rec);
 		D.Set(TEXT("kind"), PickupKind(O->ClassChain()));
 		D.Set(TEXT("inventory_type"), It && It->Truthy() ? RefJ(It) : FConvJson());
+		D.Set(TEXT("item"), Item([this, O](const TCHAR* K) { return G(O, K); }));
 		Add(TEXT("pickups"), D);
 	}
 	else if (O->IsA(TEXT("JumpPad")))
@@ -678,6 +1213,9 @@ void FConvMapExporter::Marker(FConvObject* O, const FConvJson& Rec, FConvJson& M
 		const FString Cn = O->ClassName().ToLower();
 		FConvJson D = Base(Rec);
 		D.Set(TEXT("team"), Cn.Contains(TEXT("red")) ? FConvJson(0) : Cn.Contains(TEXT("blue")) ? FConvJson(1) : GJ(O, TEXT("DefenderTeamIndex"), FConvJson(0)));
+		D.Set(TEXT("draw_scale"), GJ(O, TEXT("DrawScale"), FConvJson(1.2)));
+		D.Set(TEXT("ambient_glow"), GJ(O, TEXT("AmbientGlow"), FConvJson(0)));
+		D.Set(TEXT("unlit"), GB(O, TEXT("bUnlit"), false));
 		Add(TEXT("flag_bases"), D);
 	}
 	else if (O->IsA(TEXT("xBombSpawn")))
@@ -1558,16 +2096,56 @@ namespace ArenaConvLevelLocal
 	}
 }
 
+namespace ArenaConvLevelLocal
+{
+	/** "Layers[12]" -> 12, "Layers" -> 0. */
+	int32 ArrayIndex(const FString& Key)
+	{
+		int32 Open = INDEX_NONE;
+		return Key.FindChar(TEXT('['), Open) ? FCString::Atoi(*Key + Open + 1) : 0;
+	}
+
+	/** Two rows of x, y, z, 1 factors for u and v, null when it was never calculated. */
+	FConvJson TerrainMatrix(const FConvProp* M)
+	{
+		if (!M || !M->IsStruct())
+		{
+			return FConvJson();
+		}
+		FConvJson Out = FConvJson::Array();
+		double Size = 0.0;
+		for (const TCHAR* Axis : { TEXT("X"), TEXT("Y") })
+		{
+			for (const TCHAR* Plane : { TEXT("XPlane"), TEXT("YPlane"), TEXT("ZPlane"), TEXT("WPlane") })
+			{
+				const FConvProp* Pl = M->Find(Plane);
+				const FConvProp* C = Pl && Pl->IsStruct() ? Pl->Find(Axis) : nullptr;
+				const double Value = C ? C->Num() : 0.0;
+				if (!FMath::IsFinite(Value))
+				{
+					return FConvJson();
+				}
+				Size += Plane[0] != TEXT('W') ? FMath::Abs(Value) : 0.0;
+				Out.Add(FConvJson::RoundTo(Value, 9));
+			}
+		}
+		return Size > 0.0 ? MoveTemp(Out) : FConvJson();
+	}
+}
+
 FConvJson FConvMapExporter::Terrain(FConvObject* O, const FConvJson& Rec)
 {
 	const FConvProps& P = O->Props();
 	FConvJson Layers = FConvJson::Array();
-	for (const auto* KV : SortedIndexed(P, TEXT("Layers")))
+	auto Slots = SortedIndexed(P, TEXT("Layers"));
+	Slots.StableSort([](const TPair<FString, FConvProp>& A, const TPair<FString, FConvProp>& B) { return ArenaConvLevelLocal::ArrayIndex(A.Key) < ArenaConvLevelLocal::ArrayIndex(B.Key); });
+	for (const auto* KV : Slots)
 	{
 		const FConvProp& V = KV->Value;
 		const FConvProp* T = V.IsStruct() ? V.Find(TEXT("Texture")) : nullptr;
 		if (!T || !T->Truthy()) continue;
 		FConvJson L = FConvJson::Object();
+		L.Set(TEXT("index"), ArenaConvLevelLocal::ArrayIndex(KV->Key));
 		L.Set(TEXT("texture"), RefJ(T));
 		const FConvProp* Am = V.Find(TEXT("AlphaMap"));
 		L.Set(TEXT("alpha_map"), Am && Am->Truthy() ? RefJ(Am) : FConvJson());
@@ -1575,6 +2153,9 @@ FConvJson FConvMapExporter::Terrain(FConvObject* O, const FConvJson& Rec)
 		const FConvProp* Vs = V.Find(TEXT("VScale"));
 		L.Set(TEXT("u_scale"), Us ? Ex.Jsonify(*Us) : FConvJson(1.0));
 		L.Set(TEXT("v_scale"), Vs ? Ex.Jsonify(*Vs) : FConvJson(1.0));
+		// world position (UE2 units) -> texture coordinates: scale, pan, rotation and axis of the layer
+		const FConvJson M = TerrainMatrix(V.Find(TEXT("TerrainMatrix")));
+		if (!M.IsNull()) L.Set(TEXT("matrix"), M);
 		Layers.Add(L);
 	}
 	const FConvProp* Hm = ConvFindProp(P, TEXT("TerrainMap"));
@@ -1592,6 +2173,10 @@ FConvJson FConvMapExporter::Terrain(FConvObject* O, const FConvJson& Rec)
 	for (int32 i = 0; i < 3; ++i) Raw.Add(FConvJson::RoundTo(SV[i], 6));
 	D.Set(TEXT("terrain_scale_raw"), Raw);
 	D.Set(TEXT("layers"), Layers);
+	const FConvJson Baked = BakedTerrainLight(O);
+	if (!Baked.IsNull()) D.Set(TEXT("baked_light"), Baked);
+	const FConvJson Ambient = ZoneAmbient(O);
+	if (!Ambient.IsNull()) D.Set(TEXT("ambient"), Ambient);
 	if (GB(O, TEXT("Inverted"), false))
 	{
 		D.Set(TEXT("empty_bsp_sectors"), ArenaConvLevelLocal::EmptyTerrainSectors(*O));
@@ -1689,7 +2274,7 @@ FConvJson FConvMapExporter::LevelInfo(FConvPackage* Pkg, const TArray<FConvObjec
 	return Summary;
 }
 
-FConvJson FConvMapExporter::ExportBsp(FConvPackage* Pkg, int32 ModelIdx, const FString& OutDir)
+FConvJson FConvMapExporter::ExportBsp(FConvPackage* Pkg, int32 ModelIdx, const FString& OutDir, bool bHasSky)
 {
 	FConvObject* Mo = Pkg->GetObject(ModelIdx - 1);
 	FConvReader R = Mo->NativeReader();
@@ -1715,7 +2300,7 @@ FConvJson FConvMapExporter::ExportBsp(FConvPackage* Pkg, int32 ModelIdx, const F
 	}
 	const int32 Nn = R.Index();
 	if (R.bError || Nn < 0 || Nn > 4000000) return Fail(TEXT("bad node count"));
-	struct FNodeR { double Plane[4]; int32 VPool, Surf, NVerts, Back, Front; uint8 Zone[2]; };
+	struct FNodeR { double Plane[4]; int32 VPool, Surf, NVerts, Back, Front, Next, Section, FirstVertex, Leaf[2]; uint8 Zone[2], Flags; };
 	TArray<FNodeR> Nodes;
 	Nodes.SetNumUninitialized(Nn);
 	const int32 NodeExtra = Pkg->BspNodeExtraBytes();
@@ -1725,17 +2310,22 @@ FConvJson FConvMapExporter::ExportBsp(FConvPackage* Pkg, int32 ModelIdx, const F
 		R.Raw(Pl, 16);
 		for (int32 c = 0; c < 4; ++c) Nodes[i].Plane[c] = Pl[c];
 		R.U64();
-		R.U8();
+		Nodes[i].Flags = R.U8();
 		Nodes[i].VPool = R.Index();
 		Nodes[i].Surf = R.Index();
 		Nodes[i].Back = R.Index();
 		Nodes[i].Front = R.Index();
-		R.Index(); R.Index(); R.Index();
+		Nodes[i].Next = R.Index();
+		R.Index(); R.Index();
 		R.Skip(16 + NodeExtra); // ExclusiveSphereBound (+ 16 more bytes in pre-126 packages)
 		Nodes[i].Zone[0] = R.U8();
 		Nodes[i].Zone[1] = R.U8();
 		Nodes[i].NVerts = R.U8();
-		R.Skip(20);
+		Nodes[i].Leaf[0] = R.I32();
+		Nodes[i].Leaf[1] = R.I32();
+		Nodes[i].Section = R.I32();
+		Nodes[i].FirstVertex = R.I32();
+		R.I32(); // iLightMap
 		if (R.bError) return Fail(R.Error);
 	}
 	const int32 Ns = R.Index();
@@ -1791,6 +2381,15 @@ FConvJson FConvMapExporter::ExportBsp(FConvPackage* Pkg, int32 ModelIdx, const F
 			SkyZone.Reset();
 		}
 	}
+	FBspLight Light;
+	{
+		FString LightError;
+		Light.bValid = !R.bError && ReadBspLight(R, Light, LightError);
+		if (!Light.bValid)
+		{
+			Ex.Note_(FString::Printf(TEXT("%s BSP: lightmaps not read (%s), the map keeps dynamic lights"), *Pkg->Name, R.bError ? *R.Error : *LightError));
+		}
+	}
 	// validate
 	if (Nn)
 	{
@@ -1813,27 +2412,63 @@ FConvJson FConvMapExporter::ExportBsp(FConvPackage* Pkg, int32 ModelIdx, const F
 				if (D > 2.0) ++Bad;
 			}
 		}
-		if (Total && Bad > Total * 0.02)
+		// (a few maps have warped polygons: DM-Cruce-Island3 7 % of these; with a wrong layout nearly all are off)
+		if (Total && Bad > Total * 0.25)
 		{
 			return Fail(FString::Printf(TEXT("node vertices are not on their planes (%d/%d): unsupported layout"), Bad, Total));
 		}
+		// a render section holds the same polygon points as its nodes, in the same order
+		for (int32 i = 0; i < Nn && Light.bValid; ++i)
+		{
+			const FNodeR& N = Nodes[i];
+			for (int32 k = 0; k < N.NVerts && N.NVerts >= 3 && N.Section >= 0; ++k)
+			{
+				const int32 Pi = Verts[N.VPool + k];
+				float P[3], Uv[2];
+				if (!(Pi >= 0 && Pi < Npt) || !Light.Vertex(N.Section, N.FirstVertex + k, P, Uv)
+					|| FMath::Max3(FMath::Abs(P[0] - Pts[Pi * 3]), FMath::Abs(P[1] - Pts[Pi * 3 + 1]), FMath::Abs(P[2] - Pts[Pi * 3 + 2])) > 0.5)
+				{
+					Ex.Note_(FString::Printf(TEXT("%s BSP: render sections do not match the nodes (node %d), the map keeps dynamic lights"), *Pkg->Name, i));
+					Light.bValid = false;
+					break;
+				}
+			}
+		}
+		bBspLight = Light.bValid;
 	}
 	// triangulate
-	struct FGroup { TArray<double> Pos, Nrm, Uv; TArray<uint32> Idx; int32 Count = 0; TSet<int32> Surfs; uint32 Flags = 0; FString Mat; bool bSky = false; bool bCollisionOnly = false; };
+	struct FGroup { TArray<double> Pos, Nrm, Uv; TArray<float> LightUv; TArray<uint32> Idx; TArray<int32> Runs; int32 Count = 0; TSet<int32> Surfs; uint32 Flags = 0; FString Mat; bool bSky = false; bool bCollisionOnly = false; int32 Atlas = -1; };
 	TMap<FString, int32> GroupIndex;
 	TArray<FGroup> Groups;
 	TMap<int32, FString> MatCache;
 	int32 SkippedInvisible = 0, SkippedDegenerate = 0, CollisionOnly = 0;
+	// The polygons of one plane hang together at one node of the tree, UT2004 draws them together
+	TArray<int32> Head;
+	Head.Init(INDEX_NONE, Nn);
+	for (const FNodeR& N : Nodes) if (Head.IsValidIndex(N.Next)) Head[N.Next] = N.Next;
 	for (int32 i = 0; i < Nn; ++i)
 	{
+		if (Head[i] == INDEX_NONE)
+		{
+			Head[i] = i;
+			for (int32 j = Nodes[i].Next, Guard = 0; Nodes.IsValidIndex(j) && Guard < Nn; j = Nodes[j].Next, ++Guard) Head[j] = i;
+		}
+	}
+	// Without a sky zone there is no sky to see through them: UT2004 draws the sky surfaces like any other then (a second
+	// round, their collision stays marked as the sky's).
+	for (int32 Round = 0; Round < (bHasSky ? 1 : 2) * Nn; ++Round)
+	{
+		const int32 i = Round % Nn;
+		const bool bDrawnSky = Round >= Nn;
 		const FNodeR& N = Nodes[i];
 		const int32 Cnt = N.NVerts;
 		if (Cnt < 3) continue;
 		const FSurfR& Sf = Surfs[N.Surf];
+		if (bDrawnSky && (Sf.Flags & SkipFlags) != uint32(ArenaConvLevelLocal::PF_FakeBackdrop)) continue;
 		// invisible but solid (an invisible wall or floor): collision only, outside the sky zone
-		const bool bCollisionOnly = (Sf.Flags & SkipFlags) && !(Sf.Flags & NoCollisionFlags)
+		const bool bCollisionOnly = !bDrawnSky && (Sf.Flags & SkipFlags) && !(Sf.Flags & NoCollisionFlags)
 			&& !(SkyZone.IsValidIndex(N.Zone[1]) && SkyZone[N.Zone[1]]);
-		if ((Sf.Flags & SkipFlags) && !bCollisionOnly) { ++SkippedInvisible; continue; }
+		if ((Sf.Flags & SkipFlags) && !bCollisionOnly && !bDrawnSky) { ++SkippedInvisible; continue; }
 		CollisionOnly += bCollisionOnly ? 1 : 0;
 		// collision only primitives carry no material (and add no dependency)
 		const int32 MatKey = bCollisionOnly ? 0 : Sf.Mat;
@@ -1856,7 +2491,8 @@ FConvJson FConvMapExporter::ExportBsp(FConvPackage* Pkg, int32 ModelIdx, const F
 			++SkippedInvisible;
 			continue;
 		}
-		const uint32 Fl = bCollisionOnly ? Sf.Flags & uint32(ArenaConvLevelLocal::PF_Invisible | ArenaConvLevelLocal::PF_FakeBackdrop) : Sf.Flags & RenderFlags;
+		const uint32 Fl = bCollisionOnly ? Sf.Flags & uint32(ArenaConvLevelLocal::PF_Invisible | ArenaConvLevelLocal::PF_FakeBackdrop)
+			: (Sf.Flags & RenderFlags) | (bDrawnSky ? uint32(ArenaConvLevelLocal::PF_NotSolid) : 0u);
 		// polygon
 		TArray<double, TInlineAllocator<64>> Poly;
 		for (int32 k = 0; k < Cnt; ++k)
@@ -1881,7 +2517,10 @@ FConvJson FConvMapExporter::ExportBsp(FConvPackage* Pkg, int32 ModelIdx, const F
 		if (FMath::Sqrt(Nw[0] * Nw[0] + Nw[1] * Nw[1] + Nw[2] * Nw[2]) < 1e-6) { ++SkippedDegenerate; continue; }
 		// surfaces seen from a SkyZoneInfo's zone belong to the 3D sky box
 		const bool bSky = SkyZone.IsValidIndex(N.Zone[1]) && SkyZone[N.Zone[1]];
-		const FString Key = MatPath + FString::Printf(TEXT("|%u"), Fl) + (bSky ? TEXT("|sky") : TEXT("")) + (bCollisionOnly ? TEXT("|col") : TEXT(""));
+		// the lightmap atlas of the node's render section; -1 (unlit surfaces) is drawn at full brightness
+		const int32 Atlas = Light.bValid && !bCollisionOnly && Light.Sections.IsValidIndex(N.Section) && Light.Sections[N.Section].Atlas < Light.NumAtlases
+			? FMath::Max(Light.Sections[N.Section].Atlas, -1) : -1;
+		const FString Key = MatPath + FString::Printf(TEXT("|%u|%d"), Fl, Atlas) + (bSky ? TEXT("|sky") : TEXT("")) + (bCollisionOnly ? TEXT("|col") : TEXT(""));
 		int32* Gi = GroupIndex.Find(Key);
 		if (!Gi)
 		{
@@ -1890,6 +2529,7 @@ FConvJson FConvMapExporter::ExportBsp(FConvPackage* Pkg, int32 ModelIdx, const F
 			Gr.Mat = MatPath;
 			Gr.bSky = bSky;
 			Gr.bCollisionOnly = bCollisionOnly;
+			Gr.Atlas = Atlas;
 			Groups.Add(MoveTemp(Gr));
 			Gi = &GroupIndex.Add(Key, Groups.Num() - 1);
 		}
@@ -1902,16 +2542,55 @@ FConvJson FConvMapExporter::ExportBsp(FConvPackage* Pkg, int32 ModelIdx, const F
 		if (Sf.VTv >= 0 && Sf.VTv < Nvec) for (int32 c = 0; c < 3; ++c) Tv[c] = Vecs[Sf.VTv * 3 + c];
 		const FIntPoint Size = bCollisionOnly ? FIntPoint(256, 256) : TexSize(MatPath);
 		const uint32 B0 = Gr.Count;
+		// The stored coordinates are for the texture the level was built with. If its package has another size today, UT2004
+		// calculates them again (DM-1on1-Mixer: a grating of 256 x 256 texels, now 64 x 64 with a TexScaler, four times as fine).
+		bool bOtherSize = false;
+		double Shift[2] = { 0.0, 0.0 };
+		if (const FIntPoint Now = Light.bValid && !bCollisionOnly ? SurfaceTexSize(MatPath) : FIntPoint(0, 0); Now.X > 0 && Now.Y > 0 && Now == Size)
+		{
+			double Lo[4] = { DBL_MAX, DBL_MAX, DBL_MAX, DBL_MAX }, Hi[4] = { -DBL_MAX, -DBL_MAX, -DBL_MAX, -DBL_MAX };
+			bool bStored = true;
+			for (int32 k = 0; k < Cnt && bStored; ++k)
+			{
+				float Lp[3], Luv[2], Tuv[2];
+				bStored = Light.Vertex(N.Section, N.FirstVertex + k, Lp, Luv, Tuv) && FMath::IsFinite(Tuv[0]) && FMath::IsFinite(Tuv[1]);
+				const double* P = &Poly[k * 3];
+				const double Rx = P[0] - BaseP[0], Ry = P[1] - BaseP[1], Rz = P[2] - BaseP[2];
+				const double V[4] = { (Rx * Tu[0] + Ry * Tu[1] + Rz * Tu[2]) / Now.X, (Rx * Tv[0] + Ry * Tv[1] + Rz * Tv[2]) / Now.Y, Tuv[0], Tuv[1] };
+				for (int32 c = 0; c < 4 && bStored; ++c) { Lo[c] = FMath::Min(Lo[c], V[c]); Hi[c] = FMath::Max(Hi[c], V[c]); }
+			}
+			for (int32 c = 0; c < 2 && bStored; ++c)
+			{
+				const double Calculated = Hi[c] - Lo[c], Stored = Hi[c + 2] - Lo[c + 2];
+				bOtherSize |= Stored > 1e-3 && FMath::Abs(Calculated / Stored - 1.0) > 0.05;
+				Shift[c] = FMath::FloorToDouble(Lo[c]);
+			}
+		}
 		for (int32 k = 0; k < Cnt; ++k)
 		{
 			const double* P = &Poly[k * 3];
 			const double Rx = P[0] - BaseP[0], Ry = P[1] - BaseP[1], Rz = P[2] - BaseP[2];
 			Gr.Pos.Append({ P[0], P[1], P[2] });
 			Gr.Nrm.Append({ Normal[0], Normal[1], Normal[2] });
-			Gr.Uv.Add((Rx * Tu[0] + Ry * Tu[1] + Rz * Tu[2]) / double(Size.X));
-			Gr.Uv.Add((Rx * Tv[0] + Ry * Tv[1] + Rz * Tv[2]) / double(Size.Y));
+			// The render section has the texture coordinates UT2004 draws with: every polygon is shifted by whole repeats, which
+			// decides what a clamped texture (most skies) shows, and the scale is that of the whole material.
+			float Lp[3], Luv[2] = { 0.f, 0.f }, Tuv[2];
+			if (Light.bValid && !bCollisionOnly && Light.Vertex(N.Section, N.FirstVertex + k, Lp, Luv, Tuv) && FMath::IsFinite(Tuv[0]) && FMath::IsFinite(Tuv[1]) && !bOtherSize)
+			{
+				Gr.Uv.Append({ double(Tuv[0]), double(Tuv[1]) });
+			}
+			else
+			{
+				Gr.Uv.Add((Rx * Tu[0] + Ry * Tu[1] + Rz * Tu[2]) / double(Size.X) - (bOtherSize ? Shift[0] : 0.0));
+				Gr.Uv.Add((Rx * Tv[0] + Ry * Tv[1] + Rz * Tv[2]) / double(Size.Y) - (bOtherSize ? Shift[1] : 0.0));
+			}
+			if (Atlas >= 0)
+			{
+				Gr.LightUv.Append(Luv, 2);
+			}
 		}
 		const bool bFront = Nw[0] * Normal[0] + Nw[1] * Normal[1] + Nw[2] * Normal[2] > 0;
+		if (!bCollisionOnly && (Gr.Runs.Num() == 0 || Gr.Runs[Gr.Runs.Num() - 2] != Head[i])) Gr.Runs.Append({ Head[i], Gr.Idx.Num() });
 		for (int32 k = 1; k < Cnt - 1; ++k)
 		{
 			if (bFront) Gr.Idx.Append({ B0, B0 + k + 1, B0 + k });
@@ -1924,7 +2603,7 @@ FConvJson FConvMapExporter::ExportBsp(FConvPackage* Pkg, int32 ModelIdx, const F
 	{
 		const int32 C = CmpStr(A.Mat, B.Mat);
 		return C != 0 ? C < 0 : A.Flags != B.Flags ? A.Flags < B.Flags : A.bSky != B.bSky ? int32(A.bSky) < int32(B.bSky)
-			: int32(A.bCollisionOnly) < int32(B.bCollisionOnly);
+			: A.bCollisionOnly != B.bCollisionOnly ? int32(A.bCollisionOnly) < int32(B.bCollisionOnly) : A.Atlas < B.Atlas;
 	});
 	TArray<FConvPrim> Prims;
 	int64 Tris = 0, NVerts = 0;
@@ -1938,6 +2617,7 @@ FConvJson FConvMapExporter::ExportBsp(FConvPackage* Pkg, int32 ModelIdx, const F
 		for (int32 i = 0; i < Gr.Nrm.Num(); ++i) P.Normals[i] = (float)Gr.Nrm[i];
 		P.UVs.SetNumUninitialized(Gr.Uv.Num());
 		for (int32 i = 0; i < Gr.Uv.Num(); ++i) P.UVs[i] = (float)Gr.Uv[i];
+		P.LightUVs = Gr.LightUv;
 		P.Indices = Gr.Idx;
 		P.Material = Gr.Mat;
 		P.Extras = FConvJson::Object();
@@ -1946,6 +2626,14 @@ FConvJson FConvMapExporter::ExportBsp(FConvPackage* Pkg, int32 ModelIdx, const F
 		P.Extras.Set(TEXT("surface_count"), Gr.Surfs.Num());
 		if (Gr.bSky) P.Extras.Set(TEXT("sky_zone"), true);
 		if (Gr.bCollisionOnly) P.Extras.Set(TEXT("collision_only"), true);
+		else if (Light.bValid) P.Extras.Set(TEXT("lightmap"), Gr.Atlas);
+		if (!Gr.bCollisionOnly && (MayBlend(Gr.Mat) || (Gr.Flags & uint32(ArenaConvLevelLocal::PF_Translucent | ArenaConvLevelLocal::PF_Modulated | ArenaConvLevelLocal::PF_Additive | ArenaConvLevelLocal::PF_AlphaTexture))))
+		{
+			// see-through surfaces are drawn node by node: the node of the tree and the first index of its triangles, again and again
+			FConvJson Runs = FConvJson::Array();
+			for (const int32 V : Gr.Runs) Runs.Add(V);
+			P.Extras.Set(TEXT("nodes"), Runs);
+		}
 		if (Gr.bCollisionOnly && (Gr.Flags & ArenaConvLevelLocal::PF_FakeBackdrop)) P.Extras.Set(TEXT("fake_backdrop"), true);
 		Tris += Gr.Idx.Num() / 3;
 		NVerts += Gr.Pos.Num() / 3;
@@ -1975,25 +2663,39 @@ FConvJson FConvMapExporter::ExportBsp(FConvPackage* Pkg, int32 ModelIdx, const F
 	FConvJson Ml = FConvJson::Array();
 	for (const FString& M : MatList) Ml.Add(M);
 	Info.Set(TEXT("materials"), Ml);
-	// BSP tree for point -> zone queries (UModel::PointRegion): bsptree.bin = "AZT1", int32 nodes, int32 zones, then per node
-	// float plane[4] (normal, w in cm: dot(n, p) - w >= 0 is the front), int32 back, int32 front (-1 = leaf), uint8 zone[2]
-	// (back, front), 2 pad bytes
+	// BSP tree for point -> zone queries (UModel::PointRegion): bsptree.bin = "AZT2", int32 nodes, zones, leaves, entries, then
+	// per node float plane[4] (normal, w in cm: dot(n, p) - w >= 0 is the front), int32 back, int32 front (-1 = none), uint8
+	// zone[2] (back, front), uint8 flags (1: its surface is PF_FakeBackdrop, 2: it parts solid space behind it from open space in
+	// front; solid brushes that were added later have no zone 0 of their own), 1 pad byte, int32 leaf[2] (back, front, -1 = none);
+	// then per leaf an int32: the first of its entries (-1 = none), and the entries, int32: the "index" of an actor whose light
+	// reaches into the leaf (-1 after the last one of a leaf, -2 = not in the level any more)
 	if (ZoneActors.Num() > 0 && Nn > 0)
 	{
 		TArray<uint8> Tree;
-		Tree.Reserve(12 + int64(Nn) * 28);
+		const int32 NumLeaves = Light.bValid ? Light.Leaves.Num() : 0, NumEntries = Light.bValid ? Light.LeafLights.Num() : 0;
+		Tree.Reserve(20 + int64(Nn) * 36 + (int64(NumLeaves) + NumEntries) * 4);
 		auto Put = [&Tree](const void* Data, int32 Size) { Tree.Append((const uint8*)Data, Size); };
-		Put("AZT1", 4);
-		const int32 Counts[2] = { Nn, ZoneActors.Num() };
-		Put(Counts, 8);
+		Put("AZT2", 4);
+		const int32 Counts[4] = { Nn, ZoneActors.Num(), NumLeaves, NumEntries };
+		Put(Counts, 16);
 		for (const FNodeR& N : Nodes)
 		{
 			const float Pl[4] = { float(N.Plane[0]), float(N.Plane[1]), float(N.Plane[2]), float(N.Plane[3] * S) };
 			Put(Pl, 16);
 			const int32 Ch[2] = { N.Back, N.Front };
 			Put(Ch, 8);
-			const uint8 Z[4] = { N.Zone[0], N.Zone[1], 0, 0 };
+			const bool bSky = (Surfs[N.Surf].Flags & uint32(ArenaConvLevelLocal::PF_FakeBackdrop)) != 0;
+			const bool bParts = N.NVerts > 0 && (N.Flags & 0x21) == 0; // (NF_NotCsg, NF_IsNew)
+			const uint8 Z[4] = { N.Zone[0], N.Zone[1], uint8((bSky ? 1 : 0) | (bParts ? 2 : 0)), 0 };
 			Put(Z, 4);
+			Put(N.Leaf, 8);
+		}
+		Put(Light.Leaves.GetData(), NumLeaves * 4);
+		for (int32 i = 0; i < NumEntries; ++i)
+		{
+			const int32* Place = ActorPlaces.Find(Light.LeafLights[i]);
+			const int32 Entry = Light.LeafLights[i] == 0 ? -1 : Place ? *Place : -2;
+			Put(&Entry, 4);
 		}
 		if (FFileHelper::SaveArrayToFile(Tree, *(OutDir / TEXT("bsptree.bin"))))
 		{
@@ -2013,7 +2715,7 @@ FConvJson FConvMapExporter::ExportBsp(FConvPackage* Pkg, int32 ModelIdx, const F
 			Info.Set(TEXT("tree"), T);
 		}
 	}
-	Info.Set(TEXT("uv_note"), TEXT("u = dot(P - pBase, TextureU) / USize, v = dot(P - pBase, TextureV) / VSize (UE2 surfaces carry no PanU/PanV; panning is baked into pBase)"));
+	Info.Set(TEXT("uv_note"), TEXT("as stored in the render sections; without them u = dot(P - pBase, TextureU) / USize, v = dot(P - pBase, TextureV) / VSize"));
 	return Info;
 }
 
@@ -2058,6 +2760,16 @@ bool FConvMapExporter::Run()
 	ReadLevel(Pkg, ActorIdx, ModelIdx);
 	FConvJson Actors = FConvJson::Array();
 	TArray<FConvObject*> Objs;
+	LevelBrightness = 1.0;
+	for (int32 Ai : ActorIdx)
+	{
+		FConvObject* O = Pkg->GetObject(Ai - 1);
+		if (O && O->IsA(TEXT("LevelInfo")))
+		{
+			LevelBrightness = GN(O, TEXT("Brightness"), 1.0);
+			break;
+		}
+	}
 	for (int32 Ai : ActorIdx)
 	{
 		FConvObject* O = Pkg->GetObject(Ai - 1);
@@ -2066,6 +2778,7 @@ bool FConvMapExporter::Run()
 			Ex.Error(FString::Printf(TEXT("%s actor %s"), *MapName, *Pkg->RefName(Ai)), TEXT("bad export index"));
 			continue;
 		}
+		ActorPlaces.Add(Ai, Actors.A.Num());
 		Actors.Add(ActorRecord(O, Actors.A.Num()));
 		Objs.Add(O);
 	}
@@ -2101,7 +2814,8 @@ bool FConvMapExporter::Run()
 	FConvJson BspInfo;
 	if (ModelIdx)
 	{
-		BspInfo = ExportBsp(Pkg, ModelIdx, OutDir);
+		const bool bHasSky = Objs.ContainsByPredicate([](FConvObject* O) { return O->IsA(TEXT("SkyZoneInfo")); });
+		BspInfo = ExportBsp(Pkg, ModelIdx, OutDir, bHasSky);
 	}
 	Timings.Set(TEXT("bsp"), FConvJson::RoundTo(FPlatformTime::Seconds() - T, 3));
 	T = FPlatformTime::Seconds();
@@ -2170,6 +2884,27 @@ bool FConvMapExporter::Run()
 	Doc.Set(TEXT("level_info"), Level);
 	Doc.Set(TEXT("kill_z"), KillZ);
 	Doc.Set(TEXT("bsp"), BspInfo);
+	if (bBspLight || LitMeshes + LitTerrains > 0)
+	{
+		// lighting.bin: "ALT1", then the blobs the map refers to by file offset, 4 byte aligned: the mips of "atlases"
+		// (DXT blocks) and the vertex colours of "baked_light" (R, G, B, A bytes per vertex)
+		FConvJson Lt = FConvJson::Object();
+		Lt.Set(TEXT("file"), TEXT("lighting.bin"));
+		Lt.Set(TEXT("size"), LightBin.Num());
+		Lt.Set(TEXT("bsp"), bBspLight);
+		Lt.Set(TEXT("atlases"), LightAtlases);
+		Lt.Set(TEXT("lit_meshes"), LitMeshes);
+		Lt.Set(TEXT("lit_terrains"), LitTerrains);
+		Lt.Set(TEXT("note"), TEXT("pixel = texture * (2 * lightmap or vertex colour) with 8 bit gamma values, clamped; \"ambient\" of meshes adds to 2 * colour"));
+		if (LightBin.Num() == 0 || FFileHelper::SaveArrayToFile(LightBin, *(OutDir / TEXT("lighting.bin"))))
+		{
+			Doc.Set(TEXT("lighting"), Lt);
+		}
+		else
+		{
+			Ex.Error(FString::Printf(TEXT("%s lighting"), *MapName), TEXT("cannot write lighting.bin"));
+		}
+	}
 	Doc.Set(TEXT("markers"), M);
 	Doc.Set(TEXT("dependencies"), Deps);
 	Doc.Set(TEXT("actor_count"), Actors.A.Num());

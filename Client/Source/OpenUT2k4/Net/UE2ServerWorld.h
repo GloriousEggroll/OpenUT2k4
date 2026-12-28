@@ -93,6 +93,8 @@ private:
 		// the pawn last given (ClientRestart) and the weapons the client was told about
 		TWeakObjectPtr<AActor> RestartedPawn;
 		TSet<int32> WeaponsSet;
+		/** Hits on their shield that they know of (AWeap_Gauntlet::GetShieldHits). */
+		int32 ShieldHits = 0;
 		int32 ViewTargetActor = 0;
 		// driving (PlayerController.ServerDrive, Vehicle.VehicleFire / VehicleCeaseFire)
 		float DriveForward = 0.f;

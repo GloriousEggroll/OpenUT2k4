@@ -1,6 +1,7 @@
 // Output stage on the main submix: stereo fold of the 5.1 mix for stereo devices, and a peak limiter.
 
 #include "ArenaAudioOutput.h"
+#include "ArenaAudioPanner.h"
 #include "OpenUT2k4.h"
 #include "AudioDevice.h"
 #include "AudioDeviceManager.h"
@@ -35,6 +36,7 @@ namespace ArenaAudioOutputLocal
 		ECVF_Default);
 
 	int32 DeviceChannels = 0;
+	bool bStereo = false;
 	FDelegateHandle CreatedHandle;
 	TStrongObjectPtr<UArenaOutputStagePreset> Preset;
 
@@ -70,6 +72,7 @@ namespace ArenaAudioOutputLocal
 		TSoundEffectSubmixPtr Effect = USoundEffectPreset::CreateInstance<FSoundEffectSubmixInitData, FSoundEffectSubmix>(InitData, *Preset.Get());
 		Effect->SetEnabled(true);
 		Mixer->AddMainSubmixEffect(Effect);
+		bStereo = Mixer->GetNumDeviceChannels() == 2 || ShouldFold(Mixer->GetNumDeviceChannels());
 		UE_LOG(LogOpenUT2k4, Log, TEXT("Audio: output stage on device %u (%d mix channels, output device %d channels, stereo fold %s)"),
 			DeviceId, Mixer->GetNumDeviceChannels(), DeviceChannels, ShouldFold(Mixer->GetNumDeviceChannels()) ? TEXT("on") : TEXT("off"));
 	}
@@ -78,6 +81,11 @@ namespace ArenaAudioOutputLocal
 int32 ArenaAudioOutput::GetDeviceChannels()
 {
 	return ArenaAudioOutputLocal::DeviceChannels;
+}
+
+bool ArenaAudioOutput::IsStereo()
+{
+	return ArenaAudioOutputLocal::bStereo;
 }
 
 void ArenaAudioOutput::OnModuleStartup()
@@ -108,6 +116,7 @@ void ArenaAudioOutput::OnModuleStartup()
 	}
 #endif
 	CreatedHandle = FAudioDeviceManagerDelegates::OnAudioDeviceCreated.AddStatic(&Install);
+	ArenaAudioPanner::OnModuleStartup();
 }
 
 void ArenaAudioOutput::OnModuleShutdown()
@@ -117,6 +126,7 @@ void ArenaAudioOutput::OnModuleShutdown()
 	{
 		FAudioDeviceManagerDelegates::OnAudioDeviceCreated.Remove(CreatedHandle);
 		CreatedHandle.Reset();
+		ArenaAudioPanner::OnModuleShutdown();
 	}
 	Preset.Reset();
 }

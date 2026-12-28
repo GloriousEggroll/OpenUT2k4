@@ -4,9 +4,19 @@
 #include "ArenaONS_Vehicle.h"
 #include "ArenaAssets.h"
 #include "ArenaFX.h"
+#include "ArenaMapPart.h"
 #include "ArenaArt.h"
 #include "ArenaArtFX.h"
 #include "ArenaArtItems.h"
+#include "ArenaEmitters.h"
+#include "ArenaRuntimeContent.h"
+#include "ArenaRuntimeMap.h"
+#include "ArenaHitBoxes.h"
+#include "ArenaScriptEffects.h"
+#include "ArenaSounds.h"
+#include "ArenaUE2Effects.h"
+#include "ArenaUE2World.h"
+#include "Components/PoseableMeshComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
@@ -31,9 +41,18 @@ namespace ArenaONSNode
 	constexpr float NodeHealth = 1000.f;
 	constexpr float CoreHealth = 2500.f;
 	constexpr float BuildTime = 10.f;
+	/** Of ONSPowerNodeEnergySphere above the node's Location, in UE2 units. */
+	constexpr double SphereHeight = 370.0;
+	/** So long the energy gathers before the sphere is there, and so long what is left of a node or core stays as it is (s). */
+	constexpr float StageTime = 2.f;
 	const FLinearColor NeutralColor(0.75f, 0.8f, 0.9f);
 	const FLinearColor MetalColor(0.11f, 0.12f, 0.14f);
 	const FLinearColor TrimColor(0.32f, 0.34f, 0.38f);
+
+	const TCHAR* ClassOf(bool bCore)
+	{
+		return bCore ? TEXT("Onslaught.ONSPowerCoreRed") : TEXT("Onslaught.ONSPowerNodeNeutral");
+	}
 
 	FLinearColor TeamOrNeutral(int32 Team)
 	{
@@ -60,6 +79,9 @@ AArenaONS_PowerNode::AArenaONS_PowerNode()
 	Root = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
 	Root->SetMobility(EComponentMobility::Movable);
 	RootComponent = Root;
+
+	Middle = CreateDefaultSubobject<USceneComponent>(TEXT("Middle"));
+	Middle->SetupAttachment(Root);
 
 	Solid = CreateDefaultSubobject<UCapsuleComponent>(TEXT("Solid"));
 	Solid->SetupAttachment(Root);
@@ -112,14 +134,37 @@ void AArenaONS_PowerNode::InitNode(UArenaRules_ONS* InRules, int32 InIndex, bool
 void AArenaONS_PowerNode::BeginPlay()
 {
 	Super::BeginPlay();
+	Middle->SetWorldLocation(GetPlace());
 	BuildModel();
 	UpdateCollision();
 	UpdateLook();
+	SyncHum();
+}
+
+void AArenaONS_PowerNode::SetMapPlace(const FVector& Location, const FRotator& Rotation)
+{
+	bMapPlace = true;
+	MapPlace = Location;
+	MapTurn = Rotation;
 }
 
 FVector AArenaONS_PowerNode::GetAimPoint() const
 {
+	if (bMapPlace)
+	{
+		return MapPlace + FVector(0.0, 0.0, bIsCore ? 0.0 : SphereHeight * ArenaUE2World::Scale); // (AIShootOffset)
+	}
 	return GetActorLocation() + FVector(0.f, 0.f, bIsCore ? 330.f : 250.f);
+}
+
+FVector AArenaONS_PowerNode::GetLinkPoint() const
+{
+	return bMapPlace ? GetAimPoint() : GetActorLocation() + FVector(0.f, 0.f, bIsCore ? 380.f : 270.f);
+}
+
+FVector AArenaONS_PowerNode::GetMeterPoint() const
+{
+	return bMapPlace ? GetAimPoint() + FVector(0.0, 0.0, bIsCore ? 480.0 : 230.0) : GetActorLocation() + FVector(0.f, 0.f, bIsCore ? 800.f : 480.f);
 }
 
 void AArenaONS_PowerNode::AddLink(AArenaONS_PowerNode* Other)
@@ -152,11 +197,17 @@ void AArenaONS_PowerNode::ResetNode(int32 InCoreTeam)
 	Builder.Reset();
 	LastAttacker.Reset();
 	BuildRateBonus = 0.f;
+	TGuardValue<bool> Guard(bResetting, true);
 	if (bIsCore)
 	{
 		Health = MaxHealth;
 		BuildProgress = 1.f;
+		const bool bAgain = Stage == EArenaONS_Stage::Active && HasActorBegunPlay();
 		SetState(EArenaONS_NodeState::Active, InCoreTeam);
+		if (bAgain)
+		{
+			PlayStageSound(TEXT("ConstructedSound"), 5.f); // (PowerCoreActive, for both cores when a round begins)
+		}
 	}
 	else
 	{
@@ -170,11 +221,180 @@ void AArenaONS_PowerNode::SetState(EArenaONS_NodeState NewState, int32 NewTeam)
 {
 	State = NewState;
 	Team = NewState == EArenaONS_NodeState::Neutral ? ArenaTeam::None : NewTeam;
+	if (Team != ArenaTeam::None)
+	{
+		LookTeam = Team;
+	}
+	if (!bNetDriven)
+	{
+		// (what follows a destroyed node after a while is up to TickStage)
+		const bool bBroken = Stage == EArenaONS_Stage::Active || Stage == EArenaONS_Stage::Building || Stage == EArenaONS_Stage::Starts;
+		SetStage(NewState == EArenaONS_NodeState::Active ? EArenaONS_Stage::Active : NewState == EArenaONS_NodeState::Constructing ? EArenaONS_Stage::Starts
+			: bBroken && Health <= 0.f && !bResetting ? EArenaONS_Stage::Destroyed : EArenaONS_Stage::Neutral);
+	}
 	UpdateCollision();
 	UpdateLook();
 }
 
-void AArenaONS_PowerNode::SetNetState(EArenaONS_NodeState NewState, int32 NewTeam, float NewHealth, float NewMaxHealth, bool bDamaged)
+FVector AArenaONS_PowerNode::GetPlace() const
+{
+	return bMapPlace ? MapPlace : GetActorLocation() + FVector(0.0, 0.0, (bIsCore ? 150.0 : 30.0) * ArenaUE2World::Scale); // (its CollisionHeight)
+}
+
+bool AArenaONS_PowerNode::PlayStageSound(const TCHAR* Property, float Volume, bool bCentred) const
+{
+	FArenaUE2ActorDesc Class;
+	const FString Path = ArenaUE2Effects::GetAnyClassDesc(ClassOf(bIsCore), Class) ? Class.Props.Str(Property) : FString();
+	USoundBase* Sound = Path.IsEmpty() ? nullptr : ArenaRuntimeContent::LoadSoundByObjectPath(Path);
+	if (Sound)
+	{
+		ArenaSounds::Play(GetWorld(), Sound, GetPlace(), Volume, ArenaSounds::DefaultRadius, 1.f, bCentred);
+	}
+	return Sound != nullptr;
+}
+
+void AArenaONS_PowerNode::SyncHum()
+{
+	// (Starts and a destroyed node: it goes on as before)
+	if (GetNetMode() == NM_DedicatedServer || !HasActorBegunPlay() || Stage == EArenaONS_Stage::Starts || (Stage == EArenaONS_Stage::Destroyed && !bIsCore))
+	{
+		return;
+	}
+	const TCHAR* const Property = Stage == EArenaONS_Stage::Active ? TEXT("ActiveSound") : Stage == EArenaONS_Stage::Building ? TEXT("HealingSound")
+		: Stage == EArenaONS_Stage::Neutral ? TEXT("NeutralSound") : nullptr;
+	FArenaUE2ActorDesc Class;
+	const FString Sound = Property && !IsHidden() && ArenaUE2Effects::GetAnyClassDesc(ClassOf(bIsCore), Class) ? Class.Props.Str(Property) : FString();
+	if (!Sound.IsEmpty())
+	{
+		AArenaAmbientSound::Play(Hum, *Middle, { Sound, HumRadius >= 0.f ? HumRadius : float(Class.Props.Num(TEXT("SoundRadius"), 64.0)),
+			uint8(HumVolume >= 0.f ? HumVolume : Class.Props.Num(TEXT("SoundVolume"), 128.0)), 64 });
+	}
+	else if (Hum.IsValid())
+	{
+		Hum->Destroy();
+		Hum.Reset();
+	}
+}
+
+void AArenaONS_PowerNode::SetStage(EArenaONS_Stage New)
+{
+	if (New == Stage)
+	{
+		return;
+	}
+	const bool bFirst = Stage == EArenaONS_Stage::None;
+	Stage = New;
+	bDead = false;
+	UWorld* World = GetWorld();
+	StageStart = World ? World->GetTimeSeconds() : 0.f;
+	if (!World || GetNetMode() == NM_DedicatedServer || !HasActorBegunPlay() || IsHidden())
+	{
+		return;
+	}
+	SyncHum();
+	const FVector At = GetPlace(), Up(0.0, 0.0, ArenaUE2World::Scale);
+	if (New == EArenaONS_Stage::Active)
+	{
+		if (MapBreach.IsValid())
+		{
+			MapBreach->Destroy();
+		}
+		if (!PlayStageSound(TEXT("ConstructedSound"), 5.f) && !bIsCore && !bFirst)
+		{
+			ArenaAssets::PlaySoundAt(this, TEXT("S_Flag_Captured"), GetActorLocation(), 1.f, 1.1f);
+			ArenaFX::SpawnExplosion(World, GetAimPoint(), TeamOrNeutral(Team), 350.f, TEXT("Explosion.Rocket"));
+		}
+	}
+	else if (New == EArenaONS_Stage::Starts)
+	{
+		if (!bNetDriven && !PlayStageSound(TEXT("StartConstructionSound"), 5.f)) // (a server sends this one itself)
+		{
+			ArenaAssets::PlaySoundAt(this, TEXT("S_Pickup_Power"), GetActorLocation(), 1.f, 0.8f);
+		}
+		UArenaScriptEffects::SpawnAt(this, LookTeam == 0 ? TEXT("Onslaught.ONSRedEnergyEffect") : TEXT("Onslaught.ONSBlueEnergyEffect"), At - Up * 20.0, MapTurn);
+	}
+	else if (New == EArenaONS_Stage::Destroyed)
+	{
+		bool bShown = false;
+		if (bIsCore)
+		{
+			MapBreach = ArenaUE2Effects::SpawnEmitter(World, TEXT("Onslaught.ONSPowerCoreBreachEffect"), At, MapTurn, 0.f);
+			bShown = MapBreach.IsValid();
+		}
+		else
+		{
+			bShown = UArenaScriptEffects::SpawnAt(this, TEXT("Onslaught.ONSSmallVehicleExplosionEffect"), At + Up * 200.0, MapTurn);
+		}
+		if (!bShown)
+		{
+			ArenaFX::SpawnExplosion(World, GetAimPoint(), TeamOrNeutral(LookTeam), bIsCore ? 900.f : 500.f, TEXT("Explosion.Rocket"));
+		}
+		// (PlayerController.ClientPlaySound for the core: everybody hears it as if it were at his own place)
+		if (!PlayStageSound(TEXT("DestroyedSound"), bIsCore ? 1.f : 5.f, bIsCore))
+		{
+			ArenaAssets::PlaySoundAt(this, TEXT("S_ExplosionBig"), GetAimPoint(), 1.5f, bIsCore ? 0.7f : 0.9f);
+		}
+	}
+}
+
+void AArenaONS_PowerNode::TickStage()
+{
+	const float Now = GetWorld()->GetTimeSeconds();
+	const bool bOver = Now >= StageStart + StageTime;
+	if (Stage == EArenaONS_Stage::Destroyed && bIsCore && bOver && !bDead)
+	{
+		// (DestroyedCore: DeadStaticMesh)
+		bDead = true;
+		UpdateLook();
+	}
+	if (!bNetDriven && bOver && !bIsCore && (Stage == EArenaONS_Stage::Starts || Stage == EArenaONS_Stage::Destroyed))
+	{
+		SetStage(Stage == EArenaONS_Stage::Starts ? EArenaONS_Stage::Building : EArenaONS_Stage::Neutral);
+		UpdateCollision();
+		UpdateLook();
+	}
+	if (MapHeal.IsValid() && Now - LastHealTime > 0.5f)
+	{
+		MapHeal->Destroy(); // (what hums there goes with it)
+	}
+}
+
+bool AArenaONS_PowerNode::IsUnderAttack() const
+{
+	// (ONSOnslaughtGame.Timer and LastAttackExpirationTime)
+	return bNetDriven ? bNetUnderAttack : GetWorld() && LastDamageTime > 0.f && GetWorld()->GetTimeSeconds() - LastDamageTime < 5.f;
+}
+
+bool AArenaONS_PowerNode::FindShot(const FVector& From, const FVector& To, const FVector& Extent, double& OutTime, FVector& OutNormal) const
+{
+	UPrimitiveComponent* const Hits[] = { SphereHit, ShieldHit };
+	return ArenaHitBoxes::Find(Hits, From, To, Extent, OutTime, OutNormal);
+}
+
+void AArenaONS_PowerNode::HitShield(float Damage, const AController* By)
+{
+	const APlayerController* PC = Cast<APlayerController>(By);
+	if (!PC || !PC->IsLocalController() || !GetWorld())
+	{
+		return;
+	}
+	// for five seconds every hit, then every 200 points of damage
+	const float Now = GetWorld()->GetTimeSeconds();
+	ShieldDamage = Now < ShieldStart + 5.f ? 0.f : ShieldDamage + Damage;
+	if (Now >= ShieldStart + 5.f && ShieldDamage <= 200.f)
+	{
+		return;
+	}
+	ShieldDamage = FMath::Max(ShieldDamage - 200.f, 0.f);
+	FArenaUE2ActorDesc Class;
+	if (USoundBase* Sound = ArenaUE2Effects::GetAnyClassDesc(TEXT("Onslaught.ONSPowerCoreShield"), Class)
+		? ArenaRuntimeContent::LoadSoundByObjectPath(Class.Props.Str(TEXT("ShieldHitSound"))) : nullptr)
+	{
+		ArenaSounds::Play(GetWorld(), Sound, GetPlace(), 1.f, ArenaSounds::DefaultRadius, 1.f, true);
+	}
+}
+
+void AArenaONS_PowerNode::SetNetState(EArenaONS_NodeState NewState, int32 NewTeam, float NewHealth, float NewMaxHealth, bool bDamaged, EArenaONS_Stage NewStage)
 {
 	bNetDriven = true;
 	UWorld* World = GetWorld();
@@ -191,27 +411,18 @@ void AArenaONS_PowerNode::SetNetState(EArenaONS_NodeState NewState, int32 NewTea
 	{
 		LastDamageTime = World->GetTimeSeconds();
 	}
+	SyncHum(); // (the server may have switched it off or on)
 	const int32 NewTeamValue = NewState == EArenaONS_NodeState::Neutral ? ArenaTeam::None : NewTeam;
-	if (OldState == NewState && OldTeam == NewTeamValue)
+	if (OldState == NewState && OldTeam == NewTeamValue && Stage == NewStage)
 	{
 		return;
 	}
+	if (NewTeam == 0 || NewTeam == 1)
+	{
+		LookTeam = NewTeam; // (Starts: it has a team, though it isn't there yet)
+	}
+	SetStage(NewStage);
 	SetState(NewState, NewTeam);
-	if (!World || !HasActorBegunPlay())
-	{
-		return;
-	}
-	// the effects the local rules play for the same events (Tick: built, TakeDamage: destroyed)
-	if (NewState == EArenaONS_NodeState::Active && OldState == EArenaONS_NodeState::Constructing)
-	{
-		ArenaAssets::PlaySoundAt(this, TEXT("S_Flag_Captured"), GetActorLocation(), 1.f, 1.1f);
-		ArenaFX::SpawnExplosion(World, GetAimPoint(), TeamOrNeutral(Team), 350.f, TEXT("Explosion.Rocket"));
-	}
-	else if (OldState == EArenaONS_NodeState::Active && NewState == EArenaONS_NodeState::Neutral)
-	{
-		ArenaFX::SpawnExplosion(World, GetAimPoint(), TeamOrNeutral(OldTeam), bIsCore ? 900.f : 500.f, TEXT("Explosion.Rocket"));
-		ArenaAssets::PlaySoundAt(this, TEXT("S_ExplosionBig"), GetAimPoint(), 1.5f, bIsCore ? 0.7f : 0.9f);
-	}
 }
 
 void AArenaONS_PowerNode::UpdateCollision()
@@ -220,8 +431,14 @@ void AArenaONS_PowerNode::UpdateCollision()
 	{
 		return;
 	}
-	const bool bSolid = bIsCore || State != EArenaONS_NodeState::Neutral;
+	// (the core of a map is as solid as its mesh, MapBody)
+	const bool bThere = Stage == EArenaONS_Stage::Active || Stage == EArenaONS_Stage::Building;
+	const bool bSolid = bIsCore ? !bMapModel : bThere;
 	Solid->SetCollisionEnabled(bSolid ? ECollisionEnabled::QueryAndPhysics : ECollisionEnabled::NoCollision);
+	if (SphereHit)
+	{
+		SphereHit->SetCollisionEnabled(bThere ? ECollisionEnabled::QueryOnly : ECollisionEnabled::NoCollision);
+	}
 }
 
 bool AArenaONS_PowerNode::StartConstruction(int32 InTeam, AController* By)
@@ -234,7 +451,6 @@ bool AArenaONS_PowerNode::StartConstruction(int32 InTeam, AController* By)
 	BuildProgress = 0.f;
 	Health = MaxHealth * 0.1f;
 	SetState(EArenaONS_NodeState::Constructing, InTeam);
-	ArenaAssets::PlaySoundAt(this, TEXT("S_Pickup_Power"), GetActorLocation(), 1.f, 0.8f);
 	if (UArenaRules_ONS* R = Rules.Get())
 	{
 		R->NotifyConstructionStarted(this, By);
@@ -260,6 +476,27 @@ void AArenaONS_PowerNode::ReceiveLink(float Amount, AController* By)
 		return;
 	}
 	const UWorld* World = GetWorld();
+	const bool bThere = Stage == EArenaONS_Stage::Active || Stage == EArenaONS_Stage::Building;
+	if (World && bThere && Health < MaxHealth)
+	{
+		// (ONSPowerCore.HealDamage)
+		LastHealTime = World->GetTimeSeconds();
+		if (!MapHeal.IsValid() && GetNetMode() != NM_DedicatedServer)
+		{
+			MapHeal = ArenaUE2Effects::SpawnEmitter(GetWorld(), TEXT("Onslaught.ONSNodeHealEffect"), GetPlace() + FVector(0.0, 0.0, 363.0 * ArenaUE2World::Scale), MapTurn, 0.f);
+			FArenaUE2ActorDesc Class, Effect;
+			if (MapHeal.IsValid() && ArenaUE2Effects::GetAnyClassDesc(ClassOf(bIsCore), Class) && ArenaUE2Effects::GetAnyClassDesc(TEXT("Onslaught.ONSNodeHealEffect"), Effect))
+			{
+				AArenaAmbientSound::Play(HealHum, *MapHeal->GetRootComponent(), { Class.Props.Str(TEXT("HealingSound")), float(Effect.Props.Num(TEXT("SoundRadius"), 64.0)),
+					uint8(Effect.Props.Num(TEXT("SoundVolume"), 128.0)), 64 });
+			}
+		}
+	}
+	else if (World && bThere && World->GetTimeSeconds() - LastHealTime < 0.5f)
+	{
+		LastHealTime = -100.f; // (once)
+		PlayStageSound(TEXT("HealedSound"), 5.f);
+	}
 	if (State == EArenaONS_NodeState::Constructing)
 	{
 		// Each beam tick keeps a construction speed bonus alive for a moment.
@@ -294,10 +531,9 @@ float AArenaONS_PowerNode::TakeDamage(float DamageAmount, FDamageEvent const& Da
 	}
 	if (AttackerTeam == Team || !IsAttackableBy(AttackerTeam))
 	{
-		// Shielded: a small spark so the shooter sees it does nothing.
-		if (World && FMath::FRand() < 0.15f)
+		if (IsShielded())
 		{
-			ArenaFX::SpawnImpact(World, GetAimPoint(), FVector::UpVector, TeamOrNeutral(Team), 30.f, TEXT("Impact.ShockBall"));
+			HitShield(DamageAmount, EventInstigator);
 		}
 		return 0.f;
 	}
@@ -317,10 +553,11 @@ float AArenaONS_PowerNode::TakeDamage(float DamageAmount, FDamageEvent const& Da
 	if (Health <= 0.f)
 	{
 		Health = 0.f;
-		ArenaFX::SpawnExplosion(World, GetAimPoint(), TeamOrNeutral(Team), bIsCore ? 900.f : 500.f, TEXT("Explosion.Rocket"));
-		ArenaAssets::PlaySoundAt(this, TEXT("S_ExplosionBig"), GetAimPoint(), 1.5f, bIsCore ? 0.7f : 0.9f);
 		if (bIsCore)
 		{
+			SetStage(EArenaONS_Stage::Destroyed);
+			UpdateCollision();
+			UpdateLook();
 			if (UArenaRules_ONS* R = Rules.Get())
 			{
 				R->NotifyCoreDestroyed(this, EventInstigator);
@@ -399,8 +636,6 @@ void AArenaONS_PowerNode::Tick(float DeltaSeconds)
 			{
 				BuildProgress = 1.f;
 				SetState(EArenaONS_NodeState::Active, Team);
-				ArenaAssets::PlaySoundAt(this, TEXT("S_Flag_Captured"), GetActorLocation(), 1.f, 1.1f);
-				ArenaFX::SpawnExplosion(World, GetAimPoint(), TeamOrNeutral(Team), 350.f, TEXT("Explosion.Rocket"));
 				if (UArenaRules_ONS* R = Rules.Get())
 				{
 					R->NotifyNodeBuilt(this, Builder.Get());
@@ -409,9 +644,19 @@ void AArenaONS_PowerNode::Tick(float DeltaSeconds)
 		}
 	}
 
+	if (World)
+	{
+		TickStage();
+	}
+
 	// ---- visuals (everywhere) ----
 	if (!bModelBuilt)
 	{
+		return;
+	}
+	if (bMapModel)
+	{
+		TickMapModel(DeltaSeconds);
 		return;
 	}
 	const bool bActive = State == EArenaONS_NodeState::Active;
@@ -539,7 +784,12 @@ void AArenaONS_PowerNode::BuildModel()
 	auto Metal = [this]() { return ArenaAssets::MakeSurface(this, MetalColor, 0.35f, 0.85f); };
 	auto Trim = [this]() { return ArenaAssets::MakeSurface(this, TrimColor, 0.45f, 0.6f); };
 
-	bArtModel = BuildArtModel();
+	bMapModel = bMapPlace && BuildMapModel();
+	bArtModel = !bMapModel && BuildArtModel();
+	if (bMapModel)
+	{
+		return; // (the HUD shows its health)
+	}
 	if (bArtModel)
 	{
 		// imported model built; only the health bar below is shared
@@ -762,6 +1012,229 @@ void AArenaONS_PowerNode::UpdateArtLook()
 	}
 }
 
+// ---------------------------------------------------------------------------------------------
+// The model of a UT2004 map's node or core: ONSPowerCore, ONSPowerNode and the actors they spawn
+// ---------------------------------------------------------------------------------------------
+
+namespace ArenaONSNode
+{
+	#define ONS_STRUCTURE(Name) TEXT("Materials/ONSstructureTextures/") TEXT(Name)
+	const TCHAR* const BuildSkin[2] = { ONS_STRUCTURE("CoreConstructionRed"), ONS_STRUCTURE("CoreConstructionBlue") };
+	const TCHAR* const NoSkin = ONS_STRUCTURE("CoreGroup_InvisibleFinal");
+	const TCHAR* const CoreLightSkin = ONS_STRUCTURE("CoreGroup_CoreLightShader");
+	const TCHAR* const CoreEnergySkin[2] = { ONS_STRUCTURE("CoreGroup_CoreEnergyShaderRed"), ONS_STRUCTURE("CoreEnergyShaderBlue") };
+	const TCHAR* const NodeFlareSkin[2] = { ONS_STRUCTURE("CoreGroup_powerNodeUpperFLAREredFinal"), ONS_STRUCTURE("CoreGroup_powerNodeUpperFLAREblueFinal") };
+	const TCHAR* const NodeBeamSkin[2] = { ONS_STRUCTURE("CoreBreachGroup_powerNodeBeamREDfb"), ONS_STRUCTURE("CoreBreachGroup_PowerNodeBeamBLUEfb") };
+	const TCHAR* const NodeCoilSkin[2] = { ONS_STRUCTURE("CoreBreachGroup_PowerNodeREDfb"), ONS_STRUCTURE("CoreBreachGroup_PowerNodeBlueFB") };
+	#undef ONS_STRUCTURE
+	const TCHAR* const BlueShieldSkin = TEXT("Materials/AW-ShieldShaders/Shaders_BlueShieldFinal"); // (the mesh's own is the red one)
+	const TCHAR* const CoreMesh = TEXT("StaticMeshes/VMStructures/CoreGroup_CoreDivided");
+	const TCHAR* const DeadCoreMesh = TEXT("StaticMeshes/VMStructures/CoreGroup_coreDead");
+	const TCHAR* const NodeMesh = TEXT("StaticMeshes/VMStructures/CoreGroup_powerNodeBaseSM");
+}
+
+bool AArenaONS_PowerNode::BuildMapModel()
+{
+	UStaticMesh* Body = ArenaArt::Load<UStaticMesh>(bIsCore ? CoreMesh : NodeMesh);
+	if (!Body)
+	{
+		return false;
+	}
+	const auto At = [this](const FVector& Offset, const FVector& Scale, const FVector& PrePivot) { return AArenaMapPart::MeshPlace(MapPlace, MapTurn, Offset, Scale, PrePivot); };
+	MapBody = NewObject<UStaticMeshComponent>(this, TEXT("MapBody"));
+	MapBody->SetStaticMesh(Body);
+	AArenaMapPart::SetUpMesh(*MapBody);
+	MapBody->SetupAttachment(Root);
+	MapBody->SetUsingAbsoluteLocation(true);
+	MapBody->SetUsingAbsoluteRotation(true);
+	MapBody->SetUsingAbsoluteScale(true);
+	MapBody->SetRelativeTransform(bIsCore ? FTransform(MapTurn, MapPlace) : At(FVector::ZeroVector, FVector(2.0), FVector(0.0, 0.0, 25.0)));
+	// as solid as in UE2
+	const FString BodyPath = bIsCore ? TEXT("VMStructures.CoreGroup.CoreDivided") : TEXT("VMStructures.CoreGroup.powerNodeBaseSM");
+	bool bBox = false, bLine = false;
+	if (UStaticMesh* Model = ArenaRuntimeContent::LoadStaticMeshCollisionModel(BodyPath, bBox, bLine))
+	{
+		MapBodyModel = NewObject<UStaticMeshComponent>(this, TEXT("MapBodyModel"));
+		MapBodyModel->SetStaticMesh(Model);
+		AArenaMapPart::SetUpMesh(*MapBodyModel);
+		MapBodyModel->SetCollisionProfileName(UCollisionProfile::BlockAll_ProfileName);
+		MapBodyModel->CanCharacterStepUpOn = ECB_Yes;
+		MapBodyModel->SetVisibility(false);
+		MapBodyModel->SetHiddenInGame(true);
+		MapBodyModel->SetCastShadow(false);
+		MapBodyModel->bVisibleInRayTracing = false;
+		MapBodyModel->SetupAttachment(MapBody);
+	}
+	MapBody->SetCollisionProfileName(UCollisionProfile::BlockAll_ProfileName);
+	ArenaRuntimeMap::ApplyUE2MeshCollision(MapBody, MapBodyModel, bBox, bLine, true, true);
+	// (but it is an actor, no part of the map's geometry: no camera stops at it, PlayerController.CalcBehindView)
+	MapBody->SetCollisionResponseToChannel(ECC_Camera, ECR_Ignore);
+	MapBody->RegisterComponent();
+	if (MapBodyModel)
+	{
+		MapBodyModel->SetCollisionResponseToChannel(ECC_Camera, ECR_Ignore);
+		MapBodyModel->RegisterComponent();
+	}
+	if (!bIsCore)
+	{
+		// the cylinder of the energy sphere
+		const double Radius = 90.0 * ArenaUE2World::Scale;
+		Solid->SetCapsuleSize(Radius, Radius);
+		Solid->SetWorldLocation(GetAimPoint());
+	}
+	// what shots meet: the cylinders of ONSPowerNodeEnergySphere, ONSPowerCoreShield and ONSPowerNodeShield
+	const auto AddHit = [this](const FVector& Offset, const FVector2D& Size)
+	{
+		USceneComponent* Place = NewObject<USceneComponent>(this);
+		Place->SetupAttachment(Root);
+		Place->SetUsingAbsoluteLocation(true);
+		Place->SetRelativeLocation(MapPlace + Offset * ArenaUE2World::Scale);
+		Place->RegisterComponent();
+		UStaticMeshComponent* Part = ArenaHitBoxes::AttachCylinder(*Place, Size, *this);
+		Part->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		return Part;
+	};
+	if (!bIsCore)
+	{
+		SphereHit = AddHit(FVector(0.0, 0.0, SphereHeight), FVector2D(90.0, 75.0));
+		Solid->SetCollisionResponseToChannel(ECC_Weapon, ECR_Ignore);
+		Solid->SetCollisionResponseToChannel(ECC_Projectile, ECR_Ignore);
+		Solid->SetCollisionResponseToChannel(ECC_WorldStatic, ECR_Ignore);
+	}
+	ShieldHit = bIsCore ? AddHit(FVector::ZeroVector, FVector2D(215.0, 190.0)) : AddHit(FVector(0.0, 0.0, 220.0), FVector2D(100.0, 200.0));
+	if (GetNetMode() != NM_DedicatedServer)
+	{
+		MapEnergy = AArenaMapPart::Spawn(*this, bIsCore ? TEXT("StaticMeshes/VMStructures/CoreGroup_COREenergy") : TEXT("SkeletalMeshes/ONSWeapons-A/PowerNode"),
+			At(FVector(0.0, 0.0, bIsCore ? 0.0 : SphereHeight), FVector::OneVector, FVector::ZeroVector));
+		MapShield = AArenaMapPart::Spawn(*this, TEXT("StaticMeshes/AW-ShieldShaders/ONS_EnergonShield"),
+			bIsCore ? At(FVector::ZeroVector, FVector(2.0, 2.0, 1.0), FVector(0.0, 0.0, -250.0)) : At(FVector(0.0, 0.0, 220.0), FVector::OneVector, FVector(0.0, 0.0, -220.0)), false);
+	}
+	Light->SetVisibility(false);
+	return true;
+}
+
+void AArenaONS_PowerNode::UpdateMapLook()
+{
+	const bool bOurs = Team == 0 || Team == 1;
+	const int32 T = (bOurs ? Team : LookTeam) == 1 ? 1 : 0;
+	const bool bActive = bOurs && Stage == EArenaONS_Stage::Active, bBuilding = bOurs && Stage == EArenaONS_Stage::Building;
+	const auto Skin = [this](int32 Slot, const TCHAR* Material) { MapBody->SetMaterial(Slot, Material ? ArenaArtItems::LoadMaterial(Material) : nullptr); };
+	// (null: the mesh's own material, the same as the class's)
+	if (bIsCore)
+	{
+		if (UStaticMesh* Body = ArenaArt::Load<UStaticMesh>(Stage == EArenaONS_Stage::Destroyed && bDead ? DeadCoreMesh : CoreMesh))
+		{
+			MapBody->SetStaticMesh(Body);
+		}
+		Skin(0, bBuilding ? BuildSkin[T] : nullptr);
+		Skin(1, bActive ? CoreLightSkin : bBuilding ? NoSkin : nullptr);
+	}
+	else
+	{
+		Skin(1, bActive || bBuilding || (Stage == EArenaONS_Stage::Destroyed && LookTeam != ArenaTeam::None) ? NodeFlareSkin[T] : nullptr);
+	}
+	if (MapEnergy)
+	{
+		MapEnergy->SetActorHiddenInGame(!(bActive || (bBuilding && !bIsCore)));
+		if (bIsCore)
+		{
+			MapEnergy->SetSkin(0, CoreEnergySkin[T]);
+		}
+		else
+		{
+			MapEnergy->SetSkin(0, bBuilding ? BuildSkin[T] : nullptr);
+			MapEnergy->SetSkin(1, bBuilding ? NoSkin : NodeFlareSkin[T]);
+			MapEnergy->SetSkin(2, bBuilding ? NoSkin : NodeBeamSkin[T]);
+			MapEnergy->SetSkin(3, bBuilding ? NoSkin : NodeCoilSkin[T]);
+		}
+	}
+	// (ONSPowerCore.CheckShield)
+	const bool bOpen = bOurs && IsAttackableBy(1 - T);
+	if (MapShield)
+	{
+		const bool bShielded = IsShielded();
+		if (bShielded && MapShield->IsHidden())
+		{
+			ShieldStart = GetWorld()->GetTimeSeconds();
+		}
+		MapShield->SetActorHiddenInGame(!bShielded);
+		MapShield->SetSkin(0, T == 1 ? BlueShieldSkin : nullptr);
+	}
+	if (ShieldHit)
+	{
+		ShieldHit->SetCollisionEnabled(IsShielded() ? ECollisionEnabled::QueryOnly : ECollisionEnabled::NoCollision);
+	}
+	const int32 Beams = bOpen && bActive ? T : -1;
+	if (Beams != MapBeamsTeam)
+	{
+		if (MapBeams)
+		{
+			MapBeams->Destroy();
+			MapBeams = nullptr;
+		}
+		MapBeamsTeam = Beams;
+		if (Beams >= 0 && GetNetMode() != NM_DedicatedServer)
+		{
+			MapBeams = ArenaUE2Effects::SpawnEmitter(GetWorld(), Beams == 0 ? TEXT("Onslaught.ONSNodeBeamRedEffect") : TEXT("Onslaught.ONSNodeBeamBlueEffect"), MapPlace, MapTurn, 0.f);
+		}
+	}
+}
+
+void AArenaONS_PowerNode::TickMapModel(float DeltaSeconds)
+{
+	const APlayerController* PC = GetWorld()->GetFirstPlayerController();
+	const AArenaPlayerState* Viewer = PC ? PC->GetPlayerState<AArenaPlayerState>() : nullptr;
+	const bool bRoaming = Viewer && Stage == EArenaONS_Stage::Neutral && (Viewer->IsOnlyASpectator() ? IsBuildableBy(0) || IsBuildableBy(1) : IsBuildableBy(Viewer->Team));
+	if (bRoaming && !MapRoaming)
+	{
+		MapRoaming = ArenaUE2Effects::SpawnEmitter(GetWorld(), TEXT("Onslaught.ONSFreeRoamingEnergyEffect"), MapPlace - FVector(0.0, 0.0, 20.0 * ArenaUE2World::Scale), FRotator::ZeroRotator, 0.f);
+	}
+	else if (!bRoaming && MapRoaming)
+	{
+		if (Stage == EArenaONS_Stage::Neutral)
+		{
+			MapRoaming->Kill();
+		}
+		else
+		{
+			MapRoaming->Destroy(); // (PowerCoreReconstitution, PowerCoreActive)
+		}
+		MapRoaming = nullptr;
+	}
+	if (MapBeams)
+	{
+		// the wide beam is there while the node is under attack
+		MapBeams->SetEmitterDisabled(2, !IsUnderAttack());
+	}
+	if (MapEnergy && !bIsCore && !MapEnergy->IsHidden())
+	{
+		// ONSPowerNodeEnergySphere.Tick: the coils make half a turn a second, the flare in the middle faces the player
+		InducerYaw = FMath::Fmod(InducerYaw + 180.f * DeltaSeconds, 360.f);
+		MapEnergy->TurnBone(TEXT("EnergyInducers"), FRotator(0.f, -InducerYaw, 0.f));
+		if (PC)
+		{
+			FVector Eye;
+			FRotator EyeTurn;
+			PC->GetPlayerViewPoint(Eye, EyeTurn);
+			const FVector To = MapTurn.UnrotateVector(Eye - MapEnergy->GetActorLocation());
+			MapEnergy->TurnBone(TEXT("EnergyDome"), FRotator(0.0, To.Rotation().Yaw, 0.0), FVector(-15.0 * ArenaUE2World::Scale, 0.0, 0.0));
+		}
+	}
+}
+
+void AArenaONS_PowerNode::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	for (AActor* Part : { static_cast<AActor*>(MapShield), static_cast<AActor*>(MapEnergy), static_cast<AActor*>(MapBeams), static_cast<AActor*>(MapRoaming), static_cast<AActor*>(MapHeal.Get()),
+		static_cast<AActor*>(MapBreach.Get()), static_cast<AActor*>(Hum.Get()) })
+	{
+		if (IsValid(Part))
+		{
+			Part->Destroy();
+		}
+	}
+	Super::EndPlay(EndPlayReason);
+}
+
 void AArenaONS_PowerNode::OnRep_Look()
 {
 	UpdateCollision();
@@ -788,6 +1261,10 @@ void AArenaONS_PowerNode::UpdateLook()
 	{
 		Light->SetLightColor(Col);
 		Light->SetIntensity((bIsCore ? 20000.f : 9000.f) * (bNeutral ? 0.25f : 1.f));
+	}
+	if (bMapModel)
+	{
+		UpdateMapLook();
 	}
 	if (bArtModel)
 	{
@@ -818,6 +1295,9 @@ void AArenaONS_PowerNode::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& 
 	DOREPLIFETIME(AArenaONS_PowerNode, AttackableMask);
 	DOREPLIFETIME(AArenaONS_PowerNode, BuildableMask);
 	DOREPLIFETIME(AArenaONS_PowerNode, bIsCore);
+	DOREPLIFETIME(AArenaONS_PowerNode, bMapPlace);
+	DOREPLIFETIME(AArenaONS_PowerNode, MapPlace);
+	DOREPLIFETIME(AArenaONS_PowerNode, MapTurn);
 	DOREPLIFETIME(AArenaONS_PowerNode, NodeIndex);
 	DOREPLIFETIME(AArenaONS_PowerNode, NodeName);
 	DOREPLIFETIME(AArenaONS_PowerNode, Links);
@@ -849,9 +1329,9 @@ void AArenaONS_PowerLink::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
 	Time += DeltaSeconds;
-	if (!A || !B)
+	if (!A || !B || A->ShowsMapModel() || B->ShowsMapModel())
 	{
-		return;
+		return; // (UT2004 shows the links on the HUD's map only)
 	}
 	auto MakeBeam = [this](float Width, float Intensity, float Opacity, TObjectPtr<UMaterialInstanceDynamic>& OutMat) -> UStaticMeshComponent*
 	{
@@ -875,8 +1355,8 @@ void AArenaONS_PowerLink::Tick(float DeltaSeconds)
 		C->RegisterComponent();
 		return C;
 	};
-	const FVector LinkA = A->GetActorLocation() + FVector(0.f, 0.f, A->IsCore() ? 380.f : 270.f);
-	const FVector LinkB = B->GetActorLocation() + FVector(0.f, 0.f, B->IsCore() ? 380.f : 270.f);
+	const FVector LinkA = A->GetLinkPoint();
+	const FVector LinkB = B->GetLinkPoint();
 	if (!bArtTried)
 	{
 		bArtTried = true;
@@ -939,8 +1419,8 @@ void AArenaONS_PowerLink::Tick(float DeltaSeconds)
 	{
 		Beam = MakeBeam(18.f, 2.5f, 0.35f, BeamMat);
 		Core = MakeBeam(6.f, 7.f, 0.9f, CoreMat);
-		const FVector SA = A->GetActorLocation() + FVector(0.f, 0.f, A->IsCore() ? 380.f : 270.f);
-		const FVector SB = B->GetActorLocation() + FVector(0.f, 0.f, B->IsCore() ? 380.f : 270.f);
+		const FVector SA = A->GetLinkPoint();
+		const FVector SB = B->GetLinkPoint();
 		ArenaFX::OrientBeamMesh(Beam, SA, SB, 18.f);
 		ArenaFX::OrientBeamMesh(Core, SA, SB, 5.f);
 	}

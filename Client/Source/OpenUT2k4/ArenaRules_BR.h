@@ -69,7 +69,7 @@ public:
 
 protected:
 	void ScoreGoal(int32 ScoringTeam, AController* Scorer, int32 Points, bool bCarried);
-	bool FindPositions(AArenaLevelBuilder* Builder, FVector& OutCenter, FVector OutFloor[2], FVector OutHoop[2]) const;
+	bool FindPositions(AArenaLevelBuilder* Builder, FVector& OutCenter, FVector OutFloor[2], FVector OutHoop[2], TOptional<FTransform>& OutSpawn) const;
 	void BotCarrierThink(AArenaBotController* Bot, AArenaCharacter* P);
 	/** Where carriers score at each goal (a jump-in spot level with the ring, or the floor under a walk-in ring). */
 	void UpdateGoalSpots();

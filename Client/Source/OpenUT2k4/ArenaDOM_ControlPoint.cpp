@@ -3,6 +3,9 @@
 #include "ArenaAssets.h"
 #include "ArenaArtItems.h"
 #include "ArenaCharacter.h"
+#include "ArenaBakedLight.h"
+#include "ArenaMapPart.h"
+#include "ArenaRuntimeContent.h"
 #include "ArenaTypes.h"
 #include "ArenaNavGraph.h"
 #include "Components/SceneComponent.h"
@@ -22,6 +25,10 @@ namespace ArenaDOM
 	static const FLinearColor NeutralColor(0.85f, 0.85f, 0.8f);
 	static const FLinearColor LockedColor(0.22f, 0.22f, 0.24f);
 	constexpr float EmblemHeight = 270.f;
+
+	// xDomPoint, xDomLetter, xDomRing (UE2 units; degrees per second)
+	static const FVector PadScale(0.6), PadPivot(0.0, 0.0, 70.0), EffectOffset(0.0, 0.0, 60.0), EffectScale(0.25);
+	static const FRotator LetterTurn(0.0, 24000.0 * 360.0 / 65536.0, 0.0), RingTurn(0.0, -16000.0 * 360.0 / 65536.0, 48000.0 * 360.0 / 65536.0);
 }
 
 AArenaDOM_ControlPoint::AArenaDOM_ControlPoint()
@@ -101,9 +108,82 @@ UStaticMeshComponent* AArenaDOM_ControlPoint::AddPart(USceneComponent* Parent, U
 	return Part;
 }
 
+void AArenaDOM_ControlPoint::SetMapPlace(const FVector& Location, const FRotator& Rotation)
+{
+	bOnMap = true;
+	MapLocation = Location;
+	MapRotation = Rotation;
+}
+
+bool AArenaDOM_ControlPoint::BuildMapModel()
+{
+	using namespace ArenaDOM;
+	const auto Part = [this](const TCHAR* Mesh, const FVector& Offset, const FVector& Scale, const FVector& PrePivot)
+	{
+		return AArenaMapPart::Spawn(*this, Mesh, AArenaMapPart::MeshPlace(MapLocation, MapRotation, Offset, Scale, PrePivot));
+	};
+	const bool bB = Label == TEXT("B");
+	MapPad = Part(TEXT("StaticMeshes/XGame_rc/DominationPointMesh"), FVector::ZeroVector, PadScale, PadPivot);
+	if (!MapPad)
+	{
+		return false;
+	}
+	MapPad->bMovingLights = true;
+	MapPad->SetSkin(0, TEXT("Textures/XGameTextures/DominationPointTex"));
+	MapPad->SetSkin(1, bB ? TEXT("Materials/XGameShaders/DomShaders_DomPointBCombiner") : TEXT("Materials/XGameShaders/DomShaders_DomPointACombiner"));
+	MapLetter = Part(bB ? TEXT("StaticMeshes/XGame_rc/DomBMesh") : TEXT("StaticMeshes/XGame_rc/DomAMesh"), EffectOffset, EffectScale, FVector::ZeroVector);
+	MapRing = Part(TEXT("StaticMeshes/XGame_rc/DomRing"), EffectOffset, EffectScale, FVector::ZeroVector);
+	return true;
+}
+
+void AArenaDOM_ControlPoint::UpdateMapModel()
+{
+	// xDomPoint.UpdateStatus: letter and ring vanish while the point is disabled; the pad and the shader "PulseAShader" /
+	// "PulseBShader", which maps put on pipes and floors that lead to the point, show the owner
+	const ArenaArtItems::FDominationArt& Art = ArenaArtItems::GetDominationArt();
+	const int32 Shown = OwnerTeam == 0 || OwnerTeam == 1 ? OwnerTeam : 2;
+	if (MapLetter)
+	{
+		MapLetter->SetActorHiddenInGame(!bEnabled);
+		MapLetter->SetSkin(0, Art.LetterMaterial[Shown]);
+	}
+	if (MapRing)
+	{
+		MapRing->SetActorHiddenInGame(!bEnabled);
+		MapRing->SetSkin(0, Art.RingMaterial[Shown]);
+	}
+	static const TCHAR* const Colours[] = { TEXT("UCGeneric.SolidColours.Red"), TEXT("UCGeneric.SolidColours.Blue"), TEXT("UCGeneric.SolidColours.White"), TEXT("UCGeneric.SolidColours.Black") };
+	static const TCHAR* const Grids[] = { TEXT("XGameShaders.DomShaders.redgrid"), TEXT("XGameShaders.DomShaders.bluegrid"), TEXT("XGameShaders.DomShaders.greygrid") };
+	const TCHAR* const Letter = Label == TEXT("B") ? TEXT("B") : TEXT("A");
+	ArenaRuntimeContent::ReplaceTexture(FString::Printf(TEXT("XGameShaders.DomShaders.DomPoint%sCombiner"), Letter), Colours, Colours[bEnabled ? Shown : 3]);
+	ArenaRuntimeContent::ReplaceTexture(FString::Printf(TEXT("XGameShaders.DomShaders.Pulse%sShader"), Letter), Grids, Grids[Shown]);
+}
+
+void AArenaDOM_ControlPoint::TurnMapModel()
+{
+	using namespace ArenaDOM;
+	const double Now = GetWorld()->GetTimeSeconds();
+	const auto Turn = [this, Now](AArenaMapPart* Part, const FRotator& Rate)
+	{
+		if (Part && !Part->IsHidden())
+		{
+			Part->Mesh->SetWorldTransform(AArenaMapPart::MeshPlace(MapLocation, (MapRotation + Rate * Now).GetNormalized(), EffectOffset, EffectScale, FVector::ZeroVector));
+		}
+	};
+	Turn(MapLetter, LetterTurn);
+	Turn(MapRing, RingTurn);
+}
+
 void AArenaDOM_ControlPoint::BuildVisuals()
 {
 	using namespace ArenaDOM;
+	bOnMap = bOnMap && UArenaBakedLightSubsystem::IsActive(this) && BuildMapModel();
+	if (bOnMap)
+	{
+		Light->SetVisibility(false);
+		LabelText->SetVisibility(false);
+		return;
+	}
 	USceneComponent* Root = GetRootComponent();
 	UMaterialInterface* Frame = ArenaAssets::MakeSurface(this, FLinearColor(0.1f, 0.1f, 0.12f), 0.45f, 0.7f);
 	GlowMat = ArenaAssets::MakeGlow(this, NeutralColor, 4.f, 0.9f);
@@ -148,6 +228,11 @@ void AArenaDOM_ControlPoint::UpdateVisuals()
 	using namespace ArenaDOM;
 	if (!bBuilt)
 	{
+		return;
+	}
+	if (bOnMap)
+	{
+		UpdateMapModel();
 		return;
 	}
 	const FLinearColor Col = !bEnabled ? LockedColor : ((OwnerTeam == 0 || OwnerTeam == 1) ? ArenaTeam::Color(OwnerTeam) : NeutralColor);
@@ -241,6 +326,11 @@ void AArenaDOM_ControlPoint::GetTouching(AArenaCharacter* OutFirst[2]) const
 void AArenaDOM_ControlPoint::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+	if (bOnMap)
+	{
+		TurnMapModel();
+		return;
+	}
 	const float Now = GetWorld()->GetTimeSeconds();
 	if (Emblem)
 	{

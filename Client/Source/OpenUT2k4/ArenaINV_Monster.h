@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "ArenaCharacter.h"
+#include "ArenaSounds.h"
 #include "ArenaINV_Monster.generated.h"
 
 class UMaterialInterface;
@@ -47,6 +48,12 @@ enum class EArenaINVBehavior : uint8
 /** A monster's ranged attack (UT2004 projectile defaults, units converted to cm). */
 struct FArenaINVShot
 {
+	/** The class of its projectile, which says how it looks, sounds, flies and hurts. The values below are for when it is not there. */
+	const TCHAR* UE2Class = nullptr;
+	/** Where it leaves the monster: ahead, to the right, up of its middle (Monster.GetFireStart). Every other one of several leaves it on the other side. */
+	FVector From = FVector::ZeroVector;
+	/** It follows whom it was fired at. */
+	bool bSeeks = false;
 	float Speed = 0.f;          // 0 = no ranged attack
 	float GravityScale = 0.f;
 	float Damage = 0.f;
@@ -95,12 +102,16 @@ struct FArenaINVSounds
 	TArray<const TCHAR*> Death;
 	TArray<const TCHAR*> Challenge;
 	const TCHAR* Melee = nullptr;
+	/** TransientSoundVolume, TransientSoundRadius (UE2 units). */
+	float Volume = 0.6f, Radius = 500.f;
 };
 
 /** Static tuning of one monster type (see ArenaINV::GetMonsterDef). */
 struct FArenaINVMonsterDef
 {
 	const TCHAR* Name = TEXT("");
+	/** The class of UT2004 it is. */
+	const TCHAR* UE2Class = TEXT("SkaarjPack.Monster");
 	EArenaINVBehavior Behavior = EArenaINVBehavior::Swarmer;
 	float Health = 100.f;
 	float CapsuleRadius = 34.f;
@@ -159,9 +170,9 @@ public:
 	/** Action animations, called by the controller. */
 	enum class EAction : uint8 { Melee, Fire, Leap };
 	void PlayAction(EAction Action);
-	/** One of the type's sounds at the monster (Challenge when it spots a target, Melee on a hit). */
-	void PlayMonsterSound(const TArray<const TCHAR*>& Sounds, float Volume = 1.f) const;
-	void PlayMonsterSound(const TCHAR* Sound, float Volume = 1.f) const;
+	/** One of the type's sounds at the monster (Challenge when it spots a target, Melee on a hit): so many times as loud as the others, with its own radius if one is given. */
+	void PlayMonsterSound(const TArray<const TCHAR*>& Sounds, ArenaSounds::ESlot Slot, float Times = 1.f, float Radius = 0.f) const;
+	void PlayMonsterSound(const TCHAR* Sound, ArenaSounds::ESlot Slot, float Times = 1.f, float Radius = 0.f) const;
 
 	/** Location of the feet (capsule bottom). */
 	FVector GetFeetLocation() const;

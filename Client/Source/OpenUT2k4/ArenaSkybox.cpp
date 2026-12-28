@@ -1,4 +1,10 @@
 #include "ArenaSkybox.h"
+#include "StaticMeshSceneProxy.h"
+#include "ArenaMovingMesh.h"
+#include "ArenaBakedLight.h"
+#include "ArenaEmitters.h"
+#include "ArenaUE2World.h"
+#include "ArenaWorldZones.h"
 #include "OpenUT2k4.h"
 #include "ArenaRuntimeContent.h"
 #include "Camera/PlayerCameraManager.h"
@@ -36,6 +42,96 @@ namespace ArenaSkyboxLocal
 	}
 }
 
+// ---------------------------------------------------------------------------------------------
+// Meshes
+// ---------------------------------------------------------------------------------------------
+
+FMatrix UArenaMapMeshComponent::GetRenderMatrix() const
+{
+	const AArenaSkybox* Box = Sky.Get();
+	return Box ? Super::GetRenderMatrix() * Box->GetZoneToWorld() : Super::GetRenderMatrix();
+}
+
+void UArenaMapMeshComponent::SetSortPlace(const FVector& Place)
+{
+	if (!SortPlace.IsSet() || !SortPlace->Equals(Place, 0.001))
+	{
+		SortPlace = Place;
+		UpdateBounds();
+		MarkRenderTransformDirty();
+	}
+}
+
+void UArenaMapMeshComponent::UpdateBounds()
+{
+	Super::UpdateBounds();
+	if (SortPlace.IsSet())
+	{
+		const FBox Own = Bounds.GetBox();
+		const FVector Half = FVector::Max(Own.Max - *SortPlace, *SortPlace - Own.Min);
+		Bounds = FBoxSphereBounds(*SortPlace, Half, Half.Size());
+	}
+	if (const AArenaSkybox* Box = Sky.Get())
+	{
+		Bounds = Bounds.TransformBy(Box->GetZoneToWorld());
+	}
+}
+
+namespace
+{
+	class FArenaCulledMeshProxy final : public FStaticMeshSceneProxy
+	{
+	public:
+		explicit FArenaCulledMeshProxy(UArenaMapMeshComponent* Comp)
+			: FStaticMeshSceneProxy(Comp, false)
+			, CullDistance(Comp->CullDistance)
+			, CullBox(Comp->CullBox)
+		{
+		}
+
+		virtual FPrimitiveViewRelevance GetViewRelevance(const FSceneView* View) const override
+		{
+			FPrimitiveViewRelevance Result = FStaticMeshSceneProxy::GetViewRelevance(View);
+			Result.bDrawRelevance = Result.bDrawRelevance && !ArenaUE2World::IsTooFar(CullBox.IsValid ? CullBox : GetBounds().GetBox(), CullDistance, *View);
+			return Result;
+		}
+
+	private:
+		float CullDistance;
+		FBox CullBox;
+	};
+}
+
+FPrimitiveSceneProxy* UArenaMapMeshComponent::CreateStaticMeshSceneProxy(Nanite::FMaterialAudit& NaniteMaterials, bool bCreateNanite)
+{
+	return CullDistance > 0.f && !Sky.IsValid() && !bCreateNanite ? new FArenaCulledMeshProxy(this) : Super::CreateStaticMeshSceneProxy(NaniteMaterials, bCreateNanite);
+}
+
+AArenaMapMesh::AArenaMapMesh(const FObjectInitializer& ObjectInitializer)
+	: Super(ObjectInitializer.SetDefaultSubobjectClass<UArenaMapMeshComponent>(AStaticMeshActor::StaticMeshComponentName))
+{
+}
+
+const AArenaSkybox* AArenaSkybox::SkyOf(const UPrimitiveComponent& Comp)
+{
+	if (const UArenaMapMeshComponent* Mesh = Cast<UArenaMapMeshComponent>(&Comp))
+	{
+		return Mesh->Sky.Get();
+	}
+	const UArenaMovingMeshComponent* Moving = Cast<UArenaMovingMeshComponent>(&Comp);
+	return Moving ? Moving->Sky.Get() : nullptr;
+}
+
+FBoxSphereBounds AArenaSkybox::GetPlacedBounds(const UPrimitiveComponent& Comp)
+{
+	const UArenaMapMeshComponent* Mesh = Cast<UArenaMapMeshComponent>(&Comp);
+	return SkyOf(Comp) || (Mesh && Mesh->HasSortPlace()) ? Comp.CalcBounds(Comp.GetComponentTransform()) : Comp.Bounds;
+}
+
+// ---------------------------------------------------------------------------------------------
+// AArenaSkybox
+// ---------------------------------------------------------------------------------------------
+
 AArenaSkybox::AArenaSkybox()
 {
 	PrimaryActorTick.bCanEverTick = true;
@@ -52,9 +148,9 @@ int32 AArenaSkybox::GetResolution()
 	return FMath::Clamp(ArenaSkyboxLocal::CVarResolution.GetValueOnGameThread(), 64, 4096);
 }
 
-AArenaSkybox* AArenaSkybox::Spawn(UWorld* World, const FVector& SkyViewLocation)
+AArenaSkybox* AArenaSkybox::Spawn(UWorld* World, AArenaSkyZoneInfo* Zone)
 {
-	if (!World)
+	if (!World || !Zone)
 	{
 		return nullptr;
 	}
@@ -65,24 +161,101 @@ AArenaSkybox* AArenaSkybox::Spawn(UWorld* World, const FVector& SkyViewLocation)
 	}
 	FActorSpawnParameters Params;
 	Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-	AArenaSkybox* Sky = World->SpawnActor<AArenaSkybox>(AArenaSkybox::StaticClass(), FTransform(SkyViewLocation), Params);
+	AArenaSkybox* Sky = World->SpawnActor<AArenaSkybox>(AArenaSkybox::StaticClass(), FTransform(Zone->GetActorLocation()), Params);
 	if (Sky)
 	{
-		Sky->SkyLocation = SkyViewLocation;
-		Sky->BuildCube();
+		Sky->SkyZone = Zone;
+		Sky->bDirect = UArenaBakedLightSubsystem::IsActive(World);
+		if (Sky->bDirect)
+		{
+			Sky->PlaceSky(FVector::ZeroVector);
+			Sky->LimitFog();
+			UE_LOG(LogOpenUT2k4, Log, TEXT("Skybox: seen from %s, turned by %s"), *Sky->GetEye().GetLocation().ToCompactString(), *Sky->GetEye().Rotator().ToCompactString());
+		}
+		else
+		{
+			Sky->BuildCube();
+		}
 	}
 	return Sky;
 }
 
-void AArenaSkybox::AddSkyPrimitive(UPrimitiveComponent* Comp)
+FTransform AArenaSkybox::GetEye() const
 {
-	if (!Comp || Faces.Contains(Comp))
+	return SkyZone ? SkyZone->GetSkyEye() : FTransform(GetActorLocation());
+}
+
+void AArenaSkybox::PlaceSky(const FVector& Camera)
+{
+	const FTransform Eye = GetEye();
+	const FMatrix Place = FTranslationMatrix(-Eye.GetLocation()) * FQuatRotationMatrix(Eye.GetRotation().Inverse()) * FScaleMatrix(Distance) * FTranslationMatrix(Camera);
+	if (Place.Equals(ZoneToWorld, 0.0))
 	{
 		return;
 	}
-	SkyPrimitives.AddUnique(Comp);
-	Comp->SetVisibleInSceneCaptureOnly(true);
+	ZoneToWorld = Place;
+	for (int32 i = SkyPrimitives.Num() - 1; i >= 0; --i)
+	{
+		if (UPrimitiveComponent* Comp = SkyPrimitives[i].Get())
+		{
+			Comp->MarkRenderTransformDirty();
+		}
+		else
+		{
+			SkyPrimitives.RemoveAtSwap(i, EAllowShrinking::No);
+		}
+	}
+	if (UArenaBakedLightSubsystem* Baked = UArenaBakedLightSubsystem::Get(this))
+	{
+		Baked->SetSkyTurn(Eye.GetRotation());
+	}
+}
+
+void AArenaSkybox::AddSkyPrimitive(UPrimitiveComponent* Comp)
+{
+	if (!Comp || Faces.Contains(Comp) || SkyPrimitives.Contains(Comp))
+	{
+		return;
+	}
 	Comp->SetCastShadow(false);
+	if (bDirect)
+	{
+		if (UArenaMapMeshComponent* Mesh = Cast<UArenaMapMeshComponent>(Comp))
+		{
+			Mesh->Sky = this;
+		}
+		else if (UArenaMovingMeshComponent* Moving = Cast<UArenaMovingMeshComponent>(Comp))
+		{
+			Moving->Sky = this;
+		}
+		else if (UArenaParticleComponent* Particles = Cast<UArenaParticleComponent>(Comp))
+		{
+			Particles->SetSky(this);
+		}
+		else
+		{
+			Comp->SetVisibility(false);
+			return;
+		}
+		SkyPrimitives.Add(Comp);
+		if (UArenaBakedLightSubsystem* Baked = UArenaBakedLightSubsystem::Get(this))
+		{
+			Baked->SetKind(Comp, EArenaSurfaceKind::Sky);
+		}
+		// (it moves with the camera, a static one would be made anew each time)
+		Comp->SetMobility(EComponentMobility::Movable);
+		// (behind everything that blends in the level: projectors and light volumes come right after it)
+		Comp->SetTranslucentSortPriority(ArenaUE2World::DrawSky + Comp->TranslucencySortPriority);
+		Comp->bNeverDistanceCull = true;
+		Comp->bVisibleInRayTracing = false;
+		Comp->bAffectDistanceFieldLighting = false;
+		Comp->bAffectDynamicIndirectLighting = false;
+		Comp->UpdateBounds();
+		Comp->MarkRenderStateDirty();
+		return;
+	}
+	SkyPrimitives.Add(Comp);
+	Comp->SetVisibleInSceneCaptureOnly(true);
 	for (USceneCaptureComponent2D* C : Captures)
 	{
 		C->ShowOnlyComponents.AddUnique(Comp);
@@ -162,7 +335,7 @@ void AArenaSkybox::BuildCube()
 		C->SetupAttachment(RootComponent);
 		C->SetUsingAbsoluteLocation(true);
 		C->SetUsingAbsoluteRotation(true);
-		C->SetWorldLocationAndRotation(SkyLocation, FaceRotation(i));
+		C->SetWorldLocationAndRotation(GetEye().GetLocation(), FaceRotation(i));
 		C->FOVAngle = 90.f;
 		C->TextureTarget = RT;
 		C->CaptureSource = ESceneCaptureSource::SCS_SceneColorHDR;
@@ -210,7 +383,13 @@ void AArenaSkybox::BuildCube()
 		Mesh->SetMaterial(i, MID);
 	}
 
-	// the height fog must not cover the far cube (UE2 sky boxes carry their own look)
+	LimitFog();
+	UE_LOG(LogOpenUT2k4, Log, TEXT("Skybox: 3D sky box at %s, %d x %d faces"), *GetEye().GetLocation().ToCompactString(), Res, Res);
+}
+
+void AArenaSkybox::LimitFog()
+{
+	// the height fog must not cover the sky (UE2 sky boxes carry their own look)
 	for (TActorIterator<AExponentialHeightFog> It(GetWorld()); It; ++It)
 	{
 		if (UExponentialHeightFogComponent* F = It->GetComponent())
@@ -222,13 +401,6 @@ void AArenaSkybox::BuildCube()
 			}
 		}
 	}
-	UE_LOG(LogOpenUT2k4, Log, TEXT("Skybox: 3D sky box at %s, %d x %d faces"), *SkyLocation.ToCompactString(), Res, Res);
-}
-
-void AArenaSkybox::BeginPlay()
-{
-	Super::BeginPlay();
-	BuildCube();
 }
 
 void AArenaSkybox::CaptureAll()
@@ -242,17 +414,20 @@ void AArenaSkybox::CaptureAll()
 void AArenaSkybox::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+	const APlayerController* PC = GetWorld()->GetFirstPlayerController();
+	const APlayerCameraManager* Camera = PC ? PC->PlayerCameraManager : nullptr;
+	if (bDirect && Camera)
+	{
+		PlaceSky(Camera->GetCameraCacheView().Location);
+	}
 	if (Captures.Num() != 6)
 	{
 		return;
 	}
 	// the cube is centred on the viewer: no parallax, like UE2
-	if (APlayerController* PC = GetWorld()->GetFirstPlayerController())
+	if (Camera)
 	{
-		if (PC->PlayerCameraManager)
-		{
-			CubeRoot->SetWorldLocation(PC->PlayerCameraManager->GetCameraCacheView().Location);
-		}
+		CubeRoot->SetWorldLocationAndRotation(Camera->GetCameraCacheView().Location, GetEye().GetRotation().Inverse());
 	}
 	if (CapturesDone < 6)
 	{

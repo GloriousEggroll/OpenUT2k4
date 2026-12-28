@@ -47,6 +47,8 @@ struct OPENUT2K4_API FArenaBrushShape
 	bool IsValid() const { return Bounds.IsValid != 0; }
 	/** UE2 Brush->PointCheck: inside the brush (Radius > 0: within Radius of it, conservative). */
 	bool Encompasses(const FVector& Point, float Radius = 0.f) const;
+	/** Where a line enters it, as a share of its way (0 when it starts inside), and the side it comes in through. */
+	bool LineCheck(const FVector& From, const FVector& To, double& OutTime, FVector& OutNormal) const;
 	/** Collision mesh of the faces (no material), or null. */
 	UStaticMesh* BuildMesh(const FString& Name) const;
 };
@@ -62,8 +64,8 @@ public:
 
 	// ---- UE2 ZoneInfo ----
 	UPROPERTY(VisibleAnywhere, Category = UE2) FName ZoneTag;
-	/** Centimetres. Actors below it die (bSoftKillZ: only when falling). Not set: -1e9. */
-	UPROPERTY(VisibleAnywhere, Category = UE2) float KillZ = -1.0e9f;
+	/** Centimetres. Actors below it die (bSoftKillZ: only when falling). */
+	UPROPERTY(VisibleAnywhere, Category = UE2) float KillZ = -20000.f;
 	UPROPERTY(VisibleAnywhere, Category = UE2) bool bSoftKillZ = false;
 	UPROPERTY(VisibleAnywhere, Category = UE2) bool bTerrainZone = false;
 	UPROPERTY(VisibleAnywhere, Category = UE2) bool bDistanceFog = false;
@@ -93,14 +95,23 @@ public:
 	virtual FName GetUE2Event() const override { return Event; }
 };
 
-/** UE2 SkyZoneInfo: the zone the 3D sky box is rendered from (AArenaSkybox). */
+/** UE2 SkyZoneInfo: the zone the 3D sky box is seen from (AArenaSkybox). A RockingSkyZoneInfo turns or rides on a mover. */
 UCLASS()
 class OPENUT2K4_API AArenaSkyZoneInfo : public AArenaZoneInfo
 {
 	GENERATED_BODY()
 
 public:
+	AArenaSkyZoneInfo();
 	virtual bool IsSkyZone() const override { return true; }
+	virtual void InitFromUE2(const FArenaUE2ActorDesc& Desc) override;
+	/** The eye in the sky zone of a player who looks along the X axis. */
+	FTransform GetSkyEye() const;
+
+private:
+	/** PHYS_Rotating: where it starts and how fast it turns (per second). */
+	FRotator StartRotation = FRotator::ZeroRotator;
+	FRotator RotationRate = FRotator::ZeroRotator;
 };
 
 /** UE2 PhysicsVolume (base of WaterVolume, LavaVolume ...). Units: UE2 values are converted to centimetres on load. */
@@ -132,6 +143,8 @@ public:
 	UPROPERTY(VisibleAnywhere, Category = UE2) bool bBounceVelocity = false;
 	UPROPERTY(VisibleAnywhere, Category = UE2) bool bNeutralZone = false;
 	UPROPERTY(VisibleAnywhere, Category = UE2) bool bDamagesVehicles = true;
+	/** Nothing leaves a mark in it. */
+	UPROPERTY(VisibleAnywhere, Category = UE2) bool bNoDecals = false;
 	/** Kills on entry (UE2 kill volumes / xFallingVolume with huge damage). */
 	UPROPERTY(VisibleAnywhere, Category = UE2) bool bKillVolume = false;
 	UPROPERTY(VisibleAnywhere, Category = UE2) FString LocationName;
@@ -157,6 +170,7 @@ public:
 
 	/** UE2 Volume.Encompasses (point inside the brush). */
 	bool EncompassesUE2(const FVector& Point) const { return Shape.Encompasses(Point); }
+	bool LineCheckUE2(const FVector& From, const FVector& To, double& OutTime, FVector& OutNormal) const { return Shape.LineCheck(From, To, OutTime, OutNormal); }
 	/** Gravity in cm/s^2 (our world gravity scaled by Gravity.Z / UE2DefaultGravity). */
 	virtual float GetGravityZ() const override;
 	/** Full UE2 gravity vector in cm/s^2 (Gravity / UE2DefaultGravity x our world gravity); Z == GetGravityZ(). */
@@ -265,21 +279,70 @@ public:
 
 	/** bsptree.bin + the bsp "tree" json (zone table); false when missing. */
 	bool LoadBspTree(const FString& File, const TSharedPtr<FJsonObject>& TreeJson);
+	/**
+	 * Numbers of the zones an actor with this bounding box touches, each once (0: solid space). UE2 decides with them which
+	 * ambient light and which suns the actor gets, and in which zones it is drawn. Measured: it takes the sphere around the
+	 * box, but the box itself if its longest side has twice the length of the shortest one or more.
+	 */
+	void GetZonesIn(const FBox& Box, TArray<int32, TInlineAllocator<16>>& OutZones) const;
+	/** Whether an actor touches solid space only: UE2 never draws it. */
+	bool IsInSolid(const FBox& Box) const;
+	/**
+	 * Follows a line through the BSP tree to the first solid space (at its start: From lies in it). False if it meets none.
+	 * bOutSky: UE2 takes the surface there for the sky. It asks the tree's node, not the polygon at that place, so where a sky
+	 * surface and a wall share a plane the first of them counts for the whole plane: some skies keep the sun out.
+	 */
+	bool EntersSolid(const FVector& From, const FVector& To, bool& bOutSky, FVector& OutAt) const;
+	/** The level's terrain, which is not in its BSP tree. */
+	void AddTerrain(UPrimitiveComponent& Part);
+	/** Whether the level itself, its solid space or its terrain, lies between two places. */
+	bool IsBetween(const FVector& From, const FVector& To) const;
+	/**
+	 * The lights UnrealEd found to reach into the leaves of the tree an actor with this bounding box touches (Actor.Leaves), as
+	 * "index" numbers of actors in map.json. False if the map does not say. UE2 looks for the lights of an actor only there.
+	 */
+	bool GetLightsIn(const FBox& Box, TSet<int32>& OutLights) const;
+	/** UE2 names of the zones' ZoneInfo actors by zone number, empty without one. */
+	const TArray<FString>& GetZoneActorNames() const { return ZoneActorNames; }
 	bool HasBspTree() const { return Nodes.Num() > 0; }
+	/** A plane of the BSP tree. Without a node behind it (Back) or in front of it there is a leaf, side 0 and 1. */
+	struct FNode
+	{
+		FPlane Plane;
+		int32 Back = -1;
+		int32 Front = -1;
+		uint8 Zone[2] = { 0, 0 };
+		int32 Leaf[2] = { -1, -1 };
+		/** Its surface shows the sky (PF_FakeBackdrop). */
+		bool bSky = false;
+		/** It parts solid space (behind it) from open space (in front). */
+		bool bParts = false;
+	};
+	const TArray<FNode>& GetNodes() const { return Nodes; }
+	/** The ends of the tree a box touches (see GetZonesIn): the last node and the side of it. */
+	void VisitLeavesIn(const FBox& Box, TFunctionRef<void(const FNode&, int32 Side)> Visit) const;
 	/** UE2 PointRegion: BSP zone number at a point (-1 without a tree). */
 	int32 GetZoneNumberAt(const FVector& Point) const;
 	/** Zone actor at a point (null for zones without one). */
 	AArenaZoneInfo* GetZoneAt(const FVector& Point) const;
 	/** Zone actor by BSP zone number. */
 	AArenaZoneInfo* GetZone(int32 ZoneNumber) const;
+	/** UE2's KillZ belongs to the zone, not to the level: the LevelInfo's is that of the zones without a ZoneInfo. */
+	float GetKillZAt(const FVector& Point) const;
+	/** The lowest one: nothing survives anywhere below it. */
+	float GetLowestKillZ() const;
+	void SetLevelKillZ(float Z, bool bSoft);
 	/** True when the BSP zone at Point is a SkyZoneInfo's. */
-	bool IsInSkyZone(const FVector& Point) const;
+	bool IsInSkyZone(const FVector& Point) const { return IsSkyZone(GetZoneNumberAt(Point)); }
+	bool IsSkyZone(int32 ZoneNumber) const { return ZoneIsSky.IsValidIndex(ZoneNumber) && ZoneIsSky[ZoneNumber]; }
 
 	void RegisterZone(AArenaZoneInfo* Zone);
 	void RegisterVolume(AArenaPhysicsVolume* Volume);
 	void UnregisterVolume(AArenaPhysicsVolume* Volume);
 	/** Highest priority physics volume containing Point (UE2 rules), or null (the level's default). */
 	AArenaPhysicsVolume* GetPhysicsVolumeAt(const FVector& Point) const;
+	/** Actor.bTraceWater: the first water on a way, a volume of it or a surface (AArenaFluid). Null if there is none. */
+	const AActor* TraceWater(const FVector& From, const FVector& To, FVector& OutPlace, FVector& OutNormal) const;
 	/** Gravity (cm/s^2, negative) at a point: the volume's, else the world's. */
 	float GetGravityZAt(const FVector& Point) const;
 	/** Full gravity vector (cm/s^2) at a point: the volume's UE2 Gravity vector, else (0, 0, world gravity). */
@@ -300,18 +363,17 @@ public:
 	virtual void Deinitialize() override;
 
 private:
-	struct FNode
-	{
-		FPlane Plane;
-		int32 Back = -1;
-		int32 Front = -1;
-		uint8 Zone[2] = { 0, 0 };
-	};
 	TArray<FNode> Nodes;
+	/** The lights of each leaf: LeafLights[Leaves[i]] and the ones after it up to a -1. */
+	TArray<int32> Leaves, LeafLights;
+	FString TreeFile;
 	TArray<FString> ZoneActorNames;
+	float LevelKillZ = -20000.f;
+	bool bLevelSoftKillZ = false;
 	TArray<bool> ZoneIsSky;
 	TArray<TWeakObjectPtr<AArenaZoneInfo>> ZoneActors;
 	TArray<TWeakObjectPtr<AArenaPhysicsVolume>> Volumes;
+	TArray<TWeakObjectPtr<UPrimitiveComponent>> Terrain;
 
 	/** Per tracked actor: current volume, pain timer, breath. */
 	struct FTracked

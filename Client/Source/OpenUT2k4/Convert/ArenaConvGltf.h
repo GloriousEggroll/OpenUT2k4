@@ -15,6 +15,8 @@ struct FConvPrim
 	TArray<float> Normals;
 	/** uv per vertex, or empty */
 	TArray<float> UVs;
+	/** lightmap atlas uv per vertex (TEXCOORD_1), or empty */
+	TArray<float> LightUVs;
 	/** 4 per vertex (skinned only) */
 	TArray<uint16> Joints;
 	/** 4 per vertex (skinned only) */

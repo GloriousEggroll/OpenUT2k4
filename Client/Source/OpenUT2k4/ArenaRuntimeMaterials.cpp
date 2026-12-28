@@ -6,16 +6,21 @@
 // two in sync: arena.DumpMaterialResolves writes this resolver's results for a diff against the Python one.
 
 #include "ArenaRuntimeContentPrivate.h"
+#include "ArenaMaterialProgram.h"
+#include "ArenaRuntimeMaterialGraph.h"
 #include "ArenaContent.h"
+#include "ArenaMaterialAnim.h"
 #include "OpenUT2k4.h"
 #include "HAL/IConsoleManager.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "Components/SkeletalMeshComponent.h"
 #include "Engine/Texture2D.h"
 #include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
 #include "Misc/ScopeLock.h"
 #include "Serialization/JsonSerializer.h"
+#include "Rendering/SkeletalMeshRenderData.h"
 #include "Serialization/JsonWriter.h"
 #include "UObject/StrongObjectPtr.h"
 
@@ -52,206 +57,6 @@ namespace ArenaRuntimeMaterials
 		static const TCHAR* const T[] = { TEXT("opaque"), TEXT("modulate"), TEXT("translucent"), TEXT("translucent"), TEXT("additive"), TEXT("modulate"), TEXT("additive"), TEXT("invisible") };
 		return V >= 0 && V < 8 ? T[V] : TEXT("opaque");
 	}
-	constexpr int32 TCS_NoChange = 13;
-
-	struct FUV
-	{
-		// a, b, c, d, e, f, pan u, pan v: u' = u a + v c + e, v' = u b + v d + f
-		double V[8] = { 1, 0, 0, 1, 0, 0, 0, 0 };
-		bool IsIdentity() const
-		{
-			static const double I[8] = { 1, 0, 0, 1, 0, 0, 0, 0 };
-			for (int32 i = 0; i < 8; ++i) { if (FMath::Abs(V[i] - I[i]) > 1e-6) return false; }
-			return true;
-		}
-	};
-
-	/** Outer (the modifier's own step, applied first) then Inner (the transform below it); matresolve _compose(). */
-	FUV Compose(const FUV& Outer, const FUV& Inner)
-	{
-		const double a = Outer.V[0], b = Outer.V[1], c = Outer.V[2], d = Outer.V[3], e = Outer.V[4], f = Outer.V[5], pu = Outer.V[6], pv = Outer.V[7];
-		const double A = Inner.V[0], B = Inner.V[1], C = Inner.V[2], D = Inner.V[3], E = Inner.V[4], F = Inner.V[5], PU = Inner.V[6], PV = Inner.V[7];
-		FUV O;
-		O.V[0] = a * A + b * C; O.V[1] = a * B + b * D;
-		O.V[2] = c * A + d * C; O.V[3] = c * B + d * D;
-		O.V[4] = e * A + f * C + E; O.V[5] = e * B + f * D + F;
-		O.V[6] = pu * A + pv * C + PU; O.V[7] = pu * B + pv * D + PV;
-		return O;
-	}
-
-	// ---- graph (matresolve Graph) ---------------------------------------------------------------
-
-	struct FNode
-	{
-		FString Path;
-		bool bMaterial = false;
-		FString Class;
-		TArray<FString> Chain;
-		TSharedPtr<FJsonObject> Props;
-		TSharedPtr<FJsonObject> Doc;
-		// textures
-		FString Png;
-		int32 W = 0, H = 0;
-		bool bMasked = false, bAlphaTex = false, bTwoSided = false, bHasAlpha = false, bProcedural = false, bBaked = false;
-
-		bool IsA(const TCHAR* Name) const { return Chain.Contains(Name); }
-		FString LastName() const { int32 Dot; return Path.FindLastChar(TEXT('.'), Dot) ? Path.Mid(Dot + 1) : Path; }
-	};
-	using FNodePtr = TSharedPtr<const FNode, ESPMode::ThreadSafe>;
-
-	bool IsRef(const TSharedPtr<FJsonValue>& V)
-	{
-		FString S;
-		return V.IsValid() && V->Type == EJson::String && V->TryGetString(S) && !S.IsEmpty() && S != TEXT("None");
-	}
-	FString RefOf(const TSharedPtr<FJsonValue>& V) { return IsRef(V) ? V->AsString() : FString(); }
-	TSharedPtr<FJsonValue> Prop(const FNode& N, const TCHAR* Key) { return N.Props.IsValid() ? N.Props->TryGetField(Key) : nullptr; }
-	FString PropRef(const FNode& N, const TCHAR* Key) { return RefOf(Prop(N, Key)); }
-
-	/** matresolve _num(): numbers, numeric strings and bools; Default otherwise. */
-	double Num(const TSharedPtr<FJsonValue>& V, double Default)
-	{
-		if (!V.IsValid())
-		{
-			return Default;
-		}
-		switch (V->Type)
-		{
-		case EJson::Number: return V->AsNumber();
-		case EJson::Boolean: return V->AsBool() ? 1.0 : 0.0;
-		case EJson::String:
-		{
-			const FString S = V->AsString().TrimStartAndEnd();
-			return !S.IsEmpty() && S.IsNumeric() ? FCString::Atod(*S) : Default;
-		}
-		default: return Default;
-		}
-	}
-	bool Truthy(const TSharedPtr<FJsonValue>& V)
-	{
-		if (!V.IsValid()) return false;
-		switch (V->Type)
-		{
-		case EJson::Boolean: return V->AsBool();
-		case EJson::Number: return V->AsNumber() != 0.0;
-		case EJson::String: return !V->AsString().IsEmpty();
-		case EJson::Array: return V->AsArray().Num() > 0;
-		case EJson::Object: return V->AsObject().IsValid() && V->AsObject()->Values.Num() > 0;
-		default: return false;
-		}
-	}
-
-	class FGraph
-	{
-	public:
-		FNodePtr Node(const FString& Path, bool bTexture = false)
-		{
-			if (Path.IsEmpty() || Path == TEXT("None"))
-			{
-				return nullptr;
-			}
-			const FString Key = Path.ToLower() + (bTexture ? TEXT("#tex") : TEXT(""));
-			{
-				FScopeLock Lock(&Mutex);
-				if (const FNodePtr* Found = Nodes.Find(Key))
-				{
-					return *Found;
-				}
-			}
-			FNodePtr N = Read(Path, bTexture);
-			FScopeLock Lock(&Mutex);
-			Nodes.Add(Key, N);
-			return N;
-		}
-
-		/** Statistics of a texture (matresolve tex_stats): the node's own "stats" or texture_stats.json. */
-		TSharedPtr<FJsonObject> TexStats(const FString& Path)
-		{
-			const FNodePtr N = Node(Path);
-			if (!N.IsValid())
-			{
-				return nullptr;
-			}
-			if (!N->bMaterial)
-			{
-				const TSharedPtr<FJsonObject>* S = nullptr;
-				if (N->Doc->TryGetObjectField(TEXT("stats"), S) && S->IsValid() && (*S)->Values.Num() > 0)
-				{
-					return *S;
-				}
-			}
-			const TSharedPtr<FJsonObject>* S = FindTextureStats(N->Path);
-			return S ? *S : nullptr;
-		}
-
-		void Reset()
-		{
-			FScopeLock Lock(&Mutex);
-			Nodes.Reset();
-		}
-
-	private:
-		FNodePtr Read(const FString& Path, bool bTexture)
-		{
-			const FString MatFile = bTexture ? FString() : FindByObjectPath(TEXT("materials"), Path);
-			const FString TexFile = FindByObjectPath(TEXT("textures"), Path);
-			TSharedPtr<FNode, ESPMode::ThreadSafe> N = MakeShared<FNode, ESPMode::ThreadSafe>();
-			if (!MatFile.IsEmpty())
-			{
-				N->Doc = LoadJson(MatFile + TEXT(".json"));
-				if (!N->Doc.IsValid())
-				{
-					return nullptr;
-				}
-				N->bMaterial = true;
-				if (!N->Doc->TryGetStringField(TEXT("path"), N->Path) || N->Path.IsEmpty()) N->Path = Path;
-				N->Doc->TryGetStringField(TEXT("class"), N->Class);
-				const TArray<TSharedPtr<FJsonValue>>* Chain = nullptr;
-				if (N->Doc->TryGetArrayField(TEXT("class_chain"), Chain) && Chain->Num() > 0)
-				{
-					for (const TSharedPtr<FJsonValue>& C : *Chain) { N->Chain.Add(C->AsString()); }
-				}
-				else
-				{
-					N->Chain.Add(N->Class);
-				}
-				const TSharedPtr<FJsonObject>* P = nullptr;
-				N->Props = N->Doc->TryGetObjectField(TEXT("properties"), P) && P->IsValid() ? *P : MakeShared<FJsonObject>();
-				return N;
-			}
-			if (!TexFile.IsEmpty())
-			{
-				N->Doc = LoadJson(TexFile + TEXT(".json"));
-				if (!N->Doc.IsValid())
-				{
-					return nullptr;
-				}
-				if (!N->Doc->TryGetStringField(TEXT("path"), N->Path) || N->Path.IsEmpty()) N->Path = Path;
-				if (!N->Doc->TryGetStringField(TEXT("class"), N->Class) || N->Class.IsEmpty()) N->Class = TEXT("Texture");
-				N->Chain = { N->Class, TEXT("Texture") };
-				N->Props = MakeShared<FJsonObject>();
-				FString PngName;
-				if (N->Doc->TryGetStringField(TEXT("png"), PngName) && !PngName.IsEmpty())
-				{
-					N->Png = FPaths::GetPath(TexFile) / PngName;
-				}
-				N->W = int32(Num(N->Doc->TryGetField(TEXT("width")), 0));
-				N->H = int32(Num(N->Doc->TryGetField(TEXT("height")), 0));
-				N->bMasked = Truthy(N->Doc->TryGetField(TEXT("bMasked")));
-				N->bAlphaTex = Truthy(N->Doc->TryGetField(TEXT("bAlphaTexture")));
-				N->bTwoSided = Truthy(N->Doc->TryGetField(TEXT("bTwoSided")));
-				N->bHasAlpha = Truthy(N->Doc->TryGetField(TEXT("has_alpha")));
-				N->bProcedural = Truthy(N->Doc->TryGetField(TEXT("procedural_fallback")));
-				N->bBaked = Truthy(N->Doc->TryGetField(TEXT("baked")));
-				return N;
-			}
-			return nullptr;
-		}
-
-		FCriticalSection Mutex;
-		TMap<FString, FNodePtr> Nodes;
-	};
-
 	FGraph& Graph()
 	{
 		static FGraph G;
@@ -297,41 +102,65 @@ namespace ArenaRuntimeMaterials
 		TArray<FString> Flags;
 		bool bHasTint = false;
 		FVector3d Tint = FVector3d::OneVector;
+		/** The modifiers above the texture, outermost first. */
+		TArray<FArenaMaterialAnim::FStep> Steps;
+		/** MaterialSequence: the base texture of each item. */
+		struct FItem { FString Texture; double Time; bool bFade; };
+		TArray<FItem> Items;
+		bool bLoop = true;
 	};
 	using FPickPtr = TSharedPtr<FPick>;
 
-	FUV Matrix(const FNode& N, bool& bOk)
+	/** A rotator's turns: yaw, pitch and roll. */
+	void ReadTurns(const FNode& N, const TCHAR* Key, double (&Out)[3])
 	{
-		bOk = false;
-		FUV O;
-		const TSharedPtr<FJsonValue> M = Prop(N, TEXT("M"));
-		if (!M.IsValid() || M->Type != EJson::Object)
-		{
-			return O;
-		}
-		const TSharedPtr<FJsonObject> MO = M->AsObject();
-		const TSharedPtr<FJsonObject>* X = nullptr; const TSharedPtr<FJsonObject>* Y = nullptr; const TSharedPtr<FJsonObject>* Z = nullptr;
-		if (!MO->TryGetObjectField(TEXT("XPlane"), X) || !MO->TryGetObjectField(TEXT("YPlane"), Y) || !MO->TryGetObjectField(TEXT("ZPlane"), Z))
-		{
-			return O;
-		}
-		const TSharedPtr<FJsonObject> P[3] = { *X, *Y, *Z };
+		const TSharedPtr<FJsonValue> V = Prop(N, Key);
+		const TSharedPtr<FJsonObject> R = V.IsValid() && V->Type == EJson::Object ? V->AsObject() : nullptr;
+		static const TCHAR* const Axes[3] = { TEXT("Yaw"), TEXT("Pitch"), TEXT("Roll") };
 		for (int32 i = 0; i < 3; ++i)
 		{
-			if (!P[i].IsValid() || !P[i]->HasField(TEXT("X")) || !P[i]->HasField(TEXT("Y")))
-			{
-				return O;
-			}
-			O.V[i * 2] = Num(P[i]->TryGetField(TEXT("X")), 0.0);
-			O.V[i * 2 + 1] = Num(P[i]->TryGetField(TEXT("Y")), 0.0);
+			Out[i] = R.IsValid() ? Num(R->TryGetField(Axes[i]), 0.0) / 65536.0 : 0.0;
 		}
-		O.V[6] = O.V[7] = 0.0;
-		bOk = true;
-		return O;
 	}
 
-	/** UV step of one TexModifier (matresolve modifier_uv); bHasStep false when it has none. */
-	void ModifierUV(const FNode& N, bool& bHasStep, FUV& Step, FString& Flag)
+	/** The size of the material below N: a Shader has that of its diffuse texture, a Combiner that of the larger one. (0, 0): unknown. */
+	FIntPoint SizeBelow(const FNode& N, int32 Depth = 0)
+	{
+		auto SizeOf = [&N, Depth](const TCHAR* Input)
+		{
+			const FString Ref = PropRef(N, Input);
+			FNodePtr Below = Ref.IsEmpty() || Depth > 16 ? nullptr : Graph().Node(Ref);
+			if (Below.IsValid() && Below->bMaterial && Below->Path.Equals(N.Path, ESearchCase::IgnoreCase))
+			{
+				Below = Graph().Node(Ref, true); // a texture with the same name
+			}
+			return !Below.IsValid() ? FIntPoint::ZeroValue : Below->bMaterial ? SizeBelow(*Below, Depth + 1) : FIntPoint(Below->W, Below->H);
+		};
+		if (N.IsA(TEXT("Shader")))
+		{
+			const FIntPoint Diffuse = SizeOf(TEXT("Diffuse"));
+			return Diffuse == FIntPoint::ZeroValue ? SizeOf(TEXT("SelfIllumination")) : Diffuse;
+		}
+		if (N.IsA(TEXT("Combiner")))
+		{
+			return SizeOf(TEXT("Material1")).ComponentMax(SizeOf(TEXT("Material2")));
+		}
+		return SizeOf(N.IsA(TEXT("Cubemap")) ? TEXT("Faces") : TEXT("Material"));
+	}
+
+	/** UOffset and VOffset are texels of the material below. */
+	void ReadOffset(const FNode& N, const FNode& Tex, double (&Out)[2])
+	{
+		static const TCHAR* const Keys[2] = { TEXT("UOffset"), TEXT("VOffset") };
+		const double Texels[2] = { Num(Prop(N, Keys[0]), 0.0), Num(Prop(N, Keys[1]), 0.0) };
+		const FIntPoint Size = Texels[0] == 0.0 && Texels[1] == 0.0 ? FIntPoint::ZeroValue : SizeBelow(N);
+		for (int32 Axis = 0; Axis < 2; ++Axis)
+		{
+			Out[Axis] = Texels[Axis] / FMath::Max(1, Size[Axis] > 0 ? Size[Axis] : Axis == 0 ? Tex.W : Tex.H);
+		}
+	}
+
+	void ModifierUV(const FNode& N, const FNode& Tex, bool& bHasStep, FUV& Step, FString& Flag)
 	{
 		bHasStep = false;
 		Flag.Reset();
@@ -343,16 +172,15 @@ namespace ArenaRuntimeMaterials
 		}
 		if (N.IsA(TEXT("TexScaler")))
 		{
-			bool bOk;
-			Step = Matrix(N, bOk);
-			if (!bOk)
-			{
-				double US = Num(Prop(N, TEXT("UScale")), 1.0); if (US == 0.0) US = 1.0;
-				double VS = Num(Prop(N, TEXT("VScale")), 1.0); if (VS == 0.0) VS = 1.0;
-				Step = FUV();
-				Step.V[0] = 1.0 / US;
-				Step.V[3] = 1.0 / VS;
-			}
+			double US = Num(Prop(N, TEXT("UScale")), 1.0); if (US == 0.0) US = 1.0;
+			double VS = Num(Prop(N, TEXT("VScale")), 1.0); if (VS == 0.0) VS = 1.0;
+			double Offset[2];
+			ReadOffset(N, Tex, Offset);
+			Step = FUV();
+			Step.V[0] = 1.0 / US;
+			Step.V[3] = 1.0 / VS;
+			Step.V[4] = Offset[0];
+			Step.V[5] = Offset[1];
 			bHasStep = true;
 			return;
 		}
@@ -373,13 +201,16 @@ namespace ArenaRuntimeMaterials
 		{
 			if (int32(Num(Prop(N, TEXT("TexRotationType")), 0)) == 0)
 			{
-				bool bOk;
-				Step = Matrix(N, bOk);
-				if (bOk)
-				{
-					bHasStep = true;
-					return;
-				}
+				// (one that pitches or rolls needs more than an FUV: AnimStep())
+				FArenaMaterialAnim::FStep Fixed;
+				double Turns[3], M[9];
+				ReadTurns(N, TEXT("Rotation"), Turns);
+				ReadOffset(N, Tex, Fixed.Offset);
+				Fixed.Turn(Turns, M);
+				Step = FUV();
+				FMemory::Memcpy(Step.V, M, 6 * sizeof(double));
+				bHasStep = true;
+				return;
 			}
 			Flag = TEXT("rotating");
 			return;
@@ -390,9 +221,68 @@ namespace ArenaRuntimeMaterials
 		}
 	}
 
+	FArenaMaterialAnim::FStep AnimStep(const FNode& N, bool bHasStep, const FUV& Step, const FNode& Tex)
+	{
+		FArenaMaterialAnim::FStep S;
+		ReadOffset(N, Tex, S.Offset);
+		if (bHasStep)
+		{
+			FMemory::Memcpy(S.Matrix, Step.V, 6 * sizeof(double));
+			if (N.IsA(TEXT("TexRotator")))
+			{
+				double Turns[3];
+				ReadTurns(N, TEXT("Rotation"), Turns);
+				if (Turns[1] != 0.0 || Turns[2] != 0.0)
+				{
+					S.Turn(Turns, S.Matrix);
+				}
+			}
+			if (Step.V[6] != 0.0 || Step.V[7] != 0.0)
+			{
+				S.Type = FArenaMaterialAnim::FStep::EType::Pan;
+				S.Rate[0] = Step.V[6];
+				S.Rate[1] = Step.V[7];
+			}
+		}
+		else if (N.IsA(TEXT("TexRotator")))
+		{
+			const int32 Type = int32(Num(Prop(N, TEXT("TexRotationType")), 0));
+			ReadTurns(N, TEXT("Rotation"), S.Angle);
+			if (Type == 1)
+			{
+				S.Type = FArenaMaterialAnim::FStep::EType::Rotate;
+				FMemory::Memcpy(S.Rate, S.Angle, sizeof(S.Rate));
+			}
+			else
+			{
+				S.Type = FArenaMaterialAnim::FStep::EType::Swing;
+				if (Type == 2)
+				{
+					ReadTurns(N, TEXT("OscillationRate"), S.Rate);
+					ReadTurns(N, TEXT("OscillationAmplitude"), S.Amplitude);
+				}
+				ReadTurns(N, TEXT("OscillationPhase"), S.Phase);
+			}
+		}
+		else if (N.IsA(TEXT("TexOscillator")))
+		{
+			S.Type = FArenaMaterialAnim::FStep::EType::Oscillate;
+			for (int32 Axis = 0; Axis < 2; ++Axis)
+			{
+				const FString Prefix = Axis == 0 ? TEXT("UOscillation") : TEXT("VOscillation");
+				S.Mode[Axis] = int32(Num(Prop(N, *(Prefix + TEXT("Type"))), 0));
+				S.Rate[Axis] = Num(Prop(N, *(Prefix + TEXT("Rate"))), 1.0);
+				S.Amplitude[Axis] = Num(Prop(N, *(Prefix + TEXT("Amplitude"))), 0.1);
+				S.Phase[Axis] = Num(Prop(N, *(Prefix + TEXT("Phase"))), 0.0);
+			}
+		}
+		return S;
+	}
+
+	/** Continued above 1: a Modulate2X colour can brighten. */
 	double SrgbToLinear(double C)
 	{
-		C = FMath::Clamp(C, 0.0, 1.0);
+		C = FMath::Max(C, 0.0);
 		return C <= 0.04045 ? C / 12.92 : FMath::Pow((C + 0.055) / 1.055, 2.4);
 	}
 
@@ -414,6 +304,14 @@ namespace ArenaRuntimeMaterials
 		double Roughness = 0.8;
 		double Specular = 0.3;
 		TArray<FString> Flags;
+		// what matresolve.py has no word for:
+		/** FB_Brighten / FB_Darken / FB_AlphaModulate variant of Blend. */
+		bool bBrighten = false, bDarken = false, bPremultiplied = false;
+		/** An additive material's shader is self-illuminated: not lit by the level. */
+		bool bGlow = false;
+		TArray<FArenaMaterialAnim::FStep> Steps;
+		TArray<FPick::FItem> Items;
+		bool bLoop = true;
 	};
 
 	class FResolver
@@ -588,24 +486,34 @@ namespace ArenaRuntimeMaterials
 			}
 			if (Nd.IsA(TEXT("MaterialSequence")))
 			{
-				TArray<TSharedPtr<FJsonValue>> Cand;
+				// the first item's material, with the textures of the others
+				FPickPtr First;
+				TArray<FPick::FItem> List;
 				const TSharedPtr<FJsonValue> Items = Prop(Nd, TEXT("SequenceItems"));
 				if (Items.IsValid() && Items->Type == EJson::Array)
 				{
 					for (const TSharedPtr<FJsonValue>& It : Items->AsArray())
 					{
-						Cand.Add(It.IsValid() && It->Type == EJson::Object ? It->AsObject()->TryGetField(TEXT("Material")) : It);
+						const TSharedPtr<FJsonObject> Item = It.IsValid() && It->Type == EJson::Object ? It->AsObject() : nullptr;
+						if (FPickPtr Sub = Walk(RefOf(Item.IsValid() ? Item->TryGetField(TEXT("Material")) : It), Depth + 1, Seen))
+						{
+							List.Add({ Sub->Tex->Path, Item.IsValid() ? FMath::Max(0.0, Num(Item->TryGetField(TEXT("Time")), 0.0)) : 0.0,
+								Item.IsValid() && Num(Item->TryGetField(TEXT("Action")), 0.0) == 1.0 });
+							First = First.IsValid() ? First : Sub;
+						}
 					}
 				}
-				Cand.Add(Prop(Nd, TEXT("FallbackMaterial")));
-				for (const TSharedPtr<FJsonValue>& C : Cand)
+				if (!First.IsValid())
 				{
-					if (FPickPtr Sub = Walk(RefOf(C), Depth + 1, Seen))
-					{
-						return Through(N, Sub, {});
-					}
+					First = Walk(PropRef(Nd, TEXT("FallbackMaterial")), Depth + 1, Seen);
 				}
-				return nullptr;
+				else if (!Truthy(Prop(Nd, TEXT("Paused"))) && List.ContainsByPredicate([&List](const FPick::FItem& I) { return !I.Texture.Equals(List[0].Texture, ESearchCase::IgnoreCase); }))
+				{
+					First->Items = MoveTemp(List);
+					const TSharedPtr<FJsonValue> Loop = Prop(Nd, TEXT("Loop"));
+					First->bLoop = !Loop.IsValid() || Truthy(Loop);
+				}
+				return First.IsValid() ? Through(N, First, {}) : nullptr;
 			}
 			if (Nd.IsA(TEXT("Modifier")))
 			{
@@ -623,7 +531,7 @@ namespace ArenaRuntimeMaterials
 					bool bHasStep;
 					FUV Step;
 					FString Flag;
-					ModifierUV(Nd, bHasStep, Step, Flag);
+					ModifierUV(Nd, *Sub->Tex, bHasStep, Step, Flag);
 					if (!Flag.IsEmpty())
 					{
 						Sub->Flags.Add(Flag);
@@ -636,6 +544,10 @@ namespace ArenaRuntimeMaterials
 					{
 						Sub->UV = Compose(Step, Sub->UV);
 					}
+					if (Flag != TEXT("texgen"))
+					{
+						Sub->Steps.Insert(AnimStep(Nd, bHasStep, Step, *Sub->Tex), 0);
+					}
 				}
 				return Through(N, Sub, {});
 			}
@@ -645,16 +557,16 @@ namespace ArenaRuntimeMaterials
 		}
 
 		/** Linear RGB of a ConstantColor input or of a single-colour texture input (matresolve _flat_colour). */
-		bool FlatColour(const FString& Ref, const FPickPtr& Pick, FVector3d& Out)
+		bool FlatColour(const FString& Ref, const FPickPtr& Pick, double Scale, FVector3d& Out)
 		{
 			const FNodePtr N = Graph().Node(Ref);
 			if (N.IsValid() && N->bMaterial && N->IsA(TEXT("ConstantColor")))
 			{
 				const TSharedPtr<FJsonValue> C = Prop(*N, TEXT("Color"));
 				const TSharedPtr<FJsonObject> CO = C.IsValid() && C->Type == EJson::Object ? C->AsObject() : MakeShared<FJsonObject>();
-				Out = FVector3d(SrgbToLinear(Num(CO->TryGetField(TEXT("R")), 0.0) / 255.0),
-					SrgbToLinear(Num(CO->TryGetField(TEXT("G")), 0.0) / 255.0),
-					SrgbToLinear(Num(CO->TryGetField(TEXT("B")), 0.0) / 255.0));
+				Out = FVector3d(SrgbToLinear(Scale * Num(CO->TryGetField(TEXT("R")), 0.0) / 255.0),
+					SrgbToLinear(Scale * Num(CO->TryGetField(TEXT("G")), 0.0) / 255.0),
+					SrgbToLinear(Scale * Num(CO->TryGetField(TEXT("B")), 0.0) / 255.0));
 				return true;
 			}
 			if (!Pick.IsValid() || Pick->bHasTint)
@@ -667,7 +579,7 @@ namespace ArenaRuntimeMaterials
 			if (S.IsValid() && S->TryGetArrayField(TEXT("mean"), Mean) && Mean->Num() >= 3 && StatNum(S, TEXT("std"), 1.0) < 0.015 &&
 				StatNum(S, TEXT("chroma"), 1.0) < 0.6 && FMath::Abs(U[0] * U[3] - U[1] * U[2]) > 1e-6)
 			{
-				Out = FVector3d(SrgbToLinear((*Mean)[0]->AsNumber()), SrgbToLinear((*Mean)[1]->AsNumber()), SrgbToLinear((*Mean)[2]->AsNumber()));
+				Out = FVector3d(SrgbToLinear(Scale * (*Mean)[0]->AsNumber()), SrgbToLinear(Scale * (*Mean)[1]->AsNumber()), SrgbToLinear(Scale * (*Mean)[2]->AsNumber()));
 				return true;
 			}
 			return false;
@@ -771,8 +683,9 @@ namespace ArenaRuntimeMaterials
 			{
 				// a flat colour times a pattern: the pattern is the Base and the colour its Tint
 				FVector3d C1, C2;
-				const bool bC1 = FlatColour(PropRef(N, TEXT("Material1")), M1, C1);
-				const bool bC2 = FlatColour(PropRef(N, TEXT("Material2")), M2, C2);
+				const double Scale = Truthy(Prop(N, TEXT("Modulate4X"))) ? 4.0 : Truthy(Prop(N, TEXT("Modulate2X"))) ? 2.0 : 1.0;
+				const bool bC1 = FlatColour(PropRef(N, TEXT("Material1")), M1, Scale, C1);
+				const bool bC2 = FlatColour(PropRef(N, TEXT("Material2")), M2, Scale, C2);
 				if (bC2 && !bC1 && M1.IsValid())
 				{
 					Pick = M1;
@@ -858,13 +771,20 @@ namespace ArenaRuntimeMaterials
 				R.bHasTint = Pick->bHasTint;
 				R.Tint = Pick->Tint;
 				R.Flags = Pick->Flags;
+				if (ArenaMaterialAnim::NeedsSteps(Pick->Steps, T.bClampU, T.bClampV))
+				{
+					R.Steps = Pick->Steps;
+				}
+				R.Items = Pick->Items;
+				R.bLoop = Pick->bLoop;
 				Nodes = Pick->PathNodes;
 			}
 			else
 			{
 				Nodes.Add(Top);
 			}
-			// blend / sidedness / lighting along the chosen path (outermost decides, as in UE2). Below a Combiner
+			R.bTwoSided = FArenaMaterialProgram::GetSides(R.Path).bBoth;
+			// blend / lighting along the chosen path (outermost decides, as in UE2). Below a Combiner
 			// the material keeps the alpha flags of the exporter's original pick (its base_texture).
 			bool bBelowCombiner = false;
 			for (FNodePtr N : Nodes)
@@ -888,10 +808,6 @@ namespace ArenaRuntimeMaterials
 						if (N->bMasked) R.Blend = TEXT("masked");
 						else if (N->bAlphaTex) R.Blend = TEXT("translucent");
 					}
-					if (N->bTwoSided)
-					{
-						R.bTwoSided = true;
-					}
 					continue;
 				}
 				if (N->IsA(TEXT("Combiner")))
@@ -908,15 +824,14 @@ namespace ArenaRuntimeMaterials
 						{
 							R.Blend = TEXT("translucent");
 						}
-					}
-					if (Truthy(Prop(*N, TEXT("TwoSided"))))
-					{
-						R.bTwoSided = true;
+						R.bBrighten = OB == 5;
+						R.bDarken = OB == 6;
 					}
 					if (!PropRef(*N, TEXT("SelfIllumination")).IsEmpty() && PropRef(*N, TEXT("Diffuse")).IsEmpty())
 					{
 						R.bUnlit = true;
 					}
+					R.bGlow |= !PropRef(*N, TEXT("SelfIllumination")).IsEmpty();
 					ShaderExtras(R, *N, Pick);
 				}
 				else if (N->IsA(TEXT("FinalBlend")))
@@ -929,10 +844,9 @@ namespace ArenaRuntimeMaterials
 						{
 							R.Blend = TEXT("masked");
 						}
-					}
-					if (Truthy(Prop(*N, TEXT("TwoSided"))))
-					{
-						R.bTwoSided = true;
+						R.bPremultiplied = FB == 3;
+						R.bDarken = FB == 5;
+						R.bBrighten = FB == 6;
 					}
 				}
 			}
@@ -967,10 +881,99 @@ namespace ArenaRuntimeMaterials
 		FString Texture; // base texture object path (empty: master default)
 		FResolution Res; // parameters (when resolved from a material)
 		bool bHasParams = false;
+		/** The material as UT2004 calculates it, for levels with baked light. */
+		FArenaMaterialProgram Program;
 	};
+
+	bool StandInColour(const FMaterialInfo& Info, FLinearColor& OutColour, bool& bOutShiny);
+
+	void CompileProgram(FMaterialInfo& I, FArenaMaterialProgram::ESource Source = FArenaMaterialProgram::ESource::UV0, const FArenaMaterialProgram::FSecond* Second = nullptr, bool bLightMapped = false, bool bParticle = false)
+	{
+		FLinearColor Colour;
+		bool bShiny;
+		// layer 0 is the texture of the classic look, unless that is tinted or replaced by a colour, which UT2004 does not do
+		const FVector3d& T = I.Res.Tint;
+		const bool bTinted = I.bHasParams && I.Res.bHasTint && (FMath::Abs(T.X - 1.0) > 1e-3 || FMath::Abs(T.Y - 1.0) > 1e-3 || FMath::Abs(T.Z - 1.0) > 1e-3);
+		const bool bShared = !bTinted && !StandInColour(I, Colour, bShiny);
+		I.Program = FArenaMaterialProgram::Compile(I.Path, bShared ? I.Texture : FString(), I.bHasParams ? I.Res.UV.V : nullptr, Source, Second, bLightMapped, bParticle);
+	}
+
+	/** At the end of a path: the material as a surface with a lightmap shows it. */
+	const TCHAR* const LightMapSuffix = TEXT("|lightmap");
+
+	/** Takes a path made by WithSecondTexture apart. */
+	bool SplitSecond(const FString& Path, FString& OutOwn, FArenaMaterialProgram::FSecond& Out)
+	{
+		TArray<FString> Parts;
+		if (!Path.Contains(TEXT("|")) || Path.ParseIntoArray(Parts, TEXT("|"), false) != 3)
+		{
+			return false;
+		}
+		OutOwn = Parts[0];
+		Out.Material = Parts[1];
+		const int32 Mode = FCString::Atoi(*Parts[2]);
+		Out.Mode = FArenaMaterialProgram::FSecond::EMode(FMath::Clamp(Mode & 3, 0, 2));
+		Out.bHasUVs = (Mode & 4) == 0;
+		return true;
+	}
+
+	thread_local const FNodeInput* FNodeInput::Active = nullptr;
+
+	FMaterialInfo GetInfo(const FString& Path);
+
+	/** What a mesh shows instead of its material Own with an actor's second texture (ArenaMaterialProgram.cpp has UT2004's rules). */
+	FMaterialInfo GetSecondInfo(const FString& Own, const FArenaMaterialProgram::FSecond& Second)
+	{
+		using FSecond = FArenaMaterialProgram::FSecond;
+		const FNodePtr N = Graph().Node(Own), Map = Graph().Node(Second.Material);
+		const bool bShader = N.IsValid() && N->bMaterial && N->IsA(TEXT("Shader")), bMapShader = Map.IsValid() && Map->bMaterial && Map->IsA(TEXT("Shader"));
+		const FNodePtr Below = N.IsValid() && N->bMaterial && N->IsA(TEXT("FinalBlend")) ? Graph().Node(PropRef(*N, TEXT("Material"))) : nullptr;
+		if (!Map.IsValid() || (Below.IsValid() && Below->bMaterial && Below->IsA(TEXT("Combiner"))) || (Second.Mode != FSecond::EMode::Skin && bMapShader))
+		{
+			return GetInfo(Own);
+		}
+		if (Second.Mode == FSecond::EMode::Skin && (bMapShader || !bShader))
+		{
+			FMaterialInfo I = GetInfo(Second.Material);
+			CompileProgram(I, Second.Source());
+			return I;
+		}
+		FMaterialInfo I = GetInfo(Own);
+		if (Second.Mode == FSecond::EMode::Skin)
+		{
+			// (the Shader's own parameters, for the look without baked light, around the other texture)
+			I.Texture = GetInfo(Second.Material).Texture;
+			I.Res.UV = FUV();
+			I.Res.Steps.Reset();
+			I.Res.Items.Reset();
+			I.Res.bHasTint = false;
+			I.Res.Flags.Reset();
+		}
+		CompileProgram(I, FArenaMaterialProgram::ESource::UV0, &Second);
+		return I;
+	}
 
 	FMaterialInfo GetInfo(const FString& Path)
 	{
+		FString Own;
+		if (FArenaMaterialProgram::FSecond Second; SplitSecond(Path, Own, Second))
+		{
+			return GetSecondInfo(Own, Second);
+		}
+		if (Path.EndsWith(LightMapSuffix, ESearchCase::CaseSensitive))
+		{
+			FMaterialInfo I = GetInfo(Path.LeftChop(FCString::Strlen(LightMapSuffix)));
+			if (I.bFound)
+			{
+				CompileProgram(I, FArenaMaterialProgram::ESource::UV0, nullptr, true);
+			}
+			return I;
+		}
+		if (FString Material, Input, Node, Below; Path.Split(TEXT("?"), &Material, &Input) && Input.Split(TEXT("="), &Node, &Below))
+		{
+			const FNodeInput With(Node, Below);
+			return GetInfo(Material);
+		}
 		FMaterialInfo I;
 		I.Path = Path;
 		if (Path.IsEmpty() || Path == TEXT("None"))
@@ -990,6 +993,7 @@ namespace ArenaRuntimeMaterials
 			{
 				I.Texture = I.Res.Base;
 			}
+			CompileProgram(I);
 			return I;
 		}
 		const FString TexFile = FindByObjectPath(TEXT("textures"), Path);
@@ -1017,6 +1021,7 @@ namespace ArenaRuntimeMaterials
 			{
 				I.Texture = Path;
 			}
+			CompileProgram(I);
 		}
 		return I;
 	}
@@ -1152,31 +1157,71 @@ bool ArenaRuntimeContent::IsDefaultMaterial(const UMaterialInterface* Material)
 	return Material && Material == ArenaRuntimePrivate::DefaultMaterial();
 }
 
+namespace ArenaRuntimeMaterials
+{
+	UMaterialInterface* BuildFrom(FMaterialInfo Info, const FString& ObjectPath, ArenaRuntimeContent::EMaterialVariant Variant);
+}
+
 UMaterialInterface* ArenaRuntimePrivate::BuildMaterial(const FString& ObjectPath, ArenaRuntimeContent::EMaterialVariant Variant)
 {
 	using namespace ArenaRuntimeMaterials;
 	FScopeUs Timer(Stats().MaterialUs);
-	const bool bForce2S = EnumHasAnyFlags(Variant, ArenaRuntimeContent::EMaterialVariant::TwoSided);
-	const bool bForceUnlit = EnumHasAnyFlags(Variant, ArenaRuntimeContent::EMaterialVariant::Unlit);
-	const bool bForceTranslucent = EnumHasAnyFlags(Variant, ArenaRuntimeContent::EMaterialVariant::Translucent);
-	if ((ObjectPath.IsEmpty() || ObjectPath == TEXT("None")) && !bForce2S && !bForceUnlit)
+	if ((ObjectPath.IsEmpty() || ObjectPath == TEXT("None")) && !EnumHasAnyFlags(Variant, ArenaRuntimeContent::EMaterialVariant::TwoSided | ArenaRuntimeContent::EMaterialVariant::Unlit))
 	{
 		return DefaultMaterial();
 	}
 	const FMaterialInfo Info = GetInfo(ObjectPath);
+	UMaterialInterface* Material = BuildFrom(Info, ObjectPath, Variant);
+	if (Info.bFound && Material != DefaultMaterial())
+	{
+		RememberSource(Material, ObjectPath);
+	}
+	return Material;
+}
+
+UMaterialInterface* ArenaRuntimeMaterials::BuildFrom(FMaterialInfo Info, const FString& ObjectPath, ArenaRuntimeContent::EMaterialVariant Variant)
+{
+	using namespace ArenaRuntimePrivate;
+	const bool bForce2S = EnumHasAnyFlags(Variant, ArenaRuntimeContent::EMaterialVariant::TwoSided);
+	const bool bForceUnlit = EnumHasAnyFlags(Variant, ArenaRuntimeContent::EMaterialVariant::Unlit);
+	const bool bForceTranslucent = EnumHasAnyFlags(Variant, ArenaRuntimeContent::EMaterialVariant::Translucent);
+	if (EnumHasAnyFlags(Variant, ArenaRuntimeContent::EMaterialVariant::Particle | ArenaRuntimeContent::EMaterialVariant::Movable))
+	{
+		CompileProgram(Info, EnumHasAnyFlags(Variant, ArenaRuntimeContent::EMaterialVariant::Movable) ? FArenaMaterialProgram::ESource::UV1 : FArenaMaterialProgram::ESource::UV0, nullptr, false,
+			EnumHasAnyFlags(Variant, ArenaRuntimeContent::EMaterialVariant::Particle));
+	}
+	if (EnumHasAnyFlags(Variant, ArenaRuntimeContent::EMaterialVariant::Opaque))
+	{
+		Info.Blend = TEXT("opaque");
+		Info.Program.Blend = FArenaMaterialProgram::EBlend::Opaque;
+		Info.Program.MaskRef = 0.f;
+	}
+	else if (EnumHasAnyFlags(Variant, ArenaRuntimeContent::EMaterialVariant::Blended) && (Info.Program.bValid ? Info.Program.Blend == FArenaMaterialProgram::EBlend::Opaque : Info.Blend == TEXT("opaque")))
+	{
+		Info.Blend = TEXT("translucent");
+		Info.Program.Blend = FArenaMaterialProgram::EBlend::Alpha;
+	}
 	if (!Info.bFound && !ObjectPath.IsEmpty() && ObjectPath != TEXT("None"))
 	{
 		UE_LOG(LogOpenUT2k4, Verbose, TEXT("RuntimeContent: material %s not in the cache, using a plain default"), *ObjectPath);
 	}
-	const bool bTwoSided = Info.bTwoSided || bForce2S;
+	const bool bTwoSided = (Info.Program.bValid ? Info.Program.bTwoSided : Info.bTwoSided) || bForce2S;
 	// a Translucent BSP poly: UE2 wraps its material in an FB_Translucent FinalBlend (the "additive" master here), unless
 	// the material blends by itself already
 	const bool bMakeTranslucent = bForceTranslucent && (Info.Blend == TEXT("opaque") || Info.Blend == TEXT("masked"));
-	const FString Blend = bMakeTranslucent ? FString(TEXT("additive")) : Info.Blend;
+	using EBlend = FArenaMaterialProgram::EBlend;
+	const FArenaMaterialProgram& Program = Info.Program;
+	EBlend Mode = Program.Blend;
+	if (bForceTranslucent && (Mode == EBlend::Opaque || Mode == EBlend::Masked))
+	{
+		Mode = EBlend::Translucent;
+	}
+	const FString Blend = bMakeTranslucent ? FString(TEXT("additive")) : Program.bValid ? FString(Program.MasterName()).ToLower() : Info.Blend;
 	const bool bLit = Blend == TEXT("opaque") || Blend == TEXT("masked") || Blend == TEXT("translucent");
-	UMaterialInterface* Master = GetMaster(MasterFor(Blend) + (bTwoSided ? TEXT("_2S") : TEXT("")));
+	const bool bLayered = Program.bValid && !Program.bPlain;
+	UMaterialInterface* Master = GetMaster(MasterFor(Blend) + (bLayered ? TEXT("Layers") : TEXT("")) + (bTwoSided ? TEXT("_2S") : TEXT("")));
 
-	const FString Name = AssetName(ObjectPath) + (bForce2S && !Info.bTwoSided ? TEXT("_2S") : TEXT("")) + (bForceUnlit && !Info.bUnlit ? TEXT("_U") : TEXT(""))
+	const FString Name = AssetName(ObjectPath.Replace(TEXT("|"), TEXT("_"))) + (bForce2S && !Info.bTwoSided ? TEXT("_2S") : TEXT("")) + (bForceUnlit && !Info.bUnlit ? TEXT("_U") : TEXT(""))
 		+ (bMakeTranslucent ? TEXT("_T") : TEXT(""));
 	UMaterialInstanceDynamic* MID = UMaterialInstanceDynamic::Create(Master, AssetOuter(), MakeUniqueObjectName(AssetOuter(), UMaterialInstanceDynamic::StaticClass(), FName(*Name)));
 	if (!MID)
@@ -1190,11 +1235,12 @@ UMaterialInterface* ArenaRuntimePrivate::BuildMaterial(const FString& ObjectPath
 	{
 		if (UTexture2D* Tex = ArenaRuntimeContent::LoadTextureByObjectPath(Info.Texture, true))
 		{
-			MID->SetTextureParameterValue(TEXT("Base"), Tex);
+			ArenaRuntimeContent::SetMaterialTexture(*MID, TEXT("Base"), Tex);
 		}
 	}
 	const FResolution& R = Info.Res;
-	MID->SetScalarParameterValue(TEXT("Opacity"), Blend == TEXT("invisible") ? 0.f : 1.f);
+	const bool bInvisible = Program.bValid ? Mode == EBlend::Invisible : Blend == TEXT("invisible");
+	MID->SetScalarParameterValue(TEXT("Opacity"), bInvisible ? 0.f : 1.f);
 	if (bLit)
 	{
 		const double Emissive = (Info.bUnlit || bForceUnlit) ? 1.0 : (Info.bHasParams ? R.Emissive : 0.0);
@@ -1208,6 +1254,10 @@ UMaterialInterface* ArenaRuntimePrivate::BuildMaterial(const FString& ObjectPath
 				MID->SetScalarParameterValue(TEXT("Specular"), float(R.Specular));
 			}
 		}
+	}
+	else if (Blend == TEXT("additive"))
+	{
+		MID->SetScalarParameterValue(TEXT("Emissive"), Info.bUnlit || bForceUnlit || R.bGlow ? 1.f : 0.f);
 	}
 	if (Info.bHasParams)
 	{
@@ -1234,8 +1284,326 @@ UMaterialInterface* ArenaRuntimePrivate::BuildMaterial(const FString& ObjectPath
 			MID->SetScalarParameterValue(TEXT("Specular"), 0.8f);
 		}
 	}
+	if (Program.BaseSource != FArenaMaterialProgram::ESource::UV0)
+	{
+		MID->SetScalarParameterValue(TEXT("BaseUV"), Program.BaseSource == FArenaMaterialProgram::ESource::UV1 ? 1.f : 2.f);
+	}
+	// baked levels
+	TSharedRef<FArenaMaterialAnim> Anim = MakeShared<FArenaMaterialAnim>();
+	MID->SetScalarParameterValue(TEXT("UnlitSurface"), bForceUnlit || (Program.bValid ? Program.bUnlit : Info.bUnlit) ? 1.f : 0.f);
+	if (Program.bValid)
+	{
+		if (Program.bGlowAlpha) MID->SetScalarParameterValue(TEXT("GlowAlpha"), 1.f);
+		if (Program.bSequenceLit) MID->SetScalarParameterValue(TEXT("SeqLit"), 1.f);
+		if (Program.MaskRef > 0.f) MID->SetScalarParameterValue(TEXT("MaskRef"), Program.MaskRef);
+		if (Mode == EBlend::Brighten) MID->SetScalarParameterValue(TEXT("Brighten"), 1.f);
+		if (Mode == EBlend::Additive) MID->SetScalarParameterValue(TEXT("Plain"), 1.f);
+		if (Mode == EBlend::Darken) MID->SetScalarParameterValue(TEXT("Darken"), 1.f);
+		if (Mode == EBlend::ModulatePlus) MID->SetScalarParameterValue(TEXT("Under"), 1.f);
+		if (Mode == EBlend::DarkenPlus) MID->SetScalarParameterValue(TEXT("Under"), 2.f);
+		if (Mode == EBlend::AlphaModulate) MID->SetScalarParameterValue(TEXT("Premultiplied"), 1.f);
+		if (Mode == EBlend::AlphaPlus) MID->SetScalarParameterValue(TEXT("Premultiplied"), 2.f);
+		if (Program.bWritesDepth && Mode != EBlend::Opaque && Mode != EBlend::Masked && Mode != EBlend::Invisible) MID->SetScalarParameterValue(ArenaRuntimeContent::WritesDepthName, 1.f);
+		if (bLayered)
+		{
+			Program.Apply(*MID, *Anim);
+		}
+		Program.ApplyDetail(*MID);
+	}
+	if (Info.bHasParams && !bStandIn && !Info.Texture.IsEmpty())
+	{
+		Anim->Steps = R.Steps;
+		Anim->bLoop = R.bLoop;
+		for (const FPick::FItem& Item : R.Items)
+		{
+			if (UTexture2D* Tex = ArenaRuntimeContent::LoadTextureByObjectPath(Item.Texture, true))
+			{
+				Anim->Items.Add({ TStrongObjectPtr<UTexture2D>(Tex), Item.Time, Item.bFade });
+			}
+		}
+	}
+	if (!Anim->IsEmpty())
+	{
+		ArenaMaterialAnim::Register(MID, Anim);
+	}
 	++Stats().Materials;
-	if (Info.bFound) RememberSource(MID, ObjectPath);
+	return MID;
+}
+
+namespace ArenaRuntimeMaterials
+{
+	/**
+	 * What an overlay takes of a skin: what lies under its Shaders and FinalBlends, if that is a texture, or a Combiner whose Material2
+	 * is one (or again such a Combiner). All others have no glow (measured with 50 kinds of skins). A FinalBlend around it stays, its
+	 * holes too (OutBlend), the Opacity of a Shader does not.
+	 */
+	FString OverlayBase(const FString& Skin, FString& OutBlend)
+	{
+		FNodePtr N = Graph().Node(Skin);
+		OutBlend = N.IsValid() && N->bMaterial && N->IsA(TEXT("FinalBlend")) ? N->Path : FString();
+		FString Combiner;
+		for (int32 i = 0; i < 16 && N.IsValid() && N->bMaterial && !N->IsA(TEXT("Cubemap")); ++i)
+		{
+			const bool bCombiner = N->IsA(TEXT("Combiner"));
+			if (bCombiner && Combiner.IsEmpty())
+			{
+				Combiner = N->Path;
+			}
+			const TCHAR* Next = bCombiner ? TEXT("Material2") : !Combiner.IsEmpty() ? nullptr : N->IsA(TEXT("Shader")) ? TEXT("Diffuse") : N->IsA(TEXT("FinalBlend")) ? TEXT("Material") : nullptr;
+			N = Next ? Graph().Node(PropRef(*N, Next)) : nullptr;
+		}
+		return !N.IsValid() ? FString() : Combiner.IsEmpty() ? N->Path : Combiner;
+	}
+}
+
+UMaterialInterface* ArenaRuntimeContent::MakeOverlayMaterial(const FString& Path, const UMaterialInterface* Skin, FName& OutFade)
+{
+	using namespace ArenaRuntimeMaterials;
+	check(IsInGameThread());
+	OutFade = NAME_None;
+	const FNodePtr N = IsActive() ? Graph().Node(Path) : nullptr;
+	if (!N.IsValid())
+	{
+		return nullptr;
+	}
+	if (!N->bMaterial || !N->IsA(TEXT("Shader")))
+	{
+		return LoadMaterialByObjectPath(Path);
+	}
+	FString Texture = GetSourcePath(Skin);
+	if (Texture.IsEmpty())
+	{
+		// (the skin of a team: CreateMaterialInstance)
+		const UMaterialInstanceDynamic* MID = Cast<UMaterialInstanceDynamic>(Skin);
+		const FString Master = MID && MID->Parent ? MID->Parent->GetName() : FString();
+		UTexture* Base = nullptr;
+		if ((Master.StartsWith(TEXT("M_ImportedOpaque")) || Master.StartsWith(TEXT("M_ImportedMasked"))) && !Master.Contains(TEXT("Layers")) && MID->GetTextureParameterValue(FName(TEXT("Base")), Base))
+		{
+			Texture = GetSourcePath(Base);
+		}
+	}
+	struct FMade
+	{
+		FMaterialInfo Info;
+		FName Fade;
+		bool bGlows = false;
+	};
+	static TMap<FString, FMade> Known;
+	const FString Key = (Path + TEXT("<") + Texture).ToLower();
+	const FMade* Made = Known.Find(Key);
+	if (!Made)
+	{
+		FMade New;
+		FString Blend;
+		const FString Base = Texture.IsEmpty() ? FString() : OverlayBase(Texture, Blend);
+		New.bGlows = !Base.IsEmpty();
+		const FNodeInput With(Path, Base, TEXT("Diffuse")), In(Blend, Path);
+		New.Info = GetInfo(Blend.IsEmpty() ? Path : Blend);
+		const int32 i = New.Info.Program.bValid ? New.Info.Program.Constants.IndexOfByPredicate([](const FArenaMaterialProgram::FConstant& C) { return C.Source.Equals(TEXT("XGameShaders.OverlayConstant"), ESearchCase::IgnoreCase); }) : INDEX_NONE;
+		New.Fade = i != INDEX_NONE ? FArenaMaterialProgram::ConstantName(i) : FName();
+		Made = &Known.Add(Key, MoveTemp(New));
+	}
+	if (!Made->bGlows)
+	{
+		return nullptr;
+	}
+	OutFade = Made->Fade;
+	return BuildFrom(Made->Info, Path, EMaterialVariant::None);
+}
+
+FString ArenaRuntimeContent::WithSecondTexture(const FString& ObjectPath, const FString& Texture, int32 Mode, bool bHasUVs)
+{
+	return Texture.IsEmpty() || Texture == TEXT("None") ? ObjectPath : FString::Printf(TEXT("%s|%s|%d"), ObjectPath.IsEmpty() ? TEXT("None") : *ObjectPath, *Texture, FMath::Clamp(Mode, 0, 2) + (bHasUVs ? 0 : 4));
+}
+
+TArray<FName> ArenaRuntimeContent::GetParticleColors(const FString& ObjectPath)
+{
+	using namespace ArenaRuntimeMaterials;
+	check(IsInGameThread());
+	static TMap<FString, TArray<FName>> Known;
+	if (const TArray<FName>* Found = Known.Find(ObjectPath))
+	{
+		return *Found;
+	}
+	TArray<FName> Names;
+	if (!ObjectPath.IsEmpty() && ObjectPath != TEXT("None"))
+	{
+		FMaterialInfo Info = GetInfo(ObjectPath);
+		CompileProgram(Info, FArenaMaterialProgram::ESource::UV0, nullptr, false, true);
+		for (int32 i = 0; i < Info.Program.Constants.Num() && Info.Program.bValid; ++i)
+		{
+			if (Info.Program.Constants[i].bParticle)
+			{
+				Names.Add(FArenaMaterialProgram::ConstantName(i));
+			}
+		}
+	}
+	return Known.Add(ObjectPath, MoveTemp(Names));
+}
+
+void ArenaRuntimeContent::SetConstantColor(const UMeshComponent& Mesh, const TCHAR* Path, const FLinearColor& Color)
+{
+	using namespace ArenaRuntimeMaterials;
+	check(IsInGameThread());
+	static TMap<FString, FName> Known;
+	for (int32 Slot = 0; Slot < Mesh.GetNumMaterials(); ++Slot)
+	{
+		UMaterialInstanceDynamic* MID = Cast<UMaterialInstanceDynamic>(Mesh.GetMaterial(Slot));
+		const FString Source = GetSourcePath(MID);
+		if (Source.IsEmpty())
+		{
+			continue;
+		}
+		const FString Key = Source + TEXT(">") + Path;
+		const FName* Name = Known.Find(Key);
+		if (!Name)
+		{
+			const FMaterialInfo Info = GetInfo(Source);
+			const int32 i = Info.Program.bValid ? Info.Program.Constants.IndexOfByPredicate([Path](const FArenaMaterialProgram::FConstant& C) { return C.Source.Equals(Path, ESearchCase::IgnoreCase); }) : INDEX_NONE;
+			Name = &Known.Add(Key, i != INDEX_NONE ? FArenaMaterialProgram::ConstantName(i) : FName());
+		}
+		if (!Name->IsNone())
+		{
+			MID->SetVectorParameterValue(*Name, Color);
+		}
+	}
+}
+
+bool ArenaRuntimeContent::HasAlpha(const FString& ObjectPath)
+{
+	using namespace ArenaRuntimeMaterials;
+	const FString Texture = GetInfo(ObjectPath).Texture;
+	const FNodePtr N = Texture.IsEmpty() ? nullptr : Graph().Node(Texture, true);
+	return N.IsValid() && N->bHasAlpha;
+}
+
+void ArenaRuntimeContent::DrawInOrder(USkeletalMeshComponent& Weapon)
+{
+	using namespace ArenaRuntimeMaterials;
+	constexpr uint32 MaxTriangles = 64; // (more than a detail would need its own depth)
+	const FSkeletalMeshRenderData* Data = Weapon.GetSkeletalMeshRenderData();
+	if (!Data || Data->LODRenderData.Num() == 0)
+	{
+		return;
+	}
+	bool bAfterPane = false;
+	for (const FSkelMeshRenderSection& Section : Data->LODRenderData[0].RenderSections)
+	{
+		const FString Path = GetSourcePath(Weapon.GetMaterial(Section.MaterialIndex));
+		const FNodePtr N = Path.IsEmpty() ? nullptr : Graph().Node(Path);
+		if (!N.IsValid())
+		{
+			continue;
+		}
+		const FMaterialInfo Info = GetInfo(Path);
+		if (!Info.Program.bValid)
+		{
+			continue;
+		}
+		if (Info.Program.Blend == FArenaMaterialProgram::EBlend::Alpha)
+		{
+			bAfterPane |= !N->IsA(TEXT("FinalBlend"));
+		}
+		else if (bAfterPane && !N->bMaterial && Info.Program.Blend == FArenaMaterialProgram::EBlend::Opaque && Section.NumTriangles <= MaxTriangles)
+		{
+			if (UMaterialInstanceDynamic* Solid = CreateMaterialInstance(LoadMaterialByObjectPath(Path, EMaterialVariant::Blended), &Weapon))
+			{
+				Solid->SetScalarParameterValue(TEXT("Opacity"), 1000.f);
+				Weapon.SetMaterial(Section.MaterialIndex, Solid);
+			}
+		}
+	}
+}
+
+TArray<FArenaMaterialAnim::FStep> ArenaRuntimeContent::GetTextureSteps(const FString& ObjectPath)
+{
+	using namespace ArenaRuntimeMaterials;
+	const FMaterialInfo Info = GetInfo(ObjectPath);
+	if (!Info.bFound || !Info.bHasParams || Info.Res.Steps.Num() > 0 || Info.Res.UV.IsIdentity())
+	{
+		return Info.bFound && Info.bHasParams ? Info.Res.Steps : TArray<FArenaMaterialAnim::FStep>();
+	}
+	// (what only pans is one matrix and a speed)
+	const FUV& UV = Info.Res.UV;
+	TArray<FArenaMaterialAnim::FStep> Steps;
+	FMemory::Memcpy(Steps.AddDefaulted_GetRef().Matrix, UV.V, 6 * sizeof(double));
+	FArenaMaterialAnim::FStep& Pan = Steps.AddDefaulted_GetRef();
+	Pan.Type = FArenaMaterialAnim::FStep::EType::Pan;
+	Pan.Rate[0] = UV.V[6];
+	Pan.Rate[1] = UV.V[7];
+	return Steps;
+}
+
+FLinearColor ArenaRuntimeContent::GetModifierColor(const FString& ObjectPath)
+{
+	using namespace ArenaRuntimeMaterials;
+	FLinearColor Color = FLinearColor::White;
+	FNodePtr N = Graph().Node(ObjectPath);
+	for (int32 Depth = 0; Depth < 8 && N.IsValid() && N->bMaterial && N->IsA(TEXT("Modifier")); ++Depth)
+	{
+		const TSharedPtr<FJsonObject>* C = nullptr;
+		if (const TSharedPtr<FJsonValue> V = N->IsA(TEXT("ColorModifier")) ? Prop(*N, TEXT("Color")) : nullptr; V.IsValid() && V->TryGetObject(C))
+		{
+			const auto Channel = [C](const TCHAR* Key) { double X = 0.0; (*C)->TryGetNumberField(Key, X); return float(X / 255.0); };
+			Color *= FLinearColor(Channel(TEXT("R")), Channel(TEXT("G")), Channel(TEXT("B")), Channel(TEXT("A")));
+		}
+		N = Graph().Node(PropRef(*N, TEXT("Material")));
+	}
+	return Color;
+}
+
+int32 ArenaRuntimeContent::GetFrameBufferBlending(const FString& ObjectPath)
+{
+	using namespace ArenaRuntimeMaterials;
+	const FNodePtr N = Graph().Node(ObjectPath);
+	return N.IsValid() && N->bMaterial && N->IsA(TEXT("FinalBlend")) ? int32(Num(Prop(*N, TEXT("FrameBufferBlending")), 0)) : INDEX_NONE;
+}
+
+FIntPoint ArenaRuntimeContent::GetMaterialSize(const FString& ObjectPath)
+{
+	using namespace ArenaRuntimeMaterials;
+	const FString Texture = GetInfo(ObjectPath).Texture;
+	const FNodePtr N = Texture.IsEmpty() ? nullptr : Graph().Node(Texture, true);
+	return N.IsValid() ? FIntPoint(N->W, N->H) : FIntPoint::ZeroValue;
+}
+
+UMaterialInstanceDynamic* ArenaRuntimeContent::CreateProjectorMaterial(const FString& ObjectPath, const FString& MasterName, UObject* Outer)
+{
+	using namespace ArenaRuntimeMaterials;
+	const FMaterialInfo Info = GetInfo(ObjectPath);
+	if (!Info.bFound)
+	{
+		return nullptr;
+	}
+	const FNodePtr Node = Graph().Node(ObjectPath);
+	const bool bWhite = Node.IsValid() && Node->bMaterial && Node->IsA(TEXT("Shader"));
+	const FArenaMaterialProgram& Program = Info.Program;
+	const bool bLayered = !bWhite && Program.bValid && !Program.bPlain;
+	UMaterialInstanceDynamic* MID = UMaterialInstanceDynamic::Create(GetMaster(MasterName + (bLayered ? TEXT("Layers") : TEXT(""))), Outer);
+	if (!MID || bWhite)
+	{
+		return MID;
+	}
+	if (UTexture2D* Tex = Info.Texture.IsEmpty() ? nullptr : LoadTextureByObjectPath(Info.Texture, true))
+	{
+		SetMaterialTexture(*MID, TEXT("Base"), Tex);
+	}
+	TSharedRef<FArenaMaterialAnim> Anim = MakeShared<FArenaMaterialAnim>();
+	if (Info.bHasParams)
+	{
+		const FUV& UV = Info.Res.UV;
+		MID->SetVectorParameterValue(TEXT("UVTransform"), FLinearColor(float(UV.V[0]), float(UV.V[1]), float(UV.V[2]), float(UV.V[3])));
+		MID->SetVectorParameterValue(TEXT("UVOffsetPan"), FLinearColor(float(UV.V[4]), float(UV.V[5]), float(UV.V[6]), float(UV.V[7])));
+		Anim->Steps = Info.Res.Steps;
+	}
+	if (bLayered)
+	{
+		Program.Apply(*MID, *Anim);
+	}
+	if (!Anim->IsEmpty())
+	{
+		ArenaMaterialAnim::Register(MID, Anim);
+	}
 	return MID;
 }
 
@@ -1252,11 +1620,12 @@ TArray<FString> ArenaRuntimePrivate::MaterialBaseTextures(const TArray<FString>&
 	ParallelFor(MaterialPaths.Num(), [&](int32 i)
 	{
 		const FMaterialInfo Info = GetInfo(MaterialPaths[i]);
+		FScopeLock L(&Lock);
 		if (!Info.Texture.IsEmpty())
 		{
-			FScopeLock L(&Lock);
 			Out.AddUnique(Info.Texture);
 		}
+		Info.Program.AppendTextures(Out);
 	});
 	return Out;
 }
@@ -1323,6 +1692,31 @@ static FAutoConsoleCommand GDumpMaterialResolves(
 		UE_LOG(LogOpenUT2k4, Display, TEXT("arena.DumpMaterialResolves: %d materials in %.1fs -> %s"), Paths.Num(), FPlatformTime::Seconds() - T0, *File);
 	}));
 
+// Console command: what the program compiler made of every cache material, one per line, to Saved/MaterialPrograms.txt.
+static FAutoConsoleCommand GDumpMaterialPrograms(
+	TEXT("arena.DumpMaterialPrograms"),
+	TEXT("Compile every cache material as baked levels draw it and write Saved/MaterialPrograms.txt"),
+	FConsoleCommandDelegate::CreateLambda([]()
+	{
+		using namespace ArenaRuntimeMaterials;
+		const FString Root = ArenaContent::GetCacheDir() / TEXT("materials");
+		TArray<FString> Files;
+		IFileManager::Get().FindFilesRecursive(Files, *Root, TEXT("*.json"), true, false);
+		Files.Sort();
+		TArray<FString> Lines;
+		Lines.SetNum(Files.Num());
+		ParallelFor(Files.Num(), [&](int32 i)
+		{
+			FString Path = Files[i].RightChop(Root.Len() + 1).LeftChop(5);
+			Path.ReplaceInline(TEXT("/"), TEXT("."));
+			const FMaterialInfo Info = GetInfo(Path);
+			Lines[i] = FString::Printf(TEXT("%s [%s%s base=%s] %s"), *Path, *Info.Blend, Info.bTwoSided ? TEXT(" 2s") : TEXT(""), *Info.Texture, *Info.Program.Describe());
+		});
+		const FString File = FPaths::ProjectSavedDir() / TEXT("MaterialPrograms.txt");
+		FFileHelper::SaveStringArrayToFile(Lines, *File, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
+		UE_LOG(LogOpenUT2k4, Display, TEXT("arena.DumpMaterialPrograms: %d materials -> %s"), Files.Num(), *File);
+	}));
+
 UMaterialInstanceDynamic* ArenaRuntimeContent::CreateAdditiveLayer(const FString& TextureObjectPath, const FLinearColor& Tint, UObject* Outer)
 {
 	UMaterialInstanceDynamic* MID = UMaterialInstanceDynamic::Create(ArenaRuntimePrivate::GetMaster(TEXT("M_ImportedAdditive")), Outer);
@@ -1330,9 +1724,9 @@ UMaterialInstanceDynamic* ArenaRuntimeContent::CreateAdditiveLayer(const FString
 	{
 		return nullptr;
 	}
-	if (UTexture2D* Tex = TextureObjectPath.IsEmpty() ? nullptr : LoadTextureByObjectPath(TextureObjectPath))
+	if (UTexture2D* Tex = TextureObjectPath.IsEmpty() ? nullptr : LoadTextureByObjectPath(TextureObjectPath, true))
 	{
-		MID->SetTextureParameterValue(TEXT("Base"), Tex);
+		SetMaterialTexture(*MID, TEXT("Base"), Tex);
 	}
 	MID->SetVectorParameterValue(TEXT("Tint"), Tint);
 	return MID;
@@ -1350,8 +1744,43 @@ UMaterialInstanceDynamic* ArenaRuntimeContent::CreateMaterialInstance(UMaterialI
 		if (MID)
 		{
 			MID->CopyParameterOverrides(SourceMID);
+			if (const TSharedPtr<const FArenaMaterialAnim> Anim = ArenaMaterialAnim::Find(SourceMID))
+			{
+				ArenaMaterialAnim::Register(MID, Anim.ToSharedRef());
+			}
 		}
 		return MID;
 	}
 	return UMaterialInstanceDynamic::Create(Source, Outer);
+}
+
+UMaterialInterface* ArenaRuntimeContent::LoadLightMappedMaterial(const FString& ObjectPath, EMaterialVariant Variant, UTexture2D* LightMap)
+{
+	UMaterialInterface* Material = LoadMaterialByObjectPath(LightMap && !ObjectPath.IsEmpty() && ObjectPath != TEXT("None") ? ObjectPath + ArenaRuntimeMaterials::LightMapSuffix : ObjectPath, Variant);
+	if (!Material || !LightMap)
+	{
+		return Material;
+	}
+	using FKey = TPair<TWeakObjectPtr<UMaterialInterface>, TWeakObjectPtr<UTexture2D>>;
+	static TMap<FKey, TWeakObjectPtr<UMaterialInstanceDynamic>> Cache;
+	const FKey Key(Material, LightMap);
+	if (const TWeakObjectPtr<UMaterialInstanceDynamic>* Found = Cache.Find(Key); Found && Found->IsValid())
+	{
+		return Found->Get();
+	}
+	for (auto It = Cache.CreateIterator(); It; ++It)
+	{
+		if (!It.Value().IsValid())
+		{
+			It.RemoveCurrent();
+		}
+	}
+	UMaterialInstanceDynamic* MID = CreateMaterialInstance(Material, ArenaRuntimePrivate::AssetOuter());
+	if (!MID)
+	{
+		return Material;
+	}
+	MID->SetTextureParameterValue(TEXT("LightMap"), LightMap);
+	Cache.Add(Key, MID);
+	return MID;
 }

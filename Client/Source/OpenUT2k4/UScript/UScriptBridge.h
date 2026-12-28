@@ -12,6 +12,7 @@ class APawn;
 class APlayerState;
 class AArenaGameMode;
 class AArenaCharacter;
+struct FArenaAnimNotify;
 
 /**
  * Cached property locations of the stock Engine classes (resolved once Engine/UnrealGame/XGame are loaded).
@@ -23,7 +24,7 @@ struct FUSEngineProps
 	// Actor
 	FUSPropRef Location, Rotation, Velocity, Acceleration, Owner, Tag, Event, Level, Instigator, Base, Physics, bDeleteMe,
 		TimerRate, TimerCounter, bTimerLoop, Role, RemoteRole, CollisionRadius, CollisionHeight, bHidden, bStatic, bNoDelete,
-		DrawScale, PhysicsVolume, LifeSpan, bGameRelevant, bScriptInitialized, XLevel, bNetOwner, bPendingDelete;
+		DrawScale, PhysicsVolume, LifeSpan, bGameRelevant, bScriptInitialized, XLevel, bNetOwner, bPendingDelete, OverlayMaterial, OverlayTimer;
 	// LevelInfo
 	FUSPropRef TimeSeconds, Game, ControllerList, PawnList, NetMode, TimeDilation, DefaultGravity, LevelTitle, GRI, bBegunPlay, NavigationPointList;
 	// GameInfo
@@ -47,13 +48,49 @@ struct FUSEngineProps
 	FUSPropRef InventoryType, WeaponType, PickupClass;
 
 	void Resolve();
+	/** Actor.PhysicsVolume, and Region.Zone: a level stands for the zones in it. */
 	void SetInitialVolume(FUSObject* Actor, FUSObject* Volume) const;
+	/** Gives a level the distance fog of the zone the viewer is in (PlayerController.BeyondViewDistance). */
+	void SetFogAt(FUSObject* LevelInfo, const FVector& Eye) const;
 	FUSObject* PhysicsVolumeAt(FUSObject* LevelInfo, const FVector& Point) const;
 	/** UE2 computes ownership from the top controller's player before reading a bunch. */
 	void UpdateNetOwner(FUSObject* Actor) const;
 	void SetActorOwner(FUSObject* Actor, FUSObject* NewOwner) const;
 	void NotifyOwner(FUSObject* Child, FName EventName) const;
+	/** Puts a controller into a level's list of them (LevelInfo.ControllerList), or takes it out. */
+	void LinkController(FUSObject* LevelInfo, FUSObject* Controller, bool bAdd) const;
 };
+
+/** Values of an object by their names, for those that FUSEngineProps does not know. */
+namespace USValues
+{
+	template <typename T>
+	T Read(const FUSObject* O, const TCHAR* Name, T Default = T())
+	{
+		const FUSProperty* P = O && O->Data ? O->FindProperty(FName(Name)) : nullptr;
+		return P && P->ElementSize == int32(sizeof(T)) ? *reinterpret_cast<const T*>(O->Data + P->Offset) : Default;
+	}
+	/** Index: of a static array ("KeyPos[24]"). */
+	template <typename T>
+	T ReadAt(const FUSObject* O, const TCHAR* Name, int32 Index, T Default = T())
+	{
+		const FUSProperty* P = O && O->Data ? O->FindProperty(FName(Name)) : nullptr;
+		return P && P->ElementSize == int32(sizeof(T)) && Index >= 0 && Index < P->ArrayDim ? *reinterpret_cast<const T*>(O->Data + P->Offset + Index * P->ElementSize) : Default;
+	}
+	template <typename T>
+	void Put(FUSObject* O, const TCHAR* Name, const T& Value)
+	{
+		const FUSProperty* P = O && O->Data ? O->FindProperty(FName(Name)) : nullptr;
+		if (P && P->ElementSize == int32(sizeof(T)))
+		{
+			*reinterpret_cast<T*>(O->Data + P->Offset) = Value;
+		}
+	}
+	/** Name: "Links", or an element of an array ("WayPoints[2]"). Text: as in a class's defaultproperties ("(X=1.0,Y=0.0)"). */
+	void PutText(FUSObject* O, FName Name, const FString& Text);
+	/** The objects in one of its dynamic arrays. */
+	TArray<FUSObject*> ReadObjects(const FUSObject* O, FName Name);
+}
 
 FUSEngineProps& USProps();
 
@@ -147,7 +184,7 @@ public:
 	/** VM object of a game actor (proxy or script actor body). */
 	FUSObject* ObjectForActor(AActor* A) const;
 	/** Level.ControllerList / PawnList maintenance. */
-	void LinkController(FUSObject* C, bool bAdd);
+	virtual void LinkController(FUSObject* C, bool bAdd) override;
 	void LinkPawn(FUSObject* P, bool bAdd);
 	/** Map name (Level.Title / GetURLMap). */
 	FString MapName;
@@ -183,4 +220,30 @@ namespace USUnits
 	FVector FromUE2(const FUSVector& V);
 	FUSRotator ToUE2(const FRotator& R);
 	FRotator FromUE2(const FUSRotator& R);
+}
+
+/** What UE2's engine does with an actor around its script, for the worlds that run actors on our side of a game. */
+namespace USActors
+{
+	/** Calls an event without parameters. False if there is none. */
+	bool CallEvent(FUSObject* Obj, const TCHAR* Name);
+	/** The events of a new actor, until one of them destroys it. */
+	void BeginPlay(FUSObject* Actor);
+	/** One frame of its timer. */
+	void TickTimer(FUSObject* Actor, float DeltaSeconds);
+	/** One frame of its timer, of what glows on it, its Tick and its state code. */
+	void Tick(FUSObject* Actor, float DeltaSeconds);
+	/** An animation of its mesh that doesn't loop has come to its end: it is told, or its controller if that has taken over (bControlAnimations). */
+	void AnimEnd(FUSObject* Actor);
+	/** An animation of its mesh has come to one of its events (AnimNotify): makes and ends effects, sounds, tells script. */
+	void AnimEvent(FUSObject* Actor, const FArenaAnimNotify& Event);
+	/**
+	 * Gives it copies of its own of the objects in one of its arrays (inline "Begin Object" defaults, e.g. an Emitter's
+	 * ParticleEmitters), with their saved properties: the class defaults hold shared shells.
+	 */
+	void InstanceSubobjects(FUSObject* Actor, FName ArrayName);
+	/** The object of its class that such a copy was made from, with its saved values. Null: it has none there. */
+	FUSObject* GetSavedSubobject(const FUSObject* Actor, FName ArrayName, int32 Index);
+	/** The number under which its sounds have their slots (ArenaSounds::FVoice); no other actor ever has it. */
+	uint64 GetVoice(const FUSObject& Actor);
 }

@@ -13,6 +13,8 @@ namespace
 {
 	IUSCanvasBackend* GBackend = nullptr;
 	int32 GDrawCount = 0;
+	/** (only compared, never followed) */
+	TArray<const FUSObject*> GDrawnActors;
 
 	/** ERenderStyle */
 	constexpr uint8 STY_None = 0;
@@ -414,9 +416,15 @@ int32 USCanvas::GetDrawCount()
 	return GDrawCount;
 }
 
+bool USCanvas::HasDrawnActor(const FUSObject* Actor)
+{
+	return GDrawnActors.Contains(Actor);
+}
+
 void USCanvas::ResetDrawCount()
 {
 	GDrawCount = 0;
+	GDrawnActors.Reset();
 }
 
 namespace USCanvasNatives
@@ -790,10 +798,21 @@ namespace USCanvasNatives
 		}
 	}
 
-	/** DrawActor, DrawPortal, DrawScreenActor, SetScreenLight ...: our renderer draws the world and the first person weapon. */
+	/** DrawPortal, DrawScreenActor, SetScreenLight ...: our renderer draws the world and the first person weapon. */
 	US_NATIVE(Ignore)
 	{
 		USSkipNativeParms(Stack);
+	}
+
+	/** (the renderer's too, but whether script draws its gun is up to script) */
+	US_NATIVE(DrawActor)
+	{
+		USP_GET_OBJECT(Actor);
+		USSkipNativeParms(Stack);
+		if (Actor && GBackend)
+		{
+			GDrawnActors.AddUnique(Actor);
+		}
 	}
 
 	/** Interaction.Initialize: UE2 sets up the interaction's state and calls its Initialized event. */
@@ -1165,10 +1184,12 @@ namespace USNatives
 			{ TEXT("Canvas"), TEXT("DrawTileStretched"), &DrawTileStretched }, { TEXT("Canvas"), TEXT("DrawTileScaled"), &DrawTileScaled },
 			{ TEXT("Canvas"), TEXT("DrawTileJustified"), &DrawTileJustified }, { TEXT("Canvas"), TEXT("DrawTilePartialStretched"), &DrawTilePartialStretched },
 			{ TEXT("Canvas"), TEXT("WorldToScreen"), &WorldToScreen }, { TEXT("Canvas"), TEXT("GetCameraLocation"), &GetCameraLocation },
-			{ TEXT("Canvas"), TEXT("DrawActor"), &Ignore }, { TEXT("Canvas"), TEXT("DrawActorClipped"), &Ignore },
+			{ TEXT("Canvas"), TEXT("DrawActor"), &DrawActor }, { TEXT("Canvas"), TEXT("DrawActorClipped"), &Ignore },
 			{ TEXT("Canvas"), TEXT("DrawPortal"), &Ignore }, { TEXT("Canvas"), TEXT("DrawScreenActor"), &Ignore },
 			{ TEXT("Canvas"), TEXT("SetScreenLight"), &Ignore }, { TEXT("Canvas"), TEXT("SetScreenProjector"), &Ignore },
 			{ TEXT("Canvas"), TEXT("Clear"), &Ignore },
+			// (PostRender has the weapon in the hand draw itself with it: AArenaHUD does that whatever the HUD, FUE2NetScriptHUD::DrawWeaponOverlay)
+			{ TEXT("HUD"), TEXT("CanvasDrawActors"), &Ignore },
 			{ TEXT("HUD"), TEXT("DrawCanvasLine"), &DrawCanvasLine }, { TEXT("HUD"), TEXT("StaticDrawCanvasLine"), &StaticDrawCanvasLine },
 			{ TEXT("HUD"), TEXT("Draw3DLine"), &Draw3DLine },
 			{ TEXT("Material"), TEXT("MaterialUSize"), &MaterialUSize }, { TEXT("Material"), TEXT("MaterialVSize"), &MaterialVSize },

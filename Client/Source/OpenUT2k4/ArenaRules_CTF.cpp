@@ -44,6 +44,19 @@ AArenaFlag* UArenaRules_CTF::SpawnFlag(AArenaLevelBuilder* Builder, const FVecto
 		return nullptr;
 	}
 	Flag->SetTeam(Team);
+	for (const FArenaRawMarker& M : Builder->GetRawMarkers(TEXT("flag_bases")))
+	{
+		if (M.GetTeam() == Team && M.Json.IsValid())
+		{
+			double Scale = 1.2, Glow = 0.0; // (xRealCTFBase)
+			bool bUnlit = false;
+			M.Json->TryGetNumberField(TEXT("draw_scale"), Scale);
+			M.Json->TryGetNumberField(TEXT("ambient_glow"), Glow);
+			M.Json->TryGetBoolField(TEXT("unlit"), bUnlit);
+			Flag->SetMapBase(FTransform(M.Rotation, M.Location, FVector(Scale)), int32(Glow), bUnlit);
+			break;
+		}
+	}
 	Flag->FinishSpawning(T);
 	return Flag;
 }

@@ -5,6 +5,7 @@
 #include "ArenaTypes.h"
 #include "ArenaDamage.h"
 #include "ArenaCharacterAnim.h"
+#include "ArenaOverlay.h"
 #include "ArenaCharacter.generated.h"
 
 class UCameraComponent;
@@ -77,6 +78,8 @@ public:
 
 	// ---- weapons ----
 	AArenaWeapon* GetCurrentWeapon() const { return CurrentWeapon; }
+	/** Pawn.Weapon: the one that is seen in the hands. That is still the old one while it goes down. */
+	const AArenaWeapon* GetWeaponInHands() const;
 	const TArray<TObjectPtr<AArenaWeapon>>& GetWeapons() const { return Weapons; }
 	AArenaWeapon* FindWeapon(TSubclassOf<AArenaWeapon> WeaponClass) const;
 	void SwitchToWeapon(AArenaWeapon* Weapon);
@@ -153,7 +156,7 @@ public:
 	/** UE2 Pawn.AddVelocity (momentum from damage): knocks a walking pawn into falling, halves extra lift above 380 UU/s. */
 	void AddVelocityUE2(const FVector& NewVelocity);
 	/** UE2 Pawn.TakeDamage momentum rules (extra lift when walking, 0.6 when self inflicted), then AddVelocityUE2. */
-	void TakeMomentumUE2(const FVector& Momentum, bool bSelf);
+	FVector TakeMomentumUE2(const FVector& Momentum, bool bSelf);
 
 	// UE2 movement properties (centimetres): xPawn defaults
 	float MultiJumpBoost = ArenaTuning::MultiJumpBoost;
@@ -222,8 +225,18 @@ public:
 	/** Recolour the body for the current team. */
 	void UpdateTeamColors();
 
+	/** Something glows on the body for a while: a hit, the spawn protection, translocating (FArenaOverlay::Set). */
+	void SetOverlay(const FString& Material, float Seconds, bool bOverride = false);
+	void UpdateOverlay();
+	/** What it bleeds: UT2004's class for its model ("XEffects.xPawnGibGroup"). */
+	FString GetGibGroup() const;
+
 	/** True for SpawnProtectionTime after spawning (invulnerable until it fires). */
 	bool HasSpawnProtection() const;
+	/** xPawn.PlayTeleportEffect: the flash and the sound with which it appears here. At a start that stays here, else it goes along. */
+	void ShowArrival(bool bStarts);
+	/** xPawn.DoTranslocateOut: the streaks from where it was towards where it is. */
+	void ShowDeparture(const FVector& Before);
 
 	// ---- skeletal body / animation ----
 	/** True when the imported / replacement player model is shown instead of the procedural body. */
@@ -305,6 +318,7 @@ protected:
 
 	bool bDead = false;
 	float SpawnTime = 0.f;
+	bool bHasStarted = false;
 	float DoubleDamageEndTime = 0.f;
 	EArenaCombo ActiveCombo = EArenaCombo::None;
 	float ComboEndTime = 0.f;
@@ -336,6 +350,11 @@ public:
 	/** First-person eye height above the capsule centre and walk bob (camera-local), for tests. */
 	float GetViewEyeHeight() const { return ViewEyeHeight; }
 	FVector GetViewWalkBob() const { return ViewWalkBob; }
+	/**
+	 * Where the gun is as seen from the eye (Pawn.CalcDrawOffset): it has a share of its own in the walking bob (BobDamping), and
+	 * goes along when the view shakes (Shake: that offset in the world), but does not turn with it.
+	 */
+	void PlaceGun(const FRotator& View, const FVector& Shake);
 protected:
 	void RecordTakeoff();
 	/** UE2 PlayerInput.CheckForDoubleClickMove; returns the DCLICK move (0 none, 1-4 dodge, 5 active). */
@@ -353,10 +372,21 @@ protected:
 	float LastTapHistoryTime = 0.f;
 	float BoosterAccum = 0.f;
 	bool bLastHitHeadshot = false;
-	/** Momentum (launch velocity) of the last hit: the ragdoll / gib push when it kills. */
+	/** Of the last hit, which throws the body when it kills (ArenaRagdoll::FBlow): how fast he was before, the push, the place, the kind of damage. */
+	FVector VelocityBeforeHit = FVector::ZeroVector;
 	FVector LastHitMomentum = FVector::ZeroVector;
-	/** Gib set of the player model (ArenaRagdoll::EGibKind: 0 organic, 1 green blood, 2 robot). */
+	FVector LastHitPlace = FVector::ZeroVector;
+	FString LastDamageType;
+	/** UT2004's own code has shown it, and what it tore off. */
+	bool bWoundShown = false;
+	/** Gib set of the player model (ArenaRagdoll::EGibKind). */
 	uint8 GibKindValue = 0;
+	/** What glows on the body, on the weapon it holds as it sees it itself, and on that as others do (double damage). */
+	UPROPERTY(Transient) FArenaOverlay Overlay;
+	UPROPERTY(Transient) FArenaOverlay WeaponOverlay;
+	UPROPERTY(Transient) FArenaOverlay CarriedOverlay;
+	/** What a hit shows on the body (xPawn.PlayHit). */
+	void ShowWound(float Damage, const AController* By, const AActor* Causer, const FArenaHitInfo& Info);
 	bool bFiredSinceSpawn = false;
 	float LastHurtSoundTime = -100.f;
 	/** Diagnostics for "fell through the floor after respawn" reports */

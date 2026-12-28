@@ -15,6 +15,12 @@
 #include "ArenaUE2World.h"
 #include "Engine/World.h"
 #include "HAL/IConsoleManager.h"
+#include "ArenaContent.h"
+#include "IImageWrapper.h"
+#include "IImageWrapperModule.h"
+#include "Misc/FileHelper.h"
+#include "HAL/FileManager.h"
+#include "Modules/ModuleManager.h"
 
 #if PLATFORM_LINUX
 THIRD_PARTY_INCLUDES_START
@@ -127,6 +133,79 @@ namespace ArenaDisplayLocal
 			return nullptr;
 		}
 		return static_cast<SDL_Window*>(Window->GetNativeWindow()->GetOSWindowHandle());
+	}
+
+	// Replace the shipped fallback window icon (a neutral crosshair -- the only icon bundled, so OpenUT2k4 ships no
+	// third-party art) with Unreal Tournament's own "U" emblem, loaded from the player's downloaded assets. The emblem
+	// lives in the converted content cache, so it only appears once the base UT2004 content has downloaded; until then
+	// the crosshair stays. SDL's window icon reaches the taskbar on X11/Xwayland. Returns true once the icon is set, so
+	// the caller stops retrying.
+	bool TrySetRealWindowIcon(SDL_Window* Win)
+	{
+		if (!Win)
+		{
+			return false;
+		}
+		static const TCHAR* const Candidates[] =
+		{
+			TEXT("InterfaceContent/Logos.SymbolBG.png"),     // UT's "U" badge on its dark oval -- reads well at icon size
+			TEXT("InterfaceContent/Logos.SymbolShader.png"), // the bare "U", if the badge is absent
+		};
+		const FString TexDir = ArenaContent::GetCacheDir() / TEXT("textures");
+		FString IconPath;
+		for (const TCHAR* C : Candidates)
+		{
+			const FString P = TexDir / C;
+			if (IFileManager::Get().FileExists(*P))
+			{
+				IconPath = P;
+				break;
+			}
+		}
+		if (IconPath.IsEmpty())
+		{
+			return false; // base content not downloaded yet -- keep the shipped crosshair
+		}
+
+		TArray<uint8> FileData;
+		if (!FFileHelper::LoadFileToArray(FileData, *IconPath))
+		{
+			return false;
+		}
+		IImageWrapperModule& ImgMod = FModuleManager::LoadModuleChecked<IImageWrapperModule>(TEXT("ImageWrapper"));
+		const TSharedPtr<IImageWrapper> Png = ImgMod.CreateImageWrapper(EImageFormat::PNG);
+		TArray<uint8> Rgba;
+		if (!Png.IsValid() || !Png->SetCompressed(FileData.GetData(), FileData.Num()) || !Png->GetRaw(ERGBFormat::RGBA, 8, Rgba))
+		{
+			return false;
+		}
+		const int32 W = Png->GetWidth();
+		const int32 H = Png->GetHeight();
+		if (W <= 0 || H <= 0 || int64(Rgba.Num()) < int64(W) * H * 4)
+		{
+			return false;
+		}
+
+		// Centre the badge in a transparent square so the taskbar never stretches a 2:1 image.
+		const int32 S = FMath::Max(W, H);
+		TArray<uint8> Square;
+		Square.SetNumZeroed(S * S * 4);
+		const int32 OffX = (S - W) / 2;
+		const int32 OffY = (S - H) / 2;
+		for (int32 Y = 0; Y < H; ++Y)
+		{
+			FMemory::Memcpy(Square.GetData() + (int64(OffY + Y) * S + OffX) * 4, Rgba.GetData() + int64(Y) * W * 4, int64(W) * 4);
+		}
+
+		SDL_Surface* Surface = SDL_CreateSurfaceFrom(S, S, SDL_PIXELFORMAT_RGBA32, Square.GetData(), S * 4);
+		if (!Surface)
+		{
+			return false;
+		}
+		SDL_SetWindowIcon(Win, Surface); // SDL copies the pixels, so the surface and buffer can be released now
+		SDL_DestroySurface(Surface);
+		UE_LOG(LogOpenUT2k4, Log, TEXT("Window icon set from downloaded content: %s"), *IconPath);
+		return true;
 	}
 
 	/** Returns true when the window is windowed or already fullscreen on the chosen display. */
@@ -555,6 +634,12 @@ bool UArenaDisplaySubsystem::Tick(float DeltaTime)
 	if (Win)
 	{
 		ArenaDisplayLocal::ApplyToWindow(Win);
+		// Swap the shipped crosshair for UT's own emblem once the content it comes from has downloaded (once only).
+		static bool bRealIconApplied = false;
+		if (!bRealIconApplied)
+		{
+			bRealIconApplied = ArenaDisplayLocal::TrySetRealWindowIcon(Win);
+		}
 	}
 #endif
 	if (!bStartupApplied && GEngine && GEngine->GameViewport && GEngine->GameViewport->GetWindow().IsValid())

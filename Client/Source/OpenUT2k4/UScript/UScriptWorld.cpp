@@ -2,8 +2,10 @@
 
 #include "UScriptWorld.h"
 #if OPENUT2K4_USCRIPT_ENABLED
+#include "UScriptBridge.h"
 #include "UScriptRuntime.h"
 #include "UScriptPresentation.h"
+#include "../ArenaWorldZones.h"
 #include "../Net/UE2NetModMenus.h"
 
 namespace
@@ -409,6 +411,7 @@ void FUSWorld::CleanupDestroyed()
 			if (O == LocalViewport) LocalViewport = nullptr;
 			if (O == ViewportCanvas) ViewportCanvas = nullptr;
 			if (O == InputDevice) InputDevice = nullptr;
+			if (O == Fluid) Fluid = nullptr;
 			USPresentation::Forget(O);
 			if (O->Data && O->Class)
 			{
@@ -435,6 +438,31 @@ bool FUSWorld::DestroyActor(FUSObject* Actor)
 {
 	MarkPendingKill(Actor);
 	return true;
+}
+
+FUSObject* FUSWorld::GetWater(const AActor& Native, FUSObject* LevelInfo)
+{
+	if (const AArenaPhysicsVolume* Volume = Cast<AArenaPhysicsVolume>(&Native); Volume && !Volume->UE2Name.IsEmpty())
+	{
+		const FName Name(*Volume->UE2Name, FNAME_Find);
+		for (FUSObject* O : Objects)
+		{
+			if (O->Name == Name && O->Outer == LevelInfo->Outer && !O->IsPendingKill() && O->IsA(TEXT("PhysicsVolume")))
+			{
+				return O;
+			}
+		}
+	}
+	if (!Fluid)
+	{
+		Fluid = ConstructObject(FUSRuntime::Get().FindClass(TEXT("Engine.FluidSurfaceInfo")), LevelInfo->Outer);
+		if (Fluid)
+		{
+			USProps().Level.Set<FUSObject*>(Fluid, LevelInfo);
+			USProps().XLevel.Set<FUSObject*>(Fluid, USProps().XLevel.Get<FUSObject*>(LevelInfo));
+		}
+	}
+	return Fluid;
 }
 
 #endif // OPENUT2K4_USCRIPT_ENABLED

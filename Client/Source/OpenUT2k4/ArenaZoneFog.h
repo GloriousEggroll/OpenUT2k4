@@ -15,7 +15,9 @@ class UExponentialHeightFogComponent;
  * from Start, about as opaque as the linear fog half way (80% at End). The colour is the zone's sRGB colour as emissive inscattering.
  * Zone changes blend over ZoneFogBlendTime (UE2 switched instantly). While the camera's physics volume has its own
  * fog (water, lava; UArenaWorldZoneSubsystem::IsViewFogActive) that takes over and this waits.
- * The 3D sky box keeps its own look (AArenaSkybox sets FogCutoffDistance). Test hooks (non-shipping): -ZoneFogReport
+ * The 3D sky box keeps its own look (AArenaSkybox sets FogCutoffDistance). A level shown with its baked light
+ * (UArenaBakedLightSubsystem) has UE2's own fog instead: linear, calculated in the materials, changing from zone to zone
+ * within FogBlendTime (ZoneInfo.DistanceFogBlendTime), the sky box with its zone's. Test hooks (non-shipping): -ZoneFogReport
  * logs every zone change with the applied values, -NoZoneFog turns it off.
  */
 UCLASS()
@@ -26,12 +28,25 @@ class OPENUT2K4_API UArenaZoneFogSubsystem : public UTickableWorldSubsystem
 public:
 	/** LevelInfo's distance fog (its "properties"), used in zones without a ZoneInfo actor. */
 	void SetLevelFog(const TSharedPtr<class FJsonObject>& Props);
+	bool HasLevelFog() const { return bLevelFog; }
+	/** Its LevelInfo.DistanceFogEnd (cm), whether it has fog or not. */
+	float GetLevelFogEnd() const { return LevelFogEnd; }
 
 	virtual void Tick(float DeltaTime) override;
 	virtual TStatId GetStatId() const override;
 	virtual bool DoesSupportWorldType(const EWorldType::Type WorldType) const override;
 
 private:
+	void TickBaked(class UArenaBakedLightSubsystem& Baked, float DeltaTime);
+	/** UE2 distance fog; Color: gamma values, its strength (0..1) in A. */
+	struct FUE2Fog
+	{
+		FLinearColor Color = FLinearColor(0.f, 0.f, 0.f, 0.f);
+		float Start = 0.f, End = 1.f;
+	};
+	FUE2Fog BakedFog, BakedFrom, BakedGoal;
+	float BakedBlend = 1.f;
+	bool bBakedStarted = false;
 	TWeakObjectPtr<UExponentialHeightFogComponent> FogComp;
 	/** The level's own fog, restored in zones without distance fog. */
 	float BaseDensity = 0.f, BaseFalloff = 0.f, BaseStart = 0.f, BaseMaxOpacity = 1.f;
@@ -50,6 +65,6 @@ private:
 	TWeakObjectPtr<class AArenaZoneInfo> LastZone;
 	/** LevelInfo distance fog (UE2 units converted to cm). */
 	bool bLevelFog = false;
-	float LevelFogStart = 0.f, LevelFogEnd = 0.f;
+	float LevelFogStart = 6000.f, LevelFogEnd = 16000.f;
 	FColor LevelFogColor = FColor(128, 128, 128);
 };

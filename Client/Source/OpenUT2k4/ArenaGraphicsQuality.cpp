@@ -42,7 +42,7 @@ TConstArrayView<ArenaGraphicsQuality::FOption> ArenaGraphicsQuality::Options()
 		{ FName(TEXT("LightingDetail")), TEXT("Lighting Detail"), TEXT("Low uses direct lighting. Medium adds screen-space reflections. High enables Lumen."), &UArenaUserSettings::LightingDetail },
 		{ FName(TEXT("ShadowDetail")), TEXT("Shadow Detail"), TEXT("Controls dynamic shadows. Low disables them."), &UArenaUserSettings::ShadowDetail },
 		{ FName(TEXT("MeshDetail")), TEXT("Mesh Detail"), TEXT("Lower levels shorten the draw distance of decorative map meshes."), &UArenaUserSettings::MeshDetail },
-		{ FName(TEXT("EffectsDetail")), TEXT("Effects Detail"), TEXT("Controls translucency, ambient occlusion and post-processing quality."), &UArenaUserSettings::EffectsDetail },
+		{ FName(TEXT("EffectsDetail")), TEXT("Effects Detail"), TEXT("Controls translucency, ambient occlusion and post-processing quality, and how long scorch marks and bullet holes stay."), &UArenaUserSettings::EffectsDetail },
 	};
 	return MakeArrayView(Entries);
 }
@@ -103,7 +103,7 @@ void ArenaGraphicsQuality::ApplyMeshDetail(UWorld* World)
 			continue;
 		}
 		UStaticMeshComponent* Mesh = It->GetStaticMeshComponent();
-		if (!Mesh || Mesh->bVisibleInSceneCaptureOnly)
+		if (!Mesh || Mesh->bVisibleInSceneCaptureOnly || Mesh->bNeverDistanceCull)
 		{
 			continue;
 		}

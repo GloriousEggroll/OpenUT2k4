@@ -577,62 +577,120 @@ namespace ArenaConvData
 			if (!Skipped.Contains(What)) SkippedOrder.Add(What);
 			Skipped.FindOrAdd(What)++;
 		};
-		auto AddPickup = [&](const FString& Type, const FString& Weapon, const FConvJson& Loc, const FString& Source)
+		// the item UT2004 shows there (MapExporter.Item): "place" is its own location, "base" the pickup base it hovers over
+		auto AddPickup = [&](const FString& Type, const FString& Weapon, const FConvJson& Loc, const FConvJson& Marker, const FConvJson& Item, const FConvJson& Place)
 		{
 			FConvJson P = FConvJson::Object();
 			P.Set(TEXT("type"), Type);
 			P.Set(TEXT("weapon"), FConvJson::StrOrNull(Weapon));
 			P.Set(TEXT("location"), Loc);
-			P.Set(TEXT("source"), Source);
+			P.Set(TEXT("source"), Marker.GetString(TEXT("class")));
+			if (Item.Truthy())
+			{
+				P.Set(TEXT("item"), Item);
+				P.Set(TEXT("place"), Place);
+			}
+			P.Set(TEXT("base"), Marker.Get(TEXT("actor")));
+			P.Set(TEXT("spiral"), Marker.Get(TEXT("spiral")));
+			P.Set(TEXT("delayed"), Marker.Get(TEXT("delayed")).Truthy());
 			Pickups.Add(P);
+		};
+		auto Above = [](const FConvJson& Marker)
+		{
+			const TArray<FConvJson>& L = Marker.Get(TEXT("location")).A;
+			return L.Num() == 3 ? R1d(L[0].AsNumber(), L[1].AsNumber(), L[2].AsNumber() + Marker.Get(TEXT("spawn_height")).AsNumber()) : FConvJson();
 		};
 		for (const FConvJson& Wb : List(TEXT("weapon_bases")))
 		{
 			const FString Cls = Wb.Get(TEXT("weapon_class")).GetString(TEXT("class"));
 			const FString W = MapWeapon(Cls);
-			if (!W.IsEmpty()) AddPickup(TEXT("Weapon"), W, R1(Wb.Get(TEXT("location"))), Wb.GetString(TEXT("class")));
+			if (!W.IsEmpty()) AddPickup(TEXT("Weapon"), W, R1(Wb.Get(TEXT("location"))), Wb, Wb.Get(TEXT("item")), Above(Wb));
 			else Skip(Cls.IsEmpty() ? Wb.GetString(TEXT("class")) : Cls);
 		}
 		for (const FConvJson& Lk : List(TEXT("weapon_lockers")))
 		{
-			TArray<FString> Ws;
-			for (const FConvJson& X : Lk.Get(TEXT("weapons")).A)
-			{
-				const FString W = MapWeapon(X.Get(TEXT("weapon_class")).GetString(TEXT("class")));
-				if (!W.IsEmpty()) Ws.Add(W);
-			}
+			// WeaponLocker.SpawnLockerWeapon: its weapons hang upright on a circle around it, whatever way it is turned
+			struct FHung { FString Weapon; FConvJson Item, Place; };
+			TArray<FHung> Ws;
 			const FConvJson& Loc = Lk.Get(TEXT("location"));
+			const TArray<FConvJson>& All = Lk.Get(TEXT("weapons")).A;
+			int32 Slots = 0, Slot = 0;
+			for (const FConvJson& X : All) Slots += X.Get(TEXT("weapon_class")).Truthy() ? 1 : 0;
+			for (const FConvJson& X : All)
+			{
+				FHung H;
+				H.Weapon = MapWeapon(X.Get(TEXT("weapon_class")).GetString(TEXT("class")));
+				if (const FConvJson& Item = X.Get(TEXT("item")); Item.Get(TEXT("static_mesh")).Truthy())
+				{
+					const double Yaw = UE_DOUBLE_TWO_PI * Slot++ / FMath::Max(Slots, 1), Radius = Item.Get(TEXT("locker_offset")).AsNumber();
+					const TArray<FConvJson>& Up = Item.Get(TEXT("stand_up")).A;
+					H.Place = R1d(Loc.A[0].AsNumber() + FMath::Cos(Yaw) * Radius, Loc.A[1].AsNumber() + FMath::Sin(Yaw) * Radius, Loc.A[2].AsNumber());
+					H.Item = Item;
+					FConvJson Zero = FConvJson::Array(), One = FConvJson::Array(), Turn = FConvJson::Array();
+					for (int32 i = 0; i < 3; ++i) { Zero.Add(0.0); One.Add(1.0); }
+					for (const int32 Axis : { 1, 0, 2 }) Turn.Add(FConvJson::RoundTo(Up.IsValidIndex(Axis) ? Up[Axis].AsNumber() * 360.0 : 0.0, 4)); // pitch, yaw, roll
+					H.Item.Set(TEXT("rotation"), Turn);
+					H.Item.Set(TEXT("draw_scale"), FConvJson::RoundTo(Item.Get(TEXT("draw_scale")).AsNumber() * 0.9, 6));
+					H.Item.Set(TEXT("draw_scale3d"), One);
+					H.Item.Set(TEXT("pre_pivot"), Zero);
+					H.Item.Set(TEXT("ambient_glow"), 0);
+					H.Item.Set(TEXT("unlit"), false);
+					H.Item.Set(TEXT("spin"), 0.0);
+					H.Item.Set(TEXT("locker"), true);
+				}
+				if (!H.Weapon.IsEmpty()) Ws.Add(MoveTemp(H));
+			}
 			const double Yaw = FMath::DegreesToRadians(Lk.Get(TEXT("rotation")).Get(TEXT("yaw")).AsNumber());
 			const int32 N = Ws.Num();
 			for (int32 i = 0; i < N; ++i)
 			{
 				const double Off = (i - (N - 1) * 0.5) * 70.0;
-				AddPickup(TEXT("Weapon"), Ws[i], R1d(Loc.A[0].AsNumber() - FMath::Sin(Yaw) * Off, Loc.A[1].AsNumber() + FMath::Cos(Yaw) * Off, Loc.A[2].AsNumber()),
-					Lk.GetString(TEXT("class")));
+				AddPickup(TEXT("Weapon"), Ws[i].Weapon, R1d(Loc.A[0].AsNumber() - FMath::Sin(Yaw) * Off, Loc.A[1].AsNumber() + FMath::Cos(Yaw) * Off, Loc.A[2].AsNumber()),
+					Lk, Ws[i].Item, Ws[i].Place);
 			}
 		}
 		for (const FConvJson& Pb : List(TEXT("pickup_bases")))
 		{
 			TArray<FString> Classes;
-			if (Pb.Get(TEXT("powerup")).Truthy()) Classes.Add(Pb.Get(TEXT("powerup")).GetString(TEXT("class")));
-			for (const FConvJson& C : Pb.Get(TEXT("pickup_classes")).A)
+			TArray<const FConvJson*> Items;
+			if (Pb.Get(TEXT("powerup")).Truthy())
 			{
-				if (C.Truthy()) Classes.Add(C.GetString(TEXT("class")));
+				Classes.Add(Pb.Get(TEXT("powerup")).GetString(TEXT("class")));
+				Items.Add(&Pb.Get(TEXT("item")));
+			}
+			const TArray<FConvJson>& More = Pb.Get(TEXT("pickup_classes")).A;
+			for (int32 i = 0; i < More.Num(); ++i)
+			{
+				if (!More[i].Truthy()) continue;
+				Classes.Add(More[i].GetString(TEXT("class")));
+				const TArray<FConvJson>& Its = Pb.Get(TEXT("items")).A;
+				Items.Add(Its.IsValidIndex(i) ? &Its[i] : nullptr);
 			}
 			Classes.Add(Pb.GetString(TEXT("class")));
 			TPair<FString, FString> Hit;
-			for (const FString& C : Classes)
+			const FConvJson* Item = nullptr;
+			for (int32 i = 0; i < Classes.Num() && Hit.Key.IsEmpty(); ++i)
 			{
-				Hit = MapPickup(C);
-				if (!Hit.Key.IsEmpty()) break;
+				Hit = MapPickup(Classes[i]);
+				Item = Items.IsValidIndex(i) ? Items[i] : nullptr;
 			}
-			if (!Hit.Key.IsEmpty()) AddPickup(Hit.Key, Hit.Value, R1(Pb.Get(TEXT("location"))), Pb.GetString(TEXT("class")));
+			if (!Hit.Key.IsEmpty()) AddPickup(Hit.Key, Hit.Value, R1(Pb.Get(TEXT("location"))), Pb, Item ? *Item : FConvJson(), Above(Pb));
 			else Skip(Pb.GetString(TEXT("class")));
 		}
 		for (const FConvJson& P : List(TEXT("pickups")))
 		{
 			const TPair<FString, FString> Hit = MapPickup(P.GetString(TEXT("class")));
-			if (!Hit.Key.IsEmpty()) AddPickup(Hit.Key, Hit.Value, R1(P.Get(TEXT("location"))), P.GetString(TEXT("class")));
+			if (!Hit.Key.IsEmpty())
+			{
+				FConvJson Item = P.Get(TEXT("item"));
+				if (Item.Truthy())
+				{
+					FConvJson Turn = FConvJson::Array();
+					for (const TCHAR* Axis : { TEXT("pitch"), TEXT("yaw"), TEXT("roll") }) Turn.Add(P.Get(TEXT("rotation")).Get(Axis).AsNumber());
+					Item.Set(TEXT("rotation"), Turn);
+				}
+				AddPickup(Hit.Key, Hit.Value, R1(P.Get(TEXT("location"))), P, Item, R1(P.Get(TEXT("location"))));
+			}
 			else Skip(P.GetString(TEXT("class")));
 		}
 

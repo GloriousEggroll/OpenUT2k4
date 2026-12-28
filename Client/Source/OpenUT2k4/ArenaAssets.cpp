@@ -1,4 +1,5 @@
 #include "ArenaAssets.h"
+#include "ArenaSounds.h"
 #include "OpenUT2k4.h"
 #include "Engine/StaticMesh.h"
 #include "Materials/MaterialInterface.h"
@@ -116,7 +117,7 @@ void ArenaAssets::PlaySoundAt(const UObject* WorldContext, FName Name, const FVe
 {
 	if (USoundBase* Snd = Sound(Name))
 	{
-		UGameplayStatics::PlaySoundAtLocation(WorldContext, Snd, Location, Volume, Pitch);
+		ArenaSounds::Play(WorldContext ? WorldContext->GetWorld() : nullptr, Snd, Location, Volume, ArenaSounds::DefaultRadius, Pitch);
 	}
 }
 

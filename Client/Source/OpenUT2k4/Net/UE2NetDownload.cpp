@@ -144,6 +144,44 @@ using namespace UE2NetDownloadLocal;
 
 namespace UE2NetDownload
 {
+	ArenaConvUserContent::FOptions GetConvertOptions(TMap<FString, FString> Chosen)
+	{
+		const FString NetDir = GetNetCacheDir();
+		FConvJson Index;
+		if (FConvJson::LoadFile(IndexPath(), Index))
+		{
+			TSet<FString> Given;
+			Chosen.GetKeys(Given);
+			TMap<FString, FString> Newest; // lower name -> last_used
+			for (const TPair<FString, FConvJson>& KV : Index.Get(TEXT("packages")).O)
+			{
+				const FString Name = KV.Value.GetString(TEXT("name")).ToLower();
+				const FString File = NetDir / KV.Value.GetString(TEXT("file"));
+				const FString Used = KV.Value.GetString(TEXT("last_used"));
+				if (Name.IsEmpty() || Given.Contains(Name) || !IsUnder(File, NetDir) || !IFileManager::Get().FileExists(*File))
+				{
+					continue;
+				}
+				const FString* Prev = Newest.Find(Name);
+				if (!Prev || Used > *Prev)
+				{
+					Newest.Add(Name, Used);
+					Chosen.FindOrAdd(Name) = File;
+				}
+			}
+		}
+		ArenaConvUserContent::FOptions Opt;
+		Opt.InstallDir = ArenaContent::FindUT2004Install();
+		Opt.CacheDir = ArenaContent::GetCacheDir();
+		Opt.UserDir = NetDir;
+		Opt.StateDirName = TEXT("netcache");
+		Chosen.GenerateValueArray(Opt.Files);
+		Opt.Files.Sort();
+		Opt.ReferencePackages = UserContentPackages();
+		Opt.bMaintenance = false;
+		return Opt;
+	}
+
 	FString GetNetCacheDir()
 	{
 		static const FString Dir = []()
@@ -1141,6 +1179,11 @@ void FUE2NetDownloader::Tick(double Now)
 			ArenaRuntimeContent::ResetCacheIndex();
 		}
 		AArenaLevelBuilder::RefreshImportedLayouts();
+		if (bResumeScan)
+		{
+			bResumeScan = false;
+			ArenaUserContent::StartScan(false);
+		}
 		Phase = EPhase::Done;
 	}
 }
@@ -1203,7 +1246,7 @@ void FUE2NetDownloader::StartConvert()
 		UE_LOG(LogUE2Net, Warning, TEXT("Downloaded maps / packages cannot be converted without a UT2004 install (the stock packages they use)"));
 		return;
 	}
-	if (FArenaConverter::Get().IsRunning() || ArenaUserContent::IsScanning())
+	if (FArenaConverter::Get().IsRunning())
 	{
 		if (!MatchedMapFile.IsEmpty())
 		{
@@ -1212,39 +1255,14 @@ void FUE2NetDownloader::StartConvert()
 		UE_LOG(LogUE2Net, Warning, TEXT("The content converter is busy: downloaded maps are converted on the next join"));
 		return;
 	}
-	// every other version-free package of the net cache too (one file per name, the most recently used), so maps
-	// converted for other servers stay in the content cache
-	FConvJson Index;
-	if (FConvJson::LoadFile(IndexPath(), Index))
-	{
-		TMap<FString, FString> Newest; // lower name -> last_used
-		for (const TPair<FString, FConvJson>& KV : Index.Get(TEXT("packages")).O)
-		{
-			const FString Name = KV.Value.GetString(TEXT("name")).ToLower();
-			const FString File = NetDir / KV.Value.GetString(TEXT("file"));
-			const FString Used = KV.Value.GetString(TEXT("last_used"));
-			if (Name.IsEmpty() || ServerNames.Contains(Name) || !IsUnder(File, NetDir) || !IFileManager::Get().FileExists(*File))
-			{
-				continue;
-			}
-			const FString* Prev = Newest.Find(Name);
-			if (!Prev || Used > *Prev)
-			{
-				Newest.Add(Name, Used);
-				Chosen.FindOrAdd(Name) = File;
-			}
-		}
-	}
-	ArenaConvUserContent::FOptions Opt;
-	Opt.InstallDir = Install;
+	ArenaConvUserContent::FOptions Opt = UE2NetDownload::GetConvertOptions(MoveTemp(Chosen));
 	Opt.MatchedMapFile = MatchedMapFile;
-	Opt.CacheDir = ArenaContent::GetCacheDir();
-	Opt.UserDir = NetDir;
-	Opt.StateDirName = TEXT("netcache");
-	Chosen.GenerateValueArray(Opt.Files);
-	Opt.Files.Sort();
-	Opt.ReferencePackages = UserContentPackages();
-	Opt.bMaintenance = false;
+	// the update of an older cache after a new version waits for this map: it goes on afterwards
+	bResumeScan = ArenaUserContent::IsScanning();
+	if (bResumeScan)
+	{
+		ArenaUserContent::CancelScan();
+	}
 
 	Convert = MakeShared<FConvertJob, ESPMode::ThreadSafe>();
 	Phase = EPhase::Converting;
@@ -1252,6 +1270,10 @@ void FUE2NetDownloader::StartConvert()
 	const TSharedPtr<FConvertJob, ESPMode::ThreadSafe> Job = Convert;
 	Async(EAsyncExecution::Thread, [Job, Opt]()
 	{
+		while (ArenaUserContent::IsScanning() && !Job->bCancel)
+		{
+			FPlatformProcess::Sleep(0.02f);
+		}
 		ArenaConvUserContent::FStats Stats;
 		const bool bOk = ArenaConvUserContent::Run(Opt, [&Job](const ArenaConvUserContent::FProgress& P)
 		{

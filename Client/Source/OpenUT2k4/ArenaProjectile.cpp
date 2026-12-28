@@ -4,8 +4,12 @@
 #include "ArenaCharacter.h"
 #include "ArenaDamage.h"
 #include "ArenaFX.h"
+#include "ArenaHitBoxes.h"
 #include "ArenaArt.h"
 #include "ArenaArtFX.h"
+#include "ArenaProjectileLook.h"
+#include "ArenaUE2Effects.h"
+#include "ArenaUE2World.h"
 #include "Animation/AnimSequence.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
@@ -76,6 +80,47 @@ AArenaProjectile::AArenaProjectile()
 	Movement->bShouldBounce = false;
 	Movement->ProjectileGravityScale = 0.f;
 	Movement->BounceVelocityStopSimulatingThreshold = 25.f;
+}
+
+bool AArenaProjectile::ReadClass(const FString& UE2Class, FArenaProjectileParams& Out)
+{
+	FArenaUE2ActorDesc Desc;
+	if (UE2Class.IsEmpty() || !ArenaUE2Effects::GetAnyClassDesc(UE2Class, Desc) || !Desc.IsA(TEXT("Projectile")))
+	{
+		return false;
+	}
+	const auto Num = [&Desc](const TCHAR* Name, double Default) { return float(Desc.Props.Num(Name, Default)); };
+	constexpr float S = float(ArenaUE2World::Scale);
+	Out.UE2Class = UE2Class;
+	Out.Speed = Num(TEXT("Speed"), 2000.0) * S;
+	Out.MaxSpeed = Num(TEXT("MaxSpeed"), 2000.0) * S;
+	Out.Damage = Num(TEXT("Damage"), 0.0);
+	Out.DamageRadius = Num(TEXT("DamageRadius"), 220.0) * S;
+	Out.Momentum = Num(TEXT("MomentumTransfer"), 0.0) / 100.f * S; // (a player's mass)
+	Out.LifeSpan = Num(TEXT("LifeSpan"), 14.0);
+	Out.CollisionRadius = Num(TEXT("CollisionRadius"), 0.0) * S;
+	Out.Acceleration = GetThrust([&Desc](const TCHAR* Class) { return Desc.IsA(Class); }, [&Num](const TCHAR* Property) { return Num(Property, 0.0); }) * S;
+	return true;
+}
+
+float AArenaProjectile::GetThrust(TFunctionRef<bool(const TCHAR* Class)> IsA, TFunctionRef<float(const TCHAR* Property)> Num)
+{
+	return IsA(TEXT("linkprojectile")) ? 3000.f
+		: IsA(TEXT("onsplasmaprojectile")) ? Num(TEXT("AccelerationMagnitude"))
+		: IsA(TEXT("onsattackcraftmissle")) ? Num(TEXT("AccelRate"))
+		: IsA(TEXT("proj_turretskaarjplasma")) ? 5.f * Num(TEXT("Speed"))
+		: IsA(TEXT("proj_sentinel_laser")) || IsA(TEXT("proj_linkturret_plasma")) ? Num(TEXT("Speed")) : 0.f;
+}
+
+AArenaProjectile* AArenaProjectile::Launch(const FArenaProjectileParams& Params, const FTransform& From, APawn* Shooter, AController* InstigatorController, UWorld* World)
+{
+	AArenaProjectile* P = World ? World->SpawnActorDeferred<AArenaProjectile>(StaticClass(), From, Shooter, Shooter, ESpawnActorCollisionHandlingMethod::AlwaysSpawn) : nullptr;
+	if (P)
+	{
+		P->Init(Params, InstigatorController, 1.f);
+		P->FinishSpawning(From);
+	}
+	return P;
 }
 
 void AArenaProjectile::Init(const FArenaProjectileParams& InParams, AController* InInstigatorController, float InDamageScale)
@@ -158,8 +203,71 @@ void AArenaProjectile::Init(const FArenaProjectileParams& InParams, AController*
 	ArtDesc = ArenaArtFX::FindProjectileArt(Params.Style);
 }
 
+FString AArenaProjectile::GetUE2Class() const
+{
+	return !Params.UE2Class.IsEmpty() ? Params.UE2Class
+		: Params.Kind == EArenaProjKind::BioGlob ? FString(TEXT("XWeapons.BioGlob"))
+		: Params.Kind == EArenaProjKind::Rocket && Params.SeekTarget.IsValid() ? FString(TEXT("XWeapons.SeekingRocketProj"))
+		: UArenaProjectileLook::ClassOfStyle(Params.Style);
+}
+
+bool AArenaProjectile::Show(UArenaScriptEffects::EHappens What, const FVector& Place, const FVector& Normal, const AActor* Other, bool bGoesOn)
+{
+	UArenaScriptEffects* Effects = UArenaScriptEffects::Get(this);
+	if (!Effects)
+	{
+		return false;
+	}
+	if (What == UArenaScriptEffects::EHappens::Touch && ArenaHitBoxes::IsWall(Other))
+	{
+		What = UArenaScriptEffects::EHappens::Wall;
+	}
+	UArenaScriptEffects::FActor It;
+	It.Class = GetUE2Class();
+	// (UE2 leaves what hit something 2 units before it, along its way)
+	It.Location = What == UArenaScriptEffects::EHappens::Wall ? Place + Normal * (2.0 * ArenaUE2World::Scale) : Place;
+	It.Rotation = GetActorRotation();
+	It.Velocity = Movement ? Movement->Velocity : FVector::ZeroVector;
+	It.Instigator = GetInstigator();
+	switch (Params.Kind)
+	{
+	case EArenaProjKind::LinkBolt:
+		It.Values.Emplace(TEXT("Links"), FString::FromInt(Params.Links));
+		break;
+	case EArenaProjKind::BioGlob:
+		It.Values.Emplace(TEXT("GoopLevel"), FString::FromInt(Params.GoopLevel));
+		break;
+	case EArenaProjKind::FlakChunk:
+		It.Values.Emplace(TEXT("Bounces"), FString::FromInt(BouncesLeft));
+		break;
+	default:
+		break;
+	}
+	UArenaScriptEffects::FAfter After;
+	if (!Effects->RunProjectile(It, What, Normal, Other, bGoesOn, Script, &After))
+	{
+		return false;
+	}
+	if (bGoesOn && After.Turn.IsSet())
+	{
+		SetActorRotation(*After.Turn);
+	}
+	return true;
+}
+
 void AArenaProjectile::BuildArt()
 {
+	UArenaProjectileLook::FShot Shot;
+	Shot.Links = Params.Links;
+	Shot.From = GetInstigator();
+	Shot.bOwn = GetInstigator() && GetInstigator()->IsLocallyControlled() && GetInstigator()->IsPlayerControlled();
+	Look = UArenaProjectileLook::Create(*this, GetUE2Class(), Shot);
+	if (Look)
+	{
+		Visual->SetVisibility(false);
+		Light->SetIntensity(Light->Intensity * (ArtDesc ? ArtDesc->LightScale : 1.f));
+		return;
+	}
 	if (!ArtDesc)
 	{
 		return;
@@ -168,51 +276,13 @@ void AArenaProjectile::BuildArt()
 	const float S = FMath::Max(1.f, Params.Size) / FMath::Max(1.f, Art.RefSize);
 	int32 Built = 0;
 
-	// Vertex-animated blob
-	if (Art.SkelMesh)
+	for (const ArenaArtFX::FMeshDesc& M : Art.Meshes)
 	{
-		if (USkeletalMesh* Mesh = ArenaArt::Load<USkeletalMesh>(Art.SkelMesh))
+		if (UStaticMeshComponent* C = ArenaArtFX::AddMesh(this, Collision, M, S))
 		{
-			ArtSkel = NewObject<USkeletalMeshComponent>(this, TEXT("ArtSkel"));
-			ArtSkel->SetSkeletalMeshAsset(Mesh);
-			ArtSkel->SetupAttachment(Collision);
-			ArtSkel->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-			ArtSkel->SetGenerateOverlapEvents(false);
-			ArtSkel->SetCanEverAffectNavigation(false);
-			ArtSkel->SetCastShadow(false);
-			ArtSkel->bComponentUseFixedSkelBounds = true;
-			if (UMaterialInterface* Mat = Art.SkelMaterial ? ArenaArt::Load<UMaterialInterface>(Art.SkelMaterial) : nullptr)
-			{
-				for (int32 i = 0; i < FMath::Max(1, Mesh->GetMaterials().Num()); ++i)
-				{
-					ArtSkel->SetMaterial(i, Mat);
-				}
-			}
-			const FBoxSphereBounds B = Mesh->GetImportedBounds();
-			const float Fit = Art.SkelSize * S / FMath::Max(1.f, float(B.BoxExtent.GetMax()) * 2.f);
-			ArtSkel->SetRelativeScale3D(FVector(Fit));
-			ArtBaseScale = Fit;
-			ArtSkel->SetRelativeLocation(-FVector(B.Origin) * Fit);
-			ArtSkel->SetAnimationMode(EAnimationMode::AnimationSingleNode);
-			ArtSkel->RegisterComponent();
-			if (UAnimSequence* Anim = Art.FlyAnim ? ArenaArt::Load<UAnimSequence>(Art.FlyAnim) : nullptr)
-			{
-				ArtSkel->PlayAnimation(Anim, true);
-			}
+			ArtMeshes.Add(C);
+			ArtMeshSpin.Add(M.Spin);
 			++Built;
-		}
-	}
-	// Static meshes (fallback for the blob)
-	if (!ArtSkel)
-	{
-		for (const ArenaArtFX::FMeshDesc& M : Art.Meshes)
-		{
-			if (UStaticMeshComponent* C = ArenaArtFX::AddMesh(this, Collision, M, S))
-			{
-				ArtMeshes.Add(C);
-				ArtMeshSpin.Add(M.Spin);
-				++Built;
-			}
 		}
 	}
 	for (const ArenaArtFX::FSpriteDesc& D : Art.Sprites)
@@ -349,7 +419,7 @@ void AArenaProjectile::BeginPlay()
 	{
 		SetActorTickEnabled(true);
 	}
-	if (Params.Kind == EArenaProjKind::BioGlob && Params.GoopLevel > 1)
+	if (Params.Kind == EArenaProjKind::BioGlob && (Params.bGoopSet || Params.GoopLevel > 1))
 	{
 		BioSetGoopLevel(Params.GoopLevel);
 	}
@@ -428,6 +498,10 @@ void AArenaProjectile::TickBehaviour(float DeltaSeconds)
 
 void AArenaProjectile::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	if (UArenaScriptEffects* Effects = Script != 0 ? UArenaScriptEffects::Get(this) : nullptr)
+	{
+		Effects->Drop(Script);
+	}
 	GetWorldTimerManager().ClearTimer(GraceTimer);
 	TouchIgnore[0].Reset();
 	TouchIgnore[1].Reset();
@@ -501,6 +575,10 @@ bool AArenaProjectile::TryShieldReflect(AActor* Other, const FVector& HitLocatio
 		}
 		P->FinishSpawning(T);
 	}
+	if (Look)
+	{
+		Look->SetGoesAtOnce();
+	}
 	Destroy();
 	return true;
 }
@@ -519,7 +597,7 @@ void AArenaProjectile::OnCollisionHit(UPrimitiveComponent* HitComp, AActor* Othe
 	const FVector HitLoc = Hit.bBlockingHit ? FVector(Hit.Location) : GetActorLocation();
 	const FVector HitNormal = Hit.bBlockingHit ? FVector(Hit.ImpactNormal) : FVector::UpVector;
 
-	if (Cast<APawn>(OtherActor))
+	if (Cast<APawn>(OtherActor) || ArenaHitBoxes::IsWall(OtherActor))
 	{
 		if ((Params.Kind == EArenaProjKind::ShockBall || Params.Kind == EArenaProjKind::LinkBolt) && TryShieldReflect(OtherActor, HitLoc))
 		{
@@ -537,6 +615,7 @@ void AArenaProjectile::OnCollisionHit(UPrimitiveComponent* HitComp, AActor* Othe
 				const float Dmg = FMath::Max(5.f, FMath::FloorToFloat(Params.Damage - 5.f * FMath::Max(0.f, Age - 1.f)));
 				FArenaHitInfo Info;
 				Info.WeaponName = Params.WeaponName;
+				Info.HitLocation = HitLoc;
 				Info.Momentum = Movement->Velocity.GetSafeNormal() * Params.Momentum;
 				ArenaDamage::ApplyDamage(OtherActor, Dmg * DamageScale, InstigatorController.Get(), this, Info);
 				bExploded = true;
@@ -548,9 +627,14 @@ void AArenaProjectile::OnCollisionHit(UPrimitiveComponent* HitComp, AActor* Othe
 			Explode(HitLoc, HitNormal, OtherActor);
 			return;
 		case EArenaProjKind::FlakShell:
-			FlakShellExplode(HitLoc, HitNormal);
+			FlakShellExplode(HitLoc, HitNormal, OtherActor);
 			return;
 		case EArenaProjKind::BioGlob:
+			if (ArenaHitBoxes::IsWall(OtherActor))
+			{
+				BioLanded(Hit);
+				return;
+			}
 			BioBlowUp();
 			return;
 		default:
@@ -571,7 +655,7 @@ void AArenaProjectile::OnCollisionHit(UPrimitiveComponent* HitComp, AActor* Othe
 	case EArenaProjKind::FlakChunk:
 		return; // handled in OnProjectileBounced
 	case EArenaProjKind::FlakShell:
-		FlakShellExplode(HitLoc, HitNormal);
+		FlakShellExplode(HitLoc, HitNormal, nullptr);
 		return;
 	case EArenaProjKind::BioGlob:
 		BioLanded(Hit);
@@ -593,7 +677,7 @@ void AArenaProjectile::OnCollisionHit(UPrimitiveComponent* HitComp, AActor* Othe
 
 	if (Params.Bounces == 0)
 	{
-		Explode(HitLoc, HitNormal, nullptr);
+		Explode(HitLoc, HitNormal, nullptr, true);
 	}
 	// Bouncing projectiles are counted in OnProjectileBounced.
 }
@@ -631,7 +715,7 @@ void AArenaProjectile::OnCollisionOverlap(UPrimitiveComponent* OverlappedComp, A
 		}
 		return;
 	}
-	if (!bStuck)
+	if (!bStuck || OtherActor == GetAttachParentActor())
 	{
 		return;
 	}
@@ -660,7 +744,7 @@ void AArenaProjectile::OnProjectileBounced(const FHitResult& ImpactResult, const
 	{
 		return;
 	}
-	if (Cast<APawn>(ImpactResult.GetActor()))
+	if (Cast<APawn>(ImpactResult.GetActor()) || ArenaHitBoxes::IsWall(ImpactResult.GetActor()))
 	{
 		return; // handled by OnCollisionHit
 	}
@@ -681,30 +765,56 @@ void AArenaProjectile::OnProjectileBounced(const FHitResult& ImpactResult, const
 				}
 			}), 2.f, false);
 		}
+		Movement->Velocity = ImpactVelocity;
+		Show(UArenaScriptEffects::EHappens::Wall, FVector(ImpactResult.Location), N, nullptr, true);
 		const FVector VNorm = FVector::DotProduct(ImpactVelocity, N) * N;
 		Movement->Velocity = -VNorm * 0.5f + (ImpactVelocity - VNorm) * 0.8f;
-		if (Movement->Velocity.Size() < 40.f)
+		const bool bStays = Movement->Velocity.Size() < 40.f;
+		if (bStays)
 		{
 			Movement->StopMovementImmediately();
+		}
+		if (Look)
+		{
+			Look->HitWall(bStays, N);
 		}
 		return;
 	}
 	if (Params.Kind == EArenaProjKind::FlakChunk)
 	{
-		// FlakChunk.HitWall: falls from now on; bounces left: reflect x 0.65; none: stays where it lands for 1 s
-		Movement->ProjectileGravityScale = Params.GravityScale > 0.f ? Params.GravityScale : ArenaTuning::GravityScale;
-		if (BouncesLeft > 0)
+		// FlakChunk.HitWall: it falls from now on, and doesn't spare its shooter any longer (ProcessTouch)
+		Movement->ProjectileGravityScale = Params.GravityScale > 0.f ? Params.GravityScale : ArenaTuning::BounceGravityScale;
+		GraceEndTime = 0.f;
+		EndInstigatorGrace();
+		Movement->Velocity = ImpactVelocity;
+		if (bSlides && N.Z >= 0.7)
 		{
-			--BouncesLeft;
-			Movement->Velocity = 0.65f * (ImpactVelocity - 2.f * N * FVector::DotProduct(ImpactVelocity, N));
-		}
-		else
-		{
+			// Landed: lies there for a second
 			Movement->StopMovementImmediately();
 			Movement->SetComponentTickEnabled(false);
 			bStuck = true;
 			SetLifeSpan(1.f);
+			return;
 		}
+		if (!bSlides)
+		{
+			Show(UArenaScriptEffects::EHappens::Wall, FVector(ImpactResult.Location), N, nullptr, true);
+		}
+		if (!bSlides && BouncesLeft > 0)
+		{
+			--BouncesLeft;
+			Movement->Velocity = 0.65f * (ImpactVelocity - 2.f * N * FVector::DotProduct(ImpactVelocity, N));
+			return;
+		}
+		// it doesn't bounce any more: along the wall until it lands
+		Movement->BounceVelocityStopSimulatingThreshold = 0.f;
+		Movement->Friction = 0.f;
+		Movement->Velocity = ImpactVelocity - N * FMath::Min(FVector::DotProduct(ImpactVelocity, N), 0.0);
+		if (!bSlides && Look)
+		{
+			Look->HitWall(true, N);
+		}
+		bSlides = true;
 		return;
 	}
 
@@ -725,7 +835,7 @@ void AArenaProjectile::OnProjectileBounced(const FHitResult& ImpactResult, const
 		const FVector Loc = ImpactResult.bBlockingHit ? FVector(ImpactResult.Location) : GetActorLocation();
 		if (Params.DamageRadius > 0.f)
 		{
-			Explode(Loc, ImpactResult.ImpactNormal, nullptr);
+			Explode(Loc, ImpactResult.ImpactNormal, nullptr, true);
 		}
 		else
 		{
@@ -763,16 +873,6 @@ void AArenaProjectile::StickTo(const FHitResult& Hit)
 		Movement->SetComponentTickEnabled(false);
 	}
 
-	if (ArtSkel)
-	{
-		// Settle the blob on the surface and let it drip.
-		ArtSkel->SetWorldRotation(FRotationMatrix::MakeFromZ(StuckNormal).Rotator());
-		if (UAnimSequence* Anim = ArtDesc && ArtDesc->StuckAnim ? ArenaArt::Load<UAnimSequence>(ArtDesc->StuckAnim) : nullptr)
-		{
-			ArtSkel->PlayAnimation(Anim, true);
-		}
-	}
-
 	// Flatten slightly against the surface.
 	if (Visual)
 	{
@@ -782,7 +882,11 @@ void AArenaProjectile::StickTo(const FHitResult& Hit)
 	}
 
 	// Follow moving geometry.
-	if (UPrimitiveComponent* HitComp = Hit.GetComponent())
+	if (AActor* Vehicle = ArenaHitBoxes::IsWall(Hit.GetActor()) ? Hit.GetActor() : nullptr)
+	{
+		AttachToActor(Vehicle, FAttachmentTransformRules::KeepWorldTransform); // (SetBase: with the vehicle, not with its turret)
+	}
+	else if (UPrimitiveComponent* HitComp = Hit.GetComponent())
 	{
 		if (HitComp->GetMobility() == EComponentMobility::Movable)
 		{
@@ -790,12 +894,22 @@ void AArenaProjectile::StickTo(const FHitResult& Hit)
 		}
 	}
 
+	// (as in Show)
+	SetActorLocation(GetActorLocation() + StuckNormal * (2.0 * ArenaUE2World::Scale));
+
 	// Pawns now overlap us (trigger the blast) instead of bumping into us.
 	Collision->SetCollisionResponseToChannel(ECC_Pawn, ECR_Overlap);
 	Collision->SetSphereRadius(FMath::Max(Collision->GetUnscaledSphereRadius(), Params.Size * 1.1f));
 	Collision->UpdateOverlaps();
 
-	ArenaAssets::PlaySoundAt(this, TEXT("S_Impact"), GetActorLocation(), 0.35f, 1.4f);
+	if (!Show(UArenaScriptEffects::EHappens::Land, GetActorLocation(), StuckNormal, nullptr, true))
+	{
+		ArenaAssets::PlaySoundAt(this, TEXT("S_Impact"), GetActorLocation(), 0.35f, 1.4f);
+	}
+	if (Look)
+	{
+		Look->HitWall(true, StuckNormal);
+	}
 }
 
 void AArenaProjectile::Fizzle(const FVector& Location, const FVector& Normal)
@@ -805,14 +919,17 @@ void AArenaProjectile::Fizzle(const FVector& Location, const FVector& Normal)
 		return;
 	}
 	bExploded = true;
-	ArenaFX::SpawnImpact(GetWorld(), Location, Normal, Params.Color, FMath::Max(6.f, Params.Size * 1.5f), GetArtEffect(false));
+	if (!Show(UArenaScriptEffects::EHappens::Wall, Location, Normal))
+	{
+		ArenaFX::SpawnImpact(GetWorld(), Location, Normal, Params.Color, FMath::Max(6.f, Params.Size * 1.5f), GetArtEffect(false));
+	}
 	Destroy();
 }
 
 FVector AArenaProjectile::LastExplodeLocation = FVector::ZeroVector;
 FVector AArenaProjectile::LastExplodeInstigatorLocation = FVector::ZeroVector;
 
-void AArenaProjectile::Explode(const FVector& HitLocation, const FVector& HitNormal, AActor* DirectHitActor)
+void AArenaProjectile::Explode(const FVector& HitLocation, const FVector& HitNormal, AActor* DirectHitActor, bool bWall)
 {
 	if (bExploded)
 	{
@@ -834,10 +951,11 @@ void AArenaProjectile::Explode(const FVector& HitLocation, const FVector& HitNor
 	LastExplodeInstigatorLocation = GetInstigator() ? GetInstigator()->GetActorLocation() : FVector::ZeroVector;
 	AController* Ctrl = InstigatorController.Get();
 	const float Dmg = Params.Damage * DamageScale;
+	const bool bShown = Show(bWall ? UArenaScriptEffects::EHappens::Wall : DirectHitActor ? UArenaScriptEffects::EHappens::Touch : UArenaScriptEffects::EHappens::Explode, Loc, N, DirectHitActor);
 
 	if (Params.DamageRadius > 0.f)
 	{
-		HurtRadiusAt(Loc, N, Dmg, Params.DamageRadius, Params.Momentum, Params.WeaponName);
+		HurtRadiusAt(Loc, N, Dmg, Params.DamageRadius, Params.Momentum, Params.WeaponName, !bShown);
 	}
 	else
 	{
@@ -855,15 +973,18 @@ void AArenaProjectile::Explode(const FVector& HitLocation, const FVector& HitNor
 			Info.HitLocation = HitLocation;
 			ArenaDamage::ApplyDamage(DirectHitActor, Dmg, Ctrl, this, Info);
 		}
-		ArenaFX::SpawnImpact(World, Loc, N, Params.Color, FMath::Max(10.f, Params.Size * 2.5f), GetArtEffect(false));
-		const FName Snd = Params.ExplosionSound.IsNone() ? FName(TEXT("S_Impact")) : Params.ExplosionSound;
-		ArenaAssets::PlaySoundAt(this, Snd, Loc, 0.6f, FMath::FRandRange(0.9f, 1.15f));
+		if (!bShown)
+		{
+			ArenaFX::SpawnImpact(World, Loc, N, Params.Color, FMath::Max(10.f, Params.Size * 2.5f), GetArtEffect(false));
+			const FName Snd = Params.ExplosionSound.IsNone() ? FName(TEXT("S_Impact")) : Params.ExplosionSound;
+			ArenaAssets::PlaySoundAt(this, Snd, Loc, 0.6f, FMath::FRandRange(0.9f, 1.15f));
+		}
 	}
 
 	Destroy();
 }
 
-void AArenaProjectile::HurtRadiusAt(const FVector& Loc, const FVector& N, float Damage, float Radius, float Momentum, const FString& Name)
+void AArenaProjectile::HurtRadiusAt(const FVector& Loc, const FVector& N, float Damage, float Radius, float Momentum, const FString& Name, bool bShow)
 {
 	UWorld* World = GetWorld();
 	if (!World)
@@ -871,12 +992,16 @@ void AArenaProjectile::HurtRadiusAt(const FVector& Loc, const FVector& N, float 
 		return;
 	}
 	ArenaDamage::ApplyRadialDamage(World, Loc, Damage, Radius, Momentum, InstigatorController.Get(), this, Name);
+	if (!bShow)
+	{
+		return;
+	}
 	ArenaFX::SpawnExplosion(World, Loc, Params.Color, Radius, GetArtEffect(true), N);
 	const FName Snd = Params.ExplosionSound.IsNone() ? FName(TEXT("S_Explosion")) : Params.ExplosionSound;
 	ArenaAssets::PlaySoundAt(this, Snd, Loc, 1.f, FMath::FRandRange(0.92f, 1.08f));
 }
 
-void AArenaProjectile::FlakShellExplode(const FVector& HitLocation, const FVector& HitNormal)
+void AArenaProjectile::FlakShellExplode(const FVector& HitLocation, const FVector& HitNormal, const AActor* Other)
 {
 	if (bExploded)
 	{
@@ -886,7 +1011,9 @@ void AArenaProjectile::FlakShellExplode(const FVector& HitLocation, const FVecto
 	UWorld* World = GetWorld();
 	const FVector N = HitNormal.IsNearlyZero() ? FVector::UpVector : HitNormal.GetSafeNormal();
 	// FlakShell.Explode: HurtRadius(Damage, 220 UU), then 6 FlakChunks within +-16000 units of each rotation axis
-	HurtRadiusAt(HitLocation + N * 4.f, N, Params.Damage * DamageScale, Params.DamageRadius, Params.Momentum, Params.WeaponName);
+	const FVector Loc = HitLocation + N * 4.f;
+	const bool bShown = Show(Other ? UArenaScriptEffects::EHappens::Touch : UArenaScriptEffects::EHappens::Wall, Loc, N, Other);
+	HurtRadiusAt(Loc, N, Params.Damage * DamageScale, Params.DamageRadius, Params.Momentum, Params.WeaponName, !bShown);
 	const FVector Start = GetActorLocation() + 20.f * N;
 	const FRotator Base = Movement && !Movement->Velocity.IsNearlyZero() ? Movement->Velocity.Rotation() : GetActorRotation();
 	FArenaProjectileParams Chunk = ChunkParams;
@@ -914,9 +1041,9 @@ void AArenaProjectile::BioSetGoopLevel(int32 NewLevel)
 	{
 		Visual->SetRelativeScale3D(FVector(FMath::Max(1.f, Params.Size) / 50.f * GoopVolume));
 	}
-	if (ArtSkel)
+	if (Look)
 	{
-		ArtSkel->SetRelativeScale3D(FVector(ArtBaseScale * GoopVolume));
+		Look->SetGoopLevel(Params.GoopLevel);
 	}
 }
 
@@ -939,13 +1066,14 @@ void AArenaProjectile::BioLanded(const FHitResult& Hit)
 	Collision->SetSphereRadius(20.f * FMath::Sqrt(float(Params.GoopLevel)));
 	Collision->SetCollisionResponseToChannel(ECC_Weapon, ECR_Block);
 	TWeakObjectPtr<AArenaProjectile> WeakThis(this);
-	const bool bCeiling = FVector::DotProduct(SurfaceNormal, FVector(0.f, 0.f, -1.f)) > 0.7f;
-	GetWorldTimerManager().SetTimer(KindTimer, FTimerDelegate::CreateWeakLambda(this, [WeakThis, bCeiling]()
+	// OnGround.AnimEnd: on a ceiling the glob drips after DripTime 1.8 s, else it blows up after RestTime; on a vehicle's side at once
+	const bool bCeiling = SurfaceNormal.Z < -0.7f, bLetsGo = SurfaceNormal.Z < 0.5f && ArenaHitBoxes::IsWall(Hit.GetActor());
+	const float Spreads = Look ? Look->GetLength(TEXT("Hit")) : 0.f;
+	GetWorldTimerManager().SetTimer(KindTimer, FTimerDelegate::CreateWeakLambda(this, [WeakThis, bDrips = bCeiling && !bLetsGo]()
 	{
 		if (WeakThis.IsValid())
 		{
-			// OnGround.AnimEnd: on a ceiling the glob drips after DripTime 1.8 s, else it blows up after RestTime
-			if (bCeiling)
+			if (bDrips)
 			{
 				WeakThis->BioDrip();
 			}
@@ -954,7 +1082,7 @@ void AArenaProjectile::BioLanded(const FHitResult& Hit)
 				WeakThis->BioBlowUp();
 			}
 		}
-	}), bCeiling ? 1.8f : 2.25f, false);
+	}), bLetsGo ? FMath::Max(Spreads, 0.01f) : bCeiling ? Spreads + 1.8f : 2.25f, false);
 }
 
 void AArenaProjectile::BioDrip()
@@ -973,6 +1101,11 @@ void AArenaProjectile::BioDrip()
 	Movement->SetUpdatedComponent(Collision);
 	Movement->ProjectileGravityScale = Params.GravityScale;
 	Movement->Velocity = FVector(0.f, 0.f, Movement->GetGravityZ() * 0.2f);
+	Show(UArenaScriptEffects::EHappens::Timer, GetActorLocation(), FVector::UpVector, nullptr, true);
+	if (Look)
+	{
+		Look->Fall();
+	}
 }
 
 void AArenaProjectile::BioMergeWithGlob(int32 AdditionalGoopLevel)
@@ -992,6 +1125,11 @@ void AArenaProjectile::BioMergeWithGlob(int32 AdditionalGoopLevel)
 	}
 	BioSetGoopLevel(NewGoopLevel);
 	Collision->SetSphereRadius(20.f * FMath::Sqrt(float(Params.GoopLevel)));
+	Show(UArenaScriptEffects::EHappens::Merge, GetActorLocation(), StuckNormal, nullptr, true);
+	if (Look)
+	{
+		Look->HitWall(true, StuckNormal);
+	}
 	TWeakObjectPtr<AArenaProjectile> WeakThis(this);
 	GetWorldTimerManager().SetTimer(KindTimer, FTimerDelegate::CreateWeakLambda(this, [WeakThis]()
 	{
@@ -1012,6 +1150,7 @@ void AArenaProjectile::BioSplashGlobs(int32 NumGloblings)
 	const float GoopVolume = FMath::Sqrt(float(Params.GoopLevel));
 	FArenaProjectileParams G = Params;
 	G.GoopLevel = 1;
+	G.bGoopSet = false;
 	for (int32 i = 0; i < NumGloblings; ++i)
 	{
 		// SplashGlobs: GloblingSpeed 200 UU + FRand x 150 along (SurfaceNormal + VRand x 0.8)
@@ -1043,7 +1182,8 @@ void AArenaProjectile::BioBlowUp()
 	const float GoopVolume = FMath::Sqrt(float(Params.GoopLevel));
 	const float Dmg = (Params.BaseDamage + Params.Damage * float(Params.GoopLevel)) * DamageScale;
 	const FVector N = bStuck ? StuckNormal : FVector::UpVector;
-	HurtRadiusAt(GetActorLocation() + N * 2.f, N, Dmg, Params.DamageRadius * GoopVolume, Params.Momentum * GoopVolume, Params.WeaponName);
+	const bool bShown = Show(UArenaScriptEffects::EHappens::BlowUp, GetActorLocation(), N);
+	HurtRadiusAt(GetActorLocation() + N * 2.f, N, Dmg, Params.DamageRadius * GoopVolume, Params.Momentum * GoopVolume, Params.WeaponName, !bShown);
 	Destroy();
 }
 
@@ -1089,13 +1229,20 @@ bool AArenaProjectile::TriggerCombo(AController* ComboInstigator)
 	{
 		// ShockProjectile.SuperExplosion: HurtRadius(ComboDamage, ComboRadius, ComboMomentumTransfer)
 		ArenaDamage::ApplyRadialDamage(World, Loc, Params.ComboDamage * DamageScale, Params.ComboRadius,
-			Params.ComboMomentum > 0.f ? Params.ComboMomentum : FMath::Max(Params.Momentum * 2.f, 900.f), Ctrl, this, ComboName);
-		if (!ArtDesc || !ArenaArtFX::SpawnEffect(World, TEXT("Explosion.ShockCombo"), Loc, FRotator::ZeroRotator, Params.ComboRadius / 550.f))
+			Params.ComboMomentum > 0.f ? Params.ComboMomentum : FMath::Max(Params.Momentum * 2.f, 900.f), Ctrl, this, ComboName, 1.f, nullptr, TEXT("XWeapons.DamTypeShockCombo"));
+		if (!Show(UArenaScriptEffects::EHappens::Combo, Loc, FVector::UpVector))
 		{
-			ArenaFX::SpawnExplosion(World, Loc, Params.Color, Params.ComboRadius);
-			ArenaFX::SpawnExplosion(World, Loc, FMath::Lerp(Params.Color, FLinearColor::White, 0.6f), Params.ComboRadius * 0.55f);
+			if (!ArtDesc || !ArenaArtFX::SpawnEffect(World, TEXT("Explosion.ShockCombo"), Loc, FRotator::ZeroRotator, Params.ComboRadius / 550.f))
+			{
+				ArenaFX::SpawnExplosion(World, Loc, Params.Color, Params.ComboRadius);
+				ArenaFX::SpawnExplosion(World, Loc, FMath::Lerp(Params.Color, FLinearColor::White, 0.6f), Params.ComboRadius * 0.55f);
+			}
+			ArenaAssets::PlaySoundAt(this, TEXT("S_ExplosionBig"), Loc, 1.3f, 1.f);
 		}
-		ArenaAssets::PlaySoundAt(this, TEXT("S_ExplosionBig"), Loc, 1.3f, 1.f);
+	}
+	if (Look)
+	{
+		Look->SetGoesAtOnce();
 	}
 	Destroy();
 	return true;

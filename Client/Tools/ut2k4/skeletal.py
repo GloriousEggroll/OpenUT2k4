@@ -276,8 +276,13 @@ def read_skeletal_mesh(obj):
     return d
 
 
-def _geometry_from(points, wedges, faces_w, faces_mat, influences, nbones):
-    """-> dict(positions (W,3), uvs (W,2), joints (W,4), weights (W,4), tris (T,3), mat (T,))"""
+def _geometry_from(points, wedges, faces_w, faces_mat, all_faces_w, influences, nbones):
+    """-> dict(positions (W,3), normals (W,3), uvs (W,2), joints (W,4), weights (W,4), tris (T,3), mat (T,))
+
+    all_faces_w: every triangle of the mesh, drawn or not. The normals are the ones UE2 has in its render data (compared
+    with all meshes that carry them, exact): at each point of the mesh the sum of the triangles' normals by their area.
+    Points at the same place stay apart, that is how a mesh gets its hard edges.
+    """
     npts = len(points)
     if npts == 0 or len(wedges) == 0 or len(faces_w) == 0:
         raise SkelError('empty geometry')
@@ -316,8 +321,15 @@ def _geometry_from(points, wedges, faces_w, faces_mat, influences, nbones):
     s[s <= 0] = 1.0
     weights /= s
     wv = wedges['v'].astype(np.int64)
+    fp = wv[all_faces_w.astype(np.int64)]
+    p = points.astype(np.float64)[fp]
+    fn = np.cross(p[:, 2] - p[:, 0], p[:, 1] - p[:, 0])
+    normals = np.zeros((npts, 3), np.float64)
+    for k in range(3):
+        np.add.at(normals, fp[:, k], fn)
     return {
         'positions': points[wv].astype(np.float64),
+        'normals': normals[wv],
         'uvs': np.stack([wedges['u'], wedges['t']], 1).astype(np.float32),
         'joints': joints[wv],
         'weights': weights[wv],
@@ -335,8 +347,15 @@ def mesh_geometry(mesh):
     if mesh.get('points') is not None and len(mesh['points']) and mesh.get('wedges_base') is not None \
             and len(mesh['wedges_base']) and tri is not None and len(tri) \
             and mesh.get('influences') is not None and len(mesh['influences']):
+        # the engine draws the render sections of LOD 0; parts without one are never drawn (e.g. the
+        # flares of ONSWeapons-A.PowerNode)
+        every = tri['w']
+        lod = mesh['lods'][0] if mesh['lods'] else None
+        if lod is not None and (len(lod['soft_sections']) or len(lod['rigid_sections'])):
+            drawn = {int(s['mat']) for n in ('soft_sections', 'rigid_sections') for s in lod[n] if s['num_faces']}
+            tri = tri[np.isin(tri['mat'], sorted(drawn))]
         g = _geometry_from(mesh['points'], mesh['wedges_base'], tri['w'], tri['mat'],
-                           mesh['influences'], nb)
+                           every, mesh['influences'], nb)
         g['source'] = 'base'
         return g
     for li, lod in enumerate(mesh['lods']):
@@ -356,8 +375,9 @@ def mesh_geometry(mesh):
         if not faces_w:
             f = lod['faces']
             faces_w, faces_m = [f['w']], [f['mat']]
-        g = _geometry_from(lod['points'], lod['wedges'], np.concatenate(faces_w),
-                           np.concatenate(faces_m), lod['influences'], nb)
+        drawn_w = np.concatenate(faces_w)
+        g = _geometry_from(lod['points'], lod['wedges'], drawn_w, np.concatenate(faces_m),
+                           lod['faces']['w'] if len(lod['faces']) else drawn_w, lod['influences'], nb)
         g['source'] = 'lod%d' % li
         return g
     # stripped meshes: only the render streams are left. Rigid sections reference the
@@ -394,6 +414,14 @@ def mesh_geometry(mesh):
         raise SkelError('only packed soft-skinned render data (SkinningData) is present; '
                         'the base mesh was stripped from the package')
     raise SkelError('no usable geometry (base mesh and LODs empty)')
+
+
+def clamp_slots(mesh, geo):
+    """Parts whose slot has no texture in the mesh get the first one, whatever skins the actor has (the screen of
+    ONSWeapons-A.AVRiL_1st)."""
+    tex = [int(m['tex']) for m in mesh['materials']]
+    good = [k for k, t in enumerate(tex) if 0 <= t < len(mesh['textures'])]
+    geo['mat'] = np.where(np.isin(geo['mat'], good), geo['mat'], 0)
 
 
 def bone_local(mesh):

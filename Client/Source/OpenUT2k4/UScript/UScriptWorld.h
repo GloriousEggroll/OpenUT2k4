@@ -35,6 +35,10 @@ public:
 	virtual FUSObject* SpawnActor(FUSClass* Class, FUSObject* Owner, FName Tag, const FUSVector* Location, const FUSRotator* Rotation, FUSObject* Spawner);
 	/** Destroy an actor (Destroyed event + pending kill). */
 	virtual bool DestroyActor(FUSObject* Actor);
+	/** The last one script wanted to destroy though only its server can. */
+	const FUSObject* Refused = nullptr;
+	/** Emitter.Kill: nothing new starts, and it goes with the last of its particles (here at once, nothing of it is drawn). */
+	virtual void KillEmitter(FUSObject* Emitter) { DestroyActor(Emitter); }
 
 	/** The game world (FUSGameWorld) when this world is one; other worlds (Transient, the UE2 client mirror) return null. */
 	virtual class FUSGameWorld* AsGameWorld() { return nullptr; }
@@ -63,6 +67,10 @@ public:
 	virtual class UWorld* GetPresentationWorld() { return nullptr; }
 	/** Where an actor of such a world is shown (UE coordinates), when it has a native counterpart. */
 	virtual bool GetPresentationLocation(FUSObject* Actor, FVector& OutLocation) { return false; }
+	/** The actor of such a world for one that a trace hit in the game's: the level, as long as nothing else stands for it. */
+	virtual FUSObject* GetHitActor(const class AActor* Native) { return nullptr; }
+	/** The one for water that a trace came to (Actor.bTraceWater): its volume, or what stands for all of the level's surfaces. */
+	FUSObject* GetWater(const class AActor& Native, FUSObject* LevelInfo);
 	/** True when the player's movement is already predicted and sent by native physics. */
 	virtual bool ReplicatesLocalMovement(const FUSObject* Player) const { return false; }
 	/** A replicated function script calls on Actor goes to the other side (the UE2 client mirror: a server function on an
@@ -72,8 +80,28 @@ public:
 	virtual void CallRemote(FUSObject* Actor, FUSFunction* Function, uint8* Parms) {}
 	/** Actor.HasAnim: the actor's mesh has that animation (its converted animation set). */
 	virtual bool HasPresentationAnim(FUSObject* Actor, FName Sequence) { return false; }
-	/** A bone (or attach socket) of what shows an actor of such a world, world space (UE coordinates). */
+	/** A bone (or attach socket) of what shows an actor of such a world, world space (UE coordinates; ArenaRuntimeSkeletal::GetBoneFrame). */
 	virtual bool GetPresentationBone(FUSObject* Actor, FName Bone, FTransform& OutTransform) { return false; }
+	/** Actor.SetBoneScale: how large that bone of what shows it is drawn (0: not at all, nor what hangs on it). */
+	virtual void SetPresentationBoneScale(FUSObject* Actor, FName Bone, float Scale) {}
+	/**
+	 * What the box of a trace by an actor of such a world (a camera's) meets first of all that has hit boxes there (vehicles), how far on
+	 * its way (0 .. 1) and with which normal. UE coordinates; Extent: half its size. OutKnown: everything that the trace needn't look for
+	 * itself, as it is judged here or nothing meets it (the vehicles with all that is on them, and we ourselves in one).
+	 */
+	virtual class AActor* FindInWay(FUSObject* Actor, const FVector& From, const FVector& To, const FVector& Extent, TArray<class AActor*>& OutKnown, double& OutTime, FVector& OutNormal) { return nullptr; }
+	/** All of them that have names of their own (attach aliases), and where they are (world space, UE coordinates). */
+	virtual bool GetPresentationBones(FUSObject* Actor, TArray<TPair<FName, FVector>>& OutBones) { return false; }
+	/** Actor.TriggerEvent, UntriggerEvent: in a world that is not a game's, nobody hears of it (on the client of a server that is so). */
+	virtual void SendEvent(FUSObject* From, FName Event, FUSObject* Other, FUSObject* Instigator, bool bTrigger) {}
+	/** Controller.AddController, RemoveController: Level.ControllerList. */
+	virtual void LinkController(FUSObject* Controller, bool bAdd) {}
+	/** What script gives the console, before anybody else is asked. True: this world knew what to do. */
+	virtual bool RunConsoleCommand(FUSObject* From, const FString& Command, FString& Out) { return false; }
+	/** Everything in it is heard as if at the listener's place: loud and from ahead (a filmed scene, ArenaCinematic.h). */
+	virtual bool HearsAllUpClose() const { return false; }
+	/** A Mover on its way to its next key, which this world moves (UE2NetScriptMovement): FinishInterpolation waits for it. */
+	virtual bool IsInterpolating(const FUSObject* Mover) const { return false; }
 
 	/** Seconds since the world started (Level.TimeSeconds). */
 	float TimeSeconds = 0.f;
@@ -96,6 +124,8 @@ private:
 	FUSObject* LocalViewport = nullptr;
 	FUSObject* ViewportCanvas = nullptr;
 	FUSObject* InputDevice = nullptr;
+	/** A FluidSurfaceInfo (GetWater). */
+	FUSObject* Fluid = nullptr;
 	uint64 InputFrame = MAX_uint64;
 	void CollectScriptGarbage();
 	bool bCollectRequested = false;

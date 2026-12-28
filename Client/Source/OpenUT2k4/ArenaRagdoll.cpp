@@ -3,7 +3,11 @@
 #include "ArenaArt.h"
 #include "ArenaArtFX.h"
 #include "ArenaRuntimeContent.h"
+#include "ArenaScriptEffects.h"
+#include "ArenaSounds.h"
 #include "ArenaTypes.h"
+#include "ArenaUE2World.h"
+#include "ArenaWorldZones.h"
 #include "Components/SphereComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
@@ -494,6 +498,120 @@ UPhysicsAsset* ArenaRagdoll::GetPhysicsAsset(USkeletalMesh* Mesh)
 	return PA;
 }
 
+bool ArenaRagdoll::Drop(USkeletalMeshComponent& Body, const FVector& Center, const FBlow& Blow)
+{
+	static const IConsoleVariable* Wanted = IConsoleManager::Get().FindConsoleVariable(TEXT("arena.Ragdolls"));
+	UPhysicsAsset* Asset = Wanted && Wanted->GetInt() == 0 ? nullptr : Body.GetPhysicsAsset() ? Body.GetPhysicsAsset() : GetPhysicsAsset(Body.GetSkeletalMeshAsset());
+	if (!Asset)
+	{
+		return false;
+	}
+	Body.VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+	Body.SetCollisionProfileName(TEXT("Ragdoll"));
+	for (const ECollisionChannel Through : { ECC_Pawn, ECC_Camera, ECC_PhysicsBody })
+	{
+		Body.SetCollisionResponseToChannel(Through, ECR_Ignore);
+	}
+	Body.SetCollisionEnabled(ECollisionEnabled::PhysicsOnly);
+	if (Body.GetPhysicsAsset() != Asset)
+	{
+		Body.SetPhysicsAsset(Asset, true);
+	}
+	const FReferenceSkeleton& Bones = Body.GetSkeletalMeshAsset()->GetRefSkeleton();
+	for (int32 i = 0; i < Bones.GetNum(); ++i)
+	{
+		const int32 Parent = Bones.GetParentIndex(i);
+		if (Body.IsBoneHidden(i) && (Parent == INDEX_NONE || !Body.IsBoneHidden(Parent)))
+		{
+			Body.TermBodiesBelow(Bones.GetBoneName(i)); // (TearOff: it is gone)
+		}
+	}
+	Body.SetAllBodiesSimulatePhysics(true);
+	Body.SetSimulatePhysics(true);
+	Body.WakeAllRigidBodies();
+	Body.bPauseAnims = true;
+
+	// xPawn.PlayDyingAnimation, in its units
+	const FThrow& Throw = Blow.Throw;
+	const FVector Velocity = Blow.Velocity / ArenaUE2World::Scale;
+	const FVector Way = Throw.bNoPush ? FVector::ZeroVector : Blow.Momentum.GetSafeNormal();
+	const FVector Shot = Way * Throw.Speed;
+	FVector Speed = Throw.bWholeMomentum && !Throw.bNoPush ? Velocity + Blow.Momentum / ArenaUE2World::Scale : Velocity * FVector(0.6, 0.6, 1.0) + Shot;
+	if (!Throw.bNoPush && Velocity.Z > -10.0)
+	{
+		Speed.Z += Throw.Kick;
+	}
+	// (RagSpinScale 2.5 sideways, RagInvInertia 4; 65536 units are a turn; KarmaParamsSkel.KMaxAngularSpeed 10)
+	const FVector Arm = (Blow.Location - Center) / ArenaUE2World::Scale * FVector(2.5, 2.5, 1.0);
+	FVector Spin = (Way.IsZero() ? FMath::VRand() * 18000.0 : 4.0 * (Arm ^ Shot)) * (UE_TWO_PI / 65536.0);
+	Spin = Spin.GetClampedToMaxSize(10.0) * Throw.TimeScale;
+	Speed *= Throw.TimeScale * ArenaUE2World::Scale;
+
+	const FVector Middle = Body.GetSkeletalCenterOfMass();
+	FBodyInstance* Hit = nullptr;
+	double Nearest = 0.0;
+	for (FBodyInstance* Part : Body.Bodies)
+	{
+		if (!Part || !Part->IsInstanceSimulatingPhysics())
+		{
+			continue;
+		}
+		const FVector Place = Part->GetCOMPosition();
+		Part->SetLinearVelocity(Speed + (Spin ^ (Place - Middle)), false);
+		Part->SetAngularVelocityInRadians(Spin, false);
+		if (const double Far = FVector::DistSquared(Place, Blow.Location); !Hit || Far < Nearest)
+		{
+			Hit = Part;
+			Nearest = Far;
+		}
+	}
+	if (Hit && !Way.IsZero())
+	{
+		// RagShootStrength; measured is how much faster the chest gets: 60 units per second
+		Hit->AddImpulse(Way * 60.0 * ArenaUE2World::Scale, true);
+	}
+	return true;
+}
+
+void ArenaRagdoll::TearOff(USkeletalMeshComponent& Body, FName Bone)
+{
+	if (const FName Real = Body.GetSocketBoneName(Bone); !Real.IsNone())
+	{
+		Body.HideBoneByName(Real, PBO_Term);
+	}
+}
+
+void ArenaRagdoll::Fall(USkeletalMeshComponent& Body, float TimeScale)
+{
+	const UWorld* World = Body.GetWorld();
+	// (what lies still may go to sleep)
+	if (World && Body.IsSimulatingPhysics() && Body.IsAnyRigidBodyAwake() && Body.GetPhysicsLinearVelocity().SizeSquared() > FMath::Square(30.0))
+	{
+		const UArenaWorldZoneSubsystem* Zones = UArenaWorldZoneSubsystem::Get(World);
+		const FVector Usual(0.0, 0.0, World->GetGravityZ()), Gravity = Zones && Zones->HasVolumes() ? Zones->GetGravityAt(Body.GetComponentLocation()) : Usual;
+		Body.AddForceToAllBodiesBelow(Gravity * ArenaTuning::GravityScale * FMath::Square(double(TimeScale)) - Usual, NAME_None, true, true);
+	}
+}
+
+ArenaRagdoll::EGibKind ArenaRagdoll::GetGibKind(const FString& MeshPath)
+{
+	// SPECIES_Bot, SPECIES_Alien and SpeciesSkaarj, SPECIES_Jugg (SpeciesType.GibGroup)
+	return MeshPath.Contains(TEXT("/Bot/")) || MeshPath.Contains(TEXT("/XanRobots/")) ? EGibKind::Robot
+		: MeshPath.Contains(TEXT("/Aliens/")) || MeshPath.Contains(TEXT("/SkaarjAnims/")) ? EGibKind::OrganicAlt
+		: MeshPath.Contains(TEXT("/Jugg/")) ? EGibKind::Jugg : EGibKind::Organic;
+}
+
+FString ArenaRagdoll::GetGibGroup(EGibKind Kind)
+{
+	switch (Kind)
+	{
+		case EGibKind::OrganicAlt: return TEXT("XEffects.xAlienGibGroup");
+		case EGibKind::Robot: return TEXT("XEffects.xBotGibGroup");
+		case EGibKind::Jugg: return TEXT("XGame.xJuggGibGroup");
+		default: return TEXT("XEffects.xPawnGibGroup");
+	}
+}
+
 bool ArenaRagdoll::SpawnGibs(UWorld* World, const FVector& Location, const FVector& Velocity, EGibKind Kind, float SizeScale)
 {
 	using namespace ArenaRagdollPrivate;
@@ -531,7 +649,7 @@ bool ArenaRagdoll::SpawnGibs(UWorld* World, const FVector& Location, const FVect
 		{
 			if (UMaterialInstanceDynamic* MID = ArenaRuntimeContent::CreateMaterialInstance(Gib->Mesh->GetMaterial(0), Gib->Mesh))
 			{
-				MID->SetTextureParameterValue(TEXT("Base"), GreenSkin);
+				ArenaRuntimeContent::SetMaterialTexture(*MID, TEXT("Base"), GreenSkin);
 				Gib->Mesh->SetMaterial(0, MID);
 			}
 		}
@@ -546,12 +664,16 @@ bool ArenaRagdoll::SpawnGibs(UWorld* World, const FVector& Location, const FVect
 	{
 		return false;
 	}
-	// BloodExplosion / BotSparks burst and the gib sound.
-	const FLinearColor Tint = Kind == EGibKind::OrganicAlt ? FLinearColor(0.35f, 1.f, 0.25f) : FLinearColor::White;
-	ArenaArtFX::SpawnEffect(World, bRobot ? FName(TEXT("Gib.Sparks")) : FName(TEXT("Gib.Blood")), Location, FRotator::ZeroRotator, SizeScale, Tint);
+	// xPawn.SpawnGibs: GibGroupClass.BloodGibClass at the middle of the body
+	if (!UArenaScriptEffects::SpawnAt(World, bRobot ? TEXT("XEffects.BotBloodExplosion") : Kind == EGibKind::OrganicAlt ? TEXT("XEffects.AlienBloodExplosion") : TEXT("XEffects.BloodExplosion"),
+		Location, FRotator::ZeroRotator))
+	{
+		const FLinearColor Tint = Kind == EGibKind::OrganicAlt ? FLinearColor(0.35f, 1.f, 0.25f) : FLinearColor::White;
+		ArenaArtFX::SpawnEffect(World, bRobot ? FName(TEXT("Gib.Sparks")) : FName(TEXT("Gib.Blood")), Location, FRotator::ZeroRotator, SizeScale, Tint);
+	}
 	if (USoundBase* Sound = ArenaArt::LoadOneShotSound(GibSounds[FMath::RandRange(0, UE_ARRAY_COUNT(GibSounds) - 1)]))
 	{
-		UGameplayStatics::PlaySoundAtLocation(World, Sound, Location, 1.f);
+		ArenaSounds::Play(World, Sound, Location, 1.f);
 	}
 	return true;
 }
@@ -672,7 +794,6 @@ void ArenaRagdoll::DebugNotifyDeath(AActor* Body, const FString& Label)
 		}
 		if (*Step >= int32(UE_ARRAY_COUNT(Shots)) && *Elapsed > Shots[UE_ARRAY_COUNT(Shots) - 1] + 0.3f)
 		{
-			World->GetTimerManager().ClearTimer(*Handle);
 			if (APlayerController* P = World->GetFirstPlayerController())
 			{
 				if (APawn* Own = P->GetPawn())
@@ -686,6 +807,7 @@ void ArenaRagdoll::DebugNotifyDeath(AActor* Body, const FString& Label)
 				C->Destroy();
 			}
 			bBusy = false;
+			World->GetTimerManager().ClearTimer(*Handle); // (this is the last we may do: it frees what we have captured)
 		}
 	}), Interval, true);
 #endif

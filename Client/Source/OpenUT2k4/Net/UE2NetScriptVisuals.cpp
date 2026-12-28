@@ -2,19 +2,25 @@
 
 #include "../ArenaArt.h"
 #include "../ArenaEmitters.h"
+#include "../ArenaHitBoxes.h"
 #include "../ArenaRuntimeContent.h"
+#include "../ArenaRuntimeSkeletal.h"
+#include "../ArenaScriptAnim.h"
 #include "../ArenaUE2Effects.h"
 #include "../ArenaUE2World.h"
 #include "../UScript/UScriptBridge.h"
 #include "../UScript/UScriptCore.h"
 #include "../UScript/UScriptPresentation.h"
 #include "../UScript/UScriptRuntime.h"
-#include "Animation/AnimSequence.h"
+#include "Camera/PlayerCameraManager.h"
+#include "Components/BoxComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
+#include "GameFramework/Character.h"
+#include "GameFramework/PlayerController.h"
 #include "Materials/MaterialInterface.h"
 #include "UE2NetLog.h"
 #include "UE2NetModContent.h"
@@ -22,7 +28,9 @@
 
 namespace UE2NetScriptVisualsLocal
 {
-	// EDrawType
+	// EDrawType, EPhysics
+	constexpr uint8 PHYS_None = 0, PHYS_Rotating = 5, PHYS_Trailer = 10;
+	constexpr uint8 DT_Sprite = 1;
 	constexpr uint8 DT_Mesh = 2;
 	constexpr uint8 DT_StaticMesh = 8;
 
@@ -66,26 +74,58 @@ namespace UE2NetScriptVisualsLocal
 		return Out;
 	}
 
+	/** The first of them, empty without. */
+	FString ObjPath0(FUSObject* O, const TCHAR* Name)
+	{
+		const TArray<FString> All = ObjPaths(O, Name);
+		return All.Num() > 0 ? All[0] : FString();
+	}
+
+	/** The actor's lighting properties: how it is lit, and what light it gives (bDynamicLight). */
+	void ReadLighting(FUSObject* O, FArenaActorLook& Look, FArenaUE2Light& Light)
+	{
+		Look.Glow = Get<uint8>(O, TEXT("AmbientGlow"));
+		Look.bUnlit = Get<uint32>(O, TEXT("bUnlit")) != 0;
+		Look.MaxLights = FMath::Min<uint8>(Get<uint8>(O, TEXT("MaxLights"), 4), 8);
+		Look.bDynamicLights = Get<uint32>(O, TEXT("bUseDynamicLights")) != 0;
+		Look.bProjectors = Get<uint32>(O, TEXT("bAcceptsProjectors"), 1) != 0;
+		Look.bSpecialLit = Get<uint32>(O, TEXT("bSpecialLit")) != 0;
+		Look.bLineChecks = Get<uint32>(O, TEXT("bLightingVisibility"), 1) != 0;
+		Look.bDramatic = Get<uint32>(O, TEXT("bDramaticLighting")) != 0;
+		Light = FArenaUE2Light();
+		if (Get<uint32>(O, TEXT("bDynamicLight")) == 0)
+		{
+			return;
+		}
+		// ELightType, ELightEffect (Engine.Actor)
+		using EType = FArenaUE2Light::EType;
+		static const EType Types[] = { EType::None, EType::Steady, EType::Pulse, EType::Blink, EType::Flicker, EType::Strobe, EType::Steady, EType::SubtlePulse, EType::Steady, EType::Steady, EType::FadeOut };
+		const uint8 Type = Get<uint8>(O, TEXT("LightType")), Effect = Get<uint8>(O, TEXT("LightEffect"));
+		Light.Type = Type < UE_ARRAY_COUNT(Types) ? Types[Type] : EType::None;
+		Light.Effect = Effect == 21 ? FArenaUE2Light::EEffect::Quadratic : Effect == 8 || Effect == 12 ? FArenaUE2Light::EEffect::Spot : FArenaUE2Light::EEffect::Point;
+		Light.Hue = Get<uint8>(O, TEXT("LightHue"));
+		Light.Saturation = Get<uint8>(O, TEXT("LightSaturation"));
+		Light.Brightness = Get<float>(O, TEXT("LightBrightness"));
+		Light.Radius = Get<float>(O, TEXT("LightRadius"));
+		Light.Cone = Get<uint8>(O, TEXT("LightCone"));
+		Light.Period = Get<uint8>(O, TEXT("LightPeriod"));
+		Light.Phase = Get<uint8>(O, TEXT("LightPhase"));
+		if (Light.Type == EType::FadeOut)
+		{
+			Light.FadeSpan = O->Class ? Get<float>(O->Class->GetDefaultObject(), TEXT("LifeSpan")) : 0.f;
+			Light.Life = Light.FadeSpan;
+		}
+	}
+
 	bool IsEmitterClass(const FUSObject* O)
 	{
 		return O && (O->IsA(FName(TEXT("Emitter"))) || O->IsA(FName(TEXT("xEmitter"))));
 	}
 
-	/** An xEmitter class of mesh particles (ArenaUE2Effects::SpawnMeshXEmitter draws its bursts). */
-	bool IsMeshXEmitter(const FString& ClassPath)
+	/** Such an actor is gone with its last particle. */
+	bool EndsWithParticles(FUSObject* O)
 	{
-		FArenaUE2ActorDesc D;
-		if (!ArenaUE2Effects::GetClassDesc(ClassPath, D))
-		{
-			return false;
-		}
-		const FString Type = D.Props.Str(TEXT("mParticleType"));
-		return Type.Contains(TEXT("Mesh")) || int32(D.Props.Num(TEXT("mParticleType"), 0.0)) == 4;
-	}
-
-	bool IsStockPackage(const FString& Pkg)
-	{
-		return UE2NetModWeapons::IsStockClass(Pkg + TEXT(".X"));
+		return O->IsA(FName(TEXT("xEmitter"))) ? Get<uint32>(O, TEXT("mRegen")) == 0 : Get<uint32>(O, TEXT("AutoDestroy")) != 0;
 	}
 }
 
@@ -93,11 +133,11 @@ using namespace UE2NetScriptVisualsLocal;
 
 namespace UE2NetScriptVisualsLocal
 {
-	/** Reads Count floats of a property (a float, vector, Range or RangeVector struct), false when it has none. */
+	/** Reads Count floats of a property (floats, a vector, Range or RangeVector struct), false when it has none. */
 	bool ReadFloats(FUSObject* O, const TCHAR* Name, int32 Count, float* Out)
 	{
 		FUSProperty* P = Prop(O, Name);
-		if (!P || P->ElementSize < int32(Count * sizeof(float)))
+		if (!P || P->ElementSize * P->ArrayDim < int32(Count * sizeof(float)))
 		{
 			return false;
 		}
@@ -105,73 +145,280 @@ namespace UE2NetScriptVisualsLocal
 		return true;
 	}
 
+	/** A value as the converter writes those of packages (FConvExporter::Jsonify), for FArenaUE2Props. */
+	TSharedPtr<FJsonValue> ToJson(const FUSProperty& P, const uint8* Value);
+
+	/** The values of a struct or an object, those that are the same Before left out. */
+	TSharedRef<FJsonObject> ToJson(const FUSStruct& Type, const uint8* Values, const uint8* Before = nullptr)
+	{
+		TSharedRef<FJsonObject> Out = MakeShared<FJsonObject>();
+		for (const FUSProperty* P : Type.AllProps)
+		{
+			for (int32 i = 0; i < P->ArrayDim; ++i)
+			{
+				const int32 Offset = P->Offset + i * P->ElementSize;
+				if (!Before || !P->IdenticalSingle(Values + Offset, Before + Offset))
+				{
+					Out->SetField(i == 0 ? P->GetName() : FString::Printf(TEXT("%s[%d]"), *P->GetName(), i), ToJson(*P, Values + Offset));
+				}
+			}
+		}
+		return Out;
+	}
+
+	TSharedPtr<FJsonValue> ToJson(const FUSProperty& P, const uint8* Value)
+	{
+		switch (P.Type)
+		{
+			case EUSType::Byte: return MakeShared<FJsonValueNumber>(*Value);
+			case EUSType::Int: return MakeShared<FJsonValueNumber>(*reinterpret_cast<const int32*>(Value));
+			case EUSType::Float: return MakeShared<FJsonValueNumber>(*reinterpret_cast<const float*>(Value));
+			case EUSType::Bool: return MakeShared<FJsonValueBoolean>(*reinterpret_cast<const uint32*>(Value) != 0);
+			case EUSType::Name: return MakeShared<FJsonValueString>(reinterpret_cast<const FName*>(Value)->ToString());
+			case EUSType::Str: return MakeShared<FJsonValueString>(*reinterpret_cast<const FString*>(Value));
+			case EUSType::Object:
+			case EUSType::Class:
+			{
+				const FUSObject* Object = *reinterpret_cast<FUSObject* const*>(Value);
+				return MakeShared<FJsonValueString>(Object ? Object->GetPathName() : FString(TEXT("None")));
+			}
+			case EUSType::Struct:
+			{
+				static const FName Vector(TEXT("Vector"));
+				if (P.Struct && P.Struct->Name == Vector)
+				{
+					const FUSVector& V = *reinterpret_cast<const FUSVector*>(Value);
+					return MakeShared<FJsonValueArray>(TArray<TSharedPtr<FJsonValue>>{ MakeShared<FJsonValueNumber>(V.X), MakeShared<FJsonValueNumber>(V.Y), MakeShared<FJsonValueNumber>(V.Z) });
+				}
+				return P.Struct ? MakeShared<FJsonValueObject>(ToJson(*P.Struct, Value)) : TSharedPtr<FJsonValue>(MakeShared<FJsonValueNull>());
+			}
+			case EUSType::Array:
+			{
+				TArray<TSharedPtr<FJsonValue>> Items;
+				const FUSScriptArray& A = *reinterpret_cast<const FUSScriptArray*>(Value);
+				for (int32 i = 0; P.Inner && A.Data && i < A.Num; ++i)
+				{
+					Items.Add(ToJson(*P.Inner, A.Data + i * P.Inner->ElementSize));
+				}
+				return MakeShared<FJsonValueArray>(Items);
+			}
+			default: return MakeShared<FJsonValueNull>();
+		}
+	}
+
+	/** One of an actor's Emitters, null without. */
+	FUSObject* GetEmitter(FUSObject* O, int32 Index)
+	{
+		const FUSProperty* P = Prop(O, TEXT("Emitters"));
+		const FUSScriptArray* A = P && P->Type == EUSType::Array && P->Inner && P->Inner->Type == EUSType::Object ? reinterpret_cast<const FUSScriptArray*>(O->Data + P->Offset) : nullptr;
+		FUSObject* E = A && A->Data && Index < A->Num ? *reinterpret_cast<FUSObject* const*>(A->Data + Index * P->Inner->ElementSize) : nullptr;
+		return E && E->Data ? E : nullptr;
+	}
+
+	/** All that an object holds, its arrays included, to see whether script changed something. */
+	TArray<uint8> GetBytes(const FUSObject& E)
+	{
+		TArray<uint8> Bytes(E.Data, E.Class->PropertiesSize);
+		for (const FUSProperty* P : E.Class->CtorProps)
+		{
+			if (P->Type == EUSType::Array && P->Inner)
+			{
+				const FUSScriptArray& A = *reinterpret_cast<const FUSScriptArray*>(E.Data + P->Offset);
+				Bytes.Append(A.Data, A.Data ? A.Num * P->Inner->ElementSize : 0);
+			}
+		}
+		return Bytes;
+	}
+
+	/** What script changed on one of the actor's Emitters, whose other values are those its class gave it. Null: nothing. */
+	TSharedPtr<FJsonObject> GetChanges(const FUSObject* O, int32 Index, const FUSObject& E)
+	{
+		const FUSObject* Saved = USActors::GetSavedSubobject(O, TEXT("Emitters"), Index);
+		if (!Saved || Saved->Class != E.Class)
+		{
+			return nullptr;
+		}
+		TSharedRef<FJsonObject> Changes = ToJson(*E.Class, E.Data, Saved->Data);
+		for (const TCHAR* Identity : { TEXT("Name"), TEXT("Outer"), TEXT("ObjectFlags") })
+		{
+			Changes->RemoveField(Identity);
+		}
+		return Changes->Values.Num() > 0 ? TSharedPtr<FJsonObject>(Changes) : nullptr;
+	}
+
+	/** The description of an emitter's class with what script changed on its Emitters. Seen: what they hold now. */
+	bool DescribeEmitter(FUSObject* O, FArenaUE2ActorDesc& Out, TArray<TArray<uint8>>& Seen)
+	{
+		if (!ArenaUE2Effects::GetAnyClassDesc(O->Class->GetPathName(), Out))
+		{
+			return false;
+		}
+		const TArray<TSharedPtr<FJsonValue>>& Refs = Out.Props.Array(TEXT("Emitters"));
+		Seen.SetNum(Refs.Num());
+		TSharedPtr<FJsonObject> Subobjects;
+		for (int32 i = 0; i < Refs.Num(); ++i)
+		{
+			const FUSObject* E = GetEmitter(O, i);
+			Seen[i] = E ? GetBytes(*E) : TArray<uint8>();
+			const TSharedPtr<FJsonObject> Changes = E ? GetChanges(O, i, *E) : nullptr;
+			const TSharedPtr<FJsonObject>* Record = nullptr;
+			if (!Changes)
+			{
+				continue;
+			}
+			if (!Subobjects)
+			{
+				// (the description belongs to the class: this is a copy as far as it changes)
+				const TSharedPtr<FJsonObject>* Of = nullptr;
+				if (!Out.Json->TryGetObjectField(TEXT("subobjects"), Of))
+				{
+					break;
+				}
+				Subobjects = MakeShared<FJsonObject>(**Of);
+				Out.Json = MakeShared<FJsonObject>(*Out.Json);
+				Out.Json->SetObjectField(TEXT("subobjects"), Subobjects);
+			}
+			const FString Ref = FArenaUE2Props::ToString(Refs[i]);
+			if (Subobjects->TryGetObjectField(Ref, Record))
+			{
+				const TSharedPtr<FJsonObject>* Values = nullptr;
+				const TSharedPtr<FJsonObject> Changed = MakeShared<FJsonObject>(**Record);
+				Changed->SetObjectField(TEXT("properties"), FArenaUE2Props::Merge((*Record)->TryGetObjectField(TEXT("properties"), Values) ? *Values : nullptr, Changes).Obj);
+				Subobjects->SetObjectField(Ref, Changed);
+			}
+		}
+		return true;
+	}
+
 	/**
 	 * What script changes on an emitter's ParticleEmitters while it plays (IonTurretAttachment.UpdateChargeBeam: the beam's
-	 * BeamDistanceRange and the sprites' StartSizeRange / StartLocationOffset growing with the charge; Disabled; Opacity;
-	 * the spawn rate) goes to our emitter's particle parameters.
+	 * BeamDistanceRange and the sprites' StartSizeRange growing with the charge) goes to our emitter.
 	 */
-	void SyncEmitterValues(FUSObject* O, AArenaEmitter* Native, TArray<TArray<float>>& Last)
+	void SyncEmitterValues(FUSObject* O, AArenaEmitter& Native, TArray<TArray<uint8>>& Seen)
 	{
-		FUSProperty* P = Prop(O, TEXT("Emitters"));
-		if (!P || P->Type != EUSType::Array || !P->Inner || P->Inner->Type != EUSType::Object)
+		bool bChanged = false;
+		for (int32 i = 0; i < Seen.Num() && !bChanged; ++i)
+		{
+			const FUSObject* E = GetEmitter(O, i);
+			bChanged = E && GetBytes(*E) != Seen[i];
+		}
+		if (!bChanged)
 		{
 			return;
 		}
-		const FUSScriptArray& Arr = *reinterpret_cast<const FUSScriptArray*>(O->Data + P->Offset);
-		const int32 Num = FMath::Min(Arr.Num, Native->NumEmitters());
-		Last.SetNum(Num);
-		constexpr float S = ArenaUE2World::Scale;
-		for (int32 i = 0; i < Num && Arr.Data; ++i)
+		const TArray<TArray<uint8>> Before = Seen;
+		FArenaUE2ActorDesc Desc;
+		if (!DescribeEmitter(O, Desc, Seen))
 		{
-			FUSObject* E = *reinterpret_cast<FUSObject* const*>(Arr.Data + i * P->Inner->ElementSize);
-			FArenaParticleParams* PP = E && E->Data ? Native->GetEmitterParams(i) : nullptr;
-			if (!PP)
+			return;
+		}
+		const TArray<TSharedPtr<FJsonValue>>& Refs = Desc.Props.Array(TEXT("Emitters"));
+		for (int32 i = 0; i < Seen.Num(); ++i)
+		{
+			FString Class;
+			TArray<FString> Chain;
+			FArenaUE2Props Props;
+			if (Seen[i] != Before[i] && Desc.GetSubobject(FArenaUE2Props::ToString(Refs[i]), Class, Chain, Props))
 			{
-				continue;
+				FArenaParticleParams Params;
+				Params.Load(Class, Chain, Props);
+				Native.ChangeEmitter(i, Params);
 			}
-			// StartSizeRange (6), StartLocationOffset (3), BeamDistanceRange (2), Opacity, ParticlesPerSecond, Disabled
-			float V[14] = {};
-			const bool bSize = ReadFloats(E, TEXT("StartSizeRange"), 6, V);
-			const bool bOffset = ReadFloats(E, TEXT("StartLocationOffset"), 3, V + 6);
-			const bool bBeam = ReadFloats(E, TEXT("BeamDistanceRange"), 2, V + 9);
-			const bool bOpacity = ReadFloats(E, TEXT("Opacity"), 1, V + 11);
-			const bool bRate = ReadFloats(E, TEXT("ParticlesPerSecond"), 1, V + 12);
-			const uint32 Disabled = Get<uint32>(E, TEXT("Disabled"));
-			V[13] = Disabled ? 1.f : 0.f;
-			TArray<float>& L = Last[i];
-			if (L.Num() == 0)
+		}
+	}
+
+	/** The same for an xEmitter. Last: its values as they were, empty as long as it has those of its class. */
+	void SyncOldEmitter(FUSObject* O, AArenaEmitter& Native, TArray<uint8>& Last)
+	{
+		FArenaParticleParams* P = Native.GetEmitterParams(0);
+		if (!P || !P->Old)
+		{
+			return;
+		}
+		FUSObject* Class = O->Class->GetDefaultObject();
+		const bool bNew = Last.Num() == 0;
+		if (FUSProperty* Start = Prop(O, TEXT("mStartParticles")))
+		{
+			// so many start with the next tick, then it is 0 again (those of its class start by themselves)
+			int32& Num = *reinterpret_cast<int32*>(O->Data + Start->Offset);
+			if (const int32 More = Num - (bNew ? Get<int32>(Class, TEXT("mStartParticles")) : 0); More > 0)
 			{
-				L.Append(V, 14); // the first values are what our emitter was built from
-				continue;
+				Native.Burst(More);
 			}
-			if (FMemory::Memcmp(L.GetData(), V, sizeof(V)) == 0)
+			Num = 0;
+		}
+		const auto Read = [](FUSObject* From)
+		{
+			static const TCHAR* const Names[] = { TEXT("mRegen"), TEXT("mRegenPause"), TEXT("mRegenRange"), TEXT("mLifeRange"), TEXT("mSpeedRange"), TEXT("mSizeRange"),
+				TEXT("mGrowthRate"), TEXT("mColorRange"), TEXT("mSpawnVecA"), TEXT("Skins"), TEXT("DrawScale"), TEXT("mRegenDist"), TEXT("mBendStrength"), TEXT("mWaveAmplitude"),
+				TEXT("mWaveFrequency"), TEXT("mWaveShift"), TEXT("mWaveLockEnd"), TEXT("ScaleGlow"), TEXT("mMeshNodes"), TEXT("mAttenuate") };
+			TArray<uint8> Values;
+			for (const TCHAR* Name : Names)
 			{
-				continue;
+				if (const FUSProperty* Value = Prop(From, Name); Value && Value->Type != EUSType::Array)
+				{
+					Values.Append(From->Data + Value->Offset, Value->ElementSize * Value->ArrayDim);
+				}
 			}
-			if (bSize)
-			{
-				PP->StartSizeMin = FVector(V[0], V[2], V[4]);
-				PP->StartSizeMax = FVector(V[1], V[3], V[5]);
-			}
-			if (bOffset)
-			{
-				PP->StartLocationOffset = FVector(V[6], V[7], V[8]) * S;
-			}
-			if (bBeam && PP->Kind == FArenaParticleParams::EKind::Beam && PP->BeamSegments < 0)
-			{
-				PP->BeamEndMin = FVector(V[9] * S, 0.f, 0.f);
-				PP->BeamEndMax = FVector(V[10] * S, 0.f, 0.f);
-			}
-			if (bOpacity)
-			{
-				PP->Opacity = V[11];
-			}
-			if (bRate)
-			{
-				PP->ParticlesPerSecond = V[12];
-			}
-			PP->bDisabled = Disabled != 0;
-			FMemory::Memcpy(L.GetData(), V, sizeof(V));
+			const FString Skin = ObjPath0(From, TEXT("Skins"));
+			Values.Append(reinterpret_cast<const uint8*>(*Skin), Skin.Len() * sizeof(TCHAR));
+			return Values;
+		};
+		TArray<uint8> Now = Read(O);
+		if (Now == (bNew ? Read(Class) : Last))
+		{
+			Last = MoveTemp(Now);
+			return;
+		}
+		Last = MoveTemp(Now);
+		const auto Pair = [O](const TCHAR* Name)
+		{
+			float V[2] = {};
+			ReadFloats(O, Name, 2, V);
+			return FVector2D(V[0], V[1]);
+		};
+		FArenaParticleParams::FXEmitter& X = *P->Old;
+		X.bRegen = P->bRespawnDeadParticles = Get<uint32>(O, TEXT("mRegen")) != 0;
+		Native.SetPaused(Get<uint32>(O, TEXT("mRegenPause")) != 0);
+		X.Rate = Pair(TEXT("mRegenRange"));
+		P->LifetimeRange = Pair(TEXT("mLifeRange"));
+		if (P->Kind == FArenaParticleParams::EKind::Ray)
+		{
+			P->LifetimeRange.Y = P->LifetimeRange.X;
+		}
+		X.Glow = FMath::Max(Get<float>(O, TEXT("ScaleGlow"), 1.f), 0.f);
+		X.Speed = Pair(TEXT("mSpeedRange")) * ArenaUE2World::Scale;
+		P->SetOldSize(Pair(TEXT("mSizeRange")), Get<float>(O, TEXT("mGrowthRate")), Get<float>(O, TEXT("DrawScale"), 1.f));
+		if (const FUSProperty* Colors = Prop(O, TEXT("mColorRange")); Colors && Colors->ArrayDim == 2 && Colors->ElementSize == 4 && P->Kind != FArenaParticleParams::EKind::Bolt)
+		{
+			const uint8* C = O->Data + Colors->Offset; // (blue first)
+			X.ColorA = FLinearColor(C[2] / 255.f, C[1] / 255.f, C[0] / 255.f, C[3] / 255.f);
+			X.ColorB = FLinearColor(C[6] / 255.f, C[5] / 255.f, C[4] / 255.f, C[7] / 255.f);
+		}
+		if (const FUSVector End = Get<FUSVector>(O, TEXT("mSpawnVecA")); FMath::Abs(End.X) + FMath::Abs(End.Y) + FMath::Abs(End.Z) > 0.f)
+		{
+			Native.SetEnd(FVector(End.X, End.Y, End.Z) * ArenaUE2World::Scale);
+		}
+		using EFade = FArenaParticleParams::FXEmitter::EFade;
+		const bool bFades = Get<uint32>(O, TEXT("mAttenuate"), 1u) != 0;
+		if (P->Kind != FArenaParticleParams::EKind::Ray && P->Kind != FArenaParticleParams::EKind::Bolt)
+		{
+			X.Fade = bFades ? EFade(FMath::Min(Get<uint8>(O, TEXT("mAttenFunc")), uint8(EFade::None))) : EFade::None;
+		}
+		if (P->Kind == FArenaParticleParams::EKind::Ray)
+		{
+			X.Fade = bFades ? EFade::Ray : EFade::None;
+			P->LifetimeRange.Y = P->LifetimeRange.X;
+			P->SetOldRay(Get<float>(O, TEXT("mRegenDist")), Get<float>(O, TEXT("mBendStrength")), Get<float>(O, TEXT("mWaveAmplitude")), Get<float>(O, TEXT("mWaveFrequency")),
+				Get<float>(O, TEXT("mWaveShift")), Get<uint32>(O, TEXT("mWaveLockEnd")) != 0);
+		}
+		if (const FString Skin = ObjPath0(O, TEXT("Skins")); !Skin.IsEmpty() && Skin != ObjPath0(Class, TEXT("Skins")))
+		{
+			Native.SetSkin(Skin);
+		}
+		if (const FString Mesh = ObjPath(O, TEXT("mMeshNodes")); !Mesh.IsEmpty() && Mesh != ObjPath(Class, TEXT("mMeshNodes")))
+		{
+			Native.SetMesh(Mesh);
 		}
 	}
 }
@@ -179,36 +426,218 @@ namespace UE2NetScriptVisualsLocal
 struct FUE2NetScriptVisuals::FVisual
 {
 	TWeakObjectPtr<AUE2NetScriptVisual> Actor;
+	/** What it shows (for the log). */
+	FString Class;
 	FString Mesh;
 	bool bStatic = false;
 	TArray<FString> Skins;
+	/** The sprite's texture and style. */
+	FString Picture;
+	uint8 Style = 0;
 	FString AnimPrefix;
-	uint32 AnimSerial = 0;
-	bool bEmitter = false;
+	FArenaScriptAnim Anim;
+	/** What glowed on it, and for how long still, when its script was read last. */
+	FString Glow;
+	float GlowLeft = 0.f;
 	bool bEmitterTried = false;
-	/** A mesh-particle xEmitter: one burst each time script raises its mStartParticles (its Trigger). */
-	bool bMeshBursts = false;
-	int32 LastStartParticles = 0;
-	/** The script emitter's ParticleEmitters' changeable values last applied (per emitter). */
-	TArray<TArray<float>> EmitterValues;
+	/** What the script emitter's ParticleEmitters held when ours was last told of them, and the same of an xEmitter. */
+	TArray<TArray<uint8>> EmitterValues;
+	TArray<uint8> OldValues;
 };
 
 AUE2NetScriptVisual::AUE2NetScriptVisual()
 {
-	PrimaryActorTick.bCanEverTick = false;
+	// (after everything has moved, for what trails it and for sprites, which are placed by hand)
+	PrimaryActorTick.bCanEverTick = true;
+	PrimaryActorTick.bStartWithTickEnabled = false;
+	PrimaryActorTick.TickGroup = TG_PostPhysics;
 	Root = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
 	RootComponent = Root;
 	SetReplicates(false);
 }
 
+void AUE2NetScriptVisual::DropHitParts()
+{
+	for (UBoxComponent* Box : HitBoxes)
+	{
+		if (IsValid(Box))
+		{
+			Box->DestroyComponent();
+		}
+	}
+	HitBoxes.Reset();
+	if (IsValid(HitMesh))
+	{
+		HitMesh->DestroyComponent();
+	}
+	HitMesh = nullptr;
+}
+
+void AUE2NetScriptVisual::SetMeetsShots(bool bMeets, AActor* Whole, const FVector2D& Cylinder)
+{
+	if (bMeets == bMeetsShots && (!bMeets || Whole == StandsFor.Get()))
+	{
+		return;
+	}
+	bMeetsShots = bMeets;
+	StandsFor = Whole;
+	DropHitParts();
+	AActor& Hit = Whole ? *Whole : *this;
+	if (bMeets && Static && Static->GetVisibleFlag())
+	{
+		HitMesh = ArenaHitBoxes::AttachCopy(*Static, Hit);
+	}
+	else if (bMeets && Skeletal && Skeletal->GetVisibleFlag() && !ArenaHitBoxes::Attach(*Skeletal, HitBoxes, &Hit) && Cylinder.GetMin() > 0.0)
+	{
+		HitMesh = ArenaHitBoxes::AttachCylinder(*Root, Cylinder, Hit);
+	}
+}
+
+void AUE2NetScriptVisual::SetBlocksPawns(bool bBlocks, const FVector2D& Cylinder)
+{
+	const auto Block = [](UStaticMeshComponent& Part, bool bNow)
+	{
+		if (bNow != Part.IsCollisionEnabled())
+		{
+			Part.SetCollisionObjectType(ECC_WorldDynamic);
+			Part.SetCollisionResponseToAllChannels(ECR_Ignore);
+			Part.SetCollisionResponseToChannel(ECC_Pawn, ECR_Block);
+			Part.SetCollisionEnabled(bNow ? ECollisionEnabled::QueryOnly : ECollisionEnabled::NoCollision);
+		}
+	};
+	if (Static)
+	{
+		Block(*Static, bBlocks && Cylinder.IsZero() && Static->GetVisibleFlag());
+	}
+	const bool bCylinder = bBlocks && Cylinder.GetMin() > 0.0;
+	if (bCylinder && !Blocker)
+	{
+		Blocker = ArenaHitBoxes::AttachCylinder(*Root, Cylinder, *this);
+		Blocker->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		Block(*Blocker, true);
+	}
+	else if (!bCylinder && IsValid(Blocker))
+	{
+		Blocker->DestroyComponent();
+		Blocker = nullptr;
+	}
+}
+
+bool AUE2NetScriptVisual::FindShot(const FVector& From, const FVector& To, const FVector& Extent, double& OutTime, FVector& OutNormal) const
+{
+	TArray<UPrimitiveComponent*, TInlineAllocator<4>> Parts;
+	if (bMeetsShots && !IsHidden())
+	{
+		Parts.Append(HitBoxes);
+		Parts.Add(HitMesh);
+	}
+	return ArenaHitBoxes::Find(Parts, From, To, Extent, OutTime, OutNormal);
+}
+
+FTransform AUE2NetScriptVisual::FTrailer::Place(const FVector& Owner, const FQuat& Looks, const FVector& Velocity, const FQuat& Own) const
+{
+	if (bSprite)
+	{
+		return FTransform(Own, Owner + (bPrePivot ? PrePivot * ArenaUE2World::Scale : bSameRotation ? Looks.GetForwardVector() * (-Mass * ArenaUE2World::Scale) : FVector::ZeroVector));
+	}
+	const FVector Back = -Velocity.GetSafeNormal();
+	return FTransform(bAllowRotation ? Own : bSameRotation ? Looks : (Back.IsZero() ? FVector::UpVector : Back).ToOrientationQuat(), Owner);
+}
+
+void AUE2NetScriptVisual::SetLeader(USceneComponent* Leader, const FTrailer& How)
+{
+	const bool bNew = Leader && Leads != Leader;
+	Leads = Leader;
+	Trailer = How;
+	SetActorTickEnabled(Leader || Sprite || bEndsWithParticles || bFacesViewer);
+	if (bNew)
+	{
+		Trail();
+	}
+}
+
+void AUE2NetScriptVisual::Trail()
+{
+	const USceneComponent* Leader = Leads.Get();
+	const AActor* Owner = Leader ? Leader->GetOwner() : nullptr;
+	if (!Owner)
+	{
+		return;
+	}
+	// of a pawn or a projectile its own place, not that of its mesh
+	const ACharacter* Pawn = Cast<ACharacter>(Owner);
+	const bool bWhole = Leader == Owner->GetRootComponent() || (Pawn && Leader == Pawn->GetMesh());
+	const FTransform At = Trailer.Place(bWhole ? Owner->GetActorLocation() : Leader->GetComponentLocation(), bWhole ? Owner->GetActorQuat() : Leader->GetComponentQuat(),
+		Owner->GetVelocity(), Root->GetComponentQuat());
+	SetActorLocationAndRotation(At.GetLocation(), At.GetRotation());
+}
+
+void AUE2NetScriptVisual::SetFacesViewer(bool bFaces)
+{
+	if (bFaces == bFacesViewer)
+	{
+		return;
+	}
+	bFacesViewer = bFaces;
+	SetTickGroup(bFaces ? TG_PostUpdateWork : TG_PostPhysics); // (when the viewer has moved, too)
+	if (Skeletal && !bFaces)
+	{
+		Skeletal->SetRelativeRotation(FRotator::ZeroRotator);
+		Skeletal->SetHiddenInGame(false);
+	}
+}
+
+void AUE2NetScriptVisual::FaceViewer()
+{
+	const APlayerController* PC = bFacesViewer && Skeletal ? GetWorld()->GetFirstPlayerController() : nullptr;
+	if (!PC || !PC->PlayerCameraManager)
+	{
+		return;
+	}
+	const FVector Near = (PC->PlayerCameraManager->GetCameraLocation() - Root->GetComponentLocation()).GetSafeNormal(), Right = (Near ^ FVector::UpVector).GetSafeNormal();
+	Skeletal->SetHiddenInGame(Right.IsZero());
+	if (!Right.IsZero())
+	{
+		Skeletal->SetWorldRotation(FMatrix(Right, Near ^ Right, Near, FVector::ZeroVector).ToQuat() * Root->GetComponentQuat());
+	}
+}
+
+void AUE2NetScriptVisual::Tick(float DeltaSeconds)
+{
+	Super::Tick(DeltaSeconds);
+	Trail();
+	FaceViewer();
+	if (Sprite)
+	{
+		Sprite->Show(Root->GetComponentLocation(), SpriteScale, SpriteScale3D);
+	}
+	if (bEndsWithParticles && (!IsValid(Emitter) || Emitter->IsDone()))
+	{
+		Destroy();
+	}
+}
+
+void AUE2NetScriptVisual::LetGo(float Seconds, bool bWithParticles)
+{
+	bEndsWithParticles = bWithParticles;
+	SetActorTickEnabled(IsActorTickEnabled() || bWithParticles);
+	if (Seconds > 0.f)
+	{
+		SetLifeSpan(Seconds);
+	}
+}
+
 void AUE2NetScriptVisual::EndPlay(const EEndPlayReason::Type Reason)
 {
-	if (Emitter)
+	DropHitParts(); // (they may be another one's)
+	if (IsValid(Emitter))
 	{
-		// (UE2 Emitter.Kill / Destroy: the particles in flight finish)
-		Emitter->DetachFromActor(FDetachmentTransformRules::KeepWorldTransform);
-		Emitter->SetLifeSpan(Reason == EEndPlayReason::Destroyed ? 1.5f : 0.01f);
-		Emitter = nullptr;
+		Emitter->Destroy();
+	}
+	Emitter = nullptr;
+	if (Hum.IsValid())
+	{
+		Hum->Destroy();
 	}
 	Super::EndPlay(Reason);
 }
@@ -228,10 +657,57 @@ FUE2NetScriptVisuals::~FUE2NetScriptVisuals()
 	}
 }
 
+void FUE2NetScriptVisuals::Forget(FUSObject* Obj)
+{
+	TSharedPtr<FVisual> Gone;
+	if (Visuals.RemoveAndCopyValue(Obj, Gone))
+	{
+		if (AUE2NetScriptVisual* A = Gone->Actor.Get())
+		{
+			A->Destroy();
+		}
+	}
+}
+
+bool FUE2NetScriptVisuals::Release(FUSObject* Obj)
+{
+	const TSharedPtr<FVisual>* V = Visuals.Find(Obj);
+	const float Seconds = USProps().LifeSpan.Get<float>(Obj);
+	const bool bWithParticles = IsEmitterClass(Obj) && EndsWithParticles(Obj);
+	if (Seconds <= 0.f && !bWithParticles)
+	{
+		return false;
+	}
+	if (AUE2NetScriptVisual* A = V ? (*V)->Actor.Get() : nullptr)
+	{
+		A->LetGo(Seconds, bWithParticles);
+	}
+	Visuals.Remove(Obj);
+	return true;
+}
+
+void FUE2NetScriptVisuals::FAnimStep::Tell() const
+{
+	if (Event)
+	{
+		USActors::AnimEvent(Actor, *Event);
+	}
+	else
+	{
+		USActors::AnimEnd(Actor);
+	}
+}
+
 AActor* FUE2NetScriptVisuals::Find(FUSObject* Obj) const
 {
 	const TSharedPtr<FVisual>* V = Visuals.Find(Obj);
 	return V ? (*V)->Actor.Get() : nullptr;
+}
+
+USceneComponent* FUE2NetScriptVisuals::FindBody(FUSObject* Obj) const
+{
+	const AUE2NetScriptVisual* A = Cast<AUE2NetScriptVisual>(Find(Obj));
+	return !A ? nullptr : A->Skeletal ? static_cast<USceneComponent*>(A->Skeletal) : A->Static ? static_cast<USceneComponent*>(A->Static) : A->Root.Get();
 }
 
 FString FUE2NetScriptVisuals::Describe() const
@@ -239,7 +715,7 @@ FString FUE2NetScriptVisuals::Describe() const
 	TMap<FString, int32> ByClass;
 	for (const TPair<FUSObject*, TSharedPtr<FVisual>>& KV : Visuals)
 	{
-		++ByClass.FindOrAdd(KV.Key && KV.Key->Class ? KV.Key->Class->GetPathName() : FString());
+		++ByClass.FindOrAdd(KV.Value->Class);
 	}
 	ByClass.ValueSort([](int32 A, int32 B) { return A > B; });
 	FString Top;
@@ -256,240 +732,28 @@ FString FUE2NetScriptVisuals::Describe() const
 		MadeEmitters, AnimsPlayed);
 }
 
+void FUE2NetScriptVisuals::Play(FUSObject* O, TWeakObjectPtr<AArenaAmbientSound>& Hum, USceneComponent* At)
+{
+	const FUSObject* Sound = O && At ? Get<FUSObject*>(O, TEXT("AmbientSound")) : nullptr;
+	if (Sound)
+	{
+		AArenaAmbientSound::Play(Hum, *At, { Sound->GetPathName(), Get<float>(O, TEXT("SoundRadius"), 64.f), Get<uint8>(O, TEXT("SoundVolume"), 128), Get<uint8>(O, TEXT("SoundPitch"), 64),
+			Get<float>(O, TEXT("AmbientSoundScaling"), 1.f) });
+	}
+	else if (Hum.IsValid())
+	{
+		Hum->Destroy();
+	}
+}
+
 void FUE2NetScriptVisuals::Sync(const TArray<FUSObject*>& Actors, TFunctionRef<USceneComponent*(FUSObject*)> Mirrored)
 {
-	UWorld* W = World.Get();
-	if (!W)
-	{
-		return;
-	}
-	FUSEngineProps& P = USProps();
-	const float S = ArenaUE2World::Scale;
 	TSet<FUSObject*> Seen;
 	for (FUSObject* O : Actors)
 	{
-		if (!O || O->IsPendingKill() || !O->Data || !(O->Flags & USF_Actor))
+		if (O && !O->IsPendingKill() && Show(O, Mirrored))
 		{
-			continue;
-		}
-		const uint8 DrawType = Get<uint8>(O, TEXT("DrawType"));
-		const bool bEmitter = IsEmitterClass(O);
-		const FString Mesh = DrawType == DT_Mesh ? ObjPath(O, TEXT("Mesh")) : (DrawType == DT_StaticMesh ? ObjPath(O, TEXT("StaticMesh")) : FString());
-		if (!bEmitter && Mesh.IsEmpty())
-		{
-			continue;
-		}
-		Seen.Add(O);
-		TSharedPtr<FVisual>& VP = Visuals.FindOrAdd(O);
-		if (!VP.IsValid())
-		{
-			VP = MakeShared<FVisual>();
-		}
-		FVisual& V = *VP;
-		AUE2NetScriptVisual* A = V.Actor.Get();
-		if (!A)
-		{
-			FActorSpawnParameters SP;
-			SP.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-			SP.ObjectFlags |= RF_Transient;
-			A = W->SpawnActor<AUE2NetScriptVisual>(AUE2NetScriptVisual::StaticClass(), FTransform::Identity, SP);
-			if (!A)
-			{
-				continue;
-			}
-			V.Actor = A;
-		}
-		// ---- what it draws ----
-		const bool bStatic = DrawType == DT_StaticMesh;
-		if (!Mesh.IsEmpty() && (Mesh != V.Mesh || bStatic != V.bStatic))
-		{
-			V.Mesh = Mesh;
-			V.bStatic = bStatic;
-			V.Skins.Reset();
-			V.AnimSerial = 0;
-			if (bStatic)
-			{
-				UE2NetModContent::EnsureConverted(Mesh, TEXT("StaticMesh"));
-				if (UStaticMesh* SM = ArenaRuntimeContent::LoadStaticMeshByObjectPath(Mesh))
-				{
-					if (!A->Static)
-					{
-						A->Static = NewObject<UStaticMeshComponent>(A, TEXT("Static"));
-						A->Static->SetupAttachment(A->Root);
-						A->Static->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-						A->Static->SetGenerateOverlapEvents(false);
-						A->Static->RegisterComponent();
-					}
-					A->Static->SetStaticMesh(SM);
-					++MadeStaticMeshes;
-				}
-			}
-			else
-			{
-				UE2NetModContent::EnsureConverted(Mesh, TEXT("SkeletalMesh"));
-				if (USkeletalMesh* SK = ArenaArt::Load<USkeletalMesh>(UE2NetModWeapons::ArtPathOf(TEXT("SkeletalMeshes"), Mesh)))
-				{
-					if (!A->Skeletal)
-					{
-						A->Skeletal = NewObject<USkeletalMeshComponent>(A, TEXT("Skeletal"));
-						A->Skeletal->SetupAttachment(A->Root);
-						A->Skeletal->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-						A->Skeletal->SetGenerateOverlapEvents(false);
-						A->Skeletal->RegisterComponent();
-					}
-					A->Skeletal->SetSkeletalMeshAsset(SK);
-					V.AnimPrefix = UE2NetModWeapons::AnimPrefixForMesh(Mesh);
-					++MadeMeshes;
-				}
-			}
-			if (A->Static)
-			{
-				A->Static->SetVisibility(bStatic);
-			}
-			if (A->Skeletal)
-			{
-				A->Skeletal->SetVisibility(!bStatic);
-			}
-		}
-		if (bEmitter)
-		{
-			const FString ClassPath = O->Class->GetPathName();
-			if (!V.bEmitterTried)
-			{
-				V.bEmitterTried = true;
-				FString Pkg;
-				ClassPath.Split(TEXT("."), &Pkg, nullptr);
-				if (!IsStockPackage(Pkg))
-				{
-					ArenaUE2Effects::AddPackageFile(UE2NetModContent::PackageFile(Pkg));
-				}
-				// an xEmitter of mesh particles bursts when triggered (its Trigger adds to mStartParticles), others run on
-				V.bMeshBursts = O->IsA(FName(TEXT("xEmitter"))) && IsMeshXEmitter(ClassPath);
-				AActor* E = nullptr;
-				if (!V.bMeshBursts)
-				{
-					E = O->IsA(FName(TEXT("xEmitter"))) ? ArenaUE2Effects::SpawnSpriteXEmitter(W, ClassPath, A->GetActorLocation()) : nullptr;
-					// (UE2 Emitter.AutoDestroy: gone once its particles are; otherwise it lives as long as its script actor)
-					E = E ? E : ArenaUE2Effects::SpawnEmitter(W, ClassPath, A->GetActorLocation(), A->GetActorRotation(),
-						Get<uint32>(O, TEXT("AutoDestroy")) ? 20.f : 600.f);
-				}
-				if (E)
-				{
-					E->AttachToComponent(A->Root, FAttachmentTransformRules::SnapToTargetNotIncludingScale);
-					A->Emitter = E;
-					V.bEmitter = true;
-					++MadeEmitters;
-				}
-			}
-			if (V.bMeshBursts)
-			{
-				const int32 Start = Get<int32>(O, TEXT("mStartParticles"));
-				if (Start > V.LastStartParticles)
-				{
-					if (AActor* E = ArenaUE2Effects::SpawnMeshXEmitter(W, ClassPath, A->GetActorLocation(), A->GetActorRotation()))
-					{
-						E->AttachToComponent(A->Root, FAttachmentTransformRules::KeepWorldTransform);
-						++MadeEmitters;
-					}
-				}
-				V.LastStartParticles = Start;
-			}
-		}
-		// ---- skins ----
-		UMeshComponent* MeshComp = V.bStatic ? static_cast<UMeshComponent*>(A->Static.Get()) : static_cast<UMeshComponent*>(A->Skeletal.Get());
-		if (MeshComp)
-		{
-			const TArray<FString> Skins = ObjPaths(O, TEXT("Skins"));
-			if (Skins != V.Skins)
-			{
-				V.Skins = Skins;
-				MeshComp->EmptyOverrideMaterials();
-				const TArray<UMaterialInterface*> Materials = UE2NetModWeapons::LoadSkins(Skins);
-				for (int32 i = 0; i < Materials.Num() && i < MeshComp->GetNumMaterials(); ++i)
-				{
-					if (Materials[i])
-					{
-						MeshComp->SetMaterial(i, Materials[i]);
-					}
-				}
-			}
-		}
-		// ---- where ----
-		FUSObject* Base = P.Base.Get<FUSObject*>(O);
-		USceneComponent* Parent = Base && !Base->IsPendingKill() ? Mirrored(Base) : nullptr;
-		if (!Parent && Base)
-		{
-			if (const TSharedPtr<FVisual>* BV = Visuals.Find(Base))
-			{
-				if (AUE2NetScriptVisual* BA = (*BV)->Actor.Get())
-				{
-					Parent = BA->Skeletal ? static_cast<USceneComponent*>(BA->Skeletal) : (BA->Static ? static_cast<USceneComponent*>(BA->Static) : BA->Root.Get());
-				}
-			}
-		}
-		A->Root->SetUsingAbsoluteScale(true);
-		const FUSVector S3 = Get<FUSVector>(O, TEXT("DrawScale3D"), FUSVector(1.f, 1.f, 1.f));
-		A->Root->SetRelativeScale3D(FVector(S3.X, S3.Y, S3.Z) * P.DrawScale.Get<float>(O, 1.f));
-		if (Parent)
-		{
-			const FName Bone = Get<FName>(O, TEXT("AttachmentBone"));
-			const FName Socket = !Bone.IsNone() && Parent->DoesSocketExist(Bone) ? Bone : NAME_None;
-			if (A->Root->GetAttachParent() != Parent || A->Root->GetAttachSocketName() != Socket)
-			{
-				A->Root->AttachToComponent(Parent, FAttachmentTransformRules::KeepRelativeTransform, Socket);
-				// on a first-person view model (a weapon running as script): drawn with it, in its field of view
-				const UPrimitiveComponent* PP = Cast<UPrimitiveComponent>(Parent);
-				const bool bFirstPerson = PP && PP->IsFirstPersonRelevant();
-				TInlineComponentArray<UPrimitiveComponent*> Prims(A);
-				if (A->Emitter)
-				{
-					A->Emitter->GetComponents(Prims, true);
-				}
-				for (UPrimitiveComponent* Prim : Prims)
-				{
-					Prim->SetFirstPersonPrimitiveType(bFirstPerson ? EFirstPersonPrimitiveType::FirstPerson : EFirstPersonPrimitiveType::None);
-				}
-			}
-			const FUSVector RL = Get<FUSVector>(O, TEXT("RelativeLocation"));
-			A->Root->SetRelativeLocationAndRotation(FVector(RL.X, RL.Y, RL.Z) * S, USUnits::FromUE2(Get<FUSRotator>(O, TEXT("RelativeRotation"))));
-			// UE2 moves attached actors: script reads their Location
-			P.Location.Set<FUSVector>(O, USUnits::ToUE2(A->Root->GetComponentLocation()));
-			P.Rotation.Set<FUSRotator>(O, USUnits::ToUE2(A->Root->GetComponentRotation()));
-		}
-		else
-		{
-			if (A->Root->GetAttachParent())
-			{
-				A->Root->DetachFromComponent(FDetachmentTransformRules::KeepWorldTransform);
-			}
-			A->SetActorLocationAndRotation(USUnits::FromUE2(P.Location.Get<FUSVector>(O)), USUnits::FromUE2(P.Rotation.Get<FUSRotator>(O)));
-		}
-		A->SetActorHiddenInGame(P.bHidden.Get<uint32>(O) != 0);
-		if (AArenaEmitter* NE = Cast<AArenaEmitter>(A->Emitter.Get()))
-		{
-			SyncEmitterValues(O, NE, V.EmitterValues);
-		}
-		// its particles are done: UE2 Emitter.AutoDestroy, an xEmitter without mRegen (native AutoDestroy too)
-		if (V.bEmitter && !IsValid(A->Emitter) && ((O->IsA(FName(TEXT("Emitter"))) && Get<uint32>(O, TEXT("AutoDestroy")) != 0) || (O->IsA(FName(TEXT("xEmitter"))) && Get<uint32>(O, TEXT("mRegen")) == 0)))
-		{
-			Finished.Add(O);
-		}
-		// ---- animation ----
-		const USPresentation::FAnim* Anim = USPresentation::FindAnim(O);
-		if (Anim && Anim->Serial != V.AnimSerial && A->Skeletal && !V.bStatic)
-		{
-			V.AnimSerial = Anim->Serial;
-			if (Anim->bStopped)
-			{
-				A->Skeletal->bPauseAnims = true;
-			}
-			else if (UAnimSequence* Seq = V.AnimPrefix.IsEmpty() ? nullptr : ArenaArt::Load<UAnimSequence>(V.AnimPrefix + Anim->Sequence.ToString()))
-			{
-				A->Skeletal->bPauseAnims = false;
-				A->Skeletal->PlayAnimation(Seq, Anim->bLoop);
-				A->Skeletal->SetPlayRate(FMath::Max(0.01f, Anim->Rate));
-				++AnimsPlayed;
-			}
+			Seen.Add(O);
 		}
 	}
 	// script actors that are gone (destroyed, or nothing to draw any more)
@@ -504,4 +768,405 @@ void FUE2NetScriptVisuals::Sync(const TArray<FUSObject*>& Actors, TFunctionRef<U
 			It.RemoveCurrent();
 		}
 	}
+}
+
+bool FUE2NetScriptVisuals::Show(FUSObject* O, TFunctionRef<USceneComponent*(FUSObject*)> Mirrored)
+{
+	UWorld* W = World.Get();
+	if (!W || !O->Data || !(O->Flags & USF_Actor))
+	{
+		return false;
+	}
+	FUSEngineProps& P = USProps();
+	const uint8 DrawType = Get<uint8>(O, TEXT("DrawType"));
+	const bool bEmitter = IsEmitterClass(O);
+	const FString Mesh = DrawType == DT_Mesh ? ObjPath(O, TEXT("Mesh")) : (DrawType == DT_StaticMesh ? ObjPath(O, TEXT("StaticMesh")) : FString());
+	FString Picture = DrawType == DT_Sprite && !bEmitter ? ObjPath(O, TEXT("Texture")) : FString();
+	if (Picture.StartsWith(TEXT("Engine.S_")))
+	{
+		Picture.Reset();
+	}
+	const bool bLight = Get<uint32>(O, TEXT("bDynamicLight")) != 0 && Get<uint8>(O, TEXT("LightType")) != 0;
+	if (!bEmitter && Mesh.IsEmpty() && Picture.IsEmpty() && !bLight && !Get<FUSObject*>(O, TEXT("AmbientSound")))
+	{
+		return false;
+	}
+	TSharedPtr<FVisual>& VP = Visuals.FindOrAdd(O);
+	if (!VP.IsValid())
+	{
+		VP = MakeShared<FVisual>();
+		VP->Class = O->Class->GetPathName();
+	}
+	FVisual& V = *VP;
+	// what of ours stands for another actor, or moves it
+	const auto GetNativeOf = [&](FUSObject* Other)
+	{
+		USceneComponent* Native = Mirrored(Other);
+		return Native || !MovedBy ? Native : MovedBy(Other);
+	};
+	AUE2NetScriptVisual* A = V.Actor.Get();
+	if (!A)
+	{
+		FActorSpawnParameters SP;
+		SP.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		SP.ObjectFlags |= RF_Transient;
+		A = W->SpawnActor<AUE2NetScriptVisual>(AUE2NetScriptVisual::StaticClass(), USUnits::FromUE2(P.Location.Get<FUSVector>(O)), USUnits::FromUE2(P.Rotation.Get<FUSRotator>(O)), SP);
+		if (!A)
+		{
+			return false;
+		}
+		V.Actor = A;
+	}
+	else if (const float Life = P.LifeSpan.Get<float>(O), Full = Get<float>(O->Class->GetDefaultObject(), TEXT("LifeSpan")); bLight && Life > 0.f && Full > 0.f && Get<uint32>(O, TEXT("bAttenByLife")) != 0)
+	{
+		// UE2 does so in every frame, and what is left is a byte
+		*reinterpret_cast<float*>(O->Data + Prop(O, TEXT("LightBrightness"))->Offset) = float(int32(Get<float>(O, TEXT("LightBrightness")) * (Life / Full)) & 255);
+	}
+	ReadLighting(O, A->Look, A->Light);
+	Play(O, A->Hum, A->Root);
+	// ---- what it draws ----
+	const bool bStatic = DrawType == DT_StaticMesh;
+	if (!Mesh.IsEmpty() && (Mesh != V.Mesh || bStatic != V.bStatic))
+	{
+		V.Mesh = Mesh;
+		V.bStatic = bStatic;
+		V.Skins.Reset();
+		V.Anim = FArenaScriptAnim();
+		A->SetMeetsShots(false);
+		if (bStatic)
+		{
+			UE2NetModContent::EnsureConverted(Mesh, TEXT("StaticMesh"));
+			if (UStaticMesh* SM = ArenaRuntimeContent::LoadStaticMeshByObjectPath(Mesh))
+			{
+				if (!A->Static)
+				{
+					A->Static = NewObject<UStaticMeshComponent>(A, TEXT("Static"));
+					A->Static->SetupAttachment(A->Root);
+					A->Static->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+					A->Static->SetGenerateOverlapEvents(false);
+					A->Static->RegisterComponent();
+				}
+				A->Static->SetStaticMesh(SM);
+				++MadeStaticMeshes;
+			}
+		}
+		else
+		{
+			UE2NetModContent::EnsureConverted(Mesh, TEXT("SkeletalMesh"));
+			if (USkeletalMesh* SK = ArenaArt::Load<USkeletalMesh>(UE2NetModWeapons::ArtPathOf(TEXT("SkeletalMeshes"), Mesh)))
+			{
+				if (!A->Skeletal)
+				{
+					A->Skeletal = NewObject<USkeletalMeshComponent>(A, TEXT("Skeletal"));
+					A->Skeletal->SetupAttachment(A->Root);
+					A->Skeletal->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+					A->Skeletal->SetGenerateOverlapEvents(false);
+					FArenaScriptAnim::Prepare(*A->Skeletal);
+					// (scripts ask for its bones, seen or not)
+					A->Skeletal->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+					A->Skeletal->RegisterComponent();
+				}
+				A->Skeletal->SetSkeletalMeshAsset(SK);
+				V.AnimPrefix = UE2NetModWeapons::AnimPrefixForMesh(Mesh);
+				++MadeMeshes;
+			}
+		}
+		if (A->Static)
+		{
+			A->Static->SetVisibility(bStatic);
+		}
+		if (A->Skeletal)
+		{
+			A->Skeletal->SetVisibility(!bStatic);
+		}
+	}
+	else if (Mesh.IsEmpty() && !V.Mesh.IsEmpty())
+	{
+		// (its script lets it be seen no more, SetDrawType(DT_None), though it goes on)
+		V.Mesh.Reset();
+		A->SetMeetsShots(false);
+		for (USceneComponent* Body : { static_cast<USceneComponent*>(A->Static), static_cast<USceneComponent*>(A->Skeletal) })
+		{
+			if (Body)
+			{
+				Body->SetVisibility(false);
+			}
+		}
+	}
+	if (const uint8 Style = Get<uint8>(O, TEXT("Style"), 1); Picture != V.Picture || (Style != V.Style && !Picture.IsEmpty()))
+	{
+		V.Picture = Picture;
+		V.Style = Style;
+		if (A->Sprite)
+		{
+			A->Sprite->DestroyComponent();
+			A->Sprite = nullptr;
+		}
+		UArenaActorSpriteComponent* Sprite = Picture.IsEmpty() ? nullptr : NewObject<UArenaActorSpriteComponent>(A);
+		if (Sprite && Sprite->SetSprite(Picture, Style))
+		{
+			Sprite->RegisterComponent();
+			A->Sprite = Sprite;
+		}
+		else if (Sprite)
+		{
+			Sprite->DestroyComponent();
+		}
+	}
+	if (bEmitter)
+	{
+		if (!V.bEmitterTried)
+		{
+			V.bEmitterTried = true;
+			FArenaUE2ActorDesc Desc;
+			if (DescribeEmitter(O, Desc, V.EmitterValues))
+			{
+				Desc.Location = A->GetActorLocation();
+				Desc.Rotation = A->GetActorRotation();
+				Desc.DrawScale = P.DrawScale.Get<float>(O, 1.f);
+				A->Emitter = ArenaUE2Effects::SpawnEmitter(W, Desc, 0.f);
+			}
+			if (AArenaEmitter* E = A->Emitter)
+			{
+				E->AttachToComponent(A->Root, FAttachmentTransformRules::SnapToTargetNotIncludingScale);
+				E->AddTickPrerequisiteActor(A);
+				E->SetTickGroup(TG_PostUpdateWork); // (its script puts it into its place after everything else has moved)
+				++MadeEmitters;
+			}
+		}
+		if (!IsValid(A->Emitter))
+		{
+			A->Emitter = nullptr; // (killed, and its particles are gone)
+		}
+		if (AArenaEmitter* E = A->Emitter)
+		{
+			using EKind = USPresentation::FEmitterCall::EKind;
+			SyncEmitterValues(O, *E, V.EmitterValues);
+			SyncOldEmitter(O, *E, V.OldValues);
+			if (FUSObject* Of = P.Owner.Get<FUSObject*>(O); Of && !Of->IsPendingKill() && Of->Data)
+			{
+				const USceneComponent* Native = GetNativeOf(Of);
+				const FUSVector Speed = P.Velocity.Get<FUSVector>(Of);
+				E->SetOwnerVelocity(Native && Native->GetOwner() ? Native->GetOwner()->GetVelocity() : FVector(Speed.X, Speed.Y, Speed.Z) * ArenaUE2World::Scale);
+			}
+			for (const USPresentation::FEmitterCall& Call : USPresentation::TakeCalls(O))
+			{
+				switch (Call.Kind)
+				{
+					case EKind::Spawn: E->SpawnParticles(Call.Num, Call.Index); break;
+					case EKind::Trigger: E->TriggerEmitter(Call.Index); break;
+					case EKind::Reset: E->ResetEmitter(Call.Index); break;
+					case EKind::Kill: E->Kill(); break;
+				}
+			}
+		}
+		if ((!A->Emitter || A->Emitter->IsDone()) && EndsWithParticles(O))
+		{
+			Finished.Add(O);
+		}
+	}
+	// ---- skins ----
+	UMeshComponent* MeshComp = V.bStatic ? static_cast<UMeshComponent*>(A->Static.Get()) : static_cast<UMeshComponent*>(A->Skeletal.Get());
+	if (MeshComp)
+	{
+		const TArray<FString> Skins = ObjPaths(O, TEXT("Skins"));
+		if (Skins != V.Skins)
+		{
+			V.Skins = Skins;
+			MeshComp->EmptyOverrideMaterials();
+			const TArray<UMaterialInterface*> Materials = UE2NetModWeapons::LoadSkins(Skins);
+			for (int32 i = 0; i < MeshComp->GetNumMaterials(); ++i)
+			{
+				if (UMaterialInterface* Skin = Materials.IsValidIndex(i) ? Materials[i] : nullptr)
+				{
+					MeshComp->SetMaterial(i, V.bStatic ? ArenaRuntimeContent::GetMovableMaterial(Skin) : Skin);
+				}
+			}
+		}
+		// (UE2 draws a mesh by so much beside its actor's place, in its own axes and size)
+		const FUSVector PrePivot = Get<FUSVector>(O, TEXT("PrePivot"));
+		MeshComp->SetRelativeLocation(FVector(PrePivot.X, PrePivot.Y, PrePivot.Z) * -ArenaUE2World::Scale);
+		const FString Glow = ObjPath(O, TEXT("OverlayMaterial"));
+		const float GlowLeft = Get<float>(O, TEXT("OverlayTimer"));
+		if (Glow != V.Glow || GlowLeft > V.GlowLeft)
+		{
+			A->Overlay.Set(Glow, GlowLeft, true, W->GetTimeSeconds());
+		}
+		V.Glow = Glow;
+		V.GlowLeft = GlowLeft;
+		A->Overlay.Show(MeshComp, W->GetTimeSeconds());
+		if (Get<uint32>(O, TEXT("bCollideActors")) != 0 && Get<uint32>(O, TEXT("bBlockActors")) != 0 && Get<uint32>(O, TEXT("bBlockZeroExtentTraces")) != 0)
+		{
+			A->SetMeetsShots(true, StandsFor ? StandsFor(O) : nullptr, FVector2D(Get<float>(O, TEXT("CollisionRadius")), Get<float>(O, TEXT("CollisionHeight"))));
+		}
+		else
+		{
+			A->SetMeetsShots(false);
+		}
+		// (what moves is on the server where it will be here only later: walking against that is left to the server's corrections)
+		const uint8 Physics = P.Physics.Get<uint8>(O);
+		const bool bBlocks = Get<uint32>(O, TEXT("bCollideActors")) != 0 && Get<uint32>(O, TEXT("bBlockActors")) != 0 && Get<uint32>(O, TEXT("bBlockNonZeroExtentTraces")) != 0
+			&& (Physics == PHYS_None || Physics == PHYS_Rotating);
+		A->SetBlocksPawns(bBlocks, bStatic && Get<uint32>(O, TEXT("bUseCylinderCollision")) == 0 ? FVector2D::ZeroVector
+			: FVector2D(Get<float>(O, TEXT("CollisionRadius")), Get<float>(O, TEXT("CollisionHeight"))));
+	}
+	A->SetFacesViewer(A->Skeletal && !bStatic && Get<uint32>(O, TEXT("bAlwaysFaceCamera")) != 0 && ArenaRuntimeSkeletal::IsVertexMesh(Mesh));
+	// ---- where ----
+	FUSObject* Base = P.Base.Get<FUSObject*>(O);
+	USceneComponent* Parent = Base && !Base->IsPendingKill() ? Mirrored(Base) : nullptr;
+	if (!Parent && Base)
+	{
+		if (const TSharedPtr<FVisual>* BV = Visuals.Find(Base))
+		{
+			if (AUE2NetScriptVisual* BA = (*BV)->Actor.Get())
+			{
+				Parent = BA->Skeletal ? static_cast<USceneComponent*>(BA->Skeletal) : BA->Root.Get();
+			}
+		}
+	}
+	A->Root->SetUsingAbsoluteScale(true);
+	const FUSVector S3 = Get<FUSVector>(O, TEXT("DrawScale3D"), FUSVector(1.f, 1.f, 1.f));
+	A->Root->SetRelativeScale3D(FVector(S3.X, S3.Y, S3.Z) * P.DrawScale.Get<float>(O, 1.f));
+	A->SpriteScale = P.DrawScale.Get<float>(O, 1.f);
+	A->SpriteScale3D = FVector(S3.X, S3.Y, S3.Z);
+	// (measured in UT2004: what has a base goes with that, a trailer too)
+	FUSObject* Owner = !Parent && !(Base && !Base->IsPendingKill()) && P.Physics.Get<uint8>(O) == PHYS_Trailer ? P.Owner.Get<FUSObject*>(O) : nullptr;
+	USceneComponent* Leader = nullptr;
+	AUE2NetScriptVisual::FTrailer How;
+	if (Owner && !Owner->IsPendingKill())
+	{
+		const FUSVector PrePivot = Get<FUSVector>(O, TEXT("PrePivot"));
+		How = { DrawType == DT_Sprite && !bEmitter, Get<uint32>(O, TEXT("bTrailerSameRotation")) != 0, Get<uint32>(O, TEXT("bTrailerAllowRotation")) != 0,
+			Get<uint32>(O, TEXT("bTrailerPrePivot")) != 0, Get<float>(O, TEXT("Mass")), FVector(PrePivot.X, PrePivot.Y, PrePivot.Z) };
+		Leader = GetNativeOf(Owner);
+		if (!Leader)
+		{
+			// a script actor: it has moved already
+			const FUSVector Flight = P.Velocity.Get<FUSVector>(Owner);
+			const FTransform At = How.Place(USUnits::FromUE2(P.Location.Get<FUSVector>(Owner)), USUnits::FromUE2(P.Rotation.Get<FUSRotator>(Owner)).Quaternion(),
+				FVector(Flight.X, Flight.Y, Flight.Z), USUnits::FromUE2(P.Rotation.Get<FUSRotator>(O)).Quaternion());
+			P.Location.Set<FUSVector>(O, USUnits::ToUE2(At.GetLocation()));
+			P.Rotation.Set<FUSRotator>(O, USUnits::ToUE2(At.Rotator()));
+		}
+	}
+	A->SetLeader(Leader, How);
+	USceneComponent* const View = OnView.Obj == O ? OnView.View.Get() : nullptr;
+	if (View)
+	{
+		if (A->Root->GetAttachParent() != View)
+		{
+			A->Root->AttachToComponent(View, FAttachmentTransformRules::KeepRelativeTransform);
+		}
+		A->Root->SetRelativeLocationAndRotation(OnView.Offset, OnView.Turn);
+		TInlineComponentArray<UPrimitiveComponent*> Prims(A);
+		for (UPrimitiveComponent* Prim : Prims)
+		{
+			ArenaUE2World::SetFirstPerson(*Prim, true);
+			Prim->SetCastShadow(false);
+		}
+	}
+	else if (Parent)
+	{
+		const FName Bone = Get<FName>(O, TEXT("AttachmentBone"));
+		const FName Socket = !Bone.IsNone() && Parent->DoesSocketExist(Bone) ? Bone : NAME_None;
+		if (const ACharacter* Pawn = Socket.IsNone() ? Cast<ACharacter>(Parent->GetOwner()) : nullptr; Pawn && Parent == Pawn->GetMesh())
+		{
+			Parent = Pawn->GetRootComponent(); // (that has the pawn's place)
+		}
+		if (A->Root->GetAttachParent() != Parent || A->Root->GetAttachSocketName() != Socket)
+		{
+			A->Root->AttachToComponent(Parent, FAttachmentTransformRules::KeepRelativeTransform, Socket);
+			// on a first-person view model (a weapon running as script): drawn with it, in its field of view
+			const UPrimitiveComponent* PP = Cast<UPrimitiveComponent>(Parent);
+			const bool bFirstPerson = PP && PP->IsFirstPersonRelevant();
+			TInlineComponentArray<UPrimitiveComponent*> Prims(A);
+			for (UPrimitiveComponent* Prim : Prims)
+			{
+				ArenaUE2World::SetFirstPerson(*Prim, bFirstPerson);
+			}
+			if (AArenaEmitter* E = A->Emitter)
+			{
+				E->SetOnGun(bFirstPerson); // (it moves after what carries it)
+				const UMeshComponent* Carrier = Socket.IsNone() ? nullptr : Cast<UMeshComponent>(Parent);
+				if (Carrier && !bFirstPerson)
+				{
+					E->SetOnBone(*Carrier);
+				}
+				else
+				{
+					E->SetCarrier(Carrier);
+				}
+			}
+		}
+		const FUSVector RL = Get<FUSVector>(O, TEXT("RelativeLocation"));
+		FVector Offset = ArenaRuntimeSkeletal::GetAttachOffset(FVector(RL.X, RL.Y, RL.Z), *Parent, !Socket.IsNone());
+		if (Socket.IsNone())
+		{
+			// (from its Base's place, whatever the size of that)
+			Offset /= Parent->GetComponentScale().ComponentMax(FVector(UE_KINDA_SMALL_NUMBER));
+		}
+		A->Root->SetRelativeLocationAndRotation(Offset, USUnits::FromUE2(Get<FUSRotator>(O, TEXT("RelativeRotation"))));
+		// UE2 moves attached actors: script reads their Location
+		P.Location.Set<FUSVector>(O, USUnits::ToUE2(A->Root->GetComponentLocation()));
+		P.Rotation.Set<FUSRotator>(O, USUnits::ToUE2(A->Root->GetComponentRotation()));
+	}
+	else if (USceneComponent* Mover = MovedBy ? MovedBy(O) : nullptr)
+	{
+		if (A->Root->GetAttachParent() != Mover)
+		{
+			A->Root->AttachToComponent(Mover, FAttachmentTransformRules::KeepRelativeTransform);
+		}
+		A->Root->SetRelativeLocationAndRotation(FVector::ZeroVector, FRotator::ZeroRotator);
+	}
+	else
+	{
+		if (A->Root->GetAttachParent())
+		{
+			A->Root->DetachFromComponent(FDetachmentTransformRules::KeepWorldTransform);
+		}
+		if (Leader)
+		{
+			// (script reads where it is, and turns what may turn itself)
+			if (How.KeepsRotation())
+			{
+				A->SetActorRotation(USUnits::FromUE2(P.Rotation.Get<FUSRotator>(O)));
+			}
+			else
+			{
+				P.Rotation.Set<FUSRotator>(O, USUnits::ToUE2(A->GetActorRotation()));
+			}
+			P.Location.Set<FUSVector>(O, USUnits::ToUE2(A->GetActorLocation()));
+		}
+		else
+		{
+			A->SetActorLocationAndRotation(USUnits::FromUE2(P.Location.Get<FUSVector>(O)), USUnits::FromUE2(P.Rotation.Get<FUSRotator>(O)));
+		}
+	}
+	// (what hangs on the gun in the hand is drawn with it only: neither while it zooms nor with the hidden hand)
+	const UPrimitiveComponent* On = Cast<UPrimitiveComponent>(A->Root->GetAttachParent());
+	bool bUnseen = P.bHidden.Get<uint32>(O) != 0 || (On && On->IsFirstPersonRelevant() && !On->IsVisible());
+	if (SeenFrom && Get<uint32>(O, TEXT("bOwnerNoSee")) != 0)
+	{
+		for (FUSObject* Of = O; Of && Of->Data && !bUnseen; Of = P.Owner.Get<FUSObject*>(Of))
+		{
+			bUnseen = Of == SeenFrom;
+		}
+	}
+	A->SetActorHiddenInGame(!View && bUnseen);
+	if (A->Emitter)
+	{
+		A->Emitter->SetActorHiddenInGame(A->IsHidden());
+	}
+	// ---- animation ----
+	if (A->Skeletal && !V.bStatic)
+	{
+		const int32 Before = V.Anim.NumPlayed;
+		if (V.Anim.Show(*A->Skeletal, *O, V.AnimPrefix, [this, O](const FArenaAnimNotify& Event) { AnimSteps.Add({ O, Event }); }))
+		{
+			AnimSteps.Add({ O });
+		}
+		AnimsPlayed += V.Anim.NumPlayed - Before;
+		ArenaRuntimeSkeletal::CoverPose(*A->Skeletal);
+	}
+	return true;
 }

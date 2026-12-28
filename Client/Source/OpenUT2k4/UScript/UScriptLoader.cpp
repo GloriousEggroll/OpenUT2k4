@@ -2239,6 +2239,11 @@ bool FUSRuntime::MaterializePlaceholder(FUSObject* Obj)
 		// sampler settings and references saved in this specific export.
 		Obj->Linker->LoadInstanceProperties(Obj->ExportIndex, Obj);
 	}
+	else if (Obj->Linker && Obj->Outer && (Obj->Outer->Flags & USF_Field))
+	{
+		// An object of a class's defaults (default.Emitters[0].SizeScale, KParams.KMass): what the class saved for it.
+		Obj->Linker->LoadInstanceProperties(Obj->ExportIndex, Obj);
+	}
 	if (PlaceholderInit)
 	{
 		PlaceholderInit(Obj);
@@ -2727,12 +2732,24 @@ FString FUSRuntime::UserConfigFile()
 	return FPaths::ProjectSavedDir() / TEXT("UE2Config") / TEXT("User.ini");
 }
 
+void FUSLinker::VisitLoadedClasses(TFunctionRef<void(FUSClass*)> Visit) const
+{
+	for (FUSObject* O : Exports)
+	{
+		if (O && (O->Flags & USF_Field) && O->Class && O->Class->Name == TEXT("Class") && static_cast<FUSClass*>(O)->Defaults.Num() > 0)
+		{
+			Visit(static_cast<FUSClass*>(O));
+		}
+	}
+}
+
 void FUSRuntime::SaveConfig(FUSClass* Class, const uint8* Data)
 {
 	if (!Class || !Data)
 	{
 		return;
 	}
+	TArray<FUSProperty*> Shared;
 	FIniFile* F = LoadIni(UserConfigFile());
 	if (!F)
 	{
@@ -2749,6 +2766,7 @@ void FUSRuntime::SaveConfig(FUSClass* Class, const uint8* Data)
 		FString Section = ClassPath;
 		if (P->PropertyFlags & USFlags::CPF_GlobalConfig)
 		{
+			Shared.Add(P);
 			for (FUSObject* O = P->Outer; O; O = O->Outer)
 			{
 				if (O->Class && O->Class->Name == TEXT("Class"))
@@ -2760,6 +2778,10 @@ void FUSRuntime::SaveConfig(FUSClass* Class, const uint8* Data)
 		}
 		TMap<FString, TArray<FString>>& S = F->Sections.FindOrAdd(Section.ToLower());
 		const uint8* Addr = Data + P->Offset;
+		if (Class->Defaults.Num() >= Class->PropertiesSize && Class->Defaults.GetData() != Data)
+		{
+			P->CopyComplete(Class->Defaults.GetData() + P->Offset, Addr);
+		}
 		if (P->Type == EUSType::Array && P->Inner)
 		{
 			const FUSScriptArray& A = *reinterpret_cast<const FUSScriptArray*>(Addr);
@@ -2781,6 +2803,27 @@ void FUSRuntime::SaveConfig(FUSClass* Class, const uint8* Data)
 				const FString Key = P->ArrayDim > 1 ? FString::Printf(TEXT("%s[%d]"), *P->GetName(), i) : P->GetName();
 				S.FindOrAdd(Key.ToLower()) = { T };
 			}
+		}
+	}
+	if (Shared.Num())
+	{
+		for (const TPair<FName, FUSLinker*>& KV : Linkers)
+		{
+			if (!KV.Value)
+			{
+				continue; // (there is no such package)
+			}
+			KV.Value->VisitLoadedClasses([&](FUSClass* C)
+			{
+				for (FUSProperty* P : Shared)
+				{
+					const FUSClass* Declares = static_cast<const FUSClass*>(P->Outer);
+					if (C->Defaults.Num() >= C->PropertiesSize && C->Defaults.GetData() != Data && C->IsChildOf(Declares))
+					{
+						P->CopyComplete(C->Defaults.GetData() + P->Offset, Data + P->Offset);
+					}
+				}
+			});
 		}
 	}
 	WriteUserConfig(F);

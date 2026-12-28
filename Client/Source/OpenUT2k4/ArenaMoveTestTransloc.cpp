@@ -101,7 +101,7 @@ bool UArenaMoveTestSubsystem::TickTranslocTest(float DeltaTime)
 			const float Tf = B->LastMoveTime - B->LaunchTime;
 			const FVector D = B->GetActorLocation() - B->LaunchLocation;
 			Result(TEXT("throw_horizontal_speed"), ArenaTranslocator::BeaconSpeedUU * UU, FVector(D.X, D.Y, 0.f).Size() / Tf, TEXT("cm/s"), 10.0);
-			Result(TEXT("beacon_gravity"), -950.f * UU, 2.f * (D.Z - B->LaunchVelocity.Z * Tf) / (Tf * Tf), TEXT("cm/s2"), 20.0);
+			Result(TEXT("beacon_gravity"), -475.f * UU, 2.f * (D.Z - B->LaunchVelocity.Z * Tf) / (Tf * Tf), TEXT("cm/s2"), 20.0);
 			Counter = 1;
 			Shot(TEXT("beacon_flight"));
 		}
@@ -148,7 +148,7 @@ bool UArenaMoveTestSubsystem::TickTranslocTest(float DeltaTime)
 			Flag->SetTeam(1);
 			Flag->SetNetState(EArenaFlagState::Carried, C, C->GetActorLocation());
 		}
-		C->GetController()->SetControlRotation(FRotator(20.f, 0.f, 0.f));
+		C->GetController()->SetControlRotation(FRotator(9.f, 0.f, 0.f)); // (flat enough to land on the rig)
 		Press(0);
 		NextSub();
 	}
@@ -228,7 +228,7 @@ bool UArenaMoveTestSubsystem::TickTranslocTest(float DeltaTime)
 	}
 	else if (SubPhase == 9 && SubTime > 0.6f)
 	{
-		C->GetController()->SetControlRotation(FRotator(20.f, 0.f, 0.f));
+		C->GetController()->SetControlRotation(FRotator(9.f, 0.f, 0.f)); // (flat enough to land on the rig)
 		Press(0);
 		NextSub();
 	}

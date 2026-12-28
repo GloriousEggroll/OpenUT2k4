@@ -101,6 +101,9 @@ public:
 	UPROPERTY(EditAnywhere) float CarryScale = 0.8f;
 	/** Height of the model's origin above the floor when resting. */
 	UPROPERTY(EditAnywhere) float RestHeight = 50.f;
+	/** The same at home, negative: RestHeight. */
+	UPROPERTY(EditAnywhere) float HomeHeight = -1.f;
+	float GetHomeHeight() const { return HomeHeight < 0.f ? RestHeight : HomeHeight; }
 	UPROPERTY(EditAnywhere) float FlightGravityScale = 1.f;
 	UPROPERTY(EditAnywhere) float Bounciness = 0.45f;
 	UPROPERTY(EditAnywhere) float FlightRadius = 20.f;

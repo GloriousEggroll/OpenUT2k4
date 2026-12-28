@@ -4,12 +4,14 @@
 #include "ArenaImportedLighting.h"
 #include "ArenaGraphicsQuality.h"
 #include "Engine/Engine.h"
+#include "Engine/GameViewportClient.h"
 #include "Engine/World.h"
 #include "GameFramework/PlayerController.h"
 #include "Containers/Ticker.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/App.h"
 #include "Misc/CommandLine.h"
+#include "Misc/FileHelper.h"
 #include "Misc/Parse.h"
 #include "RenderUtils.h"
 #include "RHIGlobals.h"
@@ -40,6 +42,8 @@ namespace
 #endif
 		return Choice != 0 ? 1 : 0;
 	}
+
+	bool bBakedLevel = false;
 
 	/**
 	 * Render settings of Full Ray Tracing. Each value is applied at game-override priority (above scalability,
@@ -113,13 +117,13 @@ namespace
 		}
 	}
 
-	void SetCVarInt(const TCHAR* Name, int32 Value)
+	void SetCVarInt(const TCHAR* Name, int32 Value, EConsoleVariableFlags Priority = ECVF_SetByGameOverride)
 	{
 		if (IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(Name))
 		{
 			if (Var->GetInt() != Value)
 			{
-				Var->Set(Value, ECVF_SetByGameOverride);
+				Var->Set(Value, Priority);
 			}
 		}
 	}
@@ -146,20 +150,49 @@ void ArenaRayTracing::Apply()
 	{
 		return; // editor viewports keep the project settings
 	}
-	const bool bOn = IsActive();
+	const bool bOn = IsActive() && !bBakedLevel;
 	if (IsSupported())
 	{
 		// r.RayTracing.Enable also drops the ray tracing scene (BLAS / TLAS updates) when off.
 		SetCVarInt(TEXT("r.RayTracing.Enable"), bOn ? 1 : 0);
 	}
 	SetCVarInt(TEXT("r.Lumen.HardwareRayTracing"), bOn ? 1 : 0);
-	ApplyFullCVars(IsFullActive());
+	ApplyFullCVars(IsFullActive() && !bBakedLevel);
 	UE_LOG(LogOpenUT2k4, Log, TEXT("RayTracing: setting %s, supported %s (RHI %s, inline %s, shaders %s, integrated GPU %s) -> %s; full ray tracing %s"),
 		*GetChoiceText(GetChoice()), IsSupported() ? TEXT("yes") : TEXT("no"), GRHISupportsRayTracing ? TEXT("yes") : TEXT("no"),
 		GRHISupportsInlineRayTracing ? TEXT("yes") : TEXT("no"), GRHISupportsRayTracingShaders ? TEXT("yes") : TEXT("no"),
-		GRHIDeviceIsIntegrated ? TEXT("yes") : TEXT("no"), bOn ? TEXT("hardware ray traced Lumen")
+		GRHIDeviceIsIntegrated ? TEXT("yes") : TEXT("no"), bBakedLevel ? TEXT("baked light") : bOn ? TEXT("hardware ray traced Lumen")
 			: ArenaGraphicsQuality::UsesLumen() ? TEXT("software Lumen") : TEXT("direct lighting"), *GetFullChoiceText(GetFullChoice()));
 	ArenaImportedLighting::Refresh();
+}
+
+void ArenaRayTracing::SetBakedLevel(bool bBaked)
+{
+	if (bBakedLevel != bBaked)
+	{
+		bBakedLevel = bBaked;
+		if (UGameViewportClient* Viewport = GEngine ? GEngine->GameViewport.Get() : nullptr)
+		{
+			// the materials bring their light: no UE5 light, not even of the game's own effects
+			static FEngineShowFlags Before(ESFIM_Game);
+			FEngineShowFlags& Flags = Viewport->EngineShowFlags;
+			if (bBaked)
+			{
+				Before = Flags;
+			}
+			Flags.SetDirectLighting(!bBaked && Before.DirectLighting);
+			Flags.SetSkyLighting(!bBaked && Before.SkyLighting);
+			Flags.SetGlobalIllumination(!bBaked && Before.GlobalIllumination);
+			Flags.SetReflectionEnvironment(!bBaked && Before.ReflectionEnvironment);
+			Flags.SetAmbientOcclusion(!bBaked && Before.AmbientOcclusion);
+			Flags.SetDynamicShadows(!bBaked && Before.DynamicShadows);
+		}
+		// UE2's picture holds gamma values that end at 1 after each thing drawn into it: 10 bits per channel in place of floating
+		// point numbers, and no exposure in it (HighResShot sets the format "by code" to what it was: nothing lower counts after that)
+		SetCVarInt(TEXT("r.SceneColorFormat"), bBaked ? 1 : 4, ECVF_SetByCode);
+		SetCVarInt(TEXT("r.EyeAdaptation.PreExposureOverride"), bBaked ? 1 : 0);
+		Apply();
+	}
 }
 
 FString ArenaRayTracing::GetChoiceText(int32 Choice)
@@ -231,10 +264,18 @@ void ArenaRayTracing::StartTestHooks()
 		}));
 	}
 
-	// -ArenaExecAt=<sec>:<command>;<sec>:<command>...: run console commands at those world seconds (e.g. profilegpu).
+	// -ArenaExecAt=<sec>:<command>;<sec>:<command>...: run console commands at those world seconds (e.g. profilegpu);
+	// -ArenaExecAt=@<file>: the same from a file.
 	FString ExecAt;
 	if (FParse::Value(FCommandLine::Get(), TEXT("ArenaExecAt="), ExecAt, false))
 	{
+		if (ExecAt.StartsWith(TEXT("@")))
+		{
+			const FString File = ExecAt.Mid(1);
+			ExecAt.Reset();
+			FFileHelper::LoadFileToString(ExecAt, *File);
+			ExecAt.TrimEndInline();
+		}
 		TArray<FString> Parts;
 		ExecAt.ParseIntoArray(Parts, TEXT(";"));
 		TSharedRef<TArray<TPair<float, FString>>> Cmds = MakeShared<TArray<TPair<float, FString>>>();

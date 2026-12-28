@@ -49,6 +49,10 @@ protected:
 	TWeakObjectPtr<AArenaONS_Vehicle> Vehicle;
 	float RespawnTime = 15.f;
 	float NextSpawnTime = 0.f;
+	/** When its build effect started (0: it is not being built). */
+	double BuildStart = 0.0;
+	/** Shows how the vehicle is built up. False: UT2004's effect cannot be run. */
+	bool ShowBuild(int32 Team) const;
 	int32 LookTeam = -2;
 	int32 SpawnFailures = 0;
 

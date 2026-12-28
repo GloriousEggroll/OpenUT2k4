@@ -1,4 +1,5 @@
 #include "ArenaWeaponActors.h"
+#include "ArenaSounds.h"
 #include "ArenaUE2Effects.h"
 #include "ArenaViewShake.h"
 #include "OpenUT2k4.h"
@@ -11,8 +12,12 @@
 #include "ArenaEmitters.h"
 #include "ArenaFX.h"
 #include "ArenaGameMode.h"
+#include "ArenaHitBoxes.h"
+#include "ArenaHits.h"
+#include "ArenaONS_PowerNode.h"
 #include "ArenaONS_Vehicle.h"
 #include "ArenaPlayerState.h"
+#include "ArenaProjectileLook.h"
 #include "ArenaWeaponsExtra.h"
 #include "ArenaWorldZones.h"
 #include "Animation/AnimSequence.h"
@@ -95,12 +100,37 @@ namespace ArenaWeaponActorsLocal
 		return C;
 	}
 
-	void PlayArtSound(const AActor* At, const TCHAR* Path, float Volume = 1.f)
+	void PlayArtSound(const AActor* At, const TCHAR* Path, float Volume = 1.f, float Radius = ArenaSounds::DefaultRadius)
 	{
 		if (USoundBase* S = ArenaArt::LoadOneShotSound(Path))
 		{
-			UGameplayStatics::PlaySoundAtLocation(At, S, At->GetActorLocation(), Volume);
+			ArenaSounds::Play(At->GetWorld(), S, At->GetActorLocation(), Volume, Radius);
 		}
+	}
+
+	const TCHAR* const GrenadeClass = TEXT("Onslaught.ONSGrenadeProjectile");
+	const TCHAR* const RedeemerDamage = TEXT("XWeapons.DamTypeRedeemer");
+	const TCHAR* const RocketDamage = TEXT("Onslaught.DamTypeONSAVRiLRocket");
+	const TCHAR* const GrenadeDamage = TEXT("Onslaught.DamTypeONSGrenade");
+	const TCHAR* const MineDamage = TEXT("Onslaught.DamTypeONSMine");
+
+	/** What the code of a projectile's UT2004 class does then, with its sounds and marks. False: it can't be run, the caller shows something itself. */
+	bool HappenTo(const AActor& Shot, const TCHAR* Class, UArenaScriptEffects::EHappens What, const FVector& At, const FVector& Normal, const FVector& Velocity, const AActor* Other,
+		const AController* By, bool bGoesOn, int32& Script, UArenaScriptEffects::FAfter* After = nullptr)
+	{
+		UArenaScriptEffects* Effects = UArenaScriptEffects::Get(&Shot);
+		if (!Effects)
+		{
+			return false;
+		}
+		UArenaScriptEffects::FActor It;
+		It.Class = Class;
+		// (UE2 leaves what hit something 2 units before it)
+		It.Location = What == UArenaScriptEffects::EHappens::Wall ? At + Normal * (2.0 * ArenaUE2World::Scale) : At;
+		It.Rotation = Shot.GetActorRotation();
+		It.Velocity = Velocity;
+		It.Instigator = By ? By->GetPawn() : nullptr;
+		return Effects->RunProjectile(It, What, Normal, Other, bGoesOn, Script, After);
 	}
 
 	/** Damage from DamageCauser's own class (chain reactions), for the grenade's "MyDamageType" checks. */
@@ -141,7 +171,7 @@ bool AArenaWarheadShell::SpawnNukeEffects(UWorld* World, const FVector& At, cons
 	const bool bExplosion = ArenaUE2Effects::SpawnEmitter(World, TEXT("XEffects.RedeemerExplosion"), At - Back, ArenaUE2Effects::UE2Rot(0, 16384, 0)) != nullptr;
 	if (bExplosion)
 	{
-		ArenaUE2Effects::SpawnSpriteXEmitter(World, TEXT("XEffects.IonCore"), At);
+		ArenaUE2Effects::SpawnEmitter(World, TEXT("XEffects.IonCore"), At, FRotator::ZeroRotator);
 	}
 	return bExplosion;
 }
@@ -180,7 +210,7 @@ void AArenaStagedBlast::Tick(float DeltaSeconds)
 	while (Stages.IsValidIndex(NextStage) && T >= Stages[NextStage].Time)
 	{
 		const float R = Radius * Stages[NextStage].RadiusFrac;
-		ArenaDamage::ApplyRadialDamage(World, GetActorLocation(), Damage, R, Momentum, InstigatorController.Get(), this, WeaponName);
+		ArenaDamage::ApplyRadialDamage(World, GetActorLocation(), Damage, R, Momentum, InstigatorController.Get(), this, WeaponName, 1.f, nullptr, DamageType);
 		// the rings are UT2004's RedeemerExplosion / NewIonEffect emitters (ArenaUE2Effects); without the stock classes a
 		// procedural ring of fire per stage
 		if (!bUE2Effect)
@@ -211,9 +241,6 @@ AArenaWarheadShell::AArenaWarheadShell()
 	Light->SetAttenuationRadius(600.f);
 	Light->SetLightColor(FLinearColor(1.f, 0.6f, 0.3f));
 	Light->SetCastShadows(false);
-	FlightSound = CreateDefaultSubobject<UAudioComponent>(TEXT("FlightSound"));
-	FlightSound->SetupAttachment(Collision);
-	FlightSound->bAutoActivate = false;
 	SetCanBeDamaged(true);
 	Tags.Add(ShootableTag);
 	InitialLifeSpan = 20.f; // RedeemerProjectile LifeSpan
@@ -239,11 +266,7 @@ void AArenaWarheadShell::Launch(AController* InInstigator, const FString& InWeap
 		SmokeTrail = T;
 	}
 	NextBotWarnTime = GetWorld()->GetTimeSeconds() + 0.5f; // BeginPlay: SetTimer(0.5, true)
-	if (USoundBase* S = ArenaArt::Load<USoundBase>(TEXT("Sounds/WeaponSounds/Misc_redeemer_flight")))
-	{
-		FlightSound->SetSound(S);
-		FlightSound->Play();
-	}
+	UArenaProjectileLook::PlaySoundOf(TEXT("XWeapons.RedeemerProjectile"), Hum, *Collision);
 }
 
 void AArenaWarheadShell::Tick(float DeltaSeconds)
@@ -252,10 +275,6 @@ void AArenaWarheadShell::Tick(float DeltaSeconds)
 	if (bBlown)
 	{
 		return;
-	}
-	if (FlightSound && FlightSound->Sound && !FlightSound->IsPlaying())
-	{
-		FlightSound->Play(); // AmbientSound loops
 	}
 	if (Mesh)
 	{
@@ -356,12 +375,12 @@ float AArenaWarheadShell::TakeDamage(float DamageAmount, FDamageEvent const& Dam
 	UE_LOG(LogOpenUT2k4, Log, TEXT("Warhead: shot down by %s"), EventInstigator->PlayerState ? *EventInstigator->PlayerState->GetPlayerName() : TEXT("?"));
 	bBlown = true;
 	// RedeemerProjectile.TakeDamage: Spawn(class'SmallRedeemerExplosion')
-	if (!ArenaUE2Effects::SpawnEmitter(GetWorld(), TEXT("XEffects.SmallRedeemerExplosion"), GetActorLocation(), FRotator::ZeroRotator))
+	if (!UArenaScriptEffects::SpawnAt(this, TEXT("XEffects.SmallRedeemerExplosion"), GetActorLocation(), GetActorRotation()))
 	{
 		ArenaFX::SpawnExplosion(GetWorld(), GetActorLocation(), FLinearColor(1.f, 0.5f, 0.2f), 500.f, TEXT("Explosion.Rocket"));
 	}
 	SetActorEnableCollision(false);
-	ArenaDamage::ApplyRadialDamage(GetWorld(), GetActorLocation(), DamageAmount, 2000.f * UU * 0.125f, 200000.f / 100.f * UU, InstigatorController.Get(), this, WeaponName);
+	ArenaDamage::ApplyRadialDamage(GetWorld(), GetActorLocation(), DamageAmount, 2000.f * UU * 0.125f, 200000.f / 100.f * UU, InstigatorController.Get(), this, WeaponName, 1.f, nullptr, RedeemerDamage);
 	Destroy();
 	return DamageAmount;
 }
@@ -375,15 +394,15 @@ void AArenaWarheadShell::BlowUp(const FVector& At)
 	bBlown = true;
 	SetActorHiddenInGame(true);
 	SetActorEnableCollision(false);
-	if (FlightSound)
+	if (Hum.IsValid())
 	{
-		FlightSound->Stop();
+		Hum->Destroy();
 	}
 	if (AActor* T = SmokeTrail.Get())
 	{
 		T->Destroy();
 	}
-	PlayArtSound(this, TEXT("Sounds/WeaponSounds/Misc_redeemer_explosionsound"), 1.f);
+	PlayArtSound(this, TEXT("Sounds/WeaponSounds/Misc_redeemer_explosionsound"), 1.f, 5000.f);
 	// BlowUp: ExplosionEffectClass (XEffects.RedeemerExplosion) 100 UU back along the flight, Rot(0, 16384, 0); Dying:
 	// IonCore and ShakeView of every player within DamageRadius x 2
 	const bool bUE2 = SpawnNukeEffects(GetWorld(), At, Velocity);
@@ -393,6 +412,7 @@ void AArenaWarheadShell::BlowUp(const FVector& At)
 	if (AArenaStagedBlast* B = GetWorld()->SpawnActor<AArenaStagedBlast>(AArenaStagedBlast::StaticClass(), At, FRotator::ZeroRotator, SP))
 	{
 		B->SetUE2Effect(bUE2);
+		B->SetDamageType(RedeemerDamage);
 		B->Start(At, 250.f, 2000.f * UU, 200000.f / 100.f * UU, InstigatorController.Get(), WeaponName, NukeStages(0.f), true);
 	}
 	SetLifeSpan(0.2f);
@@ -412,9 +432,6 @@ AArenaGuidedWarhead::AArenaGuidedWarhead()
 	Camera->SetupAttachment(Collision);
 	Camera->bUsePawnControlRotation = false;
 	Camera->SetFieldOfView(90.f);
-	FlightSound = CreateDefaultSubobject<UAudioComponent>(TEXT("FlightSound"));
-	FlightSound->SetupAttachment(Collision);
-	FlightSound->bAutoActivate = false;
 	SetCanBeDamaged(true);
 	Tags.Add(ShootableTag);
 	AutoPossessAI = EAutoPossessAI::Disabled;
@@ -446,11 +463,7 @@ void AArenaGuidedWarhead::Launch(AArenaCharacter* Old, AController* InFlyer, con
 	{
 		Mesh->SetOwnerNoSee(true); // bOwnerNoSee
 	}
-	if (USoundBase* S = ArenaArt::Load<USoundBase>(TEXT("Sounds/WeaponSounds/Misc_redeemer_flight")))
-	{
-		FlightSound->SetSound(S);
-		FlightSound->Play();
-	}
+	UArenaProjectileLook::PlaySoundOf(TEXT("XWeapons.RedeemerWarhead"), Hum, *Collision);
 	if (APlayerController* PC = Cast<APlayerController>(InFlyer))
 	{
 		// UE2: Possessor.UnPossess(); Instigator.SetOwner(Possessor); Instigator.PlayerReplicationInfo = Possessor.PRI; Possess(Warhead)
@@ -501,11 +514,7 @@ void AArenaGuidedWarhead::LaunchNet(AController* InFlyer, const FVector& InVelUU
 		T->AttachToActor(this, FAttachmentTransformRules::KeepWorldTransform);
 		SmokeTrail = T;
 	}
-	if (USoundBase* S = ArenaArt::Load<USoundBase>(TEXT("Sounds/WeaponSounds/Misc_redeemer_flight")))
-	{
-		FlightSound->SetSound(S);
-		FlightSound->Play();
-	}
+	UArenaProjectileLook::PlaySoundOf(TEXT("XWeapons.RedeemerWarhead"), Hum, *Collision);
 	if (AController* C = InFlyer)
 	{
 		APlayerState* PS = C->PlayerState;
@@ -538,9 +547,9 @@ void AArenaGuidedWarhead::NetBlownUp()
 	bStaticScreen = true;
 	SetActorHiddenInGame(true);
 	SetActorEnableCollision(false);
-	if (FlightSound)
+	if (Hum.IsValid())
 	{
-		FlightSound->Stop();
+		Hum->Destroy();
 	}
 	if (AActor* T = SmokeTrail.Get())
 	{
@@ -612,10 +621,6 @@ void AArenaGuidedWarhead::Tick(float DeltaSeconds)
 		}
 		return;
 	}
-	if (FlightSound && FlightSound->Sound && !FlightSound->IsPlaying())
-	{
-		FlightSound->Play();
-	}
 	// Flying.Tick: the old pawn died, or the player left -> blow up (net play: the server decides)
 	AArenaCharacter* Old = OldPawn.Get();
 	if (!Controller || (!bNetFlight && (!Old || Old->IsDead() || Controller != Flyer.Get())))
@@ -685,13 +690,13 @@ float AArenaGuidedWarhead::TakeDamage(float DamageAmount, FDamageEvent const& Da
 	// "Denied": a small explosion and the controller goes back
 	bBlown = true;
 	// RedeemerWarhead.TakeDamage: Spawn(class'SmallRedeemerExplosion')
-	if (!ArenaUE2Effects::SpawnEmitter(GetWorld(), TEXT("XEffects.SmallRedeemerExplosion"), GetActorLocation(), FRotator::ZeroRotator))
+	if (!UArenaScriptEffects::SpawnAt(this, TEXT("XEffects.SmallRedeemerExplosion"), GetActorLocation(), GetActorRotation()))
 	{
 		ArenaFX::SpawnExplosion(GetWorld(), GetActorLocation(), FLinearColor(1.f, 0.5f, 0.2f), 500.f, TEXT("Explosion.Rocket"));
 	}
 	SetActorEnableCollision(false);
 	SetActorHiddenInGame(true);
-	ArenaDamage::ApplyRadialDamage(GetWorld(), GetActorLocation(), DamageAmount, 2000.f * UU * 0.125f, 200000.f / 100.f * UU, Flyer.Get(), this, WeaponName);
+	ArenaDamage::ApplyRadialDamage(GetWorld(), GetActorLocation(), DamageAmount, 2000.f * UU * 0.125f, 200000.f / 100.f * UU, Flyer.Get(), this, WeaponName, 1.f, nullptr, RedeemerDamage);
 	RelinquishController();
 	Destroy();
 	return DamageAmount;
@@ -707,15 +712,15 @@ void AArenaGuidedWarhead::BlowUp(const FVector& At)
 	bStaticScreen = true;
 	SetActorHiddenInGame(true);
 	SetActorEnableCollision(false);
-	if (FlightSound)
+	if (Hum.IsValid())
 	{
-		FlightSound->Stop();
+		Hum->Destroy();
 	}
 	if (AActor* T = SmokeTrail.Get())
 	{
 		T->Destroy();
 	}
-	PlayArtSound(this, TEXT("Sounds/WeaponSounds/Misc_redeemer_explosionsound"), 1.f);
+	PlayArtSound(this, TEXT("Sounds/WeaponSounds/Misc_redeemer_explosionsound"), 1.f, 5000.f);
 	// RedeemerWarhead.BlowUp: XEffects.RedeemerExplosion; Dying: IonCore, ShakeView
 	const bool bUE2 = AArenaWarheadShell::SpawnNukeEffects(GetWorld(), At, VelUU);
 	FActorSpawnParameters SP;
@@ -723,6 +728,7 @@ void AArenaGuidedWarhead::BlowUp(const FVector& At)
 	if (AArenaStagedBlast* B = GetWorld()->SpawnActor<AArenaStagedBlast>(AArenaStagedBlast::StaticClass(), At, FRotator::ZeroRotator, SP))
 	{
 		B->SetUE2Effect(bUE2);
+		B->SetDamageType(RedeemerDamage);
 		B->Start(At, 250.f, 2000.f * UU, 200000.f / 100.f * UU, Flyer.Get(), WeaponName, NukeStages(0.f), true);
 	}
 	// Dying: RelinquishController after the third ring (0.9 s), then the warhead is gone
@@ -778,7 +784,7 @@ AArenaIonCannon::AArenaIonCannon()
 	SetCanBeDamaged(false);
 }
 
-AArenaIonCannon* AArenaIonCannon::FindOrSpawn(UWorld* World, const FVector& Near)
+AArenaIonCannon* AArenaIonCannon::Place(UWorld* World, const FVector& At)
 {
 	TActorIterator<AArenaIonCannon> It(World);
 	if (It)
@@ -787,7 +793,12 @@ AArenaIonCannon* AArenaIonCannon::FindOrSpawn(UWorld* World, const FVector& Near
 	}
 	FActorSpawnParameters SP;
 	SP.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-	return World->SpawnActor<AArenaIonCannon>(AArenaIonCannon::StaticClass(), Near + FVector(0.f, 0.f, 2000.f * UU), FRotator::ZeroRotator, SP);
+	return World->SpawnActor<AArenaIonCannon>(AArenaIonCannon::StaticClass(), At, FRotator::ZeroRotator, SP);
+}
+
+AArenaIonCannon* AArenaIonCannon::FindOrSpawn(UWorld* World, const FVector& Painter)
+{
+	return Place(World, Painter + FVector(0.f, 0.f, 2000.f * UU));
 }
 
 bool AArenaIonCannon::CheckMark(AController* InAimer, const FVector& Mark, bool bFire, const FString& InWeaponName)
@@ -814,7 +825,7 @@ bool AArenaIonCannon::CheckMark(AController* InAimer, const FVector& Mark, bool 
 		MarkLocation = Mark;
 		bFiring = true;
 		FireStart = GetWorld()->GetTimeSeconds();
-		Stage = 0;
+		Blast.Reset();
 		++Strikes;
 	}
 	return true;
@@ -827,36 +838,39 @@ void AArenaIonCannon::SpawnEffect()
 	UWorld* World = GetWorld();
 	FHitResult Hit;
 	FCollisionQueryParams Q(SCENE_QUERY_STAT(ArenaIonBeam), false);
-	const bool bHit = World->LineTraceSingleByChannel(Hit, MarkLocation, MarkLocation + FVector(0.f, 0.f, 10000.f * UU), ECC_Visibility, Q);
-	// (UE2: a trace without a hit leaves HitLocation at zero)
-	const FVector Top(MarkLocation.X, MarkLocation.Y, FMath::Max(bHit ? Hit.Location.Z : 0.f, GetActorLocation().Z));
-	bUE2Effect = false;
-	auto Spawn = [this, World](const FVector& From)
+	const FVector From = MarkLocation + FVector(0.f, 0.f, 2.f); // (not the ground itself)
+	const bool bHit = World->LineTraceSingleByChannel(Hit, From, MarkLocation + FVector(0.f, 0.f, 10000.f * UU), ECC_Visibility, Q);
+	// (a trace of UE2 ends half a unit before what it hits, so the ceiling of the sky is not in the way of the other two; one
+	// that hits nothing sets HitLocation to zero)
+	const FVector Top(MarkLocation.X, MarkLocation.Y, FMath::Max(bHit ? Hit.Location.Z - 0.5f * UU : 0.f, GetActorLocation().Z));
+	UArenaScriptEffects* Effects = UArenaScriptEffects::Get(World);
+	const APawn* Inst = Aimer.IsValid() ? Aimer->GetPawn() : nullptr;
+	const auto Spawn = [&](const FVector& Start)
 	{
-		FActorSpawnParameters SP;
-		SP.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-		AArenaIonEffect* E = World->SpawnActor<AArenaIonEffect>(AArenaIonEffect::StaticClass(), From, FRotator::ZeroRotator, SP);
-		if (E && E->AimAt(MarkLocation, FVector::UpVector))
+		UArenaScriptEffects::FActor Beam;
+		Beam.Class = TEXT("XEffects.IonEffect");
+		Beam.Location = Start;
+		Beam.Instigator = Inst;
+		UArenaScriptEffects::FCall AimAt;
+		AimAt.Function = TEXT("AimAt");
+		AimAt.Vectors = { MarkLocation / ArenaUE2World::Scale, FVector::UpVector };
+		bUE2Effect = Effects && Effects->Spawn(Beam, MakeConstArrayView(&AimAt, 1));
+		if (!bUE2Effect)
 		{
-			bUE2Effect = true;
-			return;
+			ArenaFX::SpawnBeam(World, Start, MarkLocation, FLinearColor(0.55f, 0.75f, 1.f), 120.f, 2.f);
 		}
-		if (E)
-		{
-			E->Destroy();
-		}
-		ArenaFX::SpawnBeam(World, From, MarkLocation, FLinearColor(0.55f, 0.75f, 1.f), 120.f, 2.f);
 	};
 	Spawn(Top);
-	const APawn* Inst = Aimer.IsValid() ? Aimer->GetPawn() : nullptr;
 	FVector CP = Inst ? FVector::CrossProduct(FVector::UpVector, GetActorLocation() - Inst->GetActorLocation()).GetSafeNormal() : FVector(1.f, 0.f, 0.f);
 	CP *= 0.5f * (GetActorLocation().Z - MarkLocation.Z);
 	for (const float Sign : { 1.f, -1.f })
 	{
-		if (!World->LineTraceTestByChannel(MarkLocation, Top + CP * Sign, ECC_Visibility, Q))
+		if (World->LineTraceSingleByChannel(Hit, From, Top + CP * Sign, ECC_Visibility, Q))
 		{
-			Spawn(Top + CP * Sign);
+			UE_LOG(LogOpenUT2k4, Verbose, TEXT("IonCannon: no shaft from %s, %s is in the way at %s"), *(Top + CP * Sign).ToCompactString(), *GetNameSafe(Hit.GetActor()), *Hit.Location.ToCompactString());
+			continue;
 		}
+		Spawn(Top + CP * Sign);
 	}
 }
 
@@ -867,47 +881,84 @@ void AArenaIonCannon::Tick(float DeltaSeconds)
 	{
 		return;
 	}
-	UWorld* World = GetWorld();
-	const float T = World->GetTimeSeconds() - FireStart;
-	// FireSequence: Sleep(0.5) effect + sound, Sleep(0.5) HurtRadius(150, 2000 UU x 0.125), Sleep(0.5) x 0.3, then every
-	// 0.2 s x 0.475 .. 1, at the mark + 200 UU (MomentumTransfer 150000)
-	const FVector DamageLoc = MarkLocation + FVector(0.f, 0.f, 200.f * UU);
-	if (Stage == 0 && T >= 0.5f)
+	// FireSequence: Sleep(0.5), the effect and its sound; the blasts are at the mark + 200 UU
+	if (!Blast.IsValid() && GetWorld()->GetTimeSeconds() - FireStart >= 0.5f)
 	{
-		++Stage;
 		SpawnEffect();
-		if (USoundBase* S = ArenaArt::LoadOneShotSound(TEXT("Sounds/WeaponSounds/TAGRifle_IonCannonBlast")))
-		{
-			UGameplayStatics::PlaySound2D(this, S); // PlayGlobalSound
-		}
+		AArenaIonBlast::PlayGlobalSound(GetWorld(), TEXT("Sounds/WeaponSounds/TAGRifle_IonCannonBlast"));
+		AArenaIonBlast::FBeam Beam;
+		Beam.At = MarkLocation + FVector(0.f, 0.f, 200.f * UU);
+		Beam.Instigator = Aimer;
+		Beam.WeaponName = WeaponName;
+		Beam.DamageType = TEXT("XWeapons.DamTypeIonBlast");
+		Beam.bShown = bUE2Effect;
+		Blast = AArenaIonBlast::Start(GetWorld(), Beam);
 	}
-	const float StageTimes[] = { 1.f, 1.5f, 1.7f, 1.9f, 2.1f, 2.3f };
-	const float Fracs[] = { 0.125f, 0.3f, 0.475f, 0.65f, 0.825f, 1.f };
-	while (Stage >= 1 && Stage <= 6 && T >= StageTimes[Stage - 1])
+	bFiring = GetWorld()->GetTimeSeconds() - FireStart < 2.3f; // GotoState('Ready')
+}
+
+AArenaIonBlast::AArenaIonBlast()
+{
+	PrimaryActorTick.bCanEverTick = true;
+	RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
+	SetCanBeDamaged(false);
+}
+
+AArenaIonBlast* AArenaIonBlast::Start(UWorld* World, const FBeam& InBeam)
+{
+	FActorSpawnParameters SP;
+	SP.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+	AArenaIonBlast* A = World->SpawnActor<AArenaIonBlast>(AArenaIonBlast::StaticClass(), InBeam.At, FRotator::ZeroRotator, SP);
+	if (A)
 	{
-		const float R = 2000.f * UU * Fracs[Stage - 1];
-		if (Stage == 1)
+		A->Beam = InBeam;
+		A->StartTime = World->GetTimeSeconds();
+	}
+	return A;
+}
+
+void AArenaIonBlast::PlayGlobalSound(UWorld* World, const TCHAR* Sound)
+{
+	ArenaSounds::Play(World, ArenaArt::LoadOneShotSound(Sound), FVector::ZeroVector, 1.f, ArenaSounds::DefaultRadius, 1.f, true);
+}
+
+void AArenaIonBlast::Tick(float DeltaSeconds)
+{
+	Super::Tick(DeltaSeconds);
+	UWorld* World = GetWorld();
+	const double T = World->GetTimeSeconds() - StartTime;
+	// FireSequence: Sleep(0.5) HurtRadius(150, 2000 UU x 0.125), Sleep(0.5) x 0.3, then every 0.2 s x 0.475 .. 1 (MomentumTransfer 150000)
+	constexpr double StageTimes[] = { 0.5, 1.0, 1.2, 1.4, 1.6, 1.8 };
+	constexpr float Fracs[] = { 0.125f, 0.3f, 0.475f, 0.65f, 0.825f, 1.f };
+	constexpr float Reach = 2000.f * UU;
+	for (; Stage < UE_ARRAY_COUNT(StageTimes) && T >= StageTimes[Stage]; ++Stage)
+	{
+		if (Stage == 0)
 		{
 			// ShakeView (players standing on something within DamageRadius x 2 of DamageLocation), then the first HurtRadius
-			ArenaViewShake::ShakeViewersNear(World, DamageLoc, 2000.f * UU, 2.f, ArenaViewShake::Blast(), true);
+			ArenaViewShake::ShakeViewersNear(World, Beam.At, Reach, 2.f, ArenaViewShake::Blast(), true);
 		}
-		ArenaDamage::ApplyRadialDamage(World, DamageLoc, 150.f, R, 150000.f / 100.f * UU, Aimer.Get(), this, WeaponName);
-		if (!bUE2Effect)
+		ArenaDamage::ApplyRadialDamage(World, Beam.At, 150.f, Reach * Fracs[Stage], 150000.f / 100.f * UU, Beam.Instigator.Get(), this, Beam.WeaponName, 1.f, Beam.Spared.Get(), Beam.DamageType);
+		if (!Beam.bShown)
 		{
-			ArenaFX::SpawnExplosion(World, DamageLoc, FLinearColor(0.55f, 0.75f, 1.f), R * 0.6f);
+			ArenaFX::SpawnExplosion(World, Beam.At, FLinearColor(0.55f, 0.75f, 1.f), Reach * Fracs[Stage] * 0.6f);
 		}
-		if (Stage == 2)
+		if (Stage == 1)
 		{
-			if (USoundBase* S = ArenaArt::LoadOneShotSound(TEXT("Sounds/WeaponSounds/Misc_redeemer_explosionsound")))
+			constexpr const TCHAR* Sound = TEXT("Sounds/WeaponSounds/Misc_redeemer_explosionsound");
+			if (Beam.SoundRadius > 0.f)
 			{
-				UGameplayStatics::PlaySound2D(this, S);
+				ArenaSounds::Play(World, ArenaArt::LoadOneShotSound(Sound), Beam.SoundAt, 1.f, Beam.SoundRadius);
+			}
+			else
+			{
+				PlayGlobalSound(World, Sound);
 			}
 		}
-		++Stage;
 	}
-	if (Stage > 6)
+	if (Stage >= UE_ARRAY_COUNT(StageTimes))
 	{
-		bFiring = false; // GotoState('Ready')
+		Destroy();
 	}
 }
 
@@ -945,7 +996,13 @@ void AArenaSeekerRocket::Launch(AWeap_SeekerLauncher* InLauncher, AController* I
 	{
 		Collision->IgnoreActorWhenMoving(P, true);
 	}
-	Mesh = AddArtMesh(this, Collision, TEXT("StaticMeshes/VMWeaponsSM/AVRiLGroup_AVRiLprojectileSM"), 60.f, FLinearColor(1.f, 0.7f, 0.4f));
+	UArenaProjectileLook::FShot Shot;
+	Shot.From = InstigatorPawn.Get();
+	Shot.bOwn = InstigatorPawn.IsValid() && InstigatorPawn->IsLocallyControlled() && InstigatorPawn->IsPlayerControlled();
+	if (!UArenaProjectileLook::Create(*this, TEXT("Onslaught.ONSAVRiLRocket"), Shot))
+	{
+		Mesh = AddArtMesh(this, Collision, TEXT("StaticMeshes/VMWeaponsSM/AVRiLGroup_AVRiLprojectileSM"), 60.f, FLinearColor(1.f, 0.7f, 0.4f));
+	}
 	const float Now = GetWorld()->GetTimeSeconds();
 	NextHome = Now + 0.1f;
 	LeadTargetStartTime = Now + 1.f; // LeadTargetDelay
@@ -990,7 +1047,7 @@ void AArenaSeekerRocket::Tick(float DeltaSeconds)
 	SetActorRotation(VelUU.Rotation());
 	if (Hit.bBlockingHit)
 	{
-		Explode(Hit.Location);
+		Explode(Hit.Location, &Hit);
 		return;
 	}
 	// pawns: touch (not the instigator)
@@ -1006,7 +1063,9 @@ void AArenaSeekerRocket::Tick(float DeltaSeconds)
 		{
 			if (Cast<APawn>(O.GetActor()))
 			{
-				Explode(GetActorLocation());
+				const FVector Out = (GetActorLocation() - O.GetActor()->GetActorLocation()).GetSafeNormal(UE_SMALL_NUMBER, -VelUU.GetSafeNormal());
+				const FHitResult Touch(O.GetActor(), O.GetComponent(), GetActorLocation(), Out);
+				Explode(GetActorLocation(), &Touch);
 				return;
 			}
 		}
@@ -1055,7 +1114,7 @@ float AArenaSeekerRocket::TakeDamage(float DamageAmount, FDamageEvent const& Dam
 	return DamageAmount;
 }
 
-void AArenaSeekerRocket::Explode(const FVector& At)
+void AArenaSeekerRocket::Explode(const FVector& At, const FHitResult* Hit)
 {
 	if (bExploded)
 	{
@@ -1064,13 +1123,17 @@ void AArenaSeekerRocket::Explode(const FVector& At)
 	bExploded = true;
 	SetActorEnableCollision(false);
 	// Damage 125, DamageRadius 150 UU, MomentumTransfer 50000
-	ArenaDamage::ApplyRadialDamage(GetWorld(), At, 125.f, 150.f * UU, 50000.f / 100.f * UU, InstigatorController.Get(), this, WeaponName);
-	// ONSAVRiLRocket.Explode: Spawn(class'ONSAVRiLRocketExplosion', ..., Location, rotator(vect(0,0,1)))
-	if (!ArenaUE2Effects::SpawnEmitter(GetWorld(), TEXT("Onslaught.ONSAVRiLRocketExplosion"), At, FRotator(90.f, 0.f, 0.f)))
+	ArenaDamage::ApplyRadialDamage(GetWorld(), At, 125.f, 150.f * UU, 50000.f / 100.f * UU, InstigatorController.Get(), this, WeaponName, 1.f, nullptr, RocketDamage);
+	using EHappens = UArenaScriptEffects::EHappens;
+	const AActor* Other = Hit ? Hit->GetActor() : nullptr;
+	const bool bTouch = ArenaHits::IsPawn(Other) || Cast<AArenaONS_PowerNode>(Other);
+	int32 Script = 0;
+	if (!HappenTo(*this, TEXT("Onslaught.ONSAVRiLRocket"), !Hit ? EHappens::Explode : bTouch && !ArenaHitBoxes::IsWall(Other) ? EHappens::Touch : EHappens::Wall, At,
+		Hit ? FVector(Hit->ImpactNormal) : FVector::UpVector, GetVelocityCm(), Other, InstigatorController.Get(), false, Script))
 	{
 		ArenaFX::SpawnExplosion(GetWorld(), At, FLinearColor(1.f, 0.6f, 0.3f), 300.f, TEXT("Explosion.Rocket"));
+		PlayArtSound(this, TEXT("Sounds/WeaponSounds/BaseImpactAndExplosions_BExplosion3"), 0.75f);
 	}
-	PlayArtSound(this, TEXT("Sounds/WeaponSounds/BaseImpactAndExplosions_BExplosion3"), 1.f);
 	Destroy();
 }
 
@@ -1104,10 +1167,23 @@ void AArenaStickyGrenade::Launch(AWeap_StickyLauncher* InLauncher, AController* 
 	{
 		Collision->IgnoreActorWhenMoving(P, true);
 	}
-	Mesh = AddArtMesh(this, Collision, TEXT("StaticMeshes/VMWeaponsSM/PlayerWeaponsGroup_VMGrenade"), 12.f, FLinearColor(0.4f, 0.45f, 0.3f));
-	// ONSGrenadeBeaconRed / Blue
 	const int32 Team = TeamOf(InInstigator);
-	Beacon->SetLightColor(Team == 1 ? FLinearColor(0.3f, 0.45f, 1.f) : FLinearColor(1.f, 0.3f, 0.25f));
+	UArenaProjectileLook::FShot Shot;
+	Shot.From = InstigatorPawn.Get();
+	Shot.bOwn = InstigatorPawn.IsValid() && InstigatorPawn->IsLocallyControlled() && InstigatorPawn->IsPlayerControlled();
+	Shot.Team = Team;
+	Look = UArenaProjectileLook::Create(*this, GrenadeClass, Shot);
+	if (!Look)
+	{
+		Mesh = AddArtMesh(this, Collision, TEXT("StaticMeshes/VMWeaponsSM/PlayerWeaponsGroup_VMGrenade"), 12.f, FLinearColor(0.4f, 0.45f, 0.3f));
+		Beacon->SetLightColor(Team == 1 ? FLinearColor(0.3f, 0.45f, 1.f) : FLinearColor(1.f, 0.3f, 0.25f));
+	}
+	Beacon->SetVisibility(!Look);
+}
+
+bool AArenaStickyGrenade::Happen(UArenaScriptEffects::EHappens What, const FVector& Normal, const AActor* Other, bool bGoesOn, UArenaScriptEffects::FAfter* After)
+{
+	return HappenTo(*this, GrenadeClass, What, GetActorLocation(), Normal, Velocity, Other, InstigatorController.Get(), bGoesOn, Script, After);
 }
 
 void AArenaStickyGrenade::Tick(float DeltaSeconds)
@@ -1119,13 +1195,10 @@ void AArenaStickyGrenade::Tick(float DeltaSeconds)
 	}
 	if (StuckTo.IsValid())
 	{
-		// PawnBaseDied: the pawn it sticks to is dead -> fall off
-		if (const AArenaCharacter* C = Cast<AArenaCharacter>(StuckTo.Get()))
+		// (PawnBaseDied)
+		if (const AArenaCharacter* C = Cast<AArenaCharacter>(StuckTo.Get()); C && C->IsDead())
 		{
-			if (C->IsDead())
-			{
-				UnStick();
-			}
+			Explode();
 		}
 		return;
 	}
@@ -1138,7 +1211,7 @@ void AArenaStickyGrenade::Tick(float DeltaSeconds)
 		return;
 	}
 	// ONSGrenadeProjectile PHYS_Falling: the volume's gravity, FluidFriction and TerminalVelocity (UE2 physFalling)
-	Velocity = ArenaWorldZones::NewFallVelocity(GetWorld(), GetActorLocation(), Velocity, ArenaTuning::GravityScale, DeltaSeconds);
+	Velocity = ArenaWorldZones::NewFallVelocity(GetWorld(), GetActorLocation(), Velocity, ArenaTuning::BounceGravityScale, DeltaSeconds);
 	FHitResult Hit;
 	SetActorLocation(GetActorLocation() + Velocity * DeltaSeconds, true, &Hit);
 	if (Hit.bBlockingHit)
@@ -1152,15 +1225,16 @@ void AArenaStickyGrenade::Tick(float DeltaSeconds)
 		// ONSGrenadeProjectile.HitWall: DampenFactor 0.5 along the normal, DampenFactorParallel 0.8
 		const FVector N = Hit.ImpactNormal;
 		const FVector VNorm = FVector::DotProduct(Velocity, N) * N;
-		Velocity = -VNorm * 0.5f + (Velocity - VNorm) * 0.8f;
-		if (Velocity.Size() < 40.f * UU)
+		const FVector Off = -VNorm * 0.5f + (Velocity - VNorm) * 0.8f;
+		if (!Happen(UArenaScriptEffects::EHappens::Wall, N, nullptr, true) && Off.Size() > 250.f * UU)
 		{
-			bResting = true;
-			Velocity = FVector::ZeroVector;
+			PlayArtSound(this, TEXT("Sounds/WeaponSounds/PGrenFloor1_P1GrenFloor1"), 0.3f);
 		}
-		else if (Velocity.Size() > 250.f * UU)
+		bResting = Off.Size() < 40.f * UU;
+		Velocity = bResting ? FVector::ZeroVector : Off;
+		if (Look)
 		{
-			PlayArtSound(this, TEXT("Sounds/WeaponSounds/PGrenFloor1_P1GrenFloor1"), 0.6f);
+			Look->HitWall(bResting, N);
 		}
 		return;
 	}
@@ -1191,6 +1265,14 @@ void AArenaStickyGrenade::Tick(float DeltaSeconds)
 
 void AArenaStickyGrenade::Stick(AActor* Other)
 {
+	if (!Happen(UArenaScriptEffects::EHappens::Touch, FVector::UpVector, Other, true))
+	{
+		PlayArtSound(this, TEXT("Sounds/MenuSounds/Select3"), 0.75f);
+	}
+	if (Look)
+	{
+		Look->HitWall(true, FVector::UpVector);
+	}
 	StuckTo = Other;
 	bResting = true;
 	Velocity = FVector::ZeroVector;
@@ -1200,13 +1282,16 @@ void AArenaStickyGrenade::Stick(AActor* Other)
 	}
 	Collision->SetCollisionResponseToChannel(ECC_WorldStatic, ECR_Ignore);
 	Collision->SetCollisionResponseToChannel(ECC_WorldDynamic, ECR_Ignore);
-	PlayArtSound(this, TEXT("Sounds/WeaponSounds/BaseGunTech_BGrenfloor1"), 0.8f);
 }
 
 void AArenaStickyGrenade::UnStick()
 {
 	IgnoreActor = StuckTo.Get();
 	StuckTo.Reset();
+	if (UArenaScriptEffects* Effects = Script ? UArenaScriptEffects::Get(this) : nullptr)
+	{
+		Effects->Drop(Script); // (what stood for it there still sticks)
+	}
 	DetachFromActor(FDetachmentTransformRules::KeepWorldTransform);
 	Velocity = FVector::ZeroVector;
 	bResting = false;
@@ -1230,6 +1315,10 @@ float AArenaStickyGrenade::TakeDamage(float DamageAmount, FDamageEvent const& Da
 			return DamageAmount;
 		}
 	}
+	else if (const AActor* From = IgnoreActor.Get(); From && FVector::Dist(From->GetActorLocation(), GetActorLocation()) < 175.f * UU)
+	{
+		return 0.f; // (just knocked off something)
+	}
 	Explode();
 	return DamageAmount;
 }
@@ -1244,18 +1333,21 @@ void AArenaStickyGrenade::Explode()
 	const FVector At = GetActorLocation();
 	SetActorEnableCollision(false);
 	// Damage 100, DamageRadius 175 UU, MomentumTransfer 50000
-	ArenaDamage::ApplyRadialDamage(GetWorld(), At, 100.f, 175.f * UU, 50000.f / 100.f * UU, InstigatorController.Get(), this, WeaponName);
-	// ONSGrenadeProjectile.Destroyed: Spawn(class'ONSGrenadeExplosionEffect', ..., Location, rotator(vect(0,0,1)))
-	if (!ArenaUE2Effects::SpawnEmitter(GetWorld(), TEXT("Onslaught.ONSGrenadeExplosionEffect"), At, FRotator(90.f, 0.f, 0.f)))
+	ArenaDamage::ApplyRadialDamage(GetWorld(), At, 100.f, 175.f * UU, 50000.f / 100.f * UU, InstigatorController.Get(), this, WeaponName, 1.f, nullptr, GrenadeDamage);
+	if (!Happen(UArenaScriptEffects::EHappens::Explode, FVector::UpVector, nullptr, false))
 	{
 		ArenaFX::SpawnExplosion(GetWorld(), At, FLinearColor(1.f, 0.6f, 0.3f), 350.f, TEXT("Explosion.Grenade"));
+		PlayArtSound(this, TEXT("Sounds/WeaponSounds/BaseImpactAndExplosions_BExplosion3"), 0.75f);
 	}
-	PlayArtSound(this, TEXT("Sounds/WeaponSounds/BaseImpactAndExplosions_BExplosion3"), 1.f);
 	Destroy();
 }
 
 void AArenaStickyGrenade::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	if (UArenaScriptEffects* Effects = Script ? UArenaScriptEffects::Get(this) : nullptr)
+	{
+		Effects->Drop(Script);
+	}
 	if (AWeap_StickyLauncher* L = Launcher.Get())
 	{
 		L->NotifyGrenadeGone(this);
@@ -1352,7 +1444,7 @@ void AArenaCrawlerMine::SetScurryTarget(const FVector& Location)
 		return;
 	}
 	TargetLoc = Location + FMath::VRand() * float(FMath::RandRange(0, 249)) * UU;
-	if (State != EState::Flying)
+	if (State != EState::Flying && State != EState::ScurryToTargetLoc)
 	{
 		GotoState(EState::ScurryToTargetLoc);
 	}
@@ -1457,7 +1549,7 @@ void AArenaCrawlerMine::Tick(float DeltaSeconds)
 	case EState::Flying:
 	{
 		// ONSMineProjectile PHYS_Falling: the volume's gravity, FluidFriction and TerminalVelocity (UE2 physFalling)
-		Velocity = ArenaWorldZones::NewFallVelocity(GetWorld(), GetActorLocation(), Velocity, ArenaTuning::GravityScale, DeltaSeconds);
+		Velocity = ArenaWorldZones::NewFallVelocity(GetWorld(), GetActorLocation(), Velocity, ArenaTuning::BounceGravityScale, DeltaSeconds);
 		FHitResult Hit;
 		SetActorLocation(GetActorLocation() + Velocity * DeltaSeconds, true, &Hit);
 		if (Hit.bBlockingHit)
@@ -1468,7 +1560,7 @@ void AArenaCrawlerMine::Tick(float DeltaSeconds)
 				FRotator R = Hit.ImpactNormal.Rotation();
 				R.Pitch -= 90.f;
 				SetActorRotation(FRotator(0.f, GetActorRotation().Yaw, 0.f));
-				PlayArtSound(this, TEXT("Sounds/WeaponSounds/BaseGunTech_BGrenfloor1"), 0.6f);
+				PlayArtSound(this, TEXT("Sounds/WeaponSounds/BaseGunTech_BGrenfloor1"), 0.3f); // (ImpactSound)
 				GotoState(EState::OnGround);
 				PlayAnim(TEXT("CloseDown"), false, 1.f); // OnGround: Sleep(0.4) CloseDown
 			}
@@ -1642,13 +1734,13 @@ void AArenaCrawlerMine::BlowUp()
 	LastBlowUpLocation = At;
 	SetActorEnableCollision(false);
 	// Damage 95, DamageRadius 250 UU, MomentumTransfer 50000
-	ArenaDamage::ApplyRadialDamage(GetWorld(), At, 95.f, 250.f * UU, 50000.f / 100.f * UU, InstigatorController.Get(), this, WeaponName);
-	// ONSMineProjectile.Destroyed: Spawn(class'ONSGrenadeExplosionEffect', ..., Location, rotator(vect(0,0,1)))
-	if (!ArenaUE2Effects::SpawnEmitter(GetWorld(), TEXT("Onslaught.ONSGrenadeExplosionEffect"), At, FRotator(90.f, 0.f, 0.f)))
+	ArenaDamage::ApplyRadialDamage(GetWorld(), At, 95.f, 250.f * UU, 50000.f / 100.f * UU, InstigatorController.Get(), this, WeaponName, 1.f, nullptr, MineDamage);
+	int32 Script = 0;
+	if (!HappenTo(*this, TEXT("Onslaught.ONSMineProjectile"), UArenaScriptEffects::EHappens::BlowUp, At, FVector::UpVector, Velocity, nullptr, InstigatorController.Get(), false, Script))
 	{
 		ArenaFX::SpawnExplosion(GetWorld(), At, FLinearColor(1.f, 0.55f, 0.25f), 400.f, TEXT("Explosion.Grenade"));
+		PlayArtSound(this, TEXT("Sounds/WeaponSounds/RocketLauncher_RocketLauncherFire"), 0.3f);
 	}
-	PlayArtSound(this, TEXT("Sounds/WeaponSounds/RocketLauncher_RocketLauncherFire"), 0.8f);
 	Destroy();
 }
 

@@ -36,7 +36,8 @@ EUSClassSupport USGetClassSupport(FUSClass* C, FString& OutReason)
 		{ TEXT("Projectile"), TEXT("script projectiles") }, { TEXT("HUD"), TEXT("script HUDs") }, { TEXT("Emitter"), TEXT("script particle effects") },
 		{ TEXT("xPickUpBase"), TEXT("script pickup bases") }, { TEXT("Mover"), TEXT("script movers") },
 		{ TEXT("NavigationPoint"), TEXT("script navigation points and teleporters") }, { TEXT("Brush"), TEXT("script volumes and brushes") },
-		{ TEXT("Light"), TEXT("script lights") }, { TEXT("ScoreBoard"), TEXT("script scoreboards") } };
+		{ TEXT("Light"), TEXT("script lights") }, { TEXT("ScoreBoard"), TEXT("script scoreboards") },
+		{ TEXT("xTeamBanner"), TEXT("script team banners") }, { TEXT("uTeamBanner"), TEXT("script team banners") } };
 	auto ChainHas = [C](FName N)
 	{
 		int32 Guard = 0;

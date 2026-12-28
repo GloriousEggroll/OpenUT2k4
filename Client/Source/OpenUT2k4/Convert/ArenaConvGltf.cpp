@@ -137,6 +137,10 @@ int32 FConvGltf::AddPrimitiveList(const FString& MeshName, const TArray<FConvPri
 		{
 			Attrs.Set(TEXT("TEXCOORD_0"), Accessor(P.UVs.GetData(), N, 2, GL_FLOAT, TEXT("VEC2"), ARRAY_BUFFER, false, true));
 		}
+		if (P.LightUVs.Num() == N * 2)
+		{
+			Attrs.Set(TEXT("TEXCOORD_1"), Accessor(P.LightUVs.GetData(), N, 2, GL_FLOAT, TEXT("VEC2"), ARRAY_BUFFER, false, true));
+		}
 		int32 IAcc;
 		if (N < 65536)
 		{

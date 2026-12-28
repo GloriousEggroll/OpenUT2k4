@@ -2,11 +2,11 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
+#include "ArenaSkybox.h"
 #include "ArenaUE2World.h"
 #include "ArenaMover.generated.h"
 
-class UStaticMeshComponent;
-class UAudioComponent;
+class AArenaAmbientSound;
 class USoundBase;
 class APawn;
 
@@ -48,10 +48,9 @@ class OPENUT2K4_API AArenaMover : public AActor, public IArenaUE2Actor
 public:
 	AArenaMover();
 
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Mesh;
+	UPROPERTY(VisibleAnywhere) TObjectPtr<UArenaMapMeshComponent> Mesh;
 	/** The mesh's UE2 collision model (never drawn), when it has one: players collide with it instead of Mesh. */
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> CollisionModel;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UAudioComponent> AmbientAudio;
 
 	// ---- UE2 Mover ----
 	UPROPERTY(VisibleAnywhere, Category = UE2) EArenaMoverState InitialState = EArenaMoverState::BumpOpenTimed;
@@ -81,7 +80,12 @@ public:
 	UPROPERTY(VisibleAnywhere, Category = UE2) TObjectPtr<USoundBase> OpenedSound;
 	UPROPERTY(VisibleAnywhere, Category = UE2) TObjectPtr<USoundBase> ClosingSound;
 	UPROPERTY(VisibleAnywhere, Category = UE2) TObjectPtr<USoundBase> ClosedSound;
-	UPROPERTY(VisibleAnywhere, Category = UE2) TObjectPtr<USoundBase> MoveAmbientSound;
+	/** Heard while it moves ("Package.Group.Name"). */
+	UPROPERTY(VisibleAnywhere, Category = UE2) FString MoveAmbientSound;
+	/** Actor.SoundRadius, SoundVolume and SoundPitch, of all of them. */
+	UPROPERTY(VisibleAnywhere, Category = UE2) float SoundRadius = 64.f;
+	UPROPERTY(VisibleAnywhere, Category = UE2) uint8 SoundVolume = 228;
+	UPROPERTY(VisibleAnywhere, Category = UE2) uint8 SoundPitch = 64;
 	UPROPERTY(VisibleAnywhere, Category = UE2) FName Tag;
 	UPROPERTY(VisibleAnywhere, Category = UE2) FName Event;
 	UPROPERTY(VisibleAnywhere, Category = UE2) FName OpeningEvent;
@@ -110,6 +114,8 @@ public:
 	 */
 	void SetNetMove(int32 NewKey, int32 PrevKey, float InAlpha, float InRate);
 	void SetNetRest(const FVector& Location, const FRotator& Rotation);
+	/** Its script shows and hides it (bHidden), where that runs (ArenaCinematic.h). */
+	void SetShown(bool bShown) { Mesh->SetVisibility(bShown); }
 	/**
 	 * Hosting for UT2004 clients (Net/UE2Server*): the move in progress as UE2's Mover replicates it (SimOldPos /
 	 * SimOldRot = where it started, SimInterpolate = alpha, rate and keys). OutSerial counts the moves started.
@@ -150,6 +156,7 @@ protected:
 	void InterpolateTo(int32 NewKey, float Time);
 	void FinishedInterpolation();
 	void PlayMoverSound(USoundBase* Sound);
+	void SetHumming(bool bOn);
 	FTransform PoseAt(const FVector& Loc, const FRotator& Rot) const;
 	void ApplyPose(const FVector& Loc, const FRotator& Rot);
 	/** True when the pose at Loc / Rot would push into a pawn that does not ride the mover. */
@@ -160,6 +167,7 @@ protected:
 	void HandleEncroach(APawn* Other);
 	void ScanPawns();
 
+	TWeakObjectPtr<AArenaAmbientSound> Hum;
 	FArenaUE2ActorDesc MeshDesc;
 	FVector CurLoc = FVector::ZeroVector;
 	FRotator CurRot = FRotator::ZeroRotator;
@@ -184,4 +192,18 @@ protected:
 	bool bNetDriven = false;
 	/** Moves started (GetNetMoveState). */
 	int32 NetMoveSerial = 0;
+};
+
+/** Something of a map that is no actor here (a projector, a corona) and rides on the mover its AttachTag names. */
+struct FArenaMoverRide
+{
+	FName AttachTag;
+
+	/** Frame: where it is now, moved on with the mover. False without such a mover. */
+	bool Follow(const UWorld* World, FTransform& Frame);
+
+private:
+	TWeakObjectPtr<const AArenaMover> Mover;
+	FTransform Offset;
+	bool bLooked = false;
 };

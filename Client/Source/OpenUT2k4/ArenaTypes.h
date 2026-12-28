@@ -118,6 +118,10 @@ struct FArenaProjectileParams
 	UPROPERTY(EditAnywhere) FString WeaponName;
 	/** Imported-art look (ArenaArtFX projectile table, e.g. "Rocket"); none or missing art = procedural glow. */
 	UPROPERTY(EditAnywhere) FName Style = NAME_None;
+	/** The UE2 class it looks like in flight (UArenaProjectileLook), empty: the one behind Style. */
+	UPROPERTY(EditAnywhere) FString UE2Class;
+	/** LinkProjectile.Links. */
+	UPROPERTY(EditAnywhere) int32 Links = 0;
 
 	// ---- UT2004 projectile behaviour (all off by default) ----
 	/** Special behaviour of a UT2004 projectile class. */
@@ -137,6 +141,8 @@ struct FArenaProjectileParams
 	UPROPERTY(EditAnywhere) float ComboMomentum = 0.f;
 	/** Bio: goop level (damage BaseDamage + Damage x level, radius and momentum x sqrt(level)). */
 	UPROPERTY(EditAnywhere) int32 GoopLevel = 1;
+	/** Its script set that level (a charged shot), so its light is that of the level. */
+	UPROPERTY(EditAnywhere) bool bGoopSet = false;
 	UPROPERTY(EditAnywhere) float BaseDamage = 0.f;
 	/** Homing target (seeking rockets). */
 	TWeakObjectPtr<AActor> SeekTarget;
@@ -262,6 +268,8 @@ namespace ArenaTuning
 {
 	/** UE2 gravity -950 UU/s^2 = -1900 cm/s^2 against our world gravity of -980. */
 	static constexpr float GravityScale = 1900.f / 980.f;
+	/** UE2's PHYS_Falling pulls what has bBounce with half of that (measured in UT2004): grenades, flak chunks, mines, the translocator's disc. */
+	static constexpr float BounceGravityScale = GravityScale * 0.5f;
 	/** xPawn GroundSpeed / AirSpeed 440. */
 	static constexpr float GroundSpeed = 880.f;
 	/** xPawn WaterSpeed 220. */

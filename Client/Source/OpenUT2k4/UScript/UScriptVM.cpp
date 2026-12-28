@@ -2,6 +2,7 @@
 
 #include "UScriptCore.h"
 #if OPENUT2K4_USCRIPT_ENABLED
+#include "UScriptPresentation.h"
 #include "UScriptRuntime.h"
 #include "UScriptWorld.h"
 
@@ -1981,10 +1982,21 @@ void USVM::ProcessState(FUSObject* Self, float DeltaSeconds)
 	{
 		switch (SF->LatentAction)
 		{
+		case USLatent::FinishAnim:
+			// (one that begins again and again has no end to wait for)
+			if (const USPresentation::FAnim* Anim = USPresentation::FindAnim(Self); !Anim || !Anim->bPlaying || Anim->bLoop)
+			{
+				SF->LatentAction = 0;
+			}
+			break;
+		case USLatent::FinishInterpolation:
+			if (!Self->World || !Self->World->IsInterpolating(Self))
+			{
+				SF->LatentAction = 0;
+			}
+			break;
 		case USLatent::Sleep:
 		case USLatent::Generic:
-		case USLatent::FinishAnim:
-		case USLatent::FinishInterpolation:
 		case USLatent::MoveTo:
 			SF->LatentFloat -= DeltaSeconds;
 			if (SF->LatentFloat <= 0.f)

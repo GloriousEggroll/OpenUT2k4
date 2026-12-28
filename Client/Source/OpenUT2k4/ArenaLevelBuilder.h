@@ -191,6 +191,8 @@ protected:
 	AArenaPickup* AddPickup(const FVector& FloorLocation, int32 PickupType, TSubclassOf<class AArenaWeapon> WeaponClass = nullptr);
 	/** UE2Pad: the map's UE2 jump pad (trigger cylinder, JumpVelocity), null for generated pads. */
 	AArenaJumpPad* AddJumpPad(const FVector& FloorLocation, const FVector& Target, float ApexHeight = 400.f, const ArenaUE2World::FJumpPadInfo* UE2Pad = nullptr);
+	/** The sparks over the pickup bases and the glow of the weapon lockers the map draws (MapBases: by UE2 name), or none of it in InstaGib. */
+	void BuildPickupBases(const TSharedPtr<class FJsonObject>& Root, const TMap<FName, AActor*>& MapBases);
 	/** Asks the game rules whether a pickup may be placed (instagib, modes without pickups). */
 	bool IsPickupAllowed(int32 PickupType, TSubclassOf<class AArenaWeapon> WeaponClass) const;
 	/** Anchors from flag bases and raw markers. */

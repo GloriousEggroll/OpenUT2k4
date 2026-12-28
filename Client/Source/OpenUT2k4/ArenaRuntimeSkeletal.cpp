@@ -1,4 +1,5 @@
 #include "ArenaRuntimeSkeletal.h"
+#include "ArenaUE2World.h"
 #include "OpenUT2k4.h"
 #include "ArenaHitchLog.h"
 #include "ArenaContent.h"
@@ -460,6 +461,11 @@ namespace ArenaRuntimeSkeletalPrivate
 		TMap<FString, FSeqRef> SeqByRel;               // lower "<Folder>/<Set>_<Seq>"
 
 		TMap<FString, TStrongObjectPtr<USkeletalMesh>> Meshes;   // lower object path (nullptr = failed)
+		TMap<const USkinnedAsset*, double> RenderRadius;         // of Meshes, UE2 units
+		TMap<const USkinnedAsset*, FVector> RenderCenter;        // of Meshes, cm
+		TMap<const USkinnedAsset*, double> MeshScale;            // of Meshes
+		TMap<const USkinnedAsset*, TArray<ArenaRuntimeSkeletal::FHitBox>> HitBoxes; // of Meshes
+		TMap<const USkinnedAsset*, TArray<FBox3f>> BoneParts; // of Meshes: what each bone moves, in its frame
 		TMap<FString, TStrongObjectPtr<USkeleton>> Skeletons;    // group key
 		TMap<FString, FString> MeshGroup;                        // lower object path -> group key actually used
 		TMap<int32, TMap<FString, TStrongObjectPtr<UArenaRuntimeAnimSequence>>> SetSequences; // set -> lower seq name
@@ -688,21 +694,22 @@ namespace ArenaRuntimeSkeletalPrivate
 			}
 		}
 
-		// ---- material slots: distinct section materials in first-use order (importer: S0, S1, ...) ----
-		// Sections without a material (None: the skin comes from the character record, xPawn Skins[0] / Skins[1])
-		// keep a slot each, so slot = UE2 material index and body and face can be skinned separately.
+		// ---- material slots: slot = UE2 material index, so an actor's Skins[i] dress slot i (parts that share a material stay apart) ----
 		const TArray<TSharedPtr<FJsonValue>>& Sections = Arr(Meta, TEXT("sections"));
-		TArray<FString> SectionKeys;
+		const TArray<TSharedPtr<FJsonValue>>& MeshMaterials = Arr(Meta, TEXT("materials"));
+		TArray<FString> SlotMaterials;
+		for (const TSharedPtr<FJsonValue>& V : MeshMaterials)
+		{
+			SlotMaterials.Add(V.IsValid() ? V->AsString() : FString());
+		}
+		TArray<int32> SectionSlots;
 		for (const TSharedPtr<FJsonValue>& V : Sections)
 		{
 			const TSharedPtr<FJsonObject> Sec = V.IsValid() ? V->AsObject() : nullptr;
-			const FString M = StrField(Sec, TEXT("material"));
-			SectionKeys.Add(M.IsEmpty() || M == TEXT("None") ? FString::Printf(TEXT("None#%d"), IntField(Sec, TEXT("index"))) : M);
-		}
-		TArray<FString> SlotMaterials;
-		for (const FString& Key : SectionKeys)
-		{
-			SlotMaterials.AddUnique(Key);
+			const int32 Slot = FMath::Clamp(IntField(Sec, TEXT("index")), 0, 255);
+			SlotMaterials.SetNum(FMath::Max(SlotMaterials.Num(), Slot + 1));
+			SlotMaterials[Slot] = StrField(Sec, TEXT("material"));
+			SectionSlots.Add(Slot);
 		}
 		const TArray<TSharedPtr<FJsonValue>>& GMaterials = Arr(G.Doc, TEXT("materials"));
 
@@ -717,33 +724,33 @@ namespace ArenaRuntimeSkeletalPrivate
 		};
 		TArray<FPrim> Prims;
 		TArray<FVector3f> Positions;
+		TArray<FVector3f> OwnNormals;
 		TArray<FVector2f> UVs;
 		TArray<FSkinWeightInfo> Weights;
 		TArray<uint32> Indices;
-		// Primitives sharing a material become one render section (as the editor import does): emit them in slot order
-		// and extend the previous section while the slot stays the same.
+		// One render section per slot: emit the primitives in slot order and extend the previous section while the slot
+		// stays the same.
 		const TArray<TSharedPtr<FJsonValue>>& GPrims = Arr(GMesh, TEXT("primitives"));
 		TArray<TPair<int32, int32>> PrimOrder; // (slot, primitive)
 		for (int32 p = 0; p < GPrims.Num(); ++p)
 		{
 			// the converter writes one primitive per section, in section order
-			if (GPrims.Num() == SectionKeys.Num())
+			if (GPrims.Num() == SectionSlots.Num())
 			{
-				PrimOrder.Add({ SlotMaterials.AddUnique(SectionKeys[p]), p });
+				PrimOrder.Add({ SectionSlots[p], p });
 				continue;
 			}
 			const TSharedPtr<FJsonObject> P = GPrims[p].IsValid() ? GPrims[p]->AsObject() : nullptr;
-			FString MatName = StrField(ObjAt(GMaterials, IntField(P, TEXT("material"))), TEXT("name"));
-			PrimOrder.Add({ SlotMaterials.AddUnique(MatName.IsEmpty() ? FString(TEXT("None")) : MatName), p });
+			PrimOrder.Add({ SlotMaterials.AddUnique(StrField(ObjAt(GMaterials, IntField(P, TEXT("material"))), TEXT("name"))), p });
 		}
 		Algo::StableSortBy(PrimOrder, [](const TPair<int32, int32>& O) { return O.Key; });
 		for (const TPair<int32, int32>& Order : PrimOrder)
 		{
 			const TSharedPtr<FJsonObject> P = GPrims[Order.Value].IsValid() ? GPrims[Order.Value]->AsObject() : nullptr;
 			const TSharedPtr<FJsonObject> Attr = P.IsValid() ? P->GetObjectField(TEXT("attributes")) : nullptr;
-			TArray<float> Pos, UV, Wt;
+			TArray<float> Pos, UV, Wt, Nrm;
 			TArray<uint32> Jt, Idx;
-			int32 NPos = 0, NUV = 0, NWt = 0;
+			int32 NPos = 0, NUV = 0, NWt = 0, NNrm = 0;
 			if (!Attr.IsValid() || !G.Read(IntField(Attr, TEXT("POSITION")), Pos, NPos) || NPos != 3 || !G.ReadUInts(IntField(P, TEXT("indices")), Idx))
 			{
 				continue;
@@ -764,9 +771,14 @@ namespace ArenaRuntimeSkeletalPrivate
 			Prim.BaseVertex = Positions.Num();
 			Prim.NumVertices = NumV;
 			Prim.BaseIndex = Indices.Num();
+			if (!G.Read(IntField(Attr, TEXT("NORMAL")), Nrm, NNrm) || NNrm != 3 || Nrm.Num() / 3 != NumV)
+			{
+				Nrm.Init(0.f, NumV * 3); // (calculated below)
+			}
 			for (int32 v = 0; v < NumV; ++v)
 			{
 				Positions.Add(FVector3f(Pos[v * 3], Pos[v * 3 + 1], Pos[v * 3 + 2]));
+				OwnNormals.Add(FVector3f(Nrm[v * 3], Nrm[v * 3 + 1], Nrm[v * 3 + 2]));
 				UVs.Add(FVector2f(UV[v * 2], UV[v * 2 + 1]));
 				FSkinWeightInfo W;
 				FMemory::Memzero(W);
@@ -828,7 +840,7 @@ namespace ArenaRuntimeSkeletalPrivate
 		}
 		const int32 NumVerts = Positions.Num();
 
-		// ---- normals (smooth, welded by position: the files carry none, the importer recomputed them) and tangents ----
+		// ---- normals (those of the file; for vertex meshes, which carry none, smooth and welded by position) and tangents ----
 		// Winding is Unreal native: cross(v1 - v0, v2 - v0) points away from the face normal.
 		TArray<FVector3f> Normals, TanX, TanY;
 		Normals.SetNumZeroed(NumVerts);
@@ -870,7 +882,11 @@ namespace ArenaRuntimeSkeletalPrivate
 			}
 			for (int32 v = 0; v < NumVerts; ++v)
 			{
-				FVector3f N = WeldNormals[WeldOf[v]].GetSafeNormal();
+				FVector3f N = OwnNormals[v].GetSafeNormal();
+				if (N.IsNearlyZero())
+				{
+					N = WeldNormals[WeldOf[v]].GetSafeNormal();
+				}
 				if (N.IsNearlyZero())
 				{
 					N = FVector3f::UpVector;
@@ -900,7 +916,7 @@ namespace ArenaRuntimeSkeletalPrivate
 		TArray<FSkeletalMaterial>& Materials = Mesh->GetMaterials();
 		for (int32 s = 0; s < SlotMaterials.Num(); ++s)
 		{
-			UMaterialInterface* Mat = ArenaRuntimeContent::LoadMaterialByObjectPath(SlotMaterials[s].StartsWith(TEXT("None#")) ? FString(TEXT("None")) : SlotMaterials[s]);
+			UMaterialInterface* Mat = ArenaRuntimeContent::LoadMaterialByObjectPath(SlotMaterials[s].IsEmpty() ? FString(TEXT("None")) : SlotMaterials[s]);
 			FSkeletalMaterial& SM = Materials.Add_GetRef(FSkeletalMaterial(Mat, FName(*FString::Printf(TEXT("S%d"), s))));
 			SM.UVChannelData.bInitialized = true;
 		}
@@ -970,6 +986,57 @@ namespace ArenaRuntimeSkeletalPrivate
 
 		Mesh->CalculateInvRefMatrices();
 		Mesh->SetImportedBounds(FBoxSphereBounds(FBox(Box)));
+		{
+			TArray<FBox3f>& Parts = S.BoneParts.Add(Mesh);
+			Parts.Init(FBox3f(ForceInit), NumBones);
+			const TArray<FMatrix44f>& ToBone = Mesh->GetRefBasesInvMatrix();
+			for (int32 v = 0; v < NumVerts; ++v)
+			{
+				for (int32 k = 0; k < 4; ++k)
+				{
+					const int32 Bone = Weights[v].InfluenceBones[k];
+					if (Weights[v].InfluenceWeights[k] > 0 && ToBone.IsValidIndex(Bone))
+					{
+						Parts[Bone] += FVector3f(ToBone[Bone].TransformPosition(Positions[v]));
+					}
+				}
+			}
+		}
+		{
+			// "render_radius": what the UE2 mesh says; older caches lack it
+			double Radius = 0.0;
+			if (!Meta.IsValid() || !Meta->TryGetNumberField(TEXT("render_radius"), Radius))
+			{
+				for (const FVector3f& P : Positions)
+				{
+					Radius = FMath::Max(Radius, double(FVector3f::Dist(P, Box.GetCenter())));
+				}
+			}
+			S.RenderRadius.Add(Mesh, Radius / ArenaUE2World::Scale);
+			double BoneScale = 0.0;
+			const TSharedPtr<FJsonObject>* Transform = nullptr;
+			if (Meta.IsValid() && Meta->TryGetObjectField(TEXT("mesh_transform"), Transform) && (*Transform)->TryGetNumberField(TEXT("bone_scale"), BoneScale) && BoneScale > 0.0)
+			{
+				S.MeshScale.Add(Mesh, BoneScale / ArenaUE2World::Scale);
+			}
+			const TSharedPtr<FJsonObject>* Collision = nullptr;
+			if (Meta.IsValid() && Meta->TryGetObjectField(TEXT("collision"), Collision))
+			{
+				for (const TSharedPtr<FJsonValue>& V : Arr(*Collision, TEXT("bone_boxes")))
+				{
+					const TSharedPtr<FJsonObject> Hit = V.IsValid() ? V->AsObject() : nullptr;
+					const TArray<double> Offset = Numbers(Hit, TEXT("offset")), Radii = Numbers(Hit, TEXT("radii"));
+					if (Offset.Num() == 3 && Radii.Num() == 3)
+					{
+						S.HitBoxes.FindOrAdd(Mesh).Add({ BoneName(StrField(Hit, TEXT("bone"))), FVector(Offset[0], Offset[1], Offset[2]), FVector(Radii[0], Radii[1], Radii[2]),
+							IntField(Hit, TEXT("block_zero_extent"), 1) != 0, IntField(Hit, TEXT("block_nonzero_extent"), 1) != 0 });
+					}
+				}
+			}
+			const TArray<TSharedPtr<FJsonValue>>& Center = Arr(Meta, TEXT("render_center"));
+			S.RenderCenter.Add(Mesh, Center.Num() == 3 ? FVector(Center[0]->AsNumber(), Center[1]->AsNumber(), Center[2]->AsNumber())
+				: FVector(Box.GetCenter()) - Mesh->GetRefSkeleton().GetRefBonePose()[0].GetLocation());
+		}
 		Mesh->SetHasVertexColors(false);
 
 		// ---- skeleton (shared per animation set) ----
@@ -1284,6 +1351,22 @@ namespace ArenaRuntimeSkeletalPrivate
 			const FName ObjName = MakeUniqueObjectName(GetTransientPackage(), UArenaRuntimeAnimSequence::StaticClass(), FName(*(SetName + TEXT("_") + AssetName(SeqName))));
 			UArenaRuntimeAnimSequence* Seq = NewObject<UArenaRuntimeAnimSequence>(GetTransientPackage(), ObjName, RF_Transient);
 			Seq->InitRuntime(Skeleton, Length, FrameRate, MoveTemp(Times), MoveTemp(Tracks));
+			for (const TSharedPtr<FJsonValue>& NV : Arr(SeqMeta, TEXT("notifies")))
+			{
+				const TSharedPtr<FJsonObject> Entry = NV.IsValid() ? NV->AsObject() : nullptr;
+				const FString Class = StrField(Entry, TEXT("object_class"));
+				if (!Class.IsEmpty())
+				{
+					// (its time is a share of all frames, the last of which only a loop plays to its end)
+					FArenaAnimNotify& Notify = Seq->UE2Notifies.AddDefaulted_GetRef();
+					Notify.Time = float(Entry->GetNumberField(TEXT("time"))) * IntField(SeqMeta, TEXT("num_frames"), 1) / FrameRate;
+					Notify.Class = FName(Class);
+					const TSharedPtr<FJsonObject>* Props = nullptr;
+					Entry->TryGetObjectField(TEXT("object_properties"), Props);
+					Notify.Props = FArenaUE2Props::Merge(Props ? *Props : nullptr, nullptr);
+				}
+			}
+			Algo::StableSortBy(Seq->UE2Notifies, &FArenaAnimNotify::Time);
 			Out.Add(SeqName.ToLower(), TStrongObjectPtr<UArenaRuntimeAnimSequence>(Seq));
 			++S.NumSequences;
 		}
@@ -1386,10 +1469,85 @@ USkeletalMesh* ArenaRuntimeSkeletal::LoadSkeletalMesh(const FString& RelativePat
 	return Obj ? GetMesh(S, *Obj) : nullptr;
 }
 
+double ArenaRuntimeSkeletal::GetRenderRadius(const USkinnedAsset* Mesh)
+{
+	const double* Found = ArenaRuntimeSkeletalPrivate::State().RenderRadius.Find(Mesh);
+	return Found ? *Found : Mesh ? Mesh->GetBounds().SphereRadius / ArenaUE2World::Scale : 0.0;
+}
+
+TConstArrayView<ArenaRuntimeSkeletal::FHitBox> ArenaRuntimeSkeletal::GetHitBoxes(const USkinnedAsset* Mesh)
+{
+	const TArray<FHitBox>* Found = ArenaRuntimeSkeletalPrivate::State().HitBoxes.Find(Mesh);
+	return Found ? TConstArrayView<FHitBox>(*Found) : TConstArrayView<FHitBox>();
+}
+
+void ArenaRuntimeSkeletal::CoverPose(USkinnedMeshComponent& Mesh)
+{
+	const USkinnedAsset* Asset = Mesh.GetSkinnedAsset();
+	const TArray<FBox3f>* Parts = ArenaRuntimeSkeletalPrivate::State().BoneParts.Find(Asset);
+	const TArray<FTransform>& Bones = Mesh.GetComponentSpaceTransforms();
+	if (!Parts || Parts->Num() != Bones.Num())
+	{
+		return;
+	}
+	FBox Pose(ForceInit);
+	for (int32 b = 0; b < Bones.Num(); ++b)
+	{
+		if ((*Parts)[b].IsValid)
+		{
+			Pose += FBox((*Parts)[b]).TransformBy(Bones[b]);
+		}
+	}
+	if (!Pose.IsValid)
+	{
+		return;
+	}
+	const FBoxSphereBounds Own = Asset->GetBounds();
+	const FVector Reach = (Pose.GetCenter() - Own.Origin).GetAbs() + Pose.GetExtent(), Has = Own.BoxExtent.ComponentMax(FVector(1.0));
+	const float Share = FMath::Max(1.f, float((Reach / Has).GetMax()));
+	// (in steps, it is told to the renderer each time)
+	if (Share > Mesh.BoundsScale || Share < Mesh.BoundsScale * 0.5f)
+	{
+		Mesh.SetBoundsScale(Share > 1.f ? Share * 1.2f : 1.f);
+	}
+}
+
+double ArenaRuntimeSkeletal::GetMeshScale(const USkinnedAsset* Mesh)
+{
+	const double* Found = ArenaRuntimeSkeletalPrivate::State().MeshScale.Find(Mesh);
+	return Found ? *Found : 1.0;
+}
+
+FVector ArenaRuntimeSkeletal::GetAttachOffset(const FVector& RelativeLocation, const USceneComponent& Carrier, bool bOnBone)
+{
+	const USkinnedMeshComponent* Skinned = bOnBone ? Cast<USkinnedMeshComponent>(&Carrier) : nullptr;
+	return RelativeLocation * ArenaUE2World::Scale * (Skinned ? GetMeshScale(Skinned->GetSkinnedAsset()) : 1.0);
+}
+
+FTransform ArenaRuntimeSkeletal::GetBoneFrame(const USceneComponent& Carrier, FName Bone)
+{
+	const USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(&Carrier);
+	FTransform Out = Carrier.GetSocketTransform(Bone);
+	Out.SetScale3D(Carrier.GetComponentScale() * (Skinned ? GetMeshScale(Skinned->GetSkinnedAsset()) : 1.0));
+	return Out;
+}
+
+FVector ArenaRuntimeSkeletal::GetRenderCenter(const USkinnedAsset* Mesh)
+{
+	const FVector* Found = ArenaRuntimeSkeletalPrivate::State().RenderCenter.Find(Mesh);
+	return Found ? *Found : Mesh ? Mesh->GetBounds().Origin - Mesh->GetRefSkeleton().GetRefBonePose()[0].GetLocation() : FVector::ZeroVector;
+}
+
 USkeletalMesh* ArenaRuntimeSkeletal::LoadSkeletalMeshByObjectPath(const FString& ObjectPath)
 {
 	using namespace ArenaRuntimeSkeletalPrivate;
 	return GetMesh(Index(), ObjectPath.ToLower());
+}
+
+bool ArenaRuntimeSkeletal::IsVertexMesh(const FString& ObjectPath)
+{
+	const ArenaRuntimeSkeletalPrivate::FMeshInfo* Info = ArenaRuntimeSkeletalPrivate::Index().MeshByObject.Find(ObjectPath.ToLower());
+	return Info && Info->bVertMesh;
 }
 
 USkeleton* ArenaRuntimeSkeletal::LoadSkeleton(const FString& RelativePath)

@@ -80,7 +80,8 @@ void AArenaONS_VehicleFactory::BeginPlay()
 		Hologram = NewObject<USkeletalMeshComponent>(this);
 		Hologram->SetSkeletalMeshAsset(Model);
 		Hologram->SetupAttachment(RootComponent);
-		Hologram->SetRelativeLocation(FVector(0.f, 0.f, Height) + (Art ? Art->MeshOffset : FVector::ZeroVector));
+		Hologram->SetRelativeLocation(FVector(0.f, 0.f, Height + (Art ? Art->MeshOffset.Z : 0.0)));
+		Hologram->SetRelativeScale3D(FVector(Art ? Art->Scale : 1.f));
 		Hologram->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 		Hologram->SetCanEverAffectNavigation(false);
 		Hologram->SetCastShadow(false);
@@ -150,6 +151,9 @@ bool AArenaONS_VehicleFactory::FindSpawnTransform(FTransform& Out) const
 	const float Lift = S.HalfExtent.Z + S.RestLength * (1.f - S.RestCompression) + S.WheelRadius + 15.f;
 	FCollisionQueryParams QP(SCENE_QUERY_STAT(ArenaONSFactory), false, this);
 	const FCollisionShape Box = FCollisionShape::MakeBox(S.HalfExtent + FVector(10.f, 10.f, 5.f));
+	// UT2004 puts the origin of the vehicle's mesh here; ours is the middle of its box
+	const ArenaArtVehicles::FVehicleArt* Art = ArenaArtVehicles::IsAvailable(VehicleType) ? ArenaArtVehicles::Find(VehicleType) : nullptr;
+	const FVector Middle = Art ? FVector(-Art->MeshOffset.X, -Art->MeshOffset.Y, 0.0) : FVector::ZeroVector;
 
 	// Spiral of candidates around the bay
 	TArray<FVector> Offsets = { FVector::ZeroVector };
@@ -164,7 +168,7 @@ bool AArenaONS_VehicleFactory::FindSpawnTransform(FTransform& Out) const
 	}
 	for (const FVector& Off : Offsets)
 	{
-		const FVector P = Base + Rot.RotateVector(Off);
+		const FVector P = Base + Rot.RotateVector(Off + Middle);
 		FHitResult Floor;
 		if (!World->LineTraceSingleByChannel(Floor, P + FVector(0.f, 0.f, 300.f), P - FVector(0.f, 0.f, 800.f), ECC_Visibility, QP) || Floor.ImpactNormal.Z < 0.7f)
 		{
@@ -179,6 +183,14 @@ bool AArenaONS_VehicleFactory::FindSpawnTransform(FTransform& Out) const
 		return true;
 	}
 	return false;
+}
+
+bool AArenaONS_VehicleFactory::ShowBuild(int32 Team) const
+{
+	// ONSVehicleFactory.SpawnBuildEffect
+	const ArenaArtVehicles::FVehicleArt* Art = ArenaArtVehicles::IsAvailable(VehicleType) ? ArenaArtVehicles::Find(VehicleType) : nullptr;
+	return Art && Art->BuildEffect && UArenaScriptEffects::SpawnAt(this, FString(Art->BuildEffect) + (Team == 0 ? TEXT("Red") : TEXT("Blue")), GetActorLocation(),
+		FRotator(0.f, GetActorRotation().Yaw, 0.f));
 }
 
 AArenaONS_Vehicle* AArenaONS_VehicleFactory::SpawnVehicle()
@@ -209,7 +221,11 @@ AArenaONS_Vehicle* AArenaONS_VehicleFactory::SpawnVehicle()
 	V->InitVehicle(VehicleType, T, this);
 	V->FinishSpawning(Xf);
 	Vehicle = V;
-	ArenaFX::SpawnImpact(World, Xf.GetLocation(), FVector::UpVector, ArenaTeam::Color(T), 120.f, TEXT("Impact.ShockBall"));
+	if (BuildStart <= 0.0 && !ArenaArtVehicles::IsAvailable(VehicleType))
+	{
+		ArenaFX::SpawnImpact(World, Xf.GetLocation(), FVector::UpVector, ArenaTeam::Color(T), 120.f, TEXT("Impact.ShockBall"));
+	}
+	BuildStart = 0.0;
 	UE_LOG(LogOpenUT2k4, Log, TEXT("ONS: spawned %s for team %d at %s"), *V->GetVehicleName(), T, *Xf.GetLocation().ToCompactString());
 	return V;
 }
@@ -265,7 +281,18 @@ void AArenaONS_VehicleFactory::Tick(float DeltaSeconds)
 		// Abandoned far away for a long time: count it as lost.
 		return;
 	}
-	if (T >= 0 && Now >= NextSpawnTime)
+	if (T < 0)
+	{
+		BuildStart = 0.0;
+		return;
+	}
+	// (ONSVehicleFactory.PreSpawnEffectTime, also for the first one)
+	constexpr float BuildTime = 2.f;
+	if (BuildStart <= 0.0 && Now >= NextSpawnTime - BuildTime && ShowBuild(T))
+	{
+		BuildStart = Now;
+	}
+	if (Now >= NextSpawnTime && (BuildStart <= 0.0 || Now >= BuildStart + BuildTime))
 	{
 		SpawnVehicle();
 	}

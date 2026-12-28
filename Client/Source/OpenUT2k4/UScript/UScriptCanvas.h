@@ -47,5 +47,7 @@ namespace USCanvas
 	IUSCanvasBackend* GetBackend();
 	/** Draw calls and text calls since the last reset (statistics). */
 	int32 GetDrawCount();
+	/** Script drew this actor (DrawActor) since the last reset. It is our renderer that shows them. */
+	bool HasDrawnActor(const FUSObject* Actor);
 	void ResetDrawCount();
 }

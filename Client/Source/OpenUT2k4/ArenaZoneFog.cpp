@@ -1,5 +1,6 @@
 #include "ArenaZoneFog.h"
 #include "OpenUT2k4.h"
+#include "ArenaBakedLight.h"
 #include "ArenaWorldZones.h"
 #include "ArenaUE2World.h"
 #include "Dom/JsonObject.h"
@@ -89,6 +90,11 @@ void UArenaZoneFogSubsystem::Tick(float DeltaTime)
 		return;
 	}
 #endif
+	if (UArenaBakedLightSubsystem* Baked = UArenaBakedLightSubsystem::IsActive(World) ? UArenaBakedLightSubsystem::Get(World) : nullptr)
+	{
+		TickBaked(*Baked, DeltaTime);
+		return;
+	}
 	// Only levels with distance fog zones need any of this (checked until the level's zones exist).
 	if (!bAnyFogZone)
 	{
@@ -178,4 +184,79 @@ void UArenaZoneFogSubsystem::Tick(float DeltaTime)
 	// UE2 fog is the flat zone colour: no sun glow or sky atmosphere light added on top
 	C->SetDirectionalInscatteringColor(FMath::Lerp(BaseDirectional, FLinearColor::Black, W));
 	C->SetSkyAtmosphereAmbientContributionColorScale(FMath::Lerp(BaseSkyAmbient, FLinearColor::Black, W));
+}
+
+void UArenaZoneFogSubsystem::TickBaked(UArenaBakedLightSubsystem& Baked, float DeltaTime)
+{
+	constexpr float FogBlendTime = 1.f;
+	UWorld* World = GetWorld();
+	const UArenaWorldZoneSubsystem* Zones = UArenaWorldZoneSubsystem::Get(World);
+	const APlayerController* PC = World->GetFirstPlayerController();
+	if (!Zones || !PC || !PC->PlayerCameraManager)
+	{
+		return;
+	}
+	const auto MakeFog = [](bool bOn, const FColor& Color, float Start, float End)
+	{
+		FUE2Fog Fog;
+		if (bOn)
+		{
+			Fog.Color = FLinearColor(Color.R / 255.f, Color.G / 255.f, Color.B / 255.f, 1.f);
+			Fog.Start = Start;
+			Fog.End = FMath::Max(End, Start + 1.f);
+		}
+		return Fog;
+	};
+	if (World->GetTimeSeconds() >= NextZoneCheck)
+	{
+		NextZoneCheck = World->GetTimeSeconds() + 2.f;
+		for (TActorIterator<AArenaZoneInfo> It(World); It; ++It)
+		{
+			if (It->IsSkyZone())
+			{
+				const FUE2Fog Sky = MakeFog(It->bDistanceFog, It->DistanceFogColor, It->DistanceFogStart, It->DistanceFogEnd);
+				Baked.SetFog(true, Sky.Color, Sky.Start, Sky.End);
+				break;
+			}
+		}
+	}
+	const FVector Camera = PC->PlayerCameraManager->GetCameraLocation();
+	const AArenaPhysicsVolume* Volume = Zones->GetPhysicsVolumeAt(Camera);
+	const AArenaZoneInfo* Zone = Zones->GetZoneAt(Camera);
+	const FUE2Fog Goal = Volume && Volume->bDistanceFog ? MakeFog(true, Volume->DistanceFogColor, Volume->DistanceFogStart, Volume->DistanceFogEnd)
+		: Zone ? MakeFog(Zone->bDistanceFog, Zone->DistanceFogColor, Zone->DistanceFogStart, Zone->DistanceFogEnd)
+		: MakeFog(bLevelFog, LevelFogColor, LevelFogStart, LevelFogEnd);
+	if (!bBakedStarted || Goal.Color != BakedGoal.Color || Goal.Start != BakedGoal.Start || Goal.End != BakedGoal.End)
+	{
+#if !UE_BUILD_SHIPPING
+		static const bool bReport = FParse::Param(FCommandLine::Get(), TEXT("ZoneFogReport"));
+		if (bReport)
+		{
+			UE_LOG(LogOpenUT2k4, Log, TEXT("ZoneFog: camera %s in zone %d (%s): colour %s, %.0f to %.0f cm"), *Camera.ToCompactString(), Zones->GetZoneNumberAt(Camera),
+				Volume && Volume->bDistanceFog ? *Volume->GetName() : Zone ? *Zone->UE2Name : TEXT("level"), *Goal.Color.ToString(), Goal.Start, Goal.End);
+		}
+#endif
+		BakedFrom = BakedFog;
+		BakedGoal = Goal;
+		BakedBlend = bBakedStarted ? 0.f : 1.f;
+	}
+	else if (BakedBlend >= 1.f)
+	{
+		return;
+	}
+	bBakedStarted = true;
+	BakedBlend = FMath::Min(1.f, BakedBlend + DeltaTime / FogBlendTime);
+	if (BakedGoal.Color.A > 0.f && BakedFrom.Color.A > 0.f)
+	{
+		BakedFog.Color = FMath::Lerp(BakedFrom.Color, BakedGoal.Color, BakedBlend);
+		BakedFog.Start = FMath::Lerp(BakedFrom.Start, BakedGoal.Start, BakedBlend);
+		BakedFog.End = FMath::Lerp(BakedFrom.End, BakedGoal.End, BakedBlend);
+	}
+	else
+	{
+		// from or to clear air
+		BakedFog = BakedGoal.Color.A > 0.f ? BakedGoal : BakedFrom;
+		BakedFog.Color.A = FMath::Lerp(BakedFrom.Color.A, BakedGoal.Color.A, BakedBlend);
+	}
+	Baked.SetFog(false, BakedFog.Color, BakedFog.Start, BakedFog.End);
 }

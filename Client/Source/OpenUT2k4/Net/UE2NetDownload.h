@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 
 class FUE2NetConnection;
+namespace ArenaConvUserContent { struct FOptions; }
 
 /**
  * UT2004 package downloads while joining a server (Docs/UE2Net.md "Downloads").
@@ -38,6 +39,12 @@ namespace UE2NetDownload
 
 	/** GetUserDataDir()/NetCache, or -UE2NetCache=<dir>. */
 	OPENUT2K4_API FString GetNetCacheDir();
+
+	/**
+	 * What converts the net cache into the content cache: one file per package name, that of Chosen (lower-case name ->
+	 * file) or else the one used last, so maps converted for other servers stay in the content cache.
+	 */
+	OPENUT2K4_API ArenaConvUserContent::FOptions GetConvertOptions(TMap<FString, FString> Chosen = {});
 
 	/** The downloaded file of a package GUID (empty when not in the net cache, or its header has another GUID). */
 	OPENUT2K4_API FString FindCachedPackage(const FGuid& Guid);
@@ -187,4 +194,6 @@ private:
 
 	struct FConvertJob;
 	TSharedPtr<FConvertJob, ESPMode::ThreadSafe> Convert;
+	/** The update of an older content cache was stopped for this join. */
+	bool bResumeScan = false;
 };

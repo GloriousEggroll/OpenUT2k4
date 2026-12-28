@@ -12,6 +12,8 @@
 #include "OpenUT2k4.h"
 #include "Async/ParallelFor.h"
 #include "Async/TaskGraphInterfaces.h"
+#include "Components/StaticMeshComponent.h"
+#include "StaticMeshComponentLODInfo.h"
 #include "Engine/StaticMesh.h"
 #include "MeshDescription.h"
 #include "Misc/App.h"
@@ -62,11 +64,43 @@ namespace ArenaRuntimeMeshes
 		FMeshSection CollisionModel;
 		bool bModelBox = false;
 		bool bModelLine = false;
+		/** The mesh has a second UV set. */
+		bool bUV1 = false;
+		/** The vertices of the drawn glTF primitives in file order, the order of an actor's baked vertex colours. */
+		struct FDrawn { int32 Slot; int32 First; int32 Count; };
+		TArray<FDrawn> Drawn;
+		TArray<int32> SlotVertices;
+		/** The mesh has been built from it: the triangles are only there for KeepMeshGeometry. */
+		bool bBuilt = false;
 	};
 	using FMeshDataPtr = TSharedPtr<FMeshData, ESPMode::ThreadSafe>;
 
 	FCriticalSection DataLock;
 	TMap<FString, FMeshDataPtr> DataCache;
+	bool bKeepGeometry = false;
+
+	/** What is left of a mesh's data once the mesh exists: everything but the triangles. */
+	FMeshDataPtr WithoutGeometry(FMeshData& D)
+	{
+		FMeshDataPtr Slim = MakeShared<FMeshData, ESPMode::ThreadSafe>();
+		Slim->bValid = D.bValid;
+		Slim->SectionSlot = D.SectionSlot;
+		// the collision model mesh is built on its own request (LoadStaticMeshCollisionModel)
+		Slim->CollisionModel = MoveTemp(D.CollisionModel);
+		Slim->bModelBox = D.bModelBox;
+		Slim->bModelLine = D.bModelLine;
+		Slim->bUV1 = D.bUV1;
+		Slim->Drawn = D.Drawn;
+		Slim->SlotVertices = D.SlotVertices;
+		for (const FMeshSection& S : D.Slots)
+		{
+			FMeshSection& O = Slim->Slots.AddDefaulted_GetRef();
+			O.Material = S.Material;
+			O.Variant = S.Variant;
+			O.bCollides = S.bCollides;
+		}
+		return Slim;
+	}
 
 	bool IsFinite(const FVector3f& V) { return FMath::IsFinite(V.X) && FMath::IsFinite(V.Y) && FMath::IsFinite(V.Z); }
 
@@ -85,7 +119,6 @@ namespace ArenaRuntimeMeshes
 		{
 			return Out;
 		}
-		TMap<TPair<FString, bool>, int32> SlotOf;
 		TArray<float> Pos, Nrm, UV, UV1, Col;
 		TArray<uint32> Idx;
 		for (const TSharedPtr<FJsonValue>& PV : *Prims)
@@ -135,16 +168,15 @@ namespace ArenaRuntimeMeshes
 				}
 				continue;
 			}
-			const TPair<FString, bool> Key(Material, bCollides);
-			int32* Found = SlotOf.Find(Key);
+			// (sections with the same material stay apart: an actor's Skins may give them different ones)
+			int32* Found = Out->SectionSlot.Find(Section);
 			if (!Found)
 			{
-				Found = &SlotOf.Add(Key, Out->Slots.Num());
+				Found = &Out->SectionSlot.Add(Section, Out->Slots.Num());
 				FMeshSection& S = Out->Slots.AddDefaulted_GetRef();
 				S.Material = Material;
 				S.bCollides = bCollides;
 			}
-			Out->SectionSlot.FindOrAdd(Section, *Found);
 			FMeshSection& S = Out->Slots[*Found];
 
 			int32 NAcc = -1, TAcc = -1, T1Acc = -1, CAcc = -1;
@@ -163,6 +195,7 @@ namespace ArenaRuntimeMeshes
 			const bool bC = CAcc >= 0 && G.ReadFloats(CAcc, Col, &CC) && (CC == 3 || CC == 4) && Col.Num() / CC == Pos.Num() / 3;
 			const int32 NumV = Pos.Num() / 3;
 			const uint32 First = uint32(S.Positions.Num());
+			Out->Drawn.Add({ *Found, int32(First), NumV });
 			for (int32 v = 0; v < NumV; ++v)
 			{
 				FVector3f P3(Pos[v * 3], Pos[v * 3 + 1], Pos[v * 3 + 2]);
@@ -188,6 +221,11 @@ namespace ArenaRuntimeMeshes
 			{
 				S.Indices.Add(I < uint32(NumV) ? First + I : First);
 			}
+		}
+		for (const FMeshSection& S : Out->Slots)
+		{
+			Out->SlotVertices.Add(S.Positions.Num());
+			Out->bUV1 |= S.UV1.Num() > 0;
 		}
 		Out->bValid = Out->Slots.Num() > 0;
 		return Out;
@@ -262,8 +300,10 @@ namespace ArenaRuntimeMeshes
 		FString Material;
 		EMaterialVariant Variant;
 		bool bCollides;
-		bool operator==(const FSlotKey& O) const { return bCollides == O.bCollides && Variant == O.Variant && Material.Equals(O.Material, ESearchCase::IgnoreCase); }
-		friend uint32 GetTypeHash(const FSlotKey& K) { return HashCombine(GetTypeHash(K.Material.ToLower()), uint32(K.Variant) * 2 + K.bCollides); }
+		const UTexture2D* LightMap;
+		const UMaterialInterface* OwnMaterial;
+		bool operator==(const FSlotKey& O) const { return bCollides == O.bCollides && Variant == O.Variant && LightMap == O.LightMap && OwnMaterial == O.OwnMaterial && Material.Equals(O.Material, ESearchCase::IgnoreCase); }
+		friend uint32 GetTypeHash(const FSlotKey& K) { return HashCombine(GetTypeHash(K.Material.ToLower()), HashCombine(uint32(K.Variant) * 2 + K.bCollides, GetTypeHash(K.LightMap))); }
 	};
 
 	/** Sections must already be one per slot (same key merged). */
@@ -311,7 +351,8 @@ namespace ArenaRuntimeMeshes
 			const FName SlotName(*FString::Printf(TEXT("S%d"), SlotIndex));
 			const FPolygonGroupID PG = MD.CreatePolygonGroup();
 			PGNames[PG] = SlotName;
-			SM->GetStaticMaterials().Add(FStaticMaterial(ArenaRuntimeContent::LoadMaterialByObjectPath(S.Material, S.Variant), SlotName));
+			UMaterialInterface* Material = S.OwnMaterial ? S.OwnMaterial : ArenaRuntimeContent::LoadLightMappedMaterial(S.Material, S.Variant, S.LightMap);
+			SM->GetStaticMaterials().Add(FStaticMaterial(Material, SlotName));
 			SlotCollides.Add(S.bCollides);
 
 			ComputeTangents(S, Tangents, Normals);
@@ -355,6 +396,8 @@ namespace ArenaRuntimeMeshes
 		Params.bCommitMeshDescription = false;
 		Params.bFastBuild = true;
 		Params.bAllowCpuAccess = true;
+		// (half floats are wrong by several texels where a texture repeats often, and light needs the exact normals)
+		Params.PerLODOverrides.Add({ true, true });
 		SM->NeverStream = true;
 		if (!BuildStaticMeshHeadlessSafe(SM, MD, Params))
 		{
@@ -427,23 +470,49 @@ UStaticMesh* ArenaRuntimePrivate::BuildCacheStaticMesh(const FString& ObjectPath
 		FScopeLock Lock(&DataLock);
 		if (FMeshDataPtr* Found = DataCache.Find(ObjectPath.ToLower()))
 		{
-			FMeshDataPtr Slim = MakeShared<FMeshData, ESPMode::ThreadSafe>();
-			Slim->bValid = (*Found)->bValid;
-			Slim->SectionSlot = (*Found)->SectionSlot;
-			// the collision model mesh is built on its own request (LoadStaticMeshCollisionModel)
-			Slim->CollisionModel = MoveTemp((*Found)->CollisionModel);
-			Slim->bModelBox = (*Found)->bModelBox;
-			Slim->bModelLine = (*Found)->bModelLine;
-			for (const FMeshSection& S : (*Found)->Slots)
+			if (bKeepGeometry)
 			{
-				FMeshSection& O = Slim->Slots.AddDefaulted_GetRef();
-				O.Material = S.Material;
-				O.bCollides = S.bCollides;
+				(*Found)->bBuilt = true;
 			}
-			*Found = Slim;
+			else
+			{
+				*Found = WithoutGeometry(**Found);
+			}
 		}
 	}
 	return SM;
+}
+
+UStaticMesh* ArenaRuntimePrivate::BuildParticleMesh(const FString& ObjectPath)
+{
+	using namespace ArenaRuntimeMeshes;
+	const FMeshDataPtr D = GetMeshData(ObjectPath);
+	if (!D->bValid || !D->bUV1)
+	{
+		return nullptr;
+	}
+	TArray<FMeshSection> Sections = ArenaRuntimeContent::ReadStaticMesh(ObjectPath);
+	TArray<const FMeshSection*> Slots;
+	for (FMeshSection& S : Sections)
+	{
+		// (some sets were never filled: UT2004 draws whatever numbers are there, but not all of them would do for our tangents)
+		constexpr float Most = 262144.f;
+		for (FVector2f& UV : S.UV1)
+		{
+			UV.X = FMath::IsFinite(UV.X) ? FMath::Clamp(UV.X, -Most, Most) : 0.f;
+			UV.Y = FMath::IsFinite(UV.Y) ? FMath::Clamp(UV.Y, -Most, Most) : 0.f;
+		}
+		S.UV0 = MoveTemp(S.UV1);
+		S.UV1.Reset();
+		S.bCollides = false;
+		Slots.Add(&S);
+	}
+	FString Pkg, Rest;
+	if (!ObjectPath.Split(TEXT("."), &Pkg, &Rest))
+	{
+		Rest = ObjectPath;
+	}
+	return Build(AssetName(Rest + TEXT("_Particle")), Slots);
 }
 
 UStaticMesh* ArenaRuntimePrivate::BuildCacheCollisionModel(const FString& ObjectPath)
@@ -479,6 +548,163 @@ int32 ArenaRuntimePrivate::SlotForSection(const FString& ObjectPath, int32 Secti
 	return Slot ? *Slot : -1;
 }
 
+TArray<ArenaRuntimeContent::FActorMaterial> ArenaRuntimeContent::GetActorMaterials(const TSharedPtr<FJsonObject>& Actor, const FString& MeshPath)
+{
+	using namespace ArenaRuntimeMeshes;
+	TArray<FActorMaterial> Out;
+	const FMeshDataPtr D = GetMeshData(MeshPath);
+	for (const FMeshSection& S : D->Slots)
+	{
+		Out.Add({ S.Material, S.Variant, false });
+	}
+	const auto IsSet = [](const FString& Ref) { return !Ref.IsEmpty() && Ref != TEXT("None"); };
+	const TArray<TSharedPtr<FJsonValue>>* Skins = nullptr;
+	if (Actor.IsValid() && Actor->TryGetArrayField(TEXT("skins"), Skins))
+	{
+		for (int32 i = 0; i < Skins->Num(); ++i)
+		{
+			FString Skin;
+			const int32* Slot = D->SectionSlot.Find(i);
+			if (Slot && Out.IsValidIndex(*Slot) && (*Skins)[i].IsValid() && (*Skins)[i]->TryGetString(Skin) && IsSet(Skin))
+			{
+				Out[*Slot] = { Skin, EMaterialVariant::None, true };
+			}
+		}
+	}
+	const TSharedPtr<FJsonObject>* Props = nullptr;
+	FString Second;
+	if (Actor.IsValid() && Actor->TryGetObjectField(TEXT("properties"), Props) && (*Props)->TryGetStringField(TEXT("UV2Texture"), Second) && IsSet(Second))
+	{
+		int32 Mode = 0;
+		(*Props)->TryGetNumberField(TEXT("UV2Mode"), Mode);
+		for (FActorMaterial& M : Out)
+		{
+			M.Path = WithSecondTexture(M.Path, Second, Mode, D->bUV1);
+			M.bOwn = true;
+		}
+	}
+	return Out;
+}
+
+void ArenaRuntimeContent::SetActorMaterials(UStaticMeshComponent& Comp, const TSharedPtr<FJsonObject>& Actor, const FString& MeshPath)
+{
+	const TArray<FActorMaterial> Materials = GetActorMaterials(Actor, MeshPath);
+	for (int32 Slot = 0; Slot < Materials.Num(); ++Slot)
+	{
+		if (Materials[Slot].bOwn)
+		{
+			Comp.SetMaterial(Slot, LoadMaterialByObjectPath(Materials[Slot].Path, Materials[Slot].Variant));
+		}
+	}
+}
+
+TSharedPtr<const ArenaRuntimeContent::FMeshPoints> ArenaRuntimeContent::LoadStaticMeshPoints(const FString& ObjectPath)
+{
+	static TMap<FString, TSharedPtr<const FMeshPoints>> Cache;
+	TSharedPtr<const FMeshPoints>& Points = Cache.FindOrAdd(ObjectPath.ToLower());
+	if (!Points)
+	{
+		TSharedPtr<FMeshPoints> New = MakeShared<FMeshPoints>();
+		const ArenaRuntimeMeshes::FMeshDataPtr Data = ArenaRuntimeMeshes::Parse(ObjectPath);
+		for (const FMeshSection& S : Data->Slots)
+		{
+			for (int32 i = 0; i < S.Positions.Num(); ++i)
+			{
+				New->Emplace(S.Positions[i], S.Normals[i]);
+			}
+		}
+		Points = New;
+	}
+	return Points;
+}
+
+TArray<ArenaRuntimeContent::FMeshSection> ArenaRuntimeContent::ReadStaticMesh(const FString& ObjectPath)
+{
+	return ArenaRuntimeMeshes::Parse(ObjectPath)->Slots;
+}
+
+void ArenaRuntimePrivate::VisitMeshSections(const FString& ObjectPath, TFunctionRef<void(const ArenaRuntimeContent::FMeshSection&)> Visit)
+{
+	using namespace ArenaRuntimeMeshes;
+	check(bKeepGeometry);
+	FMeshDataPtr D = GetMeshData(ObjectPath);
+	if (D->Slots.Num() > 0 && D->Slots[0].Positions.Num() == 0)
+	{
+		// built earlier: read it again
+		D = Parse(ObjectPath);
+		D->bBuilt = true;
+		FScopeLock Lock(&DataLock);
+		DataCache.Add(ObjectPath.ToLower(), D);
+	}
+	for (const FMeshSection& S : D->Slots)
+	{
+		Visit(S);
+	}
+}
+
+void ArenaRuntimePrivate::KeepMeshGeometry(bool bKeep)
+{
+	using namespace ArenaRuntimeMeshes;
+	bKeepGeometry = bKeep;
+	if (!bKeep)
+	{
+		FScopeLock Lock(&DataLock);
+		for (TPair<FString, FMeshDataPtr>& D : DataCache)
+		{
+			if (D.Value->bBuilt)
+			{
+				D.Value = WithoutGeometry(*D.Value);
+			}
+		}
+	}
+}
+
+bool ArenaRuntimeContent::SetVertexColors(UStaticMeshComponent* Comp, const FString& ObjectPath, const TArray<FColor>& Colors)
+{
+	using namespace ArenaRuntimeMeshes;
+	const UStaticMesh* Mesh = Comp ? Comp->GetStaticMesh() : nullptr;
+	const FStaticMeshRenderData* RenderData = Mesh ? Mesh->GetRenderData() : nullptr;
+	if (!RenderData || RenderData->LODResources.Num() == 0 || !FApp::CanEverRender())
+	{
+		return false;
+	}
+	const FMeshDataPtr D = GetMeshData(ObjectPath);
+	TArray<int32> SlotFirst;
+	int32 Total = 0, Stored = 0;
+	for (const int32 Count : D->SlotVertices)
+	{
+		SlotFirst.Add(Total);
+		Total += Count;
+	}
+	for (const FMeshData::FDrawn& Part : D->Drawn)
+	{
+		Stored += Part.Count;
+	}
+	// (another mesh, e.g. from /Game/Replacements, has other vertices)
+	if (Total == 0 || Stored != Colors.Num() || Total != Colors.Num() || Total != int32(RenderData->LODResources[0].GetNumVertices()))
+	{
+		return false;
+	}
+	TArray<FColor> Ordered;
+	Ordered.SetNumUninitialized(Total);
+	int32 Next = 0;
+	for (const FMeshData::FDrawn& Part : D->Drawn)
+	{
+		for (int32 i = 0; i < Part.Count; ++i)
+		{
+			Ordered[SlotFirst[Part.Slot] + Part.First + i] = Colors[Next++];
+		}
+	}
+	Comp->SetLODDataCount(1, 1);
+	FStaticMeshComponentLODInfo& LOD = Comp->LODData[0];
+	LOD.ReleaseOverrideVertexColorsAndBlock();
+	LOD.OverrideVertexColors = new FColorVertexBuffer;
+	LOD.OverrideVertexColors->InitFromColorArray(Ordered);
+	BeginInitResource(LOD.OverrideVertexColors);
+	Comp->MarkRenderStateDirty();
+	return true;
+}
+
 void ArenaRuntimePrivate::PrefetchMeshData(const TArray<FString>& ObjectPaths)
 {
 	using namespace ArenaRuntimeMeshes;
@@ -510,14 +736,14 @@ void ArenaRuntimePrivate::TrimMeshData()
 UStaticMesh* ArenaRuntimeContent::BuildStaticMesh(const FString& Name, const TArray<FMeshSection>& Sections)
 {
 	using namespace ArenaRuntimeMeshes;
-	// merge sections with the same (material, variant, collides) into one slot
+	// merge sections with the same (material, variant, collides, lightmap) into one slot
 	TMap<FSlotKey, int32> SlotOf;
 	TArray<FMeshSection> Merged;
 	TArray<const FMeshSection*> Direct;
 	bool bNeedMerge = false;
 	for (const FMeshSection& S : Sections)
 	{
-		const FSlotKey K{ S.Material, S.Variant, S.bCollides };
+		const FSlotKey K{ S.Material, S.Variant, S.bCollides, S.LightMap, S.OwnMaterial };
 		if (SlotOf.Contains(K))
 		{
 			bNeedMerge = true;
@@ -536,7 +762,7 @@ UStaticMesh* ArenaRuntimeContent::BuildStaticMesh(const FString& Name, const TAr
 	SlotOf.Reset();
 	for (const FMeshSection& S : Sections)
 	{
-		const FSlotKey K{ S.Material, S.Variant, S.bCollides };
+		const FSlotKey K{ S.Material, S.Variant, S.bCollides, S.LightMap, S.OwnMaterial };
 		int32* Found = SlotOf.Find(K);
 		if (!Found)
 		{
@@ -545,6 +771,8 @@ UStaticMesh* ArenaRuntimeContent::BuildStaticMesh(const FString& Name, const TAr
 			M.Material = S.Material;
 			M.Variant = S.Variant;
 			M.bCollides = S.bCollides;
+			M.LightMap = S.LightMap;
+			M.OwnMaterial = S.OwnMaterial;
 		}
 		FMeshSection& M = Merged[*Found];
 		const uint32 First = uint32(M.Positions.Num());
@@ -576,6 +804,8 @@ void ArenaRuntimeContent::CookCollision(const TArray<UStaticMesh*>& Meshes)
 	check(IsInGameThread());
 	const double T0 = FPlatformTime::Seconds();
 	int32 Pending = 0, Started = 0;
+	// while actors tick, the game thread is in the middle of a task and must not run others: one mesh after the other then
+	const bool bInTask = FTaskGraphInterface::Get().IsThreadProcessingTasks(ENamedThreads::GameThread);
 	for (UStaticMesh* SM : Meshes)
 	{
 		UBodySetup* Body = SM ? SM->GetBodySetup() : nullptr;
@@ -583,8 +813,13 @@ void ArenaRuntimeContent::CookCollision(const TArray<UStaticMesh*>& Meshes)
 		{
 			continue;
 		}
-		++Pending;
 		++Started;
+		if (bInTask)
+		{
+			Body->CreatePhysicsMeshes();
+			continue;
+		}
+		++Pending;
 		Body->CreatePhysicsMeshesAsync(FOnAsyncPhysicsCookFinished::CreateLambda([&Pending](bool) { --Pending; }));
 	}
 	// the completion callbacks run as game thread tasks

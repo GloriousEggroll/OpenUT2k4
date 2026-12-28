@@ -66,7 +66,7 @@ class GltfBuilder:
 
     def add_primitive_list(self, mesh_name, prims):
         """prims: list of dicts with positions (N,3) float32, normals (N,3), uvs (N,2),
-        indices (M,) and material (name), optional extras."""
+        indices (M,) and material (name), optional light_uvs (N,2) and extras."""
         out = []
         for p in prims:
             pos = np.ascontiguousarray(p['positions'], dtype=np.float32)
@@ -82,6 +82,9 @@ class GltfBuilder:
             if p.get('uvs') is not None:
                 attrs['TEXCOORD_0'] = self._accessor(
                     np.ascontiguousarray(p['uvs'], dtype=np.float32), FLOAT, 'VEC2', ARRAY_BUFFER)
+            if p.get('light_uvs') is not None:
+                attrs['TEXCOORD_1'] = self._accessor(
+                    np.ascontiguousarray(p['light_uvs'], dtype=np.float32), FLOAT, 'VEC2', ARRAY_BUFFER)
             idx = np.asarray(p['indices'])
             if len(pos) < 65536:
                 idx = idx.astype(np.uint16)
@@ -181,7 +184,7 @@ def check_gltf(path):
                     comp = pos[c::3]
                     if min(comp) < pa['min'][c] - 1e-3 or max(comp) > pa['max'][c] + 1e-3:
                         raise ValueError('POSITION min/max wrong')
-            for k in ('NORMAL', 'TEXCOORD_0'):
+            for k in ('NORMAL', 'TEXCOORD_0', 'TEXCOORD_1'):
                 if k in attrs:
                     a, _n, d = acc_data(attrs[k])
                     if a['count'] != cnt:

@@ -17,6 +17,7 @@
 #include "ArenaLevelBuilder.h"
 #include "ArenaContent.h"
 #include "ArenaRuntimeMap.h"
+#include "ArenaUserContent.h"
 #include "ArenaUE2World.h"
 #include "ArenaNavGraph.h"
 #include "ArenaFlag.h"
@@ -233,6 +234,7 @@ void AArenaGameMode::InitGame(const FString& MapName, const FString& Options, FS
 			}
 			else if (ArenaContent::UseRuntimeContent())
 			{
+				ArenaUserContent::UpdateMapNow(PlayMap);
 				bGeometry = ArenaRuntimeMap::BuildWorld(GetWorld(), PlayMap);
 				if (!bGeometry)
 				{

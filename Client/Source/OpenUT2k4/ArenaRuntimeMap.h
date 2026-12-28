@@ -21,6 +21,15 @@ class UWorld;
  */
 namespace ArenaRuntimeMap
 {
+	/** Tag of the pickup bases and weapon lockers the map draws; their next tag is the UE2 actor's name. */
+	OPENUT2K4_API extern const FName PickupBaseTag;
+	/** The same of the sparks above a pickup base (xPickUpBase.myEmitter). */
+	OPENUT2K4_API extern const FName PickupSparksTag;
+	/** Tag of the Bombing Run goals (xBombDelivery) the map draws. */
+	OPENUT2K4_API extern const FName GoalTag;
+	/** On the components of static meshes, the ones that collide in their place too: neither BSP nor terrain. */
+	OPENUT2K4_API extern const FName MeshTag;
+
 	/** <cache>/maps/<MapName>. */
 	OPENUT2K4_API FString GetMapDir(const FString& MapName);
 	/** True if the cache has maps/<MapName>/map.json. */

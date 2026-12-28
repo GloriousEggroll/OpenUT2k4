@@ -6,7 +6,9 @@
 #include "UObject/Interface.h"
 #include "ArenaUE2World.generated.h"
 
+class FSceneView;
 class APawn;
+class UPrimitiveComponent;
 class UWorld;
 
 /**
@@ -146,6 +148,10 @@ public:
 	void UntriggerEvent(FName Event, AActor* Other, APawn* EventInstigator);
 	/** Registered actors with this tag. */
 	TArray<AActor*> GetTaggedActors(FName Tag) const;
+	/** Where the map has an actor with this tag, for those without a native class. */
+	void AddPlace(FName Tag, const FVector& Location);
+	/** Location of a registered actor or place with this tag. */
+	bool FindPlace(FName Tag, FVector& OutLocation) const;
 	/** Every event (after the tagged actors were told). */
 	FArenaUE2EventDelegate OnEvent;
 	/** Development log of every event (-LogUE2Events or arena.LogUE2Events 1). */
@@ -153,6 +159,7 @@ public:
 
 private:
 	TMap<FName, TArray<TWeakObjectPtr<AActor>>> Tagged;
+	TMap<FName, FVector> Places;
 	int32 Depth = 0;
 };
 
@@ -160,6 +167,30 @@ namespace ArenaUE2World
 {
 	/** UE2 unit -> centimetres (the converter's scale). */
 	constexpr float Scale = 2.f;
+
+	/**
+	 * What blends with the picture behind it is drawn in this order (translucency sort priority), wherever it is, as in UE2:
+	 * surfaces of the level itself, meshes, xEmitters whose particles are meshes, all other particles. Meshes and emitters go
+	 * from far to near among each other.
+	 */
+	constexpr int32 DrawLevel = -1, DrawMeshes = 0, DrawMeshParticles = 1, DrawParticles = 2;
+	/** On levels with baked light surfaces of the level and meshes have priorities from here on, in the order UArenaDrawOrder finds. */
+	constexpr int32 DrawSorted = -8192;
+	/** Before them: the light of moving lights on the level, meshes and water with bDisableSorting (from here on), projectors. */
+	constexpr int32 DrawLights = -9300, DrawUnsorted = -9200, DrawProjectors = -9000;
+	/** Added for the sky, which is behind everything else; and the halos, which are on top. */
+	constexpr int32 DrawSky = -20000, DrawHalos = 100;
+	/** Added for the own weapon and its effects: UE2 draws them after the world and its halos. */
+	constexpr int32 DrawFirstPerson = 150;
+	OPENUT2K4_API void SetFirstPerson(UPrimitiveComponent& Comp, bool bFirstPerson = true);
+
+	/**
+	 * Actor.CullDistance (cm, 0: none), measured: an actor is not drawn once the nearest point of its bounding box is farther
+	 * away than CullDistance / tan(angle / 2) with the horizontal field of view on a 4:3 screen, at most 85 degrees of it (a
+	 * zoom shows more).
+	 */
+	OPENUT2K4_API bool IsTooFar(const FBox& Box, float CullDistance, const FVector& Eye, double FOV43);
+	OPENUT2K4_API bool IsTooFar(const FBox& Box, float CullDistance, const FSceneView& View);
 
 	/**
 	 * True in a world that shows a UT2004 server's game (?UE2Net=1, Net/UE2NetWorld.h). Its gameplay is the server's:

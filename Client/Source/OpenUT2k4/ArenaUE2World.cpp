@@ -1,10 +1,15 @@
 #include "ArenaUE2World.h"
 #include "OpenUT2k4.h"
 #include "ArenaEmitters.h"
+#include "ArenaFluid.h"
+#include "ArenaHits.h"
+#include "ArenaMapBanner.h"
+#include "ArenaSoftMesh.h"
 #include "ArenaMover.h"
 #include "ArenaRuntimeContent.h"
 #include "ArenaSkybox.h"
 #include "ArenaTriggers.h"
+#include "ArenaWeaponActors.h"
 #include "ArenaWorldZones.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
@@ -14,8 +19,12 @@
 #include "EngineUtils.h"
 #include "GameFramework/WorldSettings.h"
 #include "HAL/IConsoleManager.h"
+#include "Kismet/GameplayStatics.h"
 #include "Misc/CommandLine.h"
 #include "PhysicsEngine/PhysicsSettings.h"
+#include "SceneView.h"
+#include "Sound/SoundBase.h"
+#include "UObject/StrongObjectPtr.h"
 
 namespace ArenaUE2WorldLocal
 {
@@ -59,6 +68,11 @@ namespace ArenaUE2WorldLocal
 		Add(TEXT("Emitter"), AArenaEmitter::StaticClass());
 		Add(TEXT("xEmitter"), AArenaEmitter::StaticClass());
 		Add(TEXT("AmbientSound"), AArenaAmbientSound::StaticClass());
+		Add(TEXT("FluidSurfaceInfo"), AArenaFluid::StaticClass());
+		Add(TEXT("FluidSurfaceOscillator"), AArenaFluidOscillator::StaticClass());
+		Add(TEXT("xProcMesh"), AArenaSoftMesh::StaticClass());
+		Add(TEXT("xTeamBanner"), AArenaMapBanner::StaticClass());
+		Add(TEXT("uTeamBanner"), AArenaMapBanner::StaticClass());
 	}
 
 	/** Base classes that must not be matched through the chain (too generic, or handled elsewhere). */
@@ -470,6 +484,32 @@ TArray<AActor*> UArenaEventSubsystem::GetTaggedActors(FName Tag) const
 	return Out;
 }
 
+void UArenaEventSubsystem::AddPlace(FName Tag, const FVector& Location)
+{
+	if (!Tag.IsNone() && !Places.Contains(Tag))
+	{
+		Places.Add(Tag, Location);
+	}
+}
+
+bool UArenaEventSubsystem::FindPlace(FName Tag, FVector& OutLocation) const
+{
+	if (const TArray<TWeakObjectPtr<AActor>>* L = Tagged.Find(Tag))
+	{
+		for (const TWeakObjectPtr<AActor>& A : *L)
+		{
+			if (A.IsValid())
+			{
+				OutLocation = A->GetActorLocation();
+				return true;
+			}
+		}
+	}
+	const FVector* Place = Places.Find(Tag);
+	OutLocation = Place ? *Place : OutLocation;
+	return Place != nullptr;
+}
+
 void UArenaEventSubsystem::TriggerEvent(FName Event, AActor* Other, APawn* EventInstigator)
 {
 	// a UT2004 server's world: its events are the server's (UE2 TriggerEvent runs in non-simulated code); what they
@@ -520,6 +560,33 @@ void UArenaEventSubsystem::UntriggerEvent(FName Event, AActor* Other, APawn* Eve
 // ---------------------------------------------------------------------------------------------
 // ArenaUE2World
 // ---------------------------------------------------------------------------------------------
+
+void ArenaUE2World::SetFirstPerson(UPrimitiveComponent& Comp, bool bFirstPerson)
+{
+	Comp.SetFirstPersonPrimitiveType(bFirstPerson ? EFirstPersonPrimitiveType::FirstPerson : EFirstPersonPrimitiveType::None);
+	Comp.SetTranslucentSortPriority(Comp.TranslucencySortPriority % DrawFirstPerson + (bFirstPerson ? DrawFirstPerson : 0));
+}
+
+namespace
+{
+	/** Tangent: of half the angle of the view (horizontal, 4:3). */
+	bool IsFartherThan(const FBox& Box, float CullDistance, const FVector& Eye, double Tangent)
+	{
+		static const double Widest = FMath::Tan(FMath::DegreesToRadians(42.5));
+		return CullDistance > 0.f && Box.ComputeSquaredDistanceToPoint(Eye) > FMath::Square(CullDistance / FMath::Clamp(Tangent, 1e-3, Widest));
+	}
+}
+
+bool ArenaUE2World::IsTooFar(const FBox& Box, float CullDistance, const FVector& Eye, double FOV43)
+{
+	return IsFartherThan(Box, CullDistance, Eye, FMath::Tan(FMath::DegreesToRadians(FMath::Clamp(FOV43, 1.0, 170.0) * 0.5)));
+}
+
+bool ArenaUE2World::IsTooFar(const FBox& Box, float CullDistance, const FSceneView& View)
+{
+	const double Vertical = View.ViewMatrices.GetViewToClip().M[1][1]; // 1 / tan(half of the vertical angle)
+	return IsFartherThan(Box, CullDistance, View.ViewMatrices.GetViewOrigin(), 4.0 / (3.0 * FMath::Max(Vertical, 1e-3)));
+}
 
 bool ArenaUE2World::IsUE2NetWorld(const UWorld* World)
 {
@@ -717,8 +784,17 @@ TSet<int32> ArenaUE2World::SpawnWorldActors(UWorld* World, const TSharedPtr<FJso
 		Zones->LoadBspTree(MapDir / File, *Tree);
 	}
 
-	// level gravity (LevelInfo.DefaultGravity relative to the stock -950)
 	const TSharedPtr<FJsonObject>* Level = nullptr;
+	if (Zones && Doc->TryGetObjectField(TEXT("level_info"), Level))
+	{
+		double KillZ = -10000.0;
+		bool bSoft = false;
+		(*Level)->TryGetNumberField(TEXT("kill_z_raw"), KillZ);
+		(*Level)->TryGetBoolField(TEXT("soft_kill_z"), bSoft);
+		Zones->SetLevelKillZ(float(KillZ * Scale), bSoft);
+	}
+
+	// level gravity (LevelInfo.DefaultGravity relative to the stock -950)
 	double DefaultGravity = UE2DefaultGravity;
 	if (Doc->TryGetObjectField(TEXT("level_info"), Level) && (*Level)->TryGetNumberField(TEXT("default_gravity"), DefaultGravity)
 		&& DefaultGravity < 0.0 && !FMath::IsNearlyEqual(DefaultGravity, double(UE2DefaultGravity), 1.0))
@@ -790,15 +866,21 @@ TSet<int32> ArenaUE2World::SpawnWorldActors(UWorld* World, const TSharedPtr<FJso
 	TArray<FName> APathTags;
 	TMap<FName, FVector> ObjectiveByTag;
 	TArray<AActor*> Spawned;
+	/** Actors that ride on the mover with a tag. */
+	TArray<TPair<AActor*, FName>> Riders;
+	UArenaEventSubsystem* Events = World->GetSubsystem<UArenaEventSubsystem>();
 	TMap<FString, int32> Counts;
-	FVector SkyLocation = FVector::ZeroVector;
-	bool bSkyZone = false;
+	AArenaSkyZoneInfo* SkyZone = nullptr;
 	for (const TSharedPtr<FJsonValue>& V : *Actors)
 	{
 		FArenaUE2ActorDesc D;
 		if (!ParseDesc(V->AsObject(), ClassDefaults, D))
 		{
 			continue;
+		}
+		if (Events)
+		{
+			Events->AddPlace(D.Tag, D.Location);
 		}
 		if (D.IsA(TEXT("NavigationPoint")))
 		{
@@ -854,6 +936,11 @@ TSet<int32> ArenaUE2World::SpawnWorldActors(UWorld* World, const TSharedPtr<FJso
 			P.HalfHeight = D.CollisionHeight > 0.f ? D.CollisionHeight : P.HalfHeight;
 			P.JumpVelocity = D.Props.Vec(TEXT("JumpVelocity"), FVector::ZeroVector) * Scale;
 		}
+		// the painter's cannon
+		if (D.IsA(TEXT("IonCannon")))
+		{
+			AArenaIonCannon::Place(World, D.Location);
+		}
 		// the level's DefaultPhysicsVolume: TerminalVelocity and gravity of everything outside volumes. Its gravity
 		// starts as LevelInfo.DefaultGravity (above); a Gravity saved with the map's volume wins, as in UE2 where
 		// pawns outside other volumes use PhysicsVolume.Gravity (BR-Skyline: -600).
@@ -896,7 +983,12 @@ TSet<int32> ArenaUE2World::SpawnWorldActors(UWorld* World, const TSharedPtr<FJso
 				U->InitFromUE2(D);
 			}
 			Actor->FinishSpawning(Xf);
+			ArenaHits::SetSurface(*Actor, int32(D.Props.Num(TEXT("SurfaceType"))));
 			Spawned.Add(Actor);
+			if (const FName Base = D.Props.Name(TEXT("AttachTag")); !Base.IsNone() && !Actor->IsA<AArenaMover>())
+			{
+				Riders.Emplace(Actor, Base);
+			}
 			Named.Add(D.Name, Actor);
 			Counts.FindOrAdd(NativeClass->GetName())++;
 			if (Actor->IsA<AArenaMover>())
@@ -905,8 +997,7 @@ TSet<int32> ArenaUE2World::SpawnWorldActors(UWorld* World, const TSharedPtr<FJso
 			}
 			if (Actor->IsA<AArenaSkyZoneInfo>())
 			{
-				bSkyZone = true;
-				SkyLocation = D.Location;
+				SkyZone = CastChecked<AArenaSkyZoneInfo>(Actor);
 			}
 		}
 		// ambient sound of any other actor (movers, static meshes, emitters ...): an attached sound
@@ -927,7 +1018,6 @@ TSet<int32> ArenaUE2World::SpawnWorldActors(UWorld* World, const TSharedPtr<FJso
 	}
 
 	// register tags, then let everything resolve its references
-	UArenaEventSubsystem* Events = World->GetSubsystem<UArenaEventSubsystem>();
 	for (AActor* A : Spawned)
 	{
 		if (IArenaUE2Actor* U = Cast<IArenaUE2Actor>(A))
@@ -943,6 +1033,14 @@ TSet<int32> ArenaUE2World::SpawnWorldActors(UWorld* World, const TSharedPtr<FJso
 		if (IArenaUE2Actor* U = Cast<IArenaUE2Actor>(A))
 		{
 			U->PostInitUE2();
+		}
+	}
+	for (const TPair<AActor*, FName>& R : Riders)
+	{
+		AActor* const* Base = Spawned.FindByPredicate([&R](const AActor* A) { const AArenaMover* M = Cast<AArenaMover>(A); return M && M->Tag == R.Value; });
+		if (Base)
+		{
+			R.Key->AttachToActor(*Base, FAttachmentTransformRules::KeepWorldTransform);
 		}
 	}
 
@@ -1011,9 +1109,29 @@ TSet<int32> ArenaUE2World::SpawnWorldActors(UWorld* World, const TSharedPtr<FJso
 
 	// sky box: the sky zone's primitives move into it
 	int32 SkyPrims = 0;
-	if (bSkyZone && Zones && Zones->HasBspTree())
+	if (SkyZone && Zones && Zones->HasBspTree())
 	{
-		if (AArenaSkybox* Sky = AArenaSkybox::Spawn(World, SkyLocation))
+		// UE2 draws an actor in all zones its box touches (0 is solid): the pivot of many a sky dome is outside of the sky zone
+		const auto IsInSky = [Zones](const AActor& A)
+		{
+			FBox Box(ForceInit);
+			TInlineComponentArray<UMeshComponent*> Meshes(&A);
+			for (const UMeshComponent* Mesh : Meshes)
+			{
+				const UStaticMeshComponent* Static = Cast<UStaticMeshComponent>(Mesh);
+				Box += !Static || Static->GetStaticMesh() ? Mesh->Bounds.GetBox() : FBox(ForceInit);
+			}
+			TArray<int32, TInlineAllocator<16>> Touched;
+			Zones->GetZonesIn(Box, Touched);
+			bool bSky = false, bLevel = false;
+			for (const int32 Zone : Touched)
+			{
+				bSky |= Zones->IsSkyZone(Zone);
+				bLevel |= Zone > 0 && !Zones->IsSkyZone(Zone);
+			}
+			return Box.IsValid ? bSky && !bLevel : Zones->IsInSkyZone(A.GetActorLocation());
+		};
+		if (AArenaSkybox* Sky = AArenaSkybox::Spawn(World, SkyZone))
 		{
 			static const FName SkyTag(TEXT("ArenaSkyZone"));
 			static const FName MapMeshTag(TEXT("ArenaMapMesh"));
@@ -1022,11 +1140,7 @@ TSet<int32> ArenaUE2World::SpawnWorldActors(UWorld* World, const TSharedPtr<FJso
 				AActor* A = *It;
 				const bool bTagged = A->ActorHasTag(SkyTag);
 				const bool bPlaced = A->ActorHasTag(MapMeshTag) || A->Implements<UArenaUE2Actor>();
-				if (!bTagged && !(bPlaced && Zones->IsInSkyZone(A->GetActorLocation())))
-				{
-					continue;
-				}
-				if (A->IsA<AArenaZoneInfo>() || A->IsA<AArenaPhysicsVolume>() || A->IsA<AArenaBlockingVolume>())
+				if (A->IsA<AArenaZoneInfo>() || A->IsA<AArenaPhysicsVolume>() || A->IsA<AArenaBlockingVolume>() || (!bTagged && !(bPlaced && IsInSky(*A))))
 				{
 					continue;
 				}
@@ -1045,13 +1159,36 @@ TSet<int32> ArenaUE2World::SpawnWorldActors(UWorld* World, const TSharedPtr<FJso
 		}
 	}
 
+	// left behind in solid space: UE2 draws an actor in the zones its box touches, that is nowhere (movers look for themselves)
+	int32 InSolid = 0;
+	for (TActorIterator<AArenaMapMesh> It(World); Zones && Zones->HasBspTree() && It; ++It)
+	{
+		UStaticMeshComponent* Mesh = It->GetStaticMeshComponent();
+		if (Mesh->GetStaticMesh() && Mesh->IsVisible() && Zones->IsInSolid(AArenaSkybox::GetPlacedBounds(*Mesh).GetBox()))
+		{
+			Mesh->SetHiddenInGame(true);
+			Mesh->SetCastShadow(false);
+			Mesh->bVisibleInRayTracing = false;
+			Mesh->bAffectDistanceFieldLighting = false;
+			++InSolid;
+		}
+	}
+	for (TObjectIterator<UArenaMovingMeshComponent> It; Zones && Zones->HasBspTree() && It; ++It)
+	{
+		if (It->GetWorld() == World && It->IsRegistered() && Zones->IsInSolid(AArenaSkybox::GetPlacedBounds(**It).GetBox()))
+		{
+			It->SetHiddenInGame(true);
+			++InSolid;
+		}
+	}
+
 	FString Summary;
 	Counts.KeySort([](const FString& A, const FString& B) { return A < B; });
 	for (const TPair<FString, int32>& C : Counts)
 	{
 		Summary += FString::Printf(TEXT("%s%s %d"), Summary.IsEmpty() ? TEXT("") : TEXT(", "), *C.Key, C.Value);
 	}
-	UE_LOG(LogOpenUT2k4, Log, TEXT("UE2World: %d native actors (%s), zones %s, sky box %s (%d primitives), %.3f s"), Spawned.Num(), *Summary,
-		Zones && Zones->HasBspTree() ? TEXT("from BSP") : TEXT("none"), bSkyZone ? TEXT("yes") : TEXT("no"), SkyPrims, FPlatformTime::Seconds() - T0);
+	UE_LOG(LogOpenUT2k4, Log, TEXT("UE2World: %d native actors (%s), zones %s, sky box %s (%d primitives), %d meshes in solid space, %.3f s"), Spawned.Num(), *Summary,
+		Zones && Zones->HasBspTree() ? TEXT("from BSP") : TEXT("none"), SkyZone ? TEXT("yes") : TEXT("no"), SkyPrims, InSolid, FPlatformTime::Seconds() - T0);
 	return Handled;
 }

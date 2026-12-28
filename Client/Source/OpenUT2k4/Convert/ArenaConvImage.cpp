@@ -593,6 +593,60 @@ namespace ArenaConvImage
 		return true;
 	}
 
+	bool WriteMips(const FString& Path, int32 Format, const TArray<FMip>& Mips)
+	{
+		TArray64<uint8> Out;
+		const auto Put = [&Out](int32 V) { Out.Append(reinterpret_cast<const uint8*>(&V), 4); };
+		Out.Append(reinterpret_cast<const uint8*>("AMIP"), 4);
+		Put(1);
+		Put(Format);
+		Put(Mips.Num());
+		for (const FMip& M : Mips)
+		{
+			Put(M.W);
+			Put(M.H);
+			Put(int32(M.Data.Num()));
+		}
+		for (const FMip& M : Mips)
+		{
+			Out.Append(M.Data);
+		}
+		return ConvWriteFile(Path, Out.GetData(), Out.Num());
+	}
+
+	bool LoadMips(const FString& Path, int32& OutFormat, TArray<FMip>& OutMips)
+	{
+		OutMips.Reset();
+		TArray64<uint8> File;
+		if (!FFileHelper::LoadFileToArray(File, *Path, FILEREAD_Silent) || File.Num() < 16 || FMemory::Memcmp(File.GetData(), "AMIP", 4) != 0)
+		{
+			return false;
+		}
+		const auto Int = [&File](int64 At) { int32 V; FMemory::Memcpy(&V, &File[At], 4); return V; };
+		const int32 Num = Int(12);
+		OutFormat = Int(8);
+		int64 At = 16 + int64(Num) * 12;
+		if (Int(4) != 1 || Num < 0 || Num > 32 || At > File.Num())
+		{
+			return false;
+		}
+		for (int32 i = 0; i < Num; ++i)
+		{
+			FMip& M = OutMips.AddDefaulted_GetRef();
+			M.W = Int(16 + i * 12);
+			M.H = Int(20 + i * 12);
+			const int32 Size = Int(24 + i * 12);
+			if (M.W <= 0 || M.H <= 0 || M.W > 16384 || M.H > 16384 || Size != RequiredBytes(OutFormat, M.W, M.H) || At + Size > File.Num())
+			{
+				OutMips.Reset();
+				return false;
+			}
+			M.Data.Append(&File[At], Size);
+			At += Size;
+		}
+		return true;
+	}
+
 	FConvJson Stats(const FConvImage& Image, bool bHasAlphaChannel)
 	{
 		constexpr int32 Sample = 128;

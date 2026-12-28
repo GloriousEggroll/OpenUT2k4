@@ -6,6 +6,7 @@
 #include "ArenaFX.h"
 #include "ArenaRagdoll.h"
 #include "ArenaRuntimeContent.h"
+#include "ArenaSounds.h"
 #include "Animation/AnimSequence.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -252,6 +253,32 @@ namespace ArenaINV
 			D.BodyColor = FLinearColor(0.07f, 0.03f, 0.03f); D.GlowColor = FLinearColor(1.f, 0.22f, 0.02f);
 			L[int32(EArenaINVMonsterType::Cindermaw)] = D;
 		}
+		static const TCHAR* const Classes[] = { TEXT("SkaarjPack.SkaarjPupae"), TEXT("SkaarjPack.Razorfly"), TEXT("SkaarjPack.Manta"), TEXT("SkaarjPack.Krall"), TEXT("SkaarjPack.EliteKrall"),
+			TEXT("SkaarjPack.Gasbag"), TEXT("SkaarjPack.Brute"), TEXT("SkaarjPack.Behemoth"), TEXT("SkaarjPack.Skaarj"), TEXT("SkaarjPack.IceSkaarj"), TEXT("SkaarjPack.FireSkaarj"), TEXT("SkaarjPack.WarLord") };
+		// (Monster.AmmunitionClass.ProjectileClass, GetFireStart: Krall 0.9 ahead and 0.5 to the left, Gasbag 0.5 ahead, the others by their CollisionRadius and CollisionHeight)
+		struct FShotOf { const TCHAR* Class; FVector From; };
+		constexpr double Big = 47.0, Slim = 25.0, Tall = 44.0;
+		const FVector FromArm = FVector(1.0, 0.7, 0.4) * Big, FromClaw(0.9 * Slim, 0.9 * Slim, 0.4 * Tall);
+		const FShotOf Shots[] = { {}, {}, {}, { TEXT("SkaarjPack.KrallBolt"), FVector(0.9, -0.5, 0.0) }, { TEXT("SkaarjPack.EliteKrallBolt"), FVector(0.9, -0.5, 0.0) },
+			{ TEXT("SkaarjPack.GasbagBelch"), FVector(0.5, 0.0, 0.0) }, { TEXT("SkaarjPack.BruteRocket"), FromArm }, { TEXT("SkaarjPack.BruteRocket"), FromArm },
+			{ TEXT("SkaarjPack.SkaarjProjectile"), FromClaw }, { TEXT("SkaarjPack.IceSkaarjProjectile"), FromClaw }, { TEXT("SkaarjPack.FireSkaarjProjectile"), FromClaw },
+			{ TEXT("SkaarjPack.WarlordRocket"), FVector(0.5, -0.5, 0.5) * Big } };
+		static_assert(UE_ARRAY_COUNT(Classes) == int32(EArenaINVMonsterType::Count) && UE_ARRAY_COUNT(Shots) == int32(EArenaINVMonsterType::Count));
+		for (int32 i = 0; i < L.Num(); ++i)
+		{
+			L[i].UE2Class = Classes[i];
+			L[i].Shot.UE2Class = Shots[i].Class;
+			L[i].Shot.From = Shots[i].From * UnitCm;
+		}
+		L[int32(EArenaINVMonsterType::Cindermaw)].Shot.bSeeks = true;
+		// (Brute, Behemoth, Warlord)
+		for (const EArenaINVMonsterType Loud : { EArenaINVMonsterType::Slagbrute, EArenaINVMonsterType::Slagtitan })
+		{
+			L[int32(Loud)].Sounds.Volume = 0.7f;
+			L[int32(Loud)].Sounds.Radius = 800.f;
+		}
+		L[int32(EArenaINVMonsterType::Cindermaw)].Sounds.Volume = 1.f;
+		L[int32(EArenaINVMonsterType::Cindermaw)].Sounds.Radius = 1500.f;
 		(void)Snd;
 		return L;
 	}
@@ -439,7 +466,7 @@ bool AArenaINV_Monster::SetupImportedBody()
 		{
 			if (UMaterialInstanceDynamic* MID = ArenaRuntimeContent::CreateMaterialInstance(Skel->GetMaterial(Slot), Skel))
 			{
-				MID->SetTextureParameterValue(TEXT("Base"), Tex);
+				ArenaRuntimeContent::SetMaterialTexture(*MID, TEXT("Base"), Tex);
 				Skel->SetMaterial(Slot, MID);
 			}
 		}
@@ -518,19 +545,22 @@ void AArenaINV_Monster::PlayAction(EAction Action)
 	}
 }
 
-void AArenaINV_Monster::PlayMonsterSound(const TArray<const TCHAR*>& Sounds, float Volume) const
+void AArenaINV_Monster::PlayMonsterSound(const TArray<const TCHAR*>& Sounds, ArenaSounds::ESlot Slot, float Times, float Radius) const
 {
 	if (Sounds.Num() > 0)
 	{
-		PlayMonsterSound(Sounds[FMath::RandRange(0, Sounds.Num() - 1)], Volume);
+		PlayMonsterSound(Sounds[FMath::RandRange(0, Sounds.Num() - 1)], Slot, Times, Radius);
 	}
 }
 
-void AArenaINV_Monster::PlayMonsterSound(const TCHAR* Sound, float Volume) const
+void AArenaINV_Monster::PlayMonsterSound(const TCHAR* Sound, ArenaSounds::ESlot Slot, float Times, float Radius) const
 {
 	if (USoundBase* S = Sound ? ArenaArt::LoadOneShotSound(Sound) : nullptr)
 	{
-		UGameplayStatics::PlaySoundAtLocation(this, S, GetActorLocation(), Volume);
+		const FArenaINVSounds& Its = GetDef().Sounds;
+		// (nothing ends the last cry)
+		ArenaSounds::Play(GetWorld(), S, GetActorLocation(), Its.Volume * Times, Radius > 0.f ? Radius : Its.Radius, 1.f, false,
+			{ this, Slot, Slot == ArenaSounds::ESlot::Pain && IsDead() });
 	}
 }
 
@@ -555,7 +585,7 @@ void AArenaINV_Monster::TickAnimation(float DeltaSeconds)
 		if (Now - LastHitSoundTime > 0.6f)
 		{
 			LastHitSoundTime = Now;
-			PlayMonsterSound(Def.Sounds.Hit, 0.9f);
+			PlayMonsterSound(Def.Sounds.Hit, ArenaSounds::ESlot::Pain, 2.f, 400.f); // (Monster.PlayTakeHit)
 		}
 	}
 	if (Now < OneShotEnd)
@@ -592,7 +622,7 @@ bool AArenaINV_Monster::HandleDeathBody(bool bGib, const FVector& Velocity)
 {
 	const FArenaINVMonsterDef& Def = GetDef();
 	bDeathHandled = true;
-	PlayMonsterSound(Def.Sounds.Death);
+	PlayMonsterSound(Def.Sounds.Death, ArenaSounds::ESlot::Pain, 2.5f, 500.f); // (PlayDyingSound)
 	if (!bUsingImportedMesh)
 	{
 		return false; // procedural stand-in: break apart like any procedural body

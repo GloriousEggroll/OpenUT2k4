@@ -19,7 +19,7 @@ namespace ArenaTranslocatorNavLocal
 	/** Can the beacon fly there: AdjustToss from the start at TransBeacon.Speed, swept with the beacon's radius. */
 	bool TossClear(UWorld* World, const FVector& Start, const FVector& Aim, const FVector& Target, float Radius)
 	{
-		const float G = ArenaTranslocator::GravityZAt(World, Start);
+		const float G = ArenaTranslocator::BeaconGravityZAt(World, Start);
 		const FVector V = ArenaTranslocator::AdjustToss(ArenaTranslocator::BeaconSpeedUU * 2.f, Start, Aim, G, false);
 		const float Dist2D = FVector::Dist2D(Start, Aim);
 		const float T = Dist2D / FMath::Max(1.f, FVector(V.X, V.Y, 0.f).Size());

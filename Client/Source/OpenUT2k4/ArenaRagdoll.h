@@ -8,6 +8,7 @@ class UPhysicsAsset;
 class USkeletalMesh;
 class UStaticMeshComponent;
 class USphereComponent;
+class USkeletalMeshComponent;
 
 /**
  * Ragdoll deaths and gibs.
@@ -32,12 +33,47 @@ namespace ArenaRagdoll
 	/** Physics asset for a mesh (built on first use and cached). nullptr when the skeleton is not a biped. */
 	OPENUT2K4_API UPhysicsAsset* GetPhysicsAsset(USkeletalMesh* Mesh);
 
+	/** How a kind of damage throws the dead: what xPawn.PlayDyingAnimation reads of a DamageType, in UE2 units per second. */
+	struct FThrow
+	{
+		/** Along the shot, and upwards (xPawn.RagDeathVel and RagDeathUpKick, or the damage's own KDeathVel and KDeathUpKick). */
+		float Speed = 200.f, Kick = 150.f;
+		/** The blow's whole momentum counts instead of Speed (bKUseTearOffMomentum: run over). */
+		bool bWholeMomentum = false;
+		/** The blow doesn't push at all (bLeaveBodyEffect). */
+		bool bNoPush = false;
+		/** Nothing is left of him but gibs (bAlwaysGibs: a telefrag, a crusher). */
+		bool bBursts = false;
+		/** LevelInfo.KarmaTimeScale: Karma's time runs that much slower than the game's. */
+		float TimeScale = 0.9f;
+	};
+	/** The blow that killed, in cm and seconds. */
+	struct FBlow
+	{
+		FThrow Throw;
+		/** Of the body before it. */
+		FVector Velocity = FVector::ZeroVector;
+		/** By the body's mass (Pawn.TearOffMomentum), and where it struck. */
+		FVector Momentum = FVector::ZeroVector, Location = FVector::ZeroVector;
+	};
+	/** A pawn's body goes limp and is thrown as UT2004 does it. Center: the pawn's place. False: it has no bones for that. */
+	OPENUT2K4_API bool Drop(USkeletalMeshComponent& Body, const FVector& Center, const FBlow& Blow);
+	/** A bone and all that hangs on it is gone (xPawn.HideBone), limp or not. Bone: the skeleton's name, or UT2004's for the place ("spine"). */
+	OPENUT2K4_API void TearOff(USkeletalMeshComponent& Body, FName Bone);
+	/** Every frame from then on: it falls as Karma lets things fall. */
+	OPENUT2K4_API void Fall(USkeletalMeshComponent& Body, float TimeScale = 0.9f);
+
 	enum class EGibKind : uint8
 	{
 		Organic,     // red blood
 		OrganicAlt,  // green blood (aliens)
-		Robot        // metal parts and sparks
+		Robot,       // metal parts and sparks
+		Jugg         // red blood, and now and then sparks
 	};
+	/** That of a player model ("SkeletalMeshes/Jugg/JuggMaleA"), as its species has it. */
+	OPENUT2K4_API EGibKind GetGibKind(const FString& MeshPath);
+	/** UT2004's class of it ("XEffects.xPawnGibGroup"). */
+	OPENUT2K4_API FString GetGibGroup(EGibKind Kind);
 
 	/**
 	 * Throws a full set of gibs (UT2004: 2 torso, 2 head, 2 upper arm, 2 forearm, plus calves / hands when detailed)

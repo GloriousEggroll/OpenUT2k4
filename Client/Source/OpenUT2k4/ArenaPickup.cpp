@@ -8,11 +8,16 @@
 #include "ArenaPlayerController.h"
 #include "ArenaBotController.h"
 #include "ArenaGameMode.h"
+#include "ArenaGameState.h"
 #include "ArenaGameRules.h"
+#include "ArenaLevelBuilder.h"
+#include "ArenaRuntimeContent.h"
+#include "ArenaSkybox.h"
 #include "Components/SceneComponent.h"
 #include "Components/SphereComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/PointLightComponent.h"
+#include "Dom/JsonObject.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "Materials/MaterialInstanceDynamic.h"
@@ -32,6 +37,42 @@ namespace
 	{
 		return Class ? Class->GetDefaultObject<AArenaWeapon>() : nullptr;
 	}
+}
+
+FArenaPickupItem FArenaPickupItem::Read(const TSharedPtr<FJsonObject>& Pickup)
+{
+	FArenaPickupItem Out;
+	const TSharedPtr<FJsonObject>* Json = nullptr;
+	if (!Pickup.IsValid() || !Pickup->TryGetObjectField(TEXT("item"), Json) || !AArenaLevelBuilder::ReadJsonVector(Pickup, TEXT("place"), Out.Place)
+		|| !(*Json)->TryGetStringField(TEXT("static_mesh"), Out.Mesh))
+	{
+		return FArenaPickupItem();
+	}
+	double Scale = 1.0, Number = 0.0;
+	(*Json)->TryGetNumberField(TEXT("draw_scale"), Scale);
+	AArenaLevelBuilder::ReadJsonVector(*Json, TEXT("draw_scale3d"), Out.Scale);
+	Out.Scale *= Scale;
+	AArenaLevelBuilder::ReadJsonVector(*Json, TEXT("pre_pivot"), Out.PrePivot);
+	AArenaLevelBuilder::ReadJsonRotator(*Json, TEXT("rotation"), Out.Rotation);
+	Out.Spin = (*Json)->TryGetNumberField(TEXT("spin"), Number) ? float(Number) : 0.f;
+	Out.Glow = (*Json)->TryGetNumberField(TEXT("ambient_glow"), Number) ? uint8(FMath::Clamp(Number, 0.0, 255.0)) : 0;
+	(*Json)->TryGetBoolField(TEXT("unlit"), Out.bUnlit);
+	Out.CullDistance = (*Json)->TryGetNumberField(TEXT("cull_distance"), Number) ? float(Number) : 0.f;
+	(*Json)->TryGetBoolField(TEXT("locker"), Out.bLocker);
+	if (const TArray<TSharedPtr<FJsonValue>>* Cylinder = nullptr; (*Json)->TryGetArrayField(TEXT("collision"), Cylinder) && Cylinder->Num() == 2)
+	{
+		Out.Radius = float((*Cylinder)[0]->AsNumber());
+		Out.HalfHeight = float((*Cylinder)[1]->AsNumber());
+	}
+	const TArray<TSharedPtr<FJsonValue>>* Skins = nullptr;
+	if ((*Json)->TryGetArrayField(TEXT("skins"), Skins))
+	{
+		for (const TSharedPtr<FJsonValue>& V : *Skins)
+		{
+			V->TryGetString(Out.Skins.AddDefaulted_GetRef());
+		}
+	}
+	return Out;
 }
 
 AArenaPickup::AArenaPickup()
@@ -85,6 +126,15 @@ void AArenaPickup::SetOnBase(bool bOnBase)
 	}
 }
 
+void AArenaPickup::SetItem(const FArenaPickupItem& InItem)
+{
+	Item = InItem;
+	if (bModelBuilt)
+	{
+		BuildModel();
+	}
+}
+
 void AArenaPickup::BeginPlay()
 {
 	Super::BeginPlay();
@@ -93,11 +143,12 @@ void AArenaPickup::BeginPlay()
 	ModelRoot->SetRelativeRotation(FRotator(0.f, FMath::FRandRange(0.f, 360.f), 0.f));
 	BuildModel();
 	Trigger->OnComponentBeginOverlap.AddDynamic(this, &AArenaPickup::OnOverlap);
-	if (ArenaUE2World::IsUE2NetWorld(GetWorld()))
+	if (bWaitingForMatch || ArenaUE2World::IsUE2NetWorld(GetWorld()))
 	{
-		// a UT2004 server's world: hidden until the server's pickup actor is matched to this one and shows it
-		// (Net/UE2NetWorld.cpp ApplyPickup), as a UE2 client has only the pickups the server replicates. One the server
-		// does not have (a mutator removed it, other game rules) stays hidden.
+		// DelaySpawn (the level is built before anything begins to play), or a UT2004 server's world: hidden until the
+		// server's pickup actor is matched to this one and shows it (Net/UE2NetWorld.cpp ApplyPickup), as a UE2 client has
+		// only the pickups the server replicates. One the server does not have (a mutator removed it, other game rules)
+		// stays hidden.
 		SetNetAvailable(false);
 	}
 	else
@@ -141,19 +192,19 @@ void AArenaPickup::SetNetItemMesh(UStaticMesh* Mesh)
 	{
 		BuildModel();
 	}
-	UStaticMeshComponent* Item = bArtModel && ModelParts.Num() > 0 ? ModelParts[0].Get() : nullptr;
-	if (!Mesh || !Item || !Item->GetStaticMesh() || Item->GetStaticMesh() == Mesh)
+	UStaticMeshComponent* Shown = bArtModel && ModelParts.Num() > 0 ? ModelParts[0].Get() : nullptr;
+	if (!Mesh || !Shown || !Shown->GetStaticMesh() || Shown->GetStaticMesh() == Mesh)
 	{
 		return;
 	}
 	// the new mesh takes the old one's place and largest dimension
-	const float OldSize = float(Item->GetStaticMesh()->GetBounds().BoxExtent.GetMax());
+	const float OldSize = float(Shown->GetStaticMesh()->GetBounds().BoxExtent.GetMax());
 	const float NewSize = float(Mesh->GetBounds().BoxExtent.GetMax());
-	Item->SetStaticMesh(Mesh);
-	Item->EmptyOverrideMaterials();
+	Shown->SetStaticMesh(Mesh);
+	Shown->EmptyOverrideMaterials();
 	if (OldSize > 0.f && NewSize > 0.f)
 	{
-		Item->SetRelativeScale3D(Item->GetRelativeScale3D() * (OldSize / NewSize));
+		Shown->SetRelativeScale3D(Shown->GetRelativeScale3D() * (OldSize / NewSize));
 	}
 }
 
@@ -163,15 +214,63 @@ void AArenaPickup::SetNetItemOffset(const FVector& Offset)
 	{
 		BuildModel();
 	}
-	UStaticMeshComponent* Item = bArtModel && ModelParts.Num() > 0 ? ModelParts[0].Get() : nullptr;
-	if (!Item)
+	UStaticMeshComponent* Shown = bArtModel && ModelParts.Num() > 0 ? ModelParts[0].Get() : nullptr;
+	if (!Shown)
 	{
 		return;
 	}
 	// UE2 draws a mesh at -PrePivot in its own (scaled, turned) frame
-	const FVector Shift = -Item->GetRelativeRotation().RotateVector(Offset * Item->GetRelativeScale3D());
-	Item->SetRelativeLocation(Item->GetRelativeLocation() - NetItemOffset + Shift);
+	const FVector Shift = -Shown->GetRelativeRotation().RotateVector(Offset * Shown->GetRelativeScale3D());
+	Shown->SetRelativeLocation(Shown->GetRelativeLocation() - NetItemOffset + Shift);
 	NetItemOffset = Shift;
+}
+
+bool AArenaPickup::BuildItem()
+{
+	UStaticMesh* Mesh = Item.IsSet() ? ArenaRuntimeContent::LoadStaticMeshByObjectPath(Item.Mesh) : nullptr;
+	if (!Mesh)
+	{
+		return false;
+	}
+	UArenaMapMeshComponent* Comp = NewObject<UArenaMapMeshComponent>(this);
+	Comp->CullDistance = Item.CullDistance;
+	Comp->SetMobility(EComponentMobility::Movable);
+	Comp->SetStaticMesh(Mesh);
+	Comp->SetupAttachment(ModelRoot);
+	Comp->SetRelativeTransform(FTransform(FRotator::ZeroRotator, -Item.Scale * Item.PrePivot, Item.Scale));
+	Comp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	Comp->SetCollisionResponseToAllChannels(ECR_Ignore);
+	Comp->SetGenerateOverlapEvents(false);
+	Comp->SetCastShadow(false);
+	Comp->SetCanEverAffectNavigation(false);
+	for (int32 i = 0; i < Item.Skins.Num(); ++i)
+	{
+		const int32 Slot = Item.Skins[i].IsEmpty() || Item.Skins[i] == TEXT("None") ? -1 : ArenaRuntimeContent::GetStaticMeshSlotForSection(Item.Mesh, i);
+		if (Slot >= 0)
+		{
+			Comp->SetMaterial(Slot, ArenaRuntimeContent::LoadMaterialByObjectPath(Item.Skins[i]));
+		}
+	}
+	for (int32 Slot = 0; Slot < Comp->GetNumMaterials() && Item.bLocker; ++Slot)
+	{
+		// (these are white mesh particles, XWeapons.LockerWeapon)
+		if (const FString Path = ArenaRuntimeContent::GetSourcePath(Comp->GetMaterial(Slot)); ArenaRuntimeContent::GetParticleColors(Path).Num() > 0)
+		{
+			Comp->SetMaterial(Slot, ArenaRuntimeContent::LoadMaterialByObjectPath(Path, ArenaRuntimeContent::EMaterialVariant::Particle));
+		}
+	}
+	Comp->RegisterComponent();
+	ModelParts.Add(Comp);
+	TurnItem();
+	return true;
+}
+
+void AArenaPickup::TurnItem()
+{
+	const UWorld* World = GetWorld();
+	FRotator Turned = Item.Rotation;
+	Turned.Yaw = FRotator::NormalizeAxis(Turned.Yaw + (World && Item.Spin != 0.f ? FMath::Fmod(World->GetTimeSeconds() * double(Item.Spin), 360.0) : 0.0));
+	ModelRoot->SetWorldLocationAndRotation(Item.Place, Turned);
 }
 
 void AArenaPickup::BuildModel()
@@ -193,8 +292,12 @@ void AArenaPickup::BuildModel()
 
 	// Imported item mesh (and base) when available; the procedural shapes below are skipped then, only the
 	// light colour is taken from them.
-	bArtModel = false;
-	if (const ArenaArtItems::FPickupArt* Art = ArenaArtItems::FindPickupArt(PickupType, WeaponClass))
+	bArtModel = BuildItem();
+	if (bArtModel)
+	{
+		// (the map draws its bases itself)
+	}
+	else if (const ArenaArtItems::FPickupArt* Art = ArenaArtItems::FindPickupArt(PickupType, WeaponClass))
 	{
 		if (UStaticMeshComponent* ItemMesh = ArenaArtItems::AddItemMesh(this, ModelRoot, Art->Item))
 		{
@@ -329,10 +432,27 @@ void AArenaPickup::Tick(float DeltaSeconds)
 
 	if (!bAvailable)
 	{
+		const AArenaGameState* GS = bWaitingForMatch ? GetWorld()->GetGameState<AArenaGameState>() : nullptr;
+		if (GS && GS->IsPlaying())
+		{
+			// Pickup.uc, state Sleeping, label DelayedSpawn
+			const AArenaGameMode* GM = GetWorld()->GetAuthGameMode<AArenaGameMode>();
+			bWaitingForMatch = false;
+			RespawnAt = GetWorld()->GetTimeSeconds() + (GetNetMode() == NM_Standalone && GM ? FMath::Min(30.f, GM->GetBotSkill() * 8.f) : 30.f) + 0.5f;
+		}
 		if (GetWorld()->GetTimeSeconds() >= RespawnAt)
 		{
 			SetAvailable(true);
 			CheckOverlappingCharacters();
+		}
+		return;
+	}
+
+	if (Item.IsSet() && bArtModel)
+	{
+		if (Item.Spin != 0.f)
+		{
+			TurnItem();
 		}
 		return;
 	}
@@ -498,6 +618,15 @@ void AArenaPickup::SetAvailable(bool bNewAvailable)
 	}
 	ModelRoot->SetVisibility(bAvailable, true);
 	Light->SetVisibility(bAvailable);
+}
+
+void AArenaPickup::DelaySpawn()
+{
+	if (!ArenaUE2World::IsUE2NetWorld(GetWorld())) // (there the server decides)
+	{
+		SetNetAvailable(false);
+		bWaitingForMatch = true;
+	}
 }
 
 void AArenaPickup::SetNetAvailable(bool bNewAvailable)

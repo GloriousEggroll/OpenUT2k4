@@ -2,6 +2,7 @@
 #include "OpenUT2k4.h"
 #include "ArenaContent.h"
 #include "ArenaRuntimeContent.h"
+#include "ArenaRuntimeSkeletal.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/Texture.h"
@@ -348,6 +349,12 @@ void ArenaArt::FWeaponArt::SetViewFromSource(const FVector& Offset, const FIntVe
 	ViewFOV = DisplayFOV;
 }
 
+void ArenaArt::PlaceInHand(USkeletalMeshComponent& Gun, const FWeaponArt& Art, const USkeletalMeshComponent& Body)
+{
+	Gun.SetRelativeLocationAndRotation(Art.HandOffset * ArenaRuntimeSkeletal::GetMeshScale(Body.GetSkeletalMeshAsset()), Art.HandRotation);
+	Gun.SetRelativeScale3D(FVector(Art.HandScale));
+}
+
 void ArenaArt::FWeaponArt::SetHandFromSource(const FVector& Offset, const FIntVector& Rotation, float DrawScale)
 {
 	HandOffset = Offset * 2.f;
@@ -370,6 +377,7 @@ namespace ArenaArtPrivate
 			A.ShotRate[0] = 1.f;
 			A.ShotRate[1] = 1.f;
 			A.HoldRate[0] = 0.4f;
+			A.ShotTween[0] = A.HoldTween[1] = 0.f;
 			A.HoldLoop[0] = TEXT("Charged");
 			A.bLoopHold[1] = true;
 			A.SetViewFromSource(FVector(2.f, -0.7f, -2.7f), FIntVector(500, 500, 0), 0.4f, 60.f);
@@ -394,6 +402,7 @@ namespace ArenaArtPrivate
 			A.ShotRate[0] = 1.f;
 			A.FireAnim[1] = TEXT("Fire");
 			A.ShotRate[1] = 0.5f;
+			A.ShotTween[1] = 0.f;
 			A.SetViewFromSource(FVector(4.f, 5.5f, -6.f), FIntVector(400, 0, 0), 0.8f, 70.f);
 			A.SetHandFromSource(FVector(-20.f, -5.f, 0.f), FIntVector(32768, 0, 0), 0.3f);
 			A.FirstPersonMesh = TEXT("SkeletalMeshes/NewWeapons2004/AssaultRifle");
@@ -418,7 +427,6 @@ namespace ArenaArtPrivate
 			A.HoldAnim[1] = TEXT("AltFire");
 			A.HoldRate[1] = 1.f / (10.f * 0.25f);
 			A.bScaleHoldWithRefire = true;
-			A.FireTweenTime = 0.1f;
 			A.HoldLoop[1] = TEXT("HOLD");
 			A.ThirdPersonMesh = TEXT("SkeletalMeshes/Weapons/BioRifle_3rd");
 			A.FireSound[0] = TEXT("Sounds/WeaponSounds/BaseFiringSounds_BBioRifleFire");
@@ -473,6 +481,7 @@ namespace ArenaArtPrivate
 			A.bMechanicalView = true;
 			A.HoldRate[0] = 9.f;
 			A.HoldRate[1] = 3.f;
+			A.IdleTween = 0.1f;
 			A.SetViewFromSource(FVector(2.f, -1.f, 0.f), FIntVector(0, 500, 0), 0.4f, 60.f);
 			A.SetHandFromSource(FVector::ZeroVector, FIntVector(0, 0, 0), 0.4f);
 			A.FirstPersonMesh = TEXT("SkeletalMeshes/Weapons/Minigun_1st");
@@ -498,7 +507,8 @@ namespace ArenaArtPrivate
 			A.LowerRate = 1.3636f;
 			A.ShotRate[0] = 0.95f;
 			A.ShotRate[1] = 0.9f;
-			A.SetViewFromSource(FVector(-7.f, 8.f, 0.f), FIntVector(0, 500, 200), 1.f, 60.f);
+			// (PlayerViewPivot Yaw=16884, Roll=200 of a mesh that points to the side: its roll lifts the muzzle)
+			A.SetViewFromSource(FVector(-7.f, 8.f, 0.f), FIntVector(200, 500, 0), 1.f, 60.f);
 			A.SetHandFromSource(FVector::ZeroVector, FIntVector(0, 0, 0), 0.4f);
 			A.FirstPersonMesh = TEXT("SkeletalMeshes/Weapons/Flak_1st");
 			A.AnimPrefix = TEXT("Animations/Weapons/Flak_1st_");
@@ -518,6 +528,8 @@ namespace ArenaArtPrivate
 			A.ShotRate[1] = 1.f;
 			A.bMechanicalView = true;
 			A.IdleRate = 0.5f;
+			A.ShotTween[0] = A.ShotTween[1] = 0.f;
+			A.IdleTween = 0.25f;
 			A.SetViewFromSource(FVector(0.f, 8.f, 0.f), FIntVector(0, 500, 1000), 1.f, 60.f);
 			A.SetHandFromSource(FVector::ZeroVector, FIntVector(0, 0, 0), 0.4f);
 			A.FirstPersonMesh = TEXT("SkeletalMeshes/Weapons/RocketLauncher_1st");
@@ -549,9 +561,11 @@ namespace ArenaArtPrivate
 		{	// Instagib
 			FWeaponArt A;
 			A.ClassName = TEXT("Weap_InstaRifle");
+			A.SelectRate = A.LowerRate = 1.3636f;
+			A.ShotRate[0] = A.ShotRate[1] = 1.f;
 			A.SetViewFromSource(FVector(4.f, 8.f, -2.f), FIntVector(-1000, 0, 0), 0.7f, 70.f);
 			A.SetHandFromSource(FVector(-3.f, -5.f, -10.f), FIntVector(32768, 0, 0), 0.4f);
-			A.FirstPersonMesh = TEXT("SkeletalMeshes/NewWeapons2004/FinalShockRifle");
+			A.FirstPersonMesh = TEXT("SkeletalMeshes/NewWeapons2004/ShockRifle");
 			A.AnimPrefix = TEXT("Animations/NewWeapons2004/ShockRifleAnims_");
 			A.SelectAnim = TEXT("Pickup");
 			A.FireAnim[1] = TEXT("Fire");
@@ -563,6 +577,9 @@ namespace ArenaArtPrivate
 		{	// Redeemer (XWeapons.Redeemer / RedeemerAttachment)
 			FWeaponArt A;
 			A.ClassName = TEXT("Weap_WarheadLauncher");
+			A.SelectRate = 0.667f;
+			A.LowerRate = 1.f;
+			A.ShotRate[0] = A.ShotRate[1] = 1.f;
 			A.SetViewFromSource(FVector(14.f, 0.f, -28.f), FIntVector(1000, -400, 0), 1.2f, 60.f);
 			A.SetHandFromSource(FVector(-35.f, 0.f, 0.f), FIntVector(0, 49152, 32768), 0.6f);
 			A.FirstPersonMesh = TEXT("SkeletalMeshes/Weapons/Redeemer_1st");
@@ -578,6 +595,9 @@ namespace ArenaArtPrivate
 		{	// Translocator (XWeapons.TransLauncher / TransAttachment)
 			FWeaponArt A;
 			A.ClassName = TEXT("Weap_Translocator");
+			A.SelectRate = A.LowerRate = 1.3636f;
+			A.IdleRate = 0.25f;
+			A.ShotRate[0] = 1.5f;
 			A.SetViewFromSource(FVector(28.5f, 12.f, -12.f), FIntVector(1000, 400, 0), 0.8f, 60.f);
 			A.SetHandFromSource(FVector::ZeroVector, FIntVector(0, 0, 0), 0.4f);
 			A.FirstPersonMesh = TEXT("SkeletalMeshes/NewWeapons2004/NewTranslauncher_1st");
@@ -591,6 +611,7 @@ namespace ArenaArtPrivate
 		{	// Ion Painter (XWeapons.Painter / PainterAttachment)
 			FWeaponArt A;
 			A.ClassName = TEXT("Weap_OrbitalDesignator");
+			A.SelectRate = A.LowerRate = 1.3636f;
 			A.SetViewFromSource(FVector(25.f, 2.f, -1.f), FIntVector(0, 0, 0), 1.f, 60.f);
 			A.SetHandFromSource(FVector::ZeroVector, FIntVector(0, 0, 0), 0.4f);
 			A.FirstPersonMesh = TEXT("SkeletalMeshes/Weapons/Painter_1st");
@@ -604,6 +625,9 @@ namespace ArenaArtPrivate
 		{	// Classic sniper rifle (UTClassic.ClassicSniperRifle / ClassicSniperAttachment)
 			FWeaponArt A;
 			A.ClassName = TEXT("Weap_MarksmanRifle");
+			A.SelectRate = 0.75f;
+			A.LowerRate = 0.78f;
+			A.ShotRate[0] = 1.5f;
 			A.SetViewFromSource(FVector(27.7f, 5.3f, -10.6f), FIntVector(0, 16384, 0), 0.48f, 60.f);
 			A.SetHandFromSource(FVector(-30.f, 0.f, 4.f), FIntVector(32768, 0, 0), 0.16f);
 			A.FirstPersonMesh = TEXT("SkeletalMeshes/SniperAnims/SniperRifle_1st");
@@ -618,11 +642,19 @@ namespace ArenaArtPrivate
 		{	// AVRiL (Onslaught.ONSAVRiL / ONSAVRiLAttachment)
 			FWeaponArt A;
 			A.ClassName = TEXT("Weap_SeekerLauncher");
+			A.SelectRate = 2.f;
+			A.LowerRate = 1.75f;
 			A.SetViewFromSource(FVector(100.f, 35.5f, -32.5f), FIntVector(0, 0, 0), 1.f, 45.f);
 			A.SetHandFromSource(FVector(35.f, 15.f, 0.f), FIntVector(0, 0, 0), 0.28f);
 			A.FirstPersonMesh = TEXT("SkeletalMeshes/ONSWeapons-A/AVRiL_1st");
 			A.AnimPrefix = TEXT("Animations/ONSWeapons-A/AVRiLanims_");
 			A.FireAnim[1] = nullptr;
+			A.ShotRate[0] = 1.1f; // ONSAVRiLFire
+			A.ShotTween[0] = 0.f;
+			A.ReloadAnim = TEXT("Reload");
+			A.ReloadSound = TEXT("ONSVehicleSounds-S.AVRiL.AvrilReload01");
+			A.ReloadDelay = 1.f;
+			A.ReloadRate = 1.35f;
 			A.ThirdPersonMesh = TEXT("SkeletalMeshes/ONSWeapons-A/AVRiL_3rd");
 			A.FireSound[0] = TEXT("Sounds/ONSVehicleSounds-S/AVRiL_AvrilFire01");
 			A.bHeavy = true;
@@ -631,11 +663,14 @@ namespace ArenaArtPrivate
 		{	// ONS grenade launcher (Onslaught.ONSGrenadeLauncher / ONSGrenadeAttachment)
 			FWeaponArt A;
 			A.ClassName = TEXT("Weap_StickyLauncher");
+			A.SelectRate = 3.1f;
+			A.LowerRate = 2.8f;
 			A.SetViewFromSource(FVector(150.f, 40.f, -46.f), FIntVector(0, 0, 0), 1.f, 45.f);
 			A.SetHandFromSource(FVector::ZeroVector, FIntVector(0, 0, 0), 0.18f);
 			A.FirstPersonMesh = TEXT("SkeletalMeshes/ONSWeapons-A/GrenadeLauncher_1st");
 			A.AnimPrefix = TEXT("Animations/ONSWeapons-A/GrenadeLauncherAnims_");
-			A.FireAnim[1] = nullptr;
+			A.FireAnim[1] = TEXT("Fire");
+			A.ShotRate[0] = A.ShotRate[1] = 1.f;
 			A.ThirdPersonMesh = TEXT("SkeletalMeshes/ONSWeapons-A/GrenadeLauncher_3rd");
 			A.FireSound[0] = TEXT("Sounds/WeaponSounds/BaseFiringSounds_BBioRifleFire");
 			T.Add(A);
@@ -643,11 +678,14 @@ namespace ArenaArtPrivate
 		{	// ONS mine layer (Onslaught.ONSMineLayer / ONSMineLayerAttachment)
 			FWeaponArt A;
 			A.ClassName = TEXT("Weap_CrawlerLayer");
+			A.SelectRate = 2.f;
+			A.LowerRate = 4.f;
 			A.SetViewFromSource(FVector(100.f, 35.5f, -32.5f), FIntVector(0, 0, 0), 1.f, 45.f);
 			A.SetHandFromSource(FVector::ZeroVector, FIntVector(0, 0, 0), 0.28f);
 			A.FirstPersonMesh = TEXT("SkeletalMeshes/ONSWeapons-A/MineLayer_1st");
 			A.AnimPrefix = TEXT("Animations/ONSWeapons-A/MineLayerAnims_");
 			A.FireAnim[1] = nullptr;
+			A.ShotRate[0] = 1.f;
 			A.ThirdPersonMesh = TEXT("SkeletalMeshes/ONSWeapons-A/MineLayer_3rd");
 			A.FireSound[0] = TEXT("Sounds/ONSVehicleSounds-S/SpiderMines_SpiderMineFire01");
 			T.Add(A);
@@ -655,11 +693,14 @@ namespace ArenaArtPrivate
 		{	// Bombing Run ball launcher
 			FWeaponArt A;
 			A.ClassName = TEXT("ArenaBR_BallLauncher");
+			A.SelectRate = 1.3636f;
+			A.LowerRate = 2.5f;
 			A.SetViewFromSource(FVector(11.f, 0.f, 0.f), FIntVector(0, 0, 0), 0.4f, 60.f);
 			A.SetHandFromSource(FVector::ZeroVector, FIntVector(0, 0, 0), 0.4f);
 			A.FirstPersonMesh = TEXT("SkeletalMeshes/Weapons/BallLauncher_1st");
 			A.AnimPrefix = TEXT("Animations/Weapons/BallLauncher_1st_");
 			A.FireAnim[1] = TEXT("Fire");
+			A.ShotRate[0] = A.ShotRate[1] = 1.f;
 			A.ThirdPersonMesh = TEXT("SkeletalMeshes/Weapons/BallLauncher_3rd");
 			A.FireSound[0] = TEXT("Sounds/WeaponSounds/Misc_ballgun_launch");
 			T.Add(A);

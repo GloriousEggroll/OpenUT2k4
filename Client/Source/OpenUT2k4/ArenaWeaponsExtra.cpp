@@ -1,4 +1,5 @@
 #include "ArenaWeaponsExtra.h"
+#include "ArenaSounds.h"
 #include "ArenaViewShake.h"
 #include "OpenUT2k4.h"
 #include "ArenaAssets.h"
@@ -9,7 +10,9 @@
 #include "ArenaFX.h"
 #include "ArenaGameMode.h"
 #include "ArenaONS_Vehicle.h"
+#include "ArenaPlayerController.h"
 #include "ArenaRuntimeContent.h"
+#include "ArenaScriptEffects.h"
 #include "ArenaWeaponActors.h"
 #include "ArenaWeaponHand.h"
 #include "ArenaArt.h"
@@ -35,276 +38,12 @@ namespace ArenaWeaponsExtraLocal
 	FVector Box(float X, float Y, float Z) { return FVector(X, Y, Z) / 100.f; }
 	FVector Tube(float Diameter, float Length) { return FVector(Diameter / 100.f, Diameter / 100.f, Length / 100.f); }
 
-	/** A glowing beam mesh (painter / laser) on the weapon's holder (the weapon actor follows the first-person view and
-	 * may be hidden), placed every tick in world space. */
-	UStaticMeshComponent* MakeBeam(AArenaWeapon* W, const FLinearColor& Color, const TCHAR* UE2EffectClass = nullptr)
-	{
-		return ArenaWeaponBeam::Make(W->GetArenaOwner() ? static_cast<AActor*>(W->GetArenaOwner()) : static_cast<AActor*>(W), Color, UE2EffectClass);
-	}
-
-	void PlaceBeam(UStaticMeshComponent* Beam, const FVector& Start, const FVector& End, float MeshWidth)
-	{
-		ArenaWeaponBeam::Place(Beam, Start, End, MeshWidth);
-	}
-
-	void HideBeam(UStaticMeshComponent* Beam)
-	{
-		ArenaWeaponBeam::Hide(Beam);
-	}
-
-	/** ArenaWeaponBeam::Make: the tag of a beam whose start fades (its FadeParts quads draw the first BeamFadeLength
-	 *  UU, shorter ones nearer the start). 3369, measured: the painter's beam is BeamFadeFloor as bright at its start,
-	 *  closing on full brightness as 1 - exp(-UU along / BeamFadeScale). */
-	const FName BeamFadeTag(TEXT("UE2BeamFade"));
-	constexpr int32 FadeParts = 10;
-	constexpr float BeamFadeLength = 110.f;
-	constexpr float BeamFadeScale = 38.f;
-	constexpr float BeamFadeFloor = 0.12f;
-	/** UE2 adds an additive skin to the frame in gamma space, we add it in linear light (then exposure and tone mapping):
-	 *  over the mid-tone ground a painted spot is on, that left our xEmitter beam about 0.6 as bright as 3369's
-	 *  (measured), so its colour is scaled up to match there (brighter than 3369 over dark backgrounds, dimmer over
-	 *  bright ones). */
-	constexpr float GammaAddScale = 1.8f;
-	/** Where fade part I begins, as a fraction of the faded stretch. */
-	float FadePartFrom(int32 I) { return FMath::Square(float(I) / FadeParts); }
-
 	AArenaBotController* BotOf(const AArenaCharacter* C)
 	{
 		return C ? Cast<AArenaBotController>(C->GetController()) : nullptr;
 	}
 }
 using namespace ArenaWeaponsExtraLocal;
-
-UStaticMeshComponent* ArenaWeaponBeam::Make(AActor* Holder, const FLinearColor& Color, const TCHAR* UE2EffectClass)
-{
-	// the stock beam effect's texture and width (XWeapons.PainterBeamEffect xEmitter skin and mSizeRange,
-	// Onslaught.ONSMineLayerTargetBeamEffect's BeamEmitter Texture / StartSizeRange) as a camera-facing beam quad
-	FArenaUE2ActorDesc D;
-	if (UE2EffectClass && ArenaUE2Effects::GetClassDesc(UE2EffectClass, D))
-	{
-		FString Tex = D.Skins.Num() > 0 ? D.Skins[0] : FString();
-		float Width = float(D.Props.Num(TEXT("mSizeRange"), 0.0));
-		FColor Tint = D.Props.Color(TEXT("mColorRange"), FColor::White);
-		bool bEmitter = false;
-		for (const TSharedPtr<FJsonValue>& V : D.Props.Array(TEXT("Emitters")))
-		{
-			FString Cls;
-			TArray<FString> Chain;
-			FArenaUE2Props P;
-			if (D.GetSubobject(FArenaUE2Props::ToString(V), Cls, Chain, P))
-			{
-				Tex = P.Str(TEXT("Texture"));
-				FVector Mn, Mx;
-				P.RangeVector(TEXT("StartSizeRange"), Mn, Mx, FVector(4.0));
-				Width = float(Mx.X + Mn.X) * 0.5f;
-				Tint = FColor::White;
-				bEmitter = true;
-				break;
-			}
-		}
-		const FString Path = ArenaUE2Effects::SpriteTexturePath(Tex);
-		if (!Path.IsEmpty() && Width > 0.f)
-		{
-			ArenaArtFX::FSpriteDesc SD;
-			SD.Texture = *Path;
-			SD.Blend = ArenaArtFX::EBlend::Additive;
-			SD.Facing = ArenaArtFX::EFacing::Beam;
-			// across: a BeamEmitter's StartSizeRange x 2; an xEmitter PT_Beam measures about 1.5 x mSizeRange in 3369
-			// (PainterBeamEffect, mSizeRange 8: some 12 UU)
-			SD.Size = FVector2D(100.f, Width * (bEmitter ? 2.f : 1.5f) * UU);
-			SD.Tint = FLinearColor(Tint.R / 255.f, Tint.G / 255.f, Tint.B / 255.f) * 2.f * (bEmitter ? 1.f : GammaAddScale);
-			SD.FadePower = 0.f;
-			SD.bRandomRoll = false;
-			// xEmitter PT_Beam textures run along V (taller than wide: XEffectMat.Ion.painter_beam is 32 x 128, its red
-			// stripe down the middle), the width across U
-			if (const UTexture* T = ArenaArt::Load<UTexture>(*Path))
-			{
-				SD.bVerticalTexture = T->GetSurfaceHeight() > T->GetSurfaceWidth();
-			}
-			UArenaSpriteComponent* SC = NewObject<UArenaSpriteComponent>(Holder);
-			SC->SetUsingAbsoluteLocation(true);
-			SC->SetUsingAbsoluteRotation(true);
-			SC->SetUsingAbsoluteScale(true);
-			SC->SetupAttachment(Holder->GetRootComponent());
-			if (SC->SetupSprite(SD))
-			{
-				SC->RegisterComponent();
-				SC->SetVisibility(false);
-				// PainterBeamEffect (the one PT_Beam xEmitter with a non-zero mAttenKa, 1.0) is dim at its start in 3369
-				// (measured; the cause is native): quads of rising brightness along that stretch (Place)
-				if (!bEmitter && D.Props.Num(TEXT("mAttenKa"), 0.0) > 0.0)
-				{
-					SC->ComponentTags.Add(BeamFadeTag);
-					for (int32 I = 0; I < FadeParts; ++I)
-					{
-						UArenaSpriteComponent* Part = NewObject<UArenaSpriteComponent>(Holder);
-						Part->SetUsingAbsoluteLocation(true);
-						Part->SetUsingAbsoluteRotation(true);
-						Part->SetUsingAbsoluteScale(true);
-						Part->SetupAttachment(SC);
-						if (Part->SetupSprite(SD))
-						{
-							const float Along = (FadePartFrom(I) + FadePartFrom(I + 1)) * 0.5f * BeamFadeLength;
-							Part->SetIntensityScale(1.f - (1.f - BeamFadeFloor) * FMath::Exp(-Along / BeamFadeScale));
-							Part->RegisterComponent();
-							Part->SetVisibility(false);
-						}
-						else
-						{
-							Part->DestroyComponent();
-						}
-					}
-				}
-				return SC;
-			}
-			SC->DestroyComponent();
-		}
-	}
-	UStaticMeshComponent* C = NewObject<UStaticMeshComponent>(Holder);
-	C->SetStaticMesh(ArenaAssets::Cylinder());
-	C->SetUsingAbsoluteLocation(true);
-	C->SetUsingAbsoluteRotation(true);
-	C->SetUsingAbsoluteScale(true);
-	C->SetupAttachment(Holder->GetRootComponent());
-	C->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-	C->SetCastShadow(false);
-	if (UMaterialInstanceDynamic* M = ArenaAssets::MakeGlow(Holder, Color, 10.f, 1.f))
-	{
-		C->SetMaterial(0, M);
-	}
-	C->RegisterComponent();
-	C->SetVisibility(false);
-	return C;
-}
-
-void ArenaWeaponBeam::Place(UStaticMeshComponent* Beam, const FVector& Start, const FVector& End, float MeshWidth)
-{
-	if (UArenaSpriteComponent* S = Cast<UArenaSpriteComponent>(Beam))
-	{
-		const TArray<TObjectPtr<USceneComponent>>& Parts = S->GetAttachChildren();
-		// Make's fade parts (if any) draw the first BeamFadeLength of the span (at most half of it)
-		const float Fade = S->ComponentHasTag(BeamFadeTag) && Parts.Num() > 0 ? FMath::Min(BeamFadeLength * UU, float((End - Start).Size()) * 0.5f) : 0.f;
-		const FVector Dir = (End - Start).GetSafeNormal();
-		S->SetBeam(Start + Dir * Fade, End);
-		S->SetComponentTickEnabled(true);
-		for (int32 I = 0; I < Parts.Num(); ++I)
-		{
-			if (UArenaSpriteComponent* Part = Cast<UArenaSpriteComponent>(Parts[I]))
-			{
-				Part->SetBeam(Start + Dir * (Fade * FadePartFrom(I)), Start + Dir * (Fade * FadePartFrom(I + 1)));
-				Part->SetComponentTickEnabled(true);
-			}
-		}
-	}
-	else
-	{
-		ArenaFX::OrientBeamMesh(Beam, Start, End, MeshWidth);
-	}
-}
-
-void ArenaWeaponBeam::Hide(UStaticMeshComponent* Beam)
-{
-	Beam->SetVisibility(false, true);
-	Beam->SetComponentTickEnabled(false);
-	for (USceneComponent* Part : Beam->GetAttachChildren())
-	{
-		if (Part)
-		{
-			Part->SetComponentTickEnabled(false);
-		}
-	}
-}
-
-void ArenaWeaponBeam::TickPainter(UStaticMeshComponent* Beam, FPainterLook& Look, uint8 TargetState, float DeltaTime)
-{
-	// XWeapons.PainterBeamEffect default mSizeRange[0], the width Make gave the beam
-	static const float DefaultWidth = []
-	{
-		FArenaUE2ActorDesc D;
-		const float W = ArenaUE2Effects::GetClassDesc(TEXT("XWeapons.PainterBeamEffect"), D) ? float(D.Props.Num(TEXT("mSizeRange"), 0.0)) : 0.f;
-		return W > 0.f ? W : 1.f;
-	}();
-	if (Look.Width < 0.f)
-	{
-		Look.Width = DefaultWidth;
-	}
-	// MarkSound when the mark first holds (Tick: Brightness still 40), AquiredSound as Aquired begins
-	auto PlayBeamSound = [Beam](const TCHAR* Path)
-	{
-		if (USoundBase* Snd = ArenaArt::LoadOneShotSound(Path))
-		{
-			UGameplayStatics::PlaySoundAtLocation(Beam, Snd, Beam->GetComponentLocation());
-		}
-	};
-	if (TargetState == 1 && Look.Brightness == 40.f)
-	{
-		PlayBeamSound(TEXT("Sounds/WeaponSounds/TAGRifle_TAGFireB"));
-	}
-	if (TargetState == 2 && Look.AquiredTime == 0.f)
-	{
-		PlayBeamSound(TEXT("Sounds/WeaponSounds/TAGRifle_TAGTargetAquired"));
-	}
-	// AmbientSound TAGFireA (SoundVolume 45, SoundRadius 120) until it goes; Aquired.BeginState: AmbientSound = None
-	if (TargetState != 2 && !Look.Hum.IsValid() && Beam->GetOwner())
-	{
-		AActor* Holder = Beam->GetOwner();
-		FActorSpawnParameters SP;
-		SP.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-		SP.ObjectFlags |= RF_Transient;
-		if (AArenaAmbientSound* A = Holder->GetWorld()->SpawnActor<AArenaAmbientSound>(AArenaAmbientSound::StaticClass(), Holder->GetActorTransform(), SP))
-		{
-			A->AttachToActor(Holder, FAttachmentTransformRules::SnapToTargetNotIncludingScale);
-			A->Setup(ArenaRuntimeContent::LoadSoundByObjectPath(TEXT("WeaponSounds.TAGRifle.TAGFireA")), 120.f, 45, 64);
-			Look.Hum = A;
-		}
-	}
-	else if (TargetState == 2)
-	{
-		StopPainter(Look);
-	}
-	Look.AquiredTime = TargetState == 2 ? Look.AquiredTime + DeltaTime : 0.f;
-	if (TargetState == 2 && Look.AquiredTime <= 0.4f)
-	{
-		// state Aquired.Tick
-		Look.Brightness = 250.f;
-		Look.Width = FMath::Min(Look.Width + DeltaTime * 40.f, 16.f);
-	}
-	else if (TargetState >= 2)
-	{
-		// state Cancelled.Tick
-		Look.Brightness = FMath::Max(Look.Brightness - DeltaTime * 100.f, 40.f);
-		Look.Width = FMath::Max(Look.Width - DeltaTime * 40.f, 1.f);
-	}
-	else
-	{
-		Look.Brightness = TargetState == 1 ? FMath::Max(FMath::Min(Look.Brightness + DeltaTime * 100.f, 250.f), 100.f) : 40.f;
-	}
-	if (UArenaSpriteComponent* S = Cast<UArenaSpriteComponent>(Beam))
-	{
-		// SetBrightness: the additive sprite's tint, scaled as Make scales the effect's colour
-		const float B = Look.Brightness / 255.f * 2.f * GammaAddScale;
-		S->SetTint(FLinearColor(B, B, B));
-		S->SetWidthScale(Look.Width / DefaultWidth);
-		for (USceneComponent* Child : S->GetAttachChildren())
-		{
-			// Make's fade parts
-			if (UArenaSpriteComponent* Part = Cast<UArenaSpriteComponent>(Child))
-			{
-				Part->SetTint(FLinearColor(B, B, B));
-				Part->SetWidthScale(Look.Width / DefaultWidth);
-			}
-		}
-	}
-}
-
-void ArenaWeaponBeam::StopPainter(FPainterLook& Look)
-{
-	if (AActor* A = Look.Hum.Get())
-	{
-		A->Destroy();
-	}
-	Look.Hum.Reset();
-}
 
 // =================================================================================================
 // Warhead Launcher (Redeemer)
@@ -368,8 +107,11 @@ void AWeap_WarheadLauncher::FireProjectile(uint8 Mode, float ChargeAlpha)
 		Start = ArenaOwner->GetActorLocation();
 		if (World->OverlapBlockingTestByChannel(Start, FQuat::Identity, ECC_WorldStatic, Shape, Q))
 		{
-			ArenaFX::SpawnExplosion(World, Start, FLinearColor(1.f, 0.5f, 0.2f), 600.f, TEXT("Explosion.Rocket"));
-			ArenaDamage::ApplyRadialDamage(World, Start, 500.f, 400.f * UU, 100000.f / 100.f * UU, C, this, WeaponName);
+			if (!UArenaScriptEffects::SpawnAt(this, TEXT("XEffects.SmallRedeemerExplosion"), GetPlace(), FRotator::ZeroRotator, ArenaOwner))
+			{
+				ArenaFX::SpawnExplosion(World, Start, FLinearColor(1.f, 0.5f, 0.2f), 600.f, TEXT("Explosion.Rocket"));
+			}
+			ArenaDamage::ApplyRadialDamage(World, Start, 500.f, 400.f * UU, 100000.f / 100.f * UU, C, this, WeaponName, 1.f, nullptr, TEXT("XWeapons.DamTypeRedeemer"));
 			return;
 		}
 	}
@@ -454,16 +196,6 @@ void AWeap_OrbitalDesignator::StartFire(uint8 Mode)
 {
 	if (Mode == 1)
 	{
-		// PainterZoom: like the sniper zoom (press to zoom in, press again to zoom out)
-		if (ZoomLevel > 0.f)
-		{
-			ZoomLevel = 0.f;
-			bZoomingIn = false;
-		}
-		else
-		{
-			bZoomingIn = true;
-		}
 		Super::StartFire(Mode);
 		return;
 	}
@@ -471,24 +203,22 @@ void AWeap_OrbitalDesignator::StartFire(uint8 Mode)
 	{
 		return;
 	}
-	// PainterFire.Paint.BeginState
+	// PainterFire.Paint.BeginState; it has no sound of its own but the hum of its beam. (No new beam while the last one still fades.)
 	bPainting = true;
 	bValidMark = false;
-	bMarkStarted = false;
+	TargetState = ETargeting::Aiming;
 	MarkTime = GetWorldTime();
-	NextHitTime = MarkTime;
-	if (!PaintBeam)
-	{
-		PaintBeam = MakeBeam(this, FireModes[0].Color, TEXT("XWeapons.PainterBeamEffect"));
-	}
-	PlayFireSound(0, GetMuzzleLocation(), 0.5f, 1.f);
+	NextHitTime = MarkTime + 0.25f;
+	bDoHit = false;
+	FHitResult Hit;
+	GetAimedPlace(FireModes[0].Range, EndEffect, Hit);
+	KeepEffect(TEXT("XWeapons.PainterBeamEffect"));
 }
 
 void AWeap_OrbitalDesignator::StopFire(uint8 Mode)
 {
 	if (Mode == 1)
 	{
-		bZoomingIn = false;
 		Super::StopFire(Mode);
 		return;
 	}
@@ -498,41 +228,38 @@ void AWeap_OrbitalDesignator::StopFire(uint8 Mode)
 	}
 }
 
-void AWeap_OrbitalDesignator::StopPainting()
+void AWeap_OrbitalDesignator::StopPainting(ETargeting State)
 {
-	bPainting = false;
-	bMarkStarted = false;
-	bValidMark = false;
-	if (PaintBeam)
+	if (bPainting)
 	{
-		HideBeam(PaintBeam);
+		TargetState = State;
 	}
+	bPainting = false;
+	bValidMark = false;
+	HideLiveBeam();
+}
+
+void AWeap_OrbitalDesignator::GetKeptEffect(FArenaKeptEffect& Out) const
+{
+	Out.Places.Emplace(TEXT("EndEffect"), EndEffect);
+	Out.Numbers.Emplace(TEXT("TargetState"), int32(TargetState));
 }
 
 void AWeap_OrbitalDesignator::Unequip()
 {
 	StopPainting();
-	ZoomLevel = 0.f;
-	bZoomingIn = false;
 	Super::Unequip();
 }
 
-float AWeap_OrbitalDesignator::GetZoomFOV() const
+float AWeap_OrbitalDesignator::GetScopeCharge() const
 {
-	if (!bEquipped || ZoomLevel <= 0.f)
-	{
-		return 0.f;
-	}
-	return FMath::Clamp(90.f - 88.f * ZoomLevel, 1.f, 170.f);
+	const float Held = bPainting && bValidMark ? GetWorldTime() - MarkTime : 0.f;
+	return Held > 0.4f && Held < 1.2f ? Held / 1.2f : 0.f; // (PaintDuration)
 }
 
 void AWeap_OrbitalDesignator::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
-	if (bZoomingIn && bEquipped)
-	{
-		ZoomLevel = FMath::Min(ZoomLevel + DeltaSeconds, 0.9f);
-	}
 	if (bPainting)
 	{
 		if (!bEquipped || !ArenaOwner || ArenaOwner->IsDead())
@@ -542,59 +269,6 @@ void AWeap_OrbitalDesignator::Tick(float DeltaSeconds)
 		}
 		PaintTick(DeltaSeconds);
 	}
-	else if (((bNetFireHeld[0] && !NetState.bPainterBeamGone) || NetState.bPainterBeamOpen) && PaintBeam && bEquipped && ArenaOwner)
-	{
-		// net play: the beam from our weapon to where our view hits (as PaintTick, EndEffect) while we paint; after the
-		// button comes up the server's PainterBeamEffect fades out (Cancelled, 0.4 s) at the end it had
-		if (bNetFireHeld[0])
-		{
-			FVector Eye, Dir;
-			GetAim(Eye, Dir);
-			const FVector Start = Eye + Dir * ArenaOwner->GetSimpleCollisionRadius();
-			const FVector End = Start + Dir * FireModes[0].Range;
-			FHitResult Hit;
-			NetPaintEnd = WeaponTrace(Start, End, Hit) ? FVector(Hit.ImpactPoint) : End;
-		}
-		PaintBeam->SetVisibility(true);
-		PlaceBeam(PaintBeam, GetBeamStart(), NetPaintEnd, 1.5f);
-		// brighter (and wider once acquired) as the server's PainterBeamEffect says the mark holds (TargetState)
-		ArenaWeaponBeam::TickPainter(PaintBeam, NetPaintLook, NetState.PainterTargetState, DeltaSeconds);
-	}
-	else
-	{
-		// not painting (also put down, which hid the beam already): no beam, no hum
-		if (PaintBeam && PaintBeam->IsVisible())
-		{
-			HideBeam(PaintBeam);
-		}
-		ArenaWeaponBeam::StopPainter(NetPaintLook);
-	}
-}
-
-void AWeap_OrbitalDesignator::NetFireHeldChanged(uint8 Mode, bool bHeld)
-{
-	// net play: PainterBeamEffect of a first-person shooter while primary is held (PainterFire plays no sound of its
-	// own on the press, bFireOnRelease without a FireSound: the beam's hum is the sound)
-	if (Mode != 0)
-	{
-		return;
-	}
-	if (bHeld)
-	{
-		if (!PaintBeam)
-		{
-			PaintBeam = MakeBeam(this, FireModes[0].Color, TEXT("XWeapons.PainterBeamEffect"));
-		}
-		NetState.bPainterBeamGone = false;
-		if (!NetState.bPainterBeamOpen)
-		{
-			// a new PainterBeamEffect (PainterFire.Paint.BeginState spawns one unless the last is still fading out)
-			NetState.PainterTargetState = 0;
-			ArenaWeaponBeam::StopPainter(NetPaintLook);
-			NetPaintLook = ArenaWeaponBeam::FPainterLook();
-		}
-	}
-	// released: Tick hides the beam once the server's PainterBeamEffect is gone (bPainterBeamOpen)
 }
 
 void AWeap_OrbitalDesignator::PaintTick(float DeltaSeconds)
@@ -616,10 +290,10 @@ void AWeap_OrbitalDesignator::PaintTick(float DeltaSeconds)
 	const FVector End = Start + Dir * FireModes[0].Range;
 	FHitResult Hit;
 	const bool bHit = WeaponTrace(Start, End, Hit);
-	// a timer sets bDoHit every 0.25 s
-	if (Now >= NextHitTime)
+	// a timer sets bDoHit every 0.25 s, from the press on
+	if (Now > NextHitTime)
 	{
-		NextHitTime = Now + 0.25f;
+		NextHitTime += 0.25f;
 		bDoHit = true;
 	}
 	if (bHit && Hit.GetActor() != ArenaOwner)
@@ -636,7 +310,7 @@ void AWeap_OrbitalDesignator::PaintTick(float DeltaSeconds)
 					if (Now - MarkTime > 0.3f)
 					{
 						const bool bEngageCannon = Now - MarkTime > 1.2f; // PaintDuration
-						AArenaIonCannon* Cannon = AArenaIonCannon::FindOrSpawn(World, ArenaOwner->GetActorLocation());
+						AArenaIonCannon* Cannon = AArenaIonCannon::FindOrSpawn(World, GetPlace());
 						if (Cannon && Cannon->CheckMark(GetOwnerController(), HitLoc, bEngageCannon, WeaponName))
 						{
 							if (Cannon->IsFiring())
@@ -644,19 +318,17 @@ void AWeap_OrbitalDesignator::PaintTick(float DeltaSeconds)
 								// the strike is on: the painter's one charge is used up
 								Ammo = FMath::Max(0, Ammo - 1);
 								NextFireTime = Now + FireModes[0].RefireTime;
-								StopPainting();
+								StopPainting(ETargeting::Acquired);
 								ArenaOwner->NotifyWeaponFired(0);
 								CheckOutOfAmmo();
 								return;
 							}
 							bValidMark = true;
-							bMarkStarted = true;
 						}
 						else
 						{
 							MarkTime = Now;
 							bValidMark = false;
-							bMarkStarted = false;
 						}
 					}
 				}
@@ -665,14 +337,12 @@ void AWeap_OrbitalDesignator::PaintTick(float DeltaSeconds)
 					MarkTime = Now;
 					MarkLocation = HitLoc;
 					bValidMark = false;
-					bMarkStarted = false;
 				}
 			}
 			else
 			{
 				MarkTime = Now;
 				bValidMark = false;
-				bMarkStarted = false;
 			}
 			bDoHit = false;
 		}
@@ -682,64 +352,11 @@ void AWeap_OrbitalDesignator::PaintTick(float DeltaSeconds)
 	{
 		EndEffect = End;
 	}
-	if (PaintBeam)
+	TargetState = bValidMark ? ETargeting::Marked : ETargeting::Aiming;
+	if (!ArenaUE2Effects::IsAvailable())
 	{
-		PaintBeam->SetVisibility(true);
-		PlaceBeam(PaintBeam, GetBeamStart(), EndEffect, bValidMark ? 3.f : 1.5f);
+		ShowPlainBeam(0, GetMuzzleLocation(), EndEffect);
 	}
-}
-
-FVector AWeap_OrbitalDesignator::GetBeamStart() const
-{
-	// PainterBeamEffect.Tick, first person: Instigator.Location + CalcDrawOffset(Weapon) + EffectOffset in the view axes
-	// (Y x Hand); WeaponCentered: Instigator.Location. Seen from outside: Attachment.GetTipLocation
-	if (!ArenaOwner || !ArenaOwner->IsViewedInFirstPerson())
-	{
-		return GetMuzzleLocation();
-	}
-	const float Hand = GetHand();
-	if (Hand > 1.f)
-	{
-		return ArenaOwner->GetActorLocation();
-	}
-	const ArenaWeaponHand::FViewParams& P = GetNetStandIn().View ? *GetNetStandIn().View : ArenaWeaponHand::GetViewParams(GetClass());
-	if (!P.bValid)
-	{
-		return GetMuzzleLocation();
-	}
-	static const FVector EffectOffset = []
-	{
-		FArenaUE2ActorDesc D;
-		return ArenaUE2Effects::GetClassDesc(TEXT("XWeapons.PainterBeamEffect"), D) ? D.Props.Vec(TEXT("EffectOffset")) : FVector::ZeroVector;
-	}();
-	// Weapon.RenderOverlays: PlayerViewOffset (SmallViewOffset), Y x Hand or CenteredOffsetY; Pawn.CalcDrawOffset scales it
-	// by 0.9 / DisplayFOV * 100 from the eye (Location + EyeHeight)
-	FVector Offset = ArenaWeaponHand::UseSmallWeapons(ArenaOwner->GetController()) ? P.SmallOffset : P.Offset;
-	Offset.Y = Hand == 0.f ? P.CenteredOffsetY : Offset.Y * Hand;
-	Offset *= 90.f / P.DisplayFOV;
-	Offset += FVector(EffectOffset.X, EffectOffset.Y * Hand, EffectOffset.Z);
-	FVector Eye, Dir;
-	GetAim(Eye, Dir);
-	return Eye + ArenaOwner->GetViewRotation().RotateVector(Offset * UU);
-}
-
-void AWeap_OrbitalDesignator::EndPlay(const EEndPlayReason::Type EndPlayReason)
-{
-	ArenaWeaponBeam::StopPainter(NetPaintLook);
-	if (PaintBeam)
-	{
-		// the beam and its fade parts live on our holder, which outlives us
-		for (USceneComponent* Part : TArray<TObjectPtr<USceneComponent>>(PaintBeam->GetAttachChildren()))
-		{
-			if (Part)
-			{
-				Part->DestroyComponent();
-			}
-		}
-		PaintBeam->DestroyComponent();
-		PaintBeam = nullptr;
-	}
-	Super::EndPlay(EndPlayReason);
 }
 
 void AWeap_OrbitalDesignator::BuildViewModel()
@@ -784,6 +401,14 @@ void AWeap_MarksmanRifle::FireHitscan(uint8 Mode, float ChargeAlpha)
 {
 	// ClassicSniperFire.DoTrace: one bullet (a tracer, no lightning arcs)
 	AArenaWeapon::FireHitscan(Mode, ChargeAlpha);
+}
+
+const TCHAR* AWeap_MarksmanRifle::GetShotAnim(uint8 Mode, float ChargeAlpha) const
+{
+	// ClassicSniperFire.FireAnims[Rand(3)]; a mod's gun has its own
+	static const TCHAR* const Names[] = { TEXT("Fire1"), TEXT("Fire2"), TEXT("fire3") };
+	const TCHAR* Name = Super::GetShotAnim(Mode, ChargeAlpha);
+	return Name && FCString::Stricmp(Name, Names[0]) == 0 ? Names[FMath::RandHelper(UE_ARRAY_COUNT(Names))] : Name;
 }
 
 void AWeap_MarksmanRifle::BuildViewModel()
@@ -890,9 +515,9 @@ void AWeap_SeekerLauncher::UpdateLock()
 		for (TActorIterator<AArenaONS_Vehicle> It(World); It; ++It)
 		{
 			AArenaONS_Vehicle* V = *It;
-			if (!CanLockOnTo(V))
+			if (!V->HasDriver() || !CanLockOnTo(V))
 			{
-				continue;
+				continue; // (PickTarget goes through the pawns of the controllers)
 			}
 			const FVector To = V->GetActorLocation() - Eye;
 			const float Dist = To.Size();
@@ -909,7 +534,15 @@ void AWeap_SeekerLauncher::UpdateLock()
 	bLockedOn = CanLockOnTo(HomingTarget.Get());
 	if (bLockedOn && !bWasLocked && ArenaOwner->IsPlayerControlled())
 	{
-		ArenaAssets::PlaySoundAt(this, TEXT("S_LockOn"), ArenaOwner->GetActorLocation(), 0.6f);
+		// PlayerController.ClientPlaySound
+		if (USoundBase* Sound = ArenaRuntimeContent::LoadSoundByObjectPath(TEXT("WeaponSounds.RocketLauncher.LockOn")))
+		{
+			ArenaSounds::Play(World, Sound, ArenaOwner->GetActorLocation(), 1.f, ArenaSounds::DefaultRadius, 1.f, true);
+		}
+		else
+		{
+			ArenaAssets::PlaySoundAt(this, TEXT("S_LockOn"), ArenaOwner->GetActorLocation(), 0.6f);
+		}
 	}
 }
 
@@ -924,47 +557,72 @@ void AWeap_SeekerLauncher::Tick(float DeltaSeconds)
 	const float Now = GetWorldTime();
 	if (NetState.bValid)
 	{
-		// net play: the server's lock (ONSAVRiL.bLockedOn / HomingTarget, replicated to the owner)
-		const bool bWasLocked = bLockedOn;
+		// net play: the server's lock (ONSAVRiL.bLockedOn / HomingTarget, replicated to the owner); it sends the sound of it, too
 		HomingTarget = NetState.HomingTarget;
 		bLockedOn = NetState.bLockedOn && HomingTarget.IsValid();
-		if (bLockedOn && !bWasLocked)
-		{
-			ArenaAssets::PlaySoundAt(this, TEXT("S_LockOn"), ArenaOwner->GetActorLocation(), 0.6f);
-		}
 	}
 	else if (Now >= LockCheckTime)
 	{
 		LockCheckTime = Now + 0.2f; // LockCheckFreq
 		UpdateLock();
 	}
-	// ONSAVRiLAltFire.ModeTick: while held and locked, zoom in (0.6 at most) and keep the view on the target; losing the
-	// lock for 1.5 s ends it
+	ShowOnGun();
 	if (bFireHeld[1])
 	{
-		if (!IsLockedOn())
+		Follow(DeltaSeconds);
+	}
+}
+
+void AWeap_SeekerLauncher::ShowOnGun()
+{
+	if (ViewMesh && bLockedOn != bShownOnGun)
+	{
+		bShownOnGun = bLockedOn;
+		ViewMesh->SetMaterial(0, bLockedOn ? ArenaRuntimeContent::LoadMaterialByObjectPath(TEXT("VMWeaponsTX.PlayerWeaponsGroup.AVRiLreticleTEXRed")) : nullptr);
+		ArenaRuntimeContent::DrawInOrder(*ViewMesh);
+	}
+}
+
+void AWeap_SeekerLauncher::Follow(float DeltaSeconds)
+{
+	AArenaPlayerController* PC = GetPlayer();
+	if (!PC)
+	{
+		return;
+	}
+	const float Now = GetWorldTime();
+	if (IsLockedOn())
+	{
+		bLosingLock = false;
+	}
+	else if (!bLosingLock)
+	{
+		bLosingLock = true;
+		LostLockTime = Now;
+		PlayItsSound(TEXT("WeaponSounds.BaseGunTech.BSeekLost1"));
+	}
+	else if (Now > LostLockTime + 1.5f)
+	{
+		StopFire(1);
+		return;
+	}
+	ZoomLevel = FMath::Min(ZoomLevel + DeltaSeconds, 0.6f);
+	PC->SetZoomFOV(FMath::Clamp(90.f - ZoomLevel * 88.f, 1.f, 170.f));
+	if (bLosingLock)
+	{
+		return;
+	}
+	const FVector Place = ArenaOwner->GetActorLocation();
+	FVector To = HomingTarget->GetActorLocation() - Place;
+	if (const AActor* Other = NetState.AlternateTarget.Get())
+	{
+		const FVector Line = Other->GetActorLocation() - ArenaOwner->GetPawnViewLocation();
+		if ((Line.GetSafeNormal() | PC->GetControlRotation().Vector()) > 0.996 && Line.Size() < 15000.0 * UU) // (LockAim, MaxLockRange)
 		{
-			if (!bLosingLock)
-			{
-				bLosingLock = true;
-				LostLockTime = Now;
-			}
-			else if (Now > LostLockTime + 1.5f)
-			{
-				StopFire(1);
-				return;
-			}
-		}
-		else
-		{
-			bLosingLock = false;
-			ZoomLevel = FMath::Min(ZoomLevel + DeltaSeconds, 0.6f);
-			if (AController* C = GetOwnerController())
-			{
-				C->SetControlRotation((HomingTarget->GetActorLocation() - ArenaOwner->GetActorLocation()).Rotation());
-			}
+			To = Other->GetActorLocation() - Place;
 		}
 	}
+	PC->SetControlRotation(To.Rotation());
 }
 
 void AWeap_SeekerLauncher::StartFire(uint8 Mode)
@@ -974,30 +632,34 @@ void AWeap_SeekerLauncher::StartFire(uint8 Mode)
 	{
 		return;
 	}
+	if (Mode == 1 && !bFireHeld[1])
+	{
+		ZoomLevel = 0.f;
+		bLosingLock = false;
+	}
 	Super::StartFire(Mode);
 }
 
 void AWeap_SeekerLauncher::StopFire(uint8 Mode)
 {
-	if (Mode == 1)
+	if (Mode == 1 && bFireHeld[1])
 	{
 		ZoomLevel = 0.f;
 		bLosingLock = false;
+		if (AArenaPlayerController* PC = GetPlayer())
+		{
+			PC->SetZoomFOV(0.f);
+		}
 	}
 	Super::StopFire(Mode);
 }
 
 void AWeap_SeekerLauncher::Unequip()
 {
-	ZoomLevel = 0.f;
+	StopFire(1);
 	bLockedOn = false;
 	HomingTarget.Reset();
 	Super::Unequip();
-}
-
-float AWeap_SeekerLauncher::GetZoomFOV() const
-{
-	return bEquipped && ZoomLevel > 0.f ? FMath::Clamp(90.f - ZoomLevel * 88.f, 1.f, 170.f) : 0.f;
 }
 
 float AWeap_SeekerLauncher::GetBotRating(float DistanceToEnemy) const
@@ -1318,11 +980,6 @@ void AWeap_CrawlerLayer::StartFire(uint8 Mode)
 			return;
 		}
 		bTargeting = true;
-		NextTargetHit = GetWorldTime(); // ModeHoldFire: SetTimer(0.5, true); bDoHit = true
-		if (!TargetBeam)
-		{
-			TargetBeam = MakeBeam(this, FireModes[1].Color, TEXT("Onslaught.ONSMineLayerTargetBeamEffect"));
-		}
 		Super::StartFire(Mode);
 		return;
 	}
@@ -1334,10 +991,7 @@ void AWeap_CrawlerLayer::StopFire(uint8 Mode)
 	if (Mode == 1)
 	{
 		bTargeting = false;
-		if (TargetBeam)
-		{
-			HideBeam(TargetBeam);
-		}
+		HideLiveBeam();
 	}
 	Super::StopFire(Mode);
 }
@@ -1345,10 +999,6 @@ void AWeap_CrawlerLayer::StopFire(uint8 Mode)
 void AWeap_CrawlerLayer::Unequip()
 {
 	bTargeting = false;
-	if (TargetBeam)
-	{
-		HideBeam(TargetBeam);
-	}
 	Super::Unequip();
 }
 
@@ -1359,42 +1009,27 @@ void AWeap_CrawlerLayer::Tick(float DeltaSeconds)
 	{
 		return;
 	}
-	// ONSMineLayerAltFire.ModeTick: the laser from the eye (+ CollisionRadius); every 0.5 s all mines get its spot
-	FVector Eye, Dir;
-	GetAim(Eye, Dir);
-	const FVector Start = Eye + Dir * ArenaOwner->GetSimpleCollisionRadius();
-	const FVector End = Start + Dir * FireModes[1].Range;
+	// ONSMineLayerAltFire.ModeTick: a new laser when there is none (the last one takes a while to fade), and all mines are told where it
+	// ends, always (bDoHit never goes off again). A server shows its own.
 	FHitResult Hit;
-	const FVector HitLoc = WeaponTrace(Start, End, Hit) && Hit.GetActor() != ArenaOwner ? FVector(Hit.ImpactPoint) : End;
-	if (TargetBeam)
+	GetAimedPlace(FireModes[1].Range, TargetPlace, Hit);
+	if (!NetState.bValid && !KeepEffect(TEXT("Onslaught.ONSMineLayerTargetBeamEffect")))
 	{
-		TargetBeam->SetVisibility(true);
-		PlaceBeam(TargetBeam, GetMuzzleLocation(), HitLoc, 1.2f);
+		ShowPlainBeam(1, GetMuzzleLocation(), TargetPlace);
 	}
-	const float Now = GetWorldTime();
-	if (Now >= NextTargetHit)
+	for (const TWeakObjectPtr<AArenaCrawlerMine>& M : Mines)
 	{
-		NextTargetHit = Now + 0.5f;
-		for (const TWeakObjectPtr<AArenaCrawlerMine>& M : Mines)
+		if (M.IsValid())
 		{
-			if (M.IsValid())
-			{
-				M->SetScurryTarget(HitLoc);
-			}
+			M->SetScurryTarget(TargetPlace);
 		}
 	}
 }
 
-void AWeap_CrawlerLayer::EndPlay(const EEndPlayReason::Type EndPlayReason)
+void AWeap_CrawlerLayer::GetKeptEffect(FArenaKeptEffect& Out) const
 {
-	// the mines stay (UE2 ONSMineLayer.Destroyed only drops its list; mines without an instigator blow up on their timer)
-	Mines.Reset();
-	if (TargetBeam)
-	{
-		TargetBeam->DestroyComponent();
-		TargetBeam = nullptr;
-	}
-	Super::EndPlay(EndPlayReason);
+	Out.Places.Emplace(TEXT("EndEffect"), TargetPlace);
+	Out.Numbers.Emplace(TEXT("bCancel"), bTargeting ? 0 : 1);
 }
 
 float AWeap_CrawlerLayer::GetBotRating(float DistanceToEnemy) const

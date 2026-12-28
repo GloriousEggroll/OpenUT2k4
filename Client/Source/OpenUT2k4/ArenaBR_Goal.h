@@ -35,6 +35,9 @@ public:
 	/** Does a ball flight segment pass through the ring? */
 	bool SegmentPassesThrough(const FVector& From, const FVector& To) const;
 
+	/** A converted map draws the goal itself (xBombDelivery, turned and scaled as the map has it). */
+	bool IsMapGoal() const { return bMapGoal; }
+
 	/** Short flash after a score. */
 	void PlayScoreEffect();
 
@@ -56,4 +59,5 @@ protected:
 	float Facing = 0.f;
 	float FlashUntil = 0.f;
 	bool bBuilt = false;
+	bool bMapGoal = false;
 };

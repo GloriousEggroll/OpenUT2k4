@@ -868,6 +868,12 @@ FString ArenaSP::GetStockValue(const FString& Class, const TCHAR* Prop, int32 In
 	return FString();
 }
 
+FColor ArenaSP::ToColor(const FString& StructText)
+{
+	auto Part = [&StructText](const TCHAR* Key) { return uint8(FCString::Atoi(*StructField(StructText, Key))); };
+	return FColor(Part(TEXT("R")), Part(TEXT("G")), Part(TEXT("B")));
+}
+
 TArray<FString> ArenaSP::GetStockArray(const FString& Class, const TCHAR* Prop)
 {
 #if OPENUT2K4_USCRIPT_ENABLED

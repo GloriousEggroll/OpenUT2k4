@@ -1,5 +1,7 @@
 """UE2 Texture decoding (top mip) and material resolution."""
 
+import struct
+
 import numpy as np
 
 from .archive import ReadError
@@ -224,6 +226,60 @@ def decode_texture(obj):
     else:
         info['has_alpha'] = False
     return img, info
+
+
+_BLOCK_BYTES = {'DXT1': 8, 'DXT3': 16, 'DXT5': 16}
+_PIXEL_BYTES = {'RGBA8': 4, 'RGB8': 3, 'P8': 1, 'L8': 1, 'RGB16': 2}
+
+
+def lower_mips(obj):
+    """The smaller versions UT2004 stores with a texture, as the bytes of a .mips file, or None. They are not always averages
+    of the largest one: detail textures fade to grey in them. "AMIP", then int32 version, format (DXT1, DXT3, DXT5 as in the
+    package, all others as RGBA8 with the bytes B, G, R, A) and count, per mip int32 width, height and size, then the data."""
+    info = texture_info(obj)
+    fmt = info['format']
+    if fmt not in _BLOCK_BYTES and fmt not in _PIXEL_BYTES:
+        return None
+
+    def need(w, h):
+        if fmt in _BLOCK_BYTES:
+            return max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * _BLOCK_BYTES[fmt]
+        return w * h * _PIXEL_BYTES[fmt]
+
+    lower, size = [], None
+    for i, (off, ln, w, h) in enumerate(read_mips(obj)):
+        if w <= 0 or h <= 0 or ln < need(w, h) or (size is not None and (w, h) != size):
+            if size is None:
+                continue        # stripped: the first mip with data is the texture
+            break
+        if size is not None:
+            lower.append((obj.pkg.buf[off:off + need(w, h)], w, h))
+        if w == 1 and h == 1:
+            break
+        size = (max(1, w // 2), max(1, h // 2))
+    if not lower:
+        return None
+    if fmt not in _BLOCK_BYTES and fmt != 'RGBA8':
+        pal = None
+        if fmt == 'P8':
+            pal = read_palette(obj.props['Palette'].load()).copy()
+            if info['bMasked']:
+                pal[0] = (0, 0, 0, 0)
+        for i, (data, w, h) in enumerate(lower):
+            if fmt == 'P8':
+                img = pal[np.frombuffer(data, np.uint8).reshape(h, w)]
+            else:
+                img = np.full((h, w, 4), 255, np.uint8)
+                if fmt == 'RGB8':
+                    img[:, :, :3] = np.frombuffer(data, np.uint8).reshape(h, w, 3)[:, :, ::-1]
+                elif fmt == 'L8':
+                    img[:, :, :3] = np.frombuffer(data, np.uint8).reshape(h, w)[:, :, None]
+                else:
+                    img[:, :, :3] = _565(np.frombuffer(data, '<u2')).reshape(h, w, 3)
+            lower[i] = (img[:, :, [2, 1, 0, 3]].tobytes(), w, h)
+    fid = info['format_id'] if fmt in _BLOCK_BYTES else 5
+    head = b'AMIP' + struct.pack('<3i', 1, fid, len(lower))
+    return head + b''.join(struct.pack('<3i', w, h, len(d)) for d, w, h in lower) + b''.join(bytes(d) for d, _w, _h in lower)
 
 
 # ---------------------------------------------------------------------------

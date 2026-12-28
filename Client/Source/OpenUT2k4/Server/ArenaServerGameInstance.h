@@ -5,8 +5,8 @@
 #include "ArenaServerGameInstance.generated.h"
 
 /**
- * The game instance of the dedicated server (Server/ArenaDedicatedServer.h; set only in server mode, the game keeps
- * the engine's default). Instead of the default map it opens the server's first match, built from its configuration;
+ * The game instance of the dedicated server (Server/ArenaDedicatedServer.h; set only in server mode, the game has
+ * UArenaGameInstance, ArenaCinematic.h). Instead of the default map it opens the server's first match, built from its configuration;
  * no local player exists.
  */
 UCLASS()

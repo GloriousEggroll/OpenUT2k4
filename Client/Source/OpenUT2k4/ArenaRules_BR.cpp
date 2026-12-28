@@ -208,7 +208,7 @@ AArenaBR_Goal* UArenaRules_BR::GetGoal(int32 Team) const
 // Level setup
 // ---------------------------------------------------------------------------------------------
 
-bool UArenaRules_BR::FindPositions(AArenaLevelBuilder* Builder, FVector& OutCenter, FVector OutFloor[2], FVector OutHoop[2]) const
+bool UArenaRules_BR::FindPositions(AArenaLevelBuilder* Builder, FVector& OutCenter, FVector OutFloor[2], FVector OutHoop[2], TOptional<FTransform>& OutSpawn) const
 {
 	using namespace ArenaBR;
 	const UWorld* World = GetWorld();
@@ -258,6 +258,7 @@ bool UArenaRules_BR::FindPositions(AArenaLevelBuilder* Builder, FVector& OutCent
 		if (Spawns.Num() > 0)
 		{
 			OutCenter = FloorUnder(Builder, Spawns[0].Location, 3000.f);
+			OutSpawn = FTransform(Spawns[0].Rotation, Spawns[0].Location);
 			bHaveCenter = true;
 		}
 	}
@@ -385,7 +386,8 @@ bool UArenaRules_BR::OnLevelBuilt(AArenaLevelBuilder* Builder)
 	}
 	FVector Center = FVector::ZeroVector;
 	FVector Floor[2], Hoop[2];
-	if (!FindPositions(Builder, Center, Floor, Hoop))
+	TOptional<FTransform> Spawn;
+	if (!FindPositions(Builder, Center, Floor, Hoop, Spawn))
 	{
 		UE_LOG(LogOpenUT2k4, Warning, TEXT("BR: %s has no usable goal positions, playing Team Deathmatch instead"), *Builder->GetBuiltLayoutId());
 		return false;
@@ -407,6 +409,10 @@ bool UArenaRules_BR::OnLevelBuilt(AArenaLevelBuilder* Builder)
 	Ball = World->SpawnActorDeferred<AArenaBR_Ball>(AArenaBR_Ball::StaticClass(), BT, Builder, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
 	if (Ball)
 	{
+		if (Spawn)
+		{
+			Ball->SetMapPlace(*Spawn);
+		}
 		Ball->FinishSpawning(BT);
 	}
 	if (!Ball || !Goals[0] || !Goals[1])

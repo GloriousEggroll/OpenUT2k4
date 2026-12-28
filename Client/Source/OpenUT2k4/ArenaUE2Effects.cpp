@@ -1,15 +1,16 @@
 #include "ArenaUE2Effects.h"
+#include "ArenaEffectPreload.h"
 #include "OpenUT2k4.h"
 #include "ArenaArt.h"
 #include "ArenaArtFX.h"
 #include "ArenaContent.h"
 #include "ArenaCharacter.h"
 #include "ArenaEmitters.h"
+#include "ArenaProjectileLook.h"
 #include "ArenaRuntimeContent.h"
-#include "Components/StaticMeshComponent.h"
-#include "Materials/MaterialInterface.h"
 #include "ArenaONS_Vehicle.h"
 #include "ArenaWeaponActors.h"
+#include "ArenaWeaponEffects.h"
 #include "Camera/PlayerCameraManager.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/PlayerController.h"
@@ -24,6 +25,8 @@
 #include "HAL/IConsoleManager.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Net/UE2NetModContent.h"
+#include "Net/UE2NetModWeapons.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 
@@ -118,8 +121,8 @@ namespace ArenaUE2EffectsLocal
 		if (D.IsA(TEXT("xEmitter")))
 		{
 			FArenaParticleParams P;
-			P.LoadXEmitter(D.Props, D.Skins.Num() > 0 ? D.Skins[0] : FString(), D.DrawScale);
-			return P.bRespawnDeadParticles ? 0.f : float(P.LifetimeRange.Y);
+			P.LoadXEmitter(D.Props, FString(), D.DrawScale);
+			return P.bRespawnDeadParticles && P.Old->Rate.GetMax() > 0.0 ? 0.f : P.GetLongestLife() + float(P.Old->Delay.GetMax());
 		}
 		for (const TSharedPtr<FJsonValue>& V : D.Props.Array(TEXT("Emitters")))
 		{
@@ -131,7 +134,7 @@ namespace ArenaUE2EffectsLocal
 				continue;
 			}
 			FArenaParticleParams P;
-			P.Load(Class, Chain, Props, D.DrawScale);
+			P.Load(Class, Chain, Props);
 			if (P.bDisabled)
 			{
 				continue;
@@ -140,10 +143,45 @@ namespace ArenaUE2EffectsLocal
 			{
 				return 0.f;
 			}
-			const float Emit = P.ParticlesPerSecond > 0.f ? float(P.MaxParticles) / P.ParticlesPerSecond : 0.f;
-			Life = FMath::Max(Life, float(FMath::Max(P.InitialDelayRange.X, P.InitialDelayRange.Y)) + Emit + float(FMath::Max(P.LifetimeRange.X, P.LifetimeRange.Y)));
+			if (P.GetFirstRate() > 0.f)
+			{
+				Life = FMath::Max(Life, float(P.InitialDelayRange.GetMax()) + float(P.MaxParticles) / P.GetFirstRate() + P.GetLongestLife());
+			}
 		}
 		return Life;
+	}
+
+	/** The pictures and meshes that a mod's class brings along are in no cache yet. */
+	void ConvertContent(const FArenaUE2ActorDesc& D)
+	{
+		const auto Convert = [](const FArenaUE2Props& Props, const TCHAR* Name, const TCHAR* Class)
+		{
+			UE2NetModContent::EnsureConverted(Props.Str(Name), Class);
+			for (const TSharedPtr<FJsonValue>& V : Props.Array(Name))
+			{
+				UE2NetModContent::EnsureConverted(FArenaUE2Props::ToString(V), Class);
+			}
+		};
+		for (const TCHAR* Picture : { TEXT("Skins"), TEXT("Texture"), TEXT("ProjTexture") })
+		{
+			Convert(D.Props, Picture, TEXT(""));
+		}
+		for (const TCHAR* Mesh : { TEXT("StaticMesh"), TEXT("mMeshNodes") })
+		{
+			Convert(D.Props, Mesh, TEXT("StaticMesh"));
+		}
+		for (const TSharedPtr<FJsonValue>& V : D.Props.Array(TEXT("Emitters")))
+		{
+			FString Class;
+			TArray<FString> Chain;
+			FArenaUE2Props Props;
+			if (D.GetSubobject(FArenaUE2Props::ToString(V), Class, Chain, Props))
+			{
+				Convert(Props, TEXT("Texture"), TEXT(""));
+				Convert(Props, TEXT("StaticMesh"), TEXT("StaticMesh"));
+				Convert(Props, TEXT("MeshSpawningStaticMesh"), TEXT("StaticMesh"));
+			}
+		}
 	}
 }
 
@@ -303,138 +341,67 @@ bool ArenaUE2Effects::GetClassDesc(const FString& PkgClass, FArenaUE2ActorDesc& 
 		D->Skins.Add(FArenaUE2Props::ToString(V));
 	}
 	DescCache()[PkgClass] = D;
+	if (!UE2NetModWeapons::IsStockClass(PkgClass))
+	{
+		ConvertContent(*D);
+	}
 	UE_LOG(LogOpenUT2k4, Log, TEXT("UE2Effects: %s loaded (%d emitters)"), *PkgClass, D->Props.Array(TEXT("Emitters")).Num());
 	Out = *D;
 	return true;
 }
 
-AArenaEmitter* ArenaUE2Effects::SpawnEmitter(UWorld* World, const FString& PkgClass, const FVector& Location, const FRotator& Rotation, float MaxLife)
+bool ArenaUE2Effects::GetAnyClassDesc(const FString& PkgClass, FArenaUE2ActorDesc& Out)
 {
-	using namespace ArenaUE2EffectsLocal;
+	FString Package;
+	if (PkgClass.Split(TEXT("."), &Package, nullptr) && !UE2NetModWeapons::IsStockClass(PkgClass))
+	{
+		AddPackageFile(UE2NetModContent::PackageFile(Package));
+	}
+	return !PkgClass.IsEmpty() && GetClassDesc(PkgClass, Out);
+}
+
+AArenaEmitter* ArenaUE2Effects::SpawnEmitter(UWorld* World, const FString& PkgClass, const FVector& Location, const FRotator& Rotation, float MaxLife, const FString& Skin,
+	TOptional<float> DrawScale)
+{
 	FArenaUE2ActorDesc D;
-	if (!World || !GetClassDesc(PkgClass, D))
+	if (!GetClassDesc(PkgClass, D))
 	{
 		return nullptr;
 	}
 	D.Location = Location;
 	D.Rotation = Rotation;
-	const FTransform Xf(Rotation, Location);
-	AArenaEmitter* E = World->SpawnActorDeferred<AArenaEmitter>(AArenaEmitter::StaticClass(), Xf, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+	if (!Skin.IsEmpty())
+	{
+		D.Skins = { Skin };
+	}
+	D.DrawScale = DrawScale.Get(D.DrawScale);
+	AArenaEmitter* E = SpawnEmitter(World, D, MaxLife);
+	if (E)
+	{
+		++ArenaUE2EffectsLocal::SpawnCounts().FindOrAdd(PkgClass);
+	}
+	return E;
+}
+
+AArenaEmitter* ArenaUE2Effects::SpawnEmitter(UWorld* World, const FArenaUE2ActorDesc& D, float MaxLife)
+{
+	const FTransform Xf(D.Rotation, D.Location);
+	AArenaEmitter* E = World ? World->SpawnActorDeferred<AArenaEmitter>(AArenaEmitter::StaticClass(), Xf, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn) : nullptr;
 	if (!E)
 	{
 		return nullptr;
 	}
 	E->InitFromUE2(D);
 	E->FinishSpawning(Xf);
-	// UE2 Emitter.AutoDestroy (all emitters done) / the class's LifeSpan
-	float Life = EstimateLife(D);
-	const float ClassLife = float(D.Props.Num(TEXT("LifeSpan"), 0.0));
-	if (ClassLife > 0.f)
+	if (MaxLife > 0.f)
 	{
-		Life = Life > 0.f ? FMath::Min(Life, ClassLife) : ClassLife;
+		// UE2 Emitter.AutoDestroy (all emitters done) / the class's LifeSpan
+		const float Particles = ArenaUE2EffectsLocal::EstimateLife(D);
+		const float ClassLife = float(D.Props.Num(TEXT("LifeSpan"), 0.0));
+		const float Life = FMath::Min(Particles > 0.f ? Particles + 0.25f : MaxLife, ClassLife > 0.f ? ClassLife : MaxLife);
+		E->SetLifeSpan(FMath::Clamp(Life, 0.05f, MaxLife));
 	}
-	E->SetLifeSpan(FMath::Clamp(Life > 0.f ? Life + 0.25f : MaxLife, 0.2f, MaxLife));
-	++SpawnCounts().FindOrAdd(PkgClass);
 	return E;
-}
-
-AActor* ArenaUE2Effects::SpawnSpriteXEmitter(UWorld* World, const FString& PkgClass, const FVector& Location)
-{
-	using namespace ArenaUE2EffectsLocal;
-	FArenaUE2ActorDesc D;
-	if (!World || !GetClassDesc(PkgClass, D))
-	{
-		return nullptr;
-	}
-	const FString Tex = SpriteTexturePath(D.Skins.Num() > 0 ? D.Skins[0] : D.Props.Str(TEXT("Texture")));
-	if (Tex.IsEmpty())
-	{
-		return nullptr;
-	}
-	FActorSpawnParameters SP;
-	SP.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-	AActor* A = World->SpawnActor<AActor>(AActor::StaticClass(), FTransform(Location), SP);
-	if (!A)
-	{
-		return nullptr;
-	}
-	USceneComponent* Root = NewObject<USceneComponent>(A);
-	A->SetRootComponent(Root);
-	Root->SetWorldLocation(Location);
-	Root->RegisterComponent();
-	const float Life = FMath::Max(0.1f, float(D.Props.Num(TEXT("LifeSpan"), 1.0)));
-	const float Size = float(D.Props.Num(TEXT("mSizeRange"), 10.0) + D.Props.Num(TEXT("mSizeRange[1]"), D.Props.Num(TEXT("mSizeRange"), 10.0))) * 0.5f * S;
-	ArenaArtFX::FSpriteDesc SD;
-	SD.Texture = *Tex;
-	// UE2 ERenderStyle: 4 Modulated, 5 Alpha -> translucent; Translucent / Additive / Particle -> additive
-	const int32 Style = int32(D.Props.Num(TEXT("Style"), 3.0));
-	SD.Blend = Style == 5 || Style == 4 ? ArenaArtFX::EBlend::Translucent : ArenaArtFX::EBlend::Additive;
-	SD.Facing = ArenaArtFX::EFacing::Camera;
-	SD.Size = FVector2D(Size, Size);
-	SD.LifeTime = Life;
-	SD.FadePower = D.Props.Bool(TEXT("mAttenuate"), true) ? 1.f : 0.f;
-	const FColor C = D.Props.Color(TEXT("mColorRange"), FColor::White);
-	SD.Tint = FLinearColor(C.R / 255.f, C.G / 255.f, C.B / 255.f);
-	UArenaSpriteComponent* Comp = NewObject<UArenaSpriteComponent>(A);
-	Comp->SetupAttachment(Root);
-	if (!Comp->SetupSprite(SD))
-	{
-		A->Destroy();
-		return nullptr;
-	}
-	Comp->RegisterComponent();
-	A->SetLifeSpan(Life);
-	++SpawnCounts().FindOrAdd(PkgClass);
-	return A;
-}
-
-AActor* ArenaUE2Effects::SpawnMeshXEmitter(UWorld* World, const FString& PkgClass, const FVector& Location, const FRotator& Rotation)
-{
-	using namespace ArenaUE2EffectsLocal;
-	FArenaUE2ActorDesc D;
-	if (!World || !GetClassDesc(PkgClass, D) || !D.IsA(TEXT("xEmitter")))
-	{
-		return nullptr;
-	}
-	const FString Type = D.Props.Str(TEXT("mParticleType"));
-	const bool bMesh = Type.Contains(TEXT("Mesh")) || int32(D.Props.Num(TEXT("mParticleType"), 0.0)) == 4;
-	const TArray<TSharedPtr<FJsonValue>>& Nodes = D.Props.Array(TEXT("mMeshNodes"));
-	FString MeshPath = Nodes.Num() > 0 ? FArenaUE2Props::ToString(Nodes[0]) : D.Props.Str(TEXT("mMeshNodes"));
-	UStaticMesh* Mesh = bMesh && !MeshPath.IsEmpty() ? ArenaRuntimeContent::LoadStaticMeshByObjectPath(MeshPath) : nullptr;
-	if (!Mesh)
-	{
-		return nullptr;
-	}
-	FActorSpawnParameters SP;
-	SP.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-	AActor* A = World->SpawnActor<AActor>(AActor::StaticClass(), FTransform(Rotation, Location), SP);
-	if (!A)
-	{
-		return nullptr;
-	}
-	UStaticMeshComponent* C = NewObject<UStaticMeshComponent>(A);
-	A->SetRootComponent(C);
-	C->SetStaticMesh(Mesh);
-	C->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-	C->SetCastShadow(false);
-	if (D.Skins.Num() > 0)
-	{
-		if (UMaterialInterface* M = ArenaRuntimeContent::LoadMaterialByObjectPath(D.Skins[0]))
-		{
-			for (int32 i = 0; i < C->GetNumMaterials(); ++i)
-			{
-				C->SetMaterial(i, M);
-			}
-		}
-	}
-	const FVector2D SizeRange = D.Props.Range(TEXT("mSizeRange"), FVector2D(1.0, 1.0));
-	const float Size = float(FMath::FRandRange(SizeRange.X, FMath::Max(SizeRange.X, SizeRange.Y))) * D.DrawScale;
-	C->SetWorldTransform(FTransform(FRotator(Rotation.Pitch, Rotation.Yaw, FMath::FRandRange(0.f, 360.f)), Location, FVector(FMath::Max(0.01f, Size))));
-	C->RegisterComponent();
-	const FVector2D LifeRange = D.Props.Range(TEXT("mLifeRange"), FVector2D(0.2, 0.2));
-	A->SetLifeSpan(FMath::Clamp(float(LifeRange.X + LifeRange.Y) * 0.5f, 0.05f, 2.f));
-	++SpawnCounts().FindOrAdd(PkgClass);
-	return A;
 }
 
 void ArenaUE2Effects::Preload()
@@ -465,6 +432,16 @@ void UArenaUE2EffectsSubsystem::OnWorldBeginPlay(UWorld& InWorld)
 {
 	Super::OnWorldBeginPlay(InWorld);
 	ArenaUE2Effects::Preload();
+	ArenaWeaponEffects::Preload();
+	UArenaProjectileLook::Preload();
+	// (once the match has made its vehicles, and actors that are made begin at once)
+	InWorld.OnWorldBeginPlay.AddWeakLambda(this, [World = TWeakObjectPtr<UWorld>(&InWorld)]()
+	{
+		if (UWorld* Now = World.Get(); Now && !Now->URL.HasOption(TEXT("UE2Net"))) // (for a server's game that is done with its mods')
+		{
+			ArenaEffectPreload::Load(*Now);
+		}
+	});
 }
 
 int32 ArenaUE2Effects::GetSpawnCount(const FString& PkgClass)
@@ -502,154 +479,6 @@ FString ArenaUE2Effects::SpriteTexturePath(const FString& UE2Path)
 		}
 	}
 	return FString::Printf(TEXT("Textures/%s/%s"), *Pkg, *Rest.Replace(TEXT("."), TEXT("_")));
-}
-
-// ---------------------------------------------------------------------------------------------
-// AArenaIonEffect (XEffects.IonEffect)
-// ---------------------------------------------------------------------------------------------
-
-AArenaIonEffect::AArenaIonEffect()
-{
-	PrimaryActorTick.bCanEverTick = true;
-	RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
-	Light = CreateDefaultSubobject<UPointLightComponent>(TEXT("Light"));
-	Light->SetupAttachment(RootComponent);
-	Light->SetCastShadows(false);
-	Light->SetIntensityUnits(ELightUnits::Unitless);
-	// IonEffect: LightHue 160 / LightSaturation 140 (blue), LightBrightness 255, LightRadius 12
-	Light->SetLightColor(FLinearColor(0.35f, 0.5f, 1.f));
-	Light->SetIntensity(80000.f);
-	Light->SetAttenuationRadius(2400.f);
-}
-
-bool AArenaIonEffect::AimAt(const FVector& InHitLocation, const FVector& InHitNormal)
-{
-	using namespace ArenaUE2EffectsLocal;
-	UWorld* World = GetWorld();
-	FArenaUE2ActorDesc Ion, CoreD, ShaftD, BeamD;
-	if (!World || !ArenaUE2Effects::GetClassDesc(TEXT("XEffects.IonEffect"), Ion) || !ArenaUE2Effects::GetClassDesc(TEXT("XEffects.IonCore"), CoreD)
-		|| !ArenaUE2Effects::GetClassDesc(TEXT("XEffects.IonShaft"), ShaftD) || !ArenaUE2Effects::GetClassDesc(TEXT("XEffects.IonLightBeam"), BeamD))
-	{
-		return false;
-	}
-	Top = GetActorLocation();
-	HitLocation = InHitLocation;
-	HitNormal = InHitNormal;
-	DropTime = FMath::Max(0.05f, float(Ion.Props.Num(TEXT("DropTime"), 0.5)));
-	SetLifeSpan(float(Ion.Props.Num(TEXT("LifeSpan"), 2.0)));
-	StartTime = World->GetTimeSeconds();
-
-	auto Layer = [this](const FArenaUE2ActorDesc& D, ArenaArtFX::EFacing Facing, float Width, float Length) -> UArenaSpriteComponent*
-	{
-		const FString Tex = ArenaUE2Effects::SpriteTexturePath(D.Skins.Num() > 0 ? D.Skins[0] : FString());
-		if (Tex.IsEmpty())
-		{
-			return nullptr;
-		}
-		ArenaArtFX::FSpriteDesc SD;
-		SD.Texture = *Tex;
-		SD.Blend = ArenaArtFX::EBlend::Additive;
-		SD.Facing = Facing;
-		SD.Size = FVector2D(Length, Width);
-		const FColor C = D.Props.Color(TEXT("mColorRange"), FColor::White);
-		SD.Tint = D.Props.Has(TEXT("mColorRange")) ? FLinearColor(C.R / 255.f, C.G / 255.f, C.B / 255.f) * 4.f : FLinearColor::White;
-		SD.FadePower = 0.f;
-		SD.bRandomRoll = Facing == ArenaArtFX::EFacing::Camera;
-		SD.TileLength = Facing == ArenaArtFX::EFacing::Beam ? float(D.Props.Num(TEXT("mRegenDist"), 128.0)) * S * 2.f : 0.f;
-		UArenaSpriteComponent* C2 = NewObject<UArenaSpriteComponent>(this);
-		C2->SetupAttachment(RootComponent);
-		C2->SetUsingAbsoluteLocation(true);
-		C2->SetUsingAbsoluteRotation(true);
-		C2->SetUsingAbsoluteScale(true);
-		if (!C2->SetupSprite(SD))
-		{
-			C2->DestroyComponent();
-			return nullptr;
-		}
-		C2->RegisterComponent();
-		return C2;
-	};
-	// IonCore (xEmitter sprite, mSizeRange 300 UU), IonShaft (4 beams, mSizeRange 50..90 UU), IonLightBeam (1 beam, 22 UU x DrawScale 5)
-	const float CoreSize = float(CoreD.Props.Num(TEXT("mSizeRange"), 300.0)) * S;
-	Core = Layer(CoreD, ArenaArtFX::EFacing::Camera, CoreSize, CoreSize);
-	if (Core)
-	{
-		Core->SetWorldLocation(Top);
-	}
-	const int32 NumShaft = FMath::Clamp(int32(ShaftD.Props.Num(TEXT("mMaxParticles"), 4.0)), 1, 8);
-	const float ShaftMin = float(ShaftD.Props.Num(TEXT("mSizeRange"), 50.0)) * S;
-	const float ShaftMax = float(ShaftD.Props.Num(TEXT("mSizeRange[1]"), 90.0)) * S;
-	for (int32 i = 0; i < NumShaft; ++i)
-	{
-		const float W = FMath::Lerp(ShaftMin, ShaftMax, NumShaft > 1 ? float(i) / float(NumShaft - 1) : 0.5f);
-		if (UArenaSpriteComponent* C = Layer(ShaftD, ArenaArtFX::EFacing::Beam, W, 100.f))
-		{
-			Shaft.Add(C);
-		}
-	}
-	const float BeamW = float(BeamD.Props.Num(TEXT("mSizeRange[1]"), 22.0)) * S * FMath::Max(1.f, BeamD.DrawScale) * 0.5f;
-	if (UArenaSpriteComponent* C = Layer(BeamD, ArenaArtFX::EFacing::Beam, BeamW, 100.f))
-	{
-		LightBeam.Add(C);
-	}
-	FadeTime = float(ShaftD.Props.Num(TEXT("mLifeRange"), 1.3));
-	Tick(0.f);
-	return Core != nullptr || Shaft.Num() > 0;
-}
-
-void AArenaIonEffect::Tick(float DeltaSeconds)
-{
-	Super::Tick(DeltaSeconds);
-	UWorld* World = GetWorld();
-	if (!World)
-	{
-		return;
-	}
-	const float T = World->GetTimeSeconds() - StartTime;
-	// state Drop: the core falls from the cannon to the mark, the shaft follows it from the top
-	const float Delta = FMath::Min(T / DropTime, 1.f);
-	const FVector CoreLoc = Top * (1.f - Delta) + HitLocation * Delta;
-	if (Core)
-	{
-		Core->SetWorldLocation(CoreLoc);
-	}
-	const FVector ShaftEnd = bLanded ? CoreLoc : CoreLoc;
-	for (int32 i = 0; i < Shaft.Num(); ++i)
-	{
-		// the xEmitter beam strands wander a little around the axis
-		const float Ph = T * 7.f + i * 1.9f;
-		const FVector Wobble(FMath::Sin(Ph) * 12.f, FMath::Cos(Ph * 1.3f) * 12.f, 0.f);
-		Shaft[i]->SetBeam(Top + Wobble, ShaftEnd - Wobble);
-	}
-	for (UArenaSpriteComponent* C : LightBeam)
-	{
-		C->SetBeam(Top, HitLocation);
-	}
-	if (!bLanded && T >= DropTime)
-	{
-		// Timer: the core goes, the beams attenuate, NewIonEffect 100 UU above the mark, Rot(0, 16384, 0)
-		bLanded = true;
-		LandTime = T;
-		if (Core)
-		{
-			Core->DestroyComponent();
-			Core = nullptr;
-		}
-		ArenaUE2Effects::SpawnEmitter(World, TEXT("XEffects.NewIonEffect"), HitLocation + FVector(0.f, 0.f, 100.f * ArenaUE2World::Scale), ArenaUE2Effects::UE2Rot(0, 16384, 0));
-	}
-	if (bLanded)
-	{
-		const float Fade = FMath::Clamp(1.f - (T - LandTime) / FMath::Max(FadeTime, 0.1f), 0.f, 1.f);
-		for (UArenaSpriteComponent* C : Shaft)
-		{
-			C->SetIntensityScale(Fade);
-		}
-		for (UArenaSpriteComponent* C : LightBeam)
-		{
-			C->SetIntensityScale(Fade);
-		}
-		Light->SetIntensity(80000.f * Fade);
-	}
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -61,9 +61,15 @@ namespace ArenaConverterVersions
 	 * static meshes are exported again with their UE2 collision model, static mesh json tool_version 2; 8: sky
 	 * (FakeBackdrop) surfaces as collision only "fake_backdrop" primitives; 9: textured zone portal surfaces such as
 	 * water are drawn; 10: maps saved with package version < 126, whose BSP nodes are 16 bytes longer, get their BSP
-	 * and the collision models of their own static meshes instead of failing) and is exported again.
+	 * and the collision models of their own static meshes instead of failing; 11: inverted terrain sectors; 12: UT2004's
+	 * baked light: lighting.bin; 13: scale, pivot and skins of pickup bases from their classes, terrain layer matrices;
+	 * 14: the texture coordinates stored with the level's render sections; 16: the light of terrains whose height map
+	 * became smaller; 17: the sky surfaces of levels without a sky zone are drawn; 18: lights
+	 * UnrealEd had not added to the colours of static meshes, the collision cylinders of pickups; 19: how far meshes and
+	 * pickups are seen, CullDistance; 20: the lights that reach each leaf of the BSP tree; 21: the tree nodes of see-through
+	 * BSP surfaces) and is exported again.
 	 */
-	constexpr int32 MapSchemaVersion = 11;
+	constexpr int32 MapSchemaVersion = 21;
 
 	/**
 	 * "version" of <cache>/fonts/index.json (ArenaConvFonts.h). A cache whose fonts index is missing or older gets the
@@ -71,6 +77,15 @@ namespace ArenaConverterVersions
 	 * the next conversion or the next custom content pass at startup, without converting anything else again.
 	 */
 	constexpr int32 FontsVersion = 1;
+
+	/**
+	 * "version" of <cache>/shared.json: textures and meshes of UT2004's own packages (not of maps, which bring theirs up
+	 * to date themselves) are as today's exporter writes them (1: static meshes with their second set of texture
+	 * coordinates, textures with UT2004's own smaller versions, the size skeletal meshes are lit with; 2: sound groups,
+	 * which were left out). When it is missing or older, the next conversion of the whole install or the next custom
+	 * content pass exports what is old or missing.
+	 */
+	constexpr int32 SharedAssetsVersion = 2;
 
 	/**
 	 * Version 3 includes SystemLocalized/int in the language and character file index.
@@ -83,6 +98,15 @@ namespace ArenaConverterVersions
 	 * script classes, 2: build label and script set fingerprint). A missing or stale index triggers a refresh.
 	 */
 	constexpr int32 ScriptsVersion = 2;
+}
+
+/** Textures, meshes and sounds shared by the maps (ArenaConverterVersions::SharedAssetsVersion). */
+namespace ArenaConvShared
+{
+	/** 0 without a shared.json. */
+	int32 GetVersion(const FString& CacheDir);
+	bool NeedsUpdate(const FString& CacheDir);
+	void SetUpdated(const FString& CacheDir);
 }
 
 class OPENUT2K4_API FArenaConverter

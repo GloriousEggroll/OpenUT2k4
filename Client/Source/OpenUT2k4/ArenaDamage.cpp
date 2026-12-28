@@ -1,9 +1,15 @@
 #include "ArenaDamage.h"
 #include "OpenUT2k4.h"
+#include "ArenaAS_Turret.h"
 #include "ArenaCharacter.h"
 #include "ArenaGameMode.h"
+#include "ArenaHitBoxes.h"
+#include "ArenaLocalMessages.h"
+#include "ArenaONS_Vehicle.h"
 #include "ArenaPlayerController.h"
 #include "ArenaPlayerState.h"
+#include "ArenaProjectile.h"
+#include "ArenaWeaponEffects.h"
 #include "Engine/World.h"
 #include "Engine/DamageEvents.h"
 #include "Engine/OverlapResult.h"
@@ -96,13 +102,72 @@ float ArenaDamage::ApplyDamage(AActor* Victim, float Damage, AController* Instig
 	Event.Damage = Damage;
 	Event.DamageTypeClass = UDamageType::StaticClass();
 	Event.ShotDirection = Info.Momentum.GetSafeNormal();
-	Event.HitInfo.Location = Victim->GetActorLocation();
-	Event.HitInfo.ImpactPoint = Victim->GetActorLocation();
-	return Victim->TakeDamage(Damage, Event, InstigatorController, DamageCauser);
+	Event.HitInfo.Location = Event.HitInfo.ImpactPoint = Info.HitLocation.IsZero() ? Victim->GetActorLocation() : Info.HitLocation;
+	const float Taken = Victim->TakeDamage(Damage, Event, InstigatorController, DamageCauser);
+	if (AArenaONS_Vehicle* Vehicle = Taken > 0.f ? Cast<AArenaONS_Vehicle>(Victim) : nullptr)
+	{
+		Vehicle->ShowHit(GetDamageType(DamageCauser, Info));
+	}
+	else if (AArenaAS_Turret* Turret = Taken > 0.f ? Cast<AArenaAS_Turret>(Victim) : nullptr)
+	{
+		Turret->ShowHit(GetDamageType(DamageCauser, Info));
+	}
+	return Taken;
+}
+
+bool ArenaDamage::TraceShot(const UWorld* World, const FVector& From, const FVector& To, FCollisionQueryParams Query, FHitResult& Out)
+{
+	for (int32 Attempt = 0; Attempt < 6 && World->LineTraceSingleByChannel(Out, From, To, ECC_Weapon, Query); ++Attempt)
+	{
+		AActor* HitActor = Out.GetActor();
+		const UPrimitiveComponent* HitComp = Out.GetComponent();
+		const bool bThing = HitActor && (HitActor->IsA<APawn>() || HitActor->IsA<AArenaProjectile>());
+		if (bThing || !HitComp || HitComp->GetCollisionResponseToChannel(ECC_Pawn) == ECR_Block || HitComp->ComponentHasTag(ARENA_SHOT_BLOCKER_TAG))
+		{
+			return true;
+		}
+		if (HitActor)
+		{
+			Query.AddIgnoredActor(HitActor);
+		}
+		else
+		{
+			Query.AddIgnoredComponent(HitComp);
+		}
+	}
+	Out = FHitResult(From, To);
+	return false;
+}
+
+bool ArenaDamage::TraceLevel(const UWorld* World, const FVector& From, const FVector& To, FCollisionQueryParams Query, FHitResult& Out)
+{
+	for (int32 Attempt = 0; Attempt < 16 && TraceShot(World, From, To, Query, Out); ++Attempt)
+	{
+		const AActor* HitActor = Out.GetActor();
+		const UPrimitiveComponent* HitComp = Out.GetComponent();
+		if (!HitComp || !(ArenaHitBoxes::IsPart(*HitComp) || (HitActor && (HitActor->IsA<APawn>() || HitActor->IsA<AArenaProjectile>()))))
+		{
+			return true;
+		}
+		Query.AddIgnoredComponent(HitComp);
+	}
+	Out = FHitResult(From, To);
+	return false;
+}
+
+FString ArenaDamage::GetDamageType(const AActor* DamageCauser, const FArenaHitInfo& Info)
+{
+	if (!Info.DamageType.IsEmpty())
+	{
+		return Info.DamageType;
+	}
+	const AArenaProjectile* Projectile = Cast<AArenaProjectile>(DamageCauser);
+	const FString Kind = Projectile ? ArenaWeaponEffects::FindDamageType(Projectile->GetUE2Class()) : FString();
+	return Kind.IsEmpty() ? ArenaLocalMessages::GetDamageType(Info.WeaponName, Info.bHeadshot) : Kind;
 }
 
 void ArenaDamage::ApplyRadialDamage(UWorld* World, const FVector& Origin, float Damage, float Radius, float Momentum,
-	AController* InstigatorController, AActor* DamageCauser, const FString& WeaponName, float SelfDamageScale, AActor* IgnoreActor)
+	AController* InstigatorController, AActor* DamageCauser, const FString& WeaponName, float SelfDamageScale, AActor* IgnoreActor, const FString& DamageType)
 {
 	if (!World || Radius <= 0.f || (Damage <= 0.f && Momentum <= 0.f))
 	{
@@ -195,6 +260,10 @@ void ArenaDamage::ApplyRadialDamage(UWorld* World, const FVector& Origin, float 
 		{
 			Dist = FMath::Max(0.f, FVector::Dist(Centre, Origin) - VictimChar->GetCapsuleComponent()->GetScaledCapsuleRadius());
 		}
+		else if (const AArenaAS_Turret* Turret = Cast<AArenaAS_Turret>(Victim))
+		{
+			Dist = FMath::Max(0.f, FVector::Dist(Centre, Origin) - Turret->GetTurretDesc().Size.X); // (its parts reach farther)
+		}
 		const float Falloff = 1.f - FMath::Min(1.f, Dist / Radius);
 		if (Falloff <= 0.f)
 		{
@@ -206,6 +275,7 @@ void ArenaDamage::ApplyRadialDamage(UWorld* World, const FVector& Origin, float 
 
 		FArenaHitInfo Info;
 		Info.WeaponName = WeaponName;
+		Info.DamageType = DamageType;
 		Info.bRadial = true;
 		Info.bHeadshot = false;
 		// Launch velocity for a standard pawn (UE2 MomentumTransfer / Mass); the pawn applies the UE2 rules.
@@ -215,6 +285,11 @@ void ArenaDamage::ApplyRadialDamage(UWorld* World, const FVector& Origin, float 
 			if (const ACharacter* VC = Cast<ACharacter>(Victim))
 			{
 				VC->GetCapsuleComponent()->GetScaledCapsuleSize(R, H);
+			}
+			else if (const AArenaAS_Turret* Turret = Cast<AArenaAS_Turret>(Victim))
+			{
+				R = float(Turret->GetTurretDesc().Size.X);
+				H = float(Turret->GetTurretDesc().Size.Y);
 			}
 			Info.HitLocation = Centre - 0.5f * (H + R) * Dir;
 		}

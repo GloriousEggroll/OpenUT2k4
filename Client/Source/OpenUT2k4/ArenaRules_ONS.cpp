@@ -260,6 +260,13 @@ bool UArenaRules_ONS::ParseImported(AArenaLevelBuilder* Builder, TArray<FONSNode
 		D.Team = bCore ? MarkerTeam(M, true) : -1;
 		D.Location = FloorOf(M.Location);
 		D.Yaw = M.Rotation.Yaw;
+		D.MapPlace = FTransform(M.Rotation, M.Location);
+		const TSharedPtr<FJsonObject>* Own = nullptr;
+		if (M.Json.IsValid() && M.Json->TryGetObjectField(TEXT("properties"), Own))
+		{
+			(*Own)->TryGetNumberField(TEXT("SoundVolume"), D.HumVolume);
+			(*Own)->TryGetNumberField(TEXT("SoundRadius"), D.HumRadius);
+		}
 		OutNodes.Add(D);
 	};
 
@@ -610,6 +617,11 @@ bool UArenaRules_ONS::OnLevelBuilt(AArenaLevelBuilder* Builder)
 		const FString Display = D.bCore ? FString::Printf(TEXT("%s Core"), *TeamName(D.Team)) : FString::Printf(TEXT("Node %d"), NodeNumber++);
 		Node->InitNode(this, Nodes.Num(), D.bCore, D.Team, Display);
 		Node->UE2SourceName = D.Name; // a UT2004 server's state finds its node by this (Net/UE2NetWorld.h)
+		if (D.MapPlace)
+		{
+			Node->SetMapPlace(D.MapPlace->GetLocation(), D.MapPlace->Rotator());
+			Node->SetHum(D.HumVolume, D.HumRadius);
+		}
 		Node->FinishSpawning(T);
 		if (D.bCore)
 		{
@@ -746,11 +758,14 @@ void UArenaRules_ONS::ComputeNodePoints()
 		{
 			continue;
 		}
-		FCollisionQueryParams QP(SCENE_QUERY_STAT(ArenaONSPoints), false);
+		// (the pads and cores of a UT2004 map are solid: one stands on them, not in them)
+		const bool bMapNode = Node->HasMapPlace();
+		FCollisionQueryParams Sight(SCENE_QUERY_STAT(ArenaONSPoints), false);
 		for (AArenaONS_PowerNode* Other : Nodes)
 		{
-			QP.AddIgnoredActor(Other);
+			Sight.AddIgnoredActor(Other);
 		}
+		const FCollisionQueryParams QP = bMapNode ? FCollisionQueryParams(SCENE_QUERY_STAT(ArenaONSPoints), false) : Sight;
 		const FVector Center = Node->GetActorLocation();
 		const FVector Eye = Center + FVector(0.f, 0.f, 150.f);
 		// Validates a ring point: floor nearby, standing room, line of sight to the node.
@@ -765,10 +780,15 @@ void UArenaRules_ONS::ComputeNodePoints()
 			{
 				return false;
 			}
-			const FVector Stand = Floor.ImpactPoint + FVector(0.f, 0.f, ArenaTuning::CapsuleHalfHeight + 6.f);
+			FVector Stand = Floor.ImpactPoint + FVector(0.f, 0.f, ArenaTuning::CapsuleHalfHeight + 6.f);
 			if (World->OverlapBlockingTestByChannel(Stand, FQuat::Identity, ECC_Pawn, Capsule, QP))
 			{
-				return false;
+				// (what one stands on can lie a little higher than what a line hits: UE2's collision models, e.g. the node's pad)
+				Stand.Z += 14.f;
+				if (World->OverlapBlockingTestByChannel(Stand, FQuat::Identity, ECC_Pawn, Capsule, QP))
+				{
+					return false;
+				}
 			}
 			// Solid footing all around (no spots on the lip of a ledge or bridge).
 			for (int32 k = 0; k < 4; ++k)
@@ -784,12 +804,12 @@ void UArenaRules_ONS::ComputeNodePoints()
 			if (bNeedLOS)
 			{
 				FHitResult Block;
-				if (World->LineTraceSingleByChannel(Block, Eye, Stand, ECC_Visibility, QP))
+				if (World->LineTraceSingleByChannel(Block, Eye, Stand, ECC_Visibility, Sight))
 				{
 					return false;
 				}
 			}
-			OutFloor = Floor.ImpactPoint;
+			OutFloor = Stand - FVector(0.f, 0.f, ArenaTuning::CapsuleHalfHeight + 6.f);
 			return true;
 		};
 
@@ -821,7 +841,8 @@ void UArenaRules_ONS::ComputeNodePoints()
 				}
 			}
 		}
-		for (const float R : bCore ? TArray<float>{ 330.f, 440.f, 650.f, 850.f } : TArray<float>{ 330.f, 480.f, 640.f })
+		const float Closest = bMapNode ? (bCore ? 600.f : 450.f) : 330.f;
+		for (const float R : bCore ? TArray<float>{ Closest, Closest + 110.f, Closest + 320.f, Closest + 520.f } : TArray<float>{ Closest, Closest + 150.f, Closest + 310.f })
 		{
 			for (int32 i = 0; i < 8 && Node->SpawnSpots.Num() < 12; ++i)
 			{
@@ -992,13 +1013,7 @@ void UArenaRules_ONS::OnStartPlay()
 	ComputeNodePoints();
 	SpawnFactories();
 	RefreshNetwork();
-	for (AArenaONS_VehicleFactory* F : Factories)
-	{
-		if (F)
-		{
-			F->SpawnVehicle();
-		}
-	}
+	// (their Tick builds the first vehicles, like ONSVehicleFactory.Activate: they are there two seconds later)
 }
 
 void UArenaRules_ONS::OnMatchStart()
@@ -1191,7 +1206,7 @@ void UArenaRules_ONS::RefreshNetwork()
 {
 	for (AArenaONS_PowerNode* Node : Nodes)
 	{
-		if (Node)
+		if (Node && !Node->IsNetDriven())
 		{
 			Node->SetNetworkFlags(IsNodeAttackableBy(Node, 0), IsNodeAttackableBy(Node, 1), IsNodeBuildableBy(Node, 0), IsNodeBuildableBy(Node, 1));
 		}
@@ -2131,7 +2146,7 @@ bool UArenaRules_ONS::DrawScoreInfo(AArenaHUD* HUD, UCanvas* Canvas)
 			}
 			U.Stage = N->IsActive() ? 0 : (N->IsConstructing() ? 2 : 4);
 			U.bFinalCore = N->IsCore();
-			U.bUnderAttack = N->GetLastDamageTime() > 0.f && T - N->GetLastDamageTime() < 1.f;
+			U.bUnderAttack = N->IsUnderAttack();
 			U.bAttackable = MyTeam >= 0 && (N->IsAttackableBy(MyTeam) || N->IsBuildableBy(MyTeam));
 			U.NodeNum = N->IsCore() ? 0 : ++Num;
 			U.Health = N->IsConstructing() ? N->GetBuildProgress() * N->GetMaxHealth() : N->GetHealth();
@@ -2197,7 +2212,7 @@ void UArenaRules_ONS::DrawNodeHealth(AArenaHUD* HUD, UCanvas* Canvas)
 		{
 			continue;
 		}
-		const FVector Top = N->GetActorLocation() + FVector(0.f, 0.f, N->IsCore() ? 800.f : 480.f);
+		const FVector Top = N->GetMeterPoint();
 		const float Dist = FVector::Dist(Cam, Top);
 		if (Dist > 6000.f || FVector::DotProduct((Top - Cam).GetSafeNormal(), CamFwd) < 0.5f)
 		{

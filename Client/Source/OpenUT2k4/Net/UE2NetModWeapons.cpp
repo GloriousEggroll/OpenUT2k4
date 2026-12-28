@@ -7,7 +7,9 @@
 #include "UE2NetScriptWeapon.h"
 #include "../ArenaArt.h"
 #include "../ArenaContent.h"
+#include "../ArenaPickup.h"
 #include "../ArenaRuntimeContent.h"
+#include "../ArenaUE2World.h"
 #include "../Convert/ArenaConvExporter.h"
 #include "../UScript/UScriptCore.h"
 #include "../UScript/UScriptRuntime.h"
@@ -135,6 +137,10 @@ namespace UE2NetModWeaponsLocal
 		const FString Dir = ArenaContent::GetCacheDir() / TEXT("skeletalmeshes") / FConvExporter::Safe(Pkg);
 		for (const FString& File : { Rest, Rest.Replace(TEXT("."), TEXT("_")) })
 		{
+			if (FPaths::FileExists(ArenaContent::GetCacheDir() / TEXT("vertmeshes") / FConvExporter::Safe(Pkg) / (FConvExporter::Safe(File) + TEXT(".json"))))
+			{
+				return MeshPath; // (a VertMesh has its sequences itself)
+			}
 			FString Text;
 			TSharedPtr<FJsonObject> Json;
 			if (FFileHelper::LoadFileToString(Text, *(Dir / (FConvExporter::Safe(File) + TEXT(".json"))))
@@ -238,7 +244,8 @@ namespace UE2NetModWeaponsLocal
 		const float DisplayFOV = Value<float>(M, TEXT("DisplayFOV"), 60.f);
 		if (!Same(Offset, Value<FUSVector>(S, TEXT("PlayerViewOffset"))) || !Same(Small, Value<FUSVector>(S, TEXT("SmallViewOffset")))
 			|| !Same(Pivot, Value<FUSRotator>(S, TEXT("PlayerViewPivot"))) || DrawScale != DrawScaleOf(S)
-			|| DisplayFOV != Value<float>(S, TEXT("DisplayFOV"), 60.f) || Value<float>(M, TEXT("CenteredOffsetY")) != Value<float>(S, TEXT("CenteredOffsetY"))
+			|| DisplayFOV != Value<float>(S, TEXT("DisplayFOV"), 60.f) || Value<float>(M, TEXT("BobDamping"), 0.96f) != Value<float>(S, TEXT("BobDamping"), 0.96f)
+			|| Value<float>(M, TEXT("CenteredOffsetY")) != Value<float>(S, TEXT("CenteredOffsetY"))
 			|| Value<int32>(M, TEXT("CenteredYaw")) != Value<int32>(S, TEXT("CenteredYaw")) || Value<int32>(M, TEXT("CenteredRoll")) != Value<int32>(S, TEXT("CenteredRoll")))
 		{
 			W->bView = true;
@@ -249,9 +256,23 @@ namespace UE2NetModWeaponsLocal
 			W->View.CenteredYaw = Value<int32>(M, TEXT("CenteredYaw"));
 			W->View.CenteredRoll = Value<int32>(M, TEXT("CenteredRoll"));
 			W->View.DisplayFOV = DisplayFOV > 1.f ? DisplayFOV : 60.f;
+			W->View.BobDamping = Value<float>(M, TEXT("BobDamping"), 0.96f);
 			W->Art.SetViewFromSource(Offset.ToFVector(), FIntVector(Pivot.Pitch, Pivot.Yaw, Pivot.Roll), DrawScale, W->View.DisplayFOV);
 			Note(TEXT("view placement"));
 		}
+
+		// how fast its animations play (Weapon.IdleAnimRate / SelectAnimRate / PutDownAnimRate; those of the fire modes below)
+		auto Own = [](const FDefaults& Mod, const FDefaults& Stock, const TCHAR* Name, float Default, float& Art)
+		{
+			const float V = Value<float>(Mod, Name, Default);
+			if (V != Value<float>(Stock, Name, Default))
+			{
+				Art = V;
+			}
+		};
+		Own(M, S, TEXT("IdleAnimRate"), 1.f, W->Art.IdleRate);
+		Own(M, S, TEXT("SelectAnimRate"), 1.3636f, W->Art.SelectRate);
+		Own(M, S, TEXT("PutDownAnimRate"), 1.3636f, W->Art.LowerRate);
 
 		// Weapon.SelectSound (UE2 plays it when the weapon is brought up)
 		const FString Select = ObjPath(M, TEXT("SelectSound"));
@@ -261,7 +282,7 @@ namespace UE2NetModWeaponsLocal
 			Note(FString::Printf(TEXT("select sound %s"), *Select));
 		}
 
-		// fire modes: FireSound, FireRate, FireAnim (WeaponFire defaults)
+		// fire modes: FireSound, FireRate, FireAnim, FireAnimRate, TweenTime (WeaponFire defaults)
 		for (int32 Mode = 0; Mode < 2; ++Mode)
 		{
 			const FDefaults MF = Defaults(ObjPath(M, TEXT("FireModeClass"), Mode));
@@ -284,18 +305,14 @@ namespace UE2NetModWeaponsLocal
 					Note(FString::Printf(TEXT("fire %d sound %s not converted: %s's"), Mode, Sound.IsEmpty() ? TEXT("None") : *Sound, *StockClass));
 				}
 			}
-			const FString Flash = ObjPath(MF, TEXT("FlashEmitterClass"));
-			if (!Flash.IsEmpty() && !Flash.Equals(ObjPath(SF, TEXT("FlashEmitterClass")), ESearchCase::IgnoreCase))
-			{
-				W->FlashEmitterClass[Mode] = Flash;
-				Note(FString::Printf(TEXT("fire %d muzzle flash %s"), Mode, *Flash));
-			}
 			const float Rate = Value<float>(MF, TEXT("FireRate"), -1.f);
 			if (Rate > 0.f && Rate != Value<float>(SF, TEXT("FireRate"), -1.f))
 			{
 				W->FireRate[Mode] = Rate;
 				Note(FString::Printf(TEXT("fire %d rate %.2f s"), Mode, Rate));
 			}
+			Own(MF, SF, TEXT("FireAnimRate"), 1.f, W->Art.ShotRate[Mode]);
+			Own(MF, SF, TEXT("TweenTime"), 0.1f, W->Art.ShotTween[Mode]);
 			const FString FireAnim = NameValue(MF, TEXT("FireAnim"));
 			if (W->Art.FirstPersonMesh != Base->FirstPersonMesh && !FireAnim.IsEmpty() && FireAnim != TEXT("None"))
 			{
@@ -464,6 +481,32 @@ UStaticMesh* UE2NetModWeapons::FindPickupMesh(const FString& UE2Class)
 	}
 	Cache.Add(Key, Result);
 	return Result;
+}
+
+bool UE2NetModWeapons::ReadPickupItem(const FString& UE2Class, FArenaPickupItem& Item)
+{
+	const FDefaults D = UE2Class.Contains(TEXT(".")) && !IsStockPackage(PackageOf(UE2Class)) ? Defaults(UE2Class) : FDefaults();
+	const FString Mesh = ObjPath(D, TEXT("StaticMesh"));
+	if (Mesh.IsEmpty())
+	{
+		return false;
+	}
+	UE2NetModContent::EnsureConverted(Mesh, TEXT("StaticMesh"));
+	if (!ArenaRuntimeContent::LoadStaticMeshByObjectPath(Mesh))
+	{
+		return false;
+	}
+	const FUSVector Scale = Value<FUSVector>(D, TEXT("DrawScale3D"), FUSVector(1.f, 1.f, 1.f)), Pivot = Value<FUSVector>(D, TEXT("PrePivot"));
+	Item.Mesh = Mesh;
+	Item.Skins = ObjPaths(D, TEXT("Skins"));
+	LoadSkins(Item.Skins); // (converts them)
+	Item.Scale = FVector(Scale.X, Scale.Y, Scale.Z) * Value<float>(D, TEXT("DrawScale"), 1.f);
+	Item.PrePivot = FVector(Pivot.X, Pivot.Y, Pivot.Z) * ArenaUE2World::Scale;
+	// (PHYS_Rotating turns it by its RotationRate)
+	Item.Spin = Value<uint8>(D, TEXT("Physics")) == 5 ? Value<FUSRotator>(D, TEXT("RotationRate")).Yaw * 360.f / 65536.f : 0.f;
+	Item.Glow = Value<uint8>(D, TEXT("AmbientGlow"));
+	Item.bUnlit = Value<uint8>(D, TEXT("bUnlit")) != 0;
+	return true;
 }
 
 FVector UE2NetModWeapons::PickupPrePivotDelta(const FString& UE2Class)

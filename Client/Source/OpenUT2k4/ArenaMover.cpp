@@ -1,9 +1,13 @@
 #include "ArenaMover.h"
+#include "ArenaBakedLight.h"
 #include "OpenUT2k4.h"
 #include "ArenaDamage.h"
+#include "ArenaEmitters.h"
 #include "ArenaRuntimeContent.h"
 #include "ArenaRuntimeMap.h"
-#include "Components/AudioComponent.h"
+#include "ArenaSkybox.h"
+#include "ArenaSounds.h"
+#include "ArenaWorldZones.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/CollisionProfile.h"
@@ -54,16 +58,13 @@ AArenaMover::AArenaMover()
 {
 	PrimaryActorTick.bCanEverTick = true;
 	PrimaryActorTick.TickGroup = TG_PrePhysics;
-	Mesh = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("Mesh"));
+	Mesh = CreateDefaultSubobject<UArenaMapMeshComponent>(TEXT("Mesh"));
 	RootComponent = Mesh;
 	Mesh->SetMobility(EComponentMobility::Movable);
 	Mesh->SetCollisionProfileName(UCollisionProfile::BlockAll_ProfileName);
 	Mesh->SetGenerateOverlapEvents(false);
 	Mesh->SetCanEverAffectNavigation(false);
 	Mesh->CanCharacterStepUpOn = ECB_Yes;
-	AmbientAudio = CreateDefaultSubobject<UAudioComponent>(TEXT("AmbientAudio"));
-	AmbientAudio->SetupAttachment(Mesh);
-	AmbientAudio->bAutoActivate = false;
 }
 
 void AArenaMover::InitFromUE2(const FArenaUE2ActorDesc& Desc)
@@ -103,7 +104,10 @@ void AArenaMover::InitFromUE2(const FArenaUE2ActorDesc& Desc)
 	OpenedSound = Sound(P, TEXT("OpenedSound"));
 	ClosingSound = Sound(P, TEXT("ClosingSound"));
 	ClosedSound = Sound(P, TEXT("ClosedSound"));
-	MoveAmbientSound = Sound(P, TEXT("MoveAmbientSound"));
+	MoveAmbientSound = P.Str(TEXT("MoveAmbientSound"));
+	SoundRadius = float(P.Num(TEXT("SoundRadius"), 64.0));
+	SoundVolume = uint8(FMath::Clamp(P.Num(TEXT("SoundVolume"), 228.0), 0.0, 255.0));
+	SoundPitch = uint8(FMath::Clamp(P.Num(TEXT("SoundPitch"), 64.0), 1.0, 255.0));
 	OpeningEvent = P.Name(TEXT("OpeningEvent"));
 	OpenedEvent = P.Name(TEXT("OpenedEvent"));
 	ClosingEvent = P.Name(TEXT("ClosingEvent"));
@@ -122,18 +126,12 @@ void AArenaMover::InitFromUE2(const FArenaUE2ActorDesc& Desc)
 	{
 		if (UStaticMesh* SM = ArenaRuntimeContent::LoadStaticMeshByObjectPath(Desc.StaticMesh))
 		{
+			Mesh->CullDistance = float(P.Num(TEXT("CullDistance"))) * S;
 			Mesh->SetStaticMesh(SM);
-			for (int32 i = 0; i < Desc.Skins.Num(); ++i)
+			ArenaRuntimeContent::SetActorMaterials(*Mesh, Desc.Json, Desc.StaticMesh);
+			if (UArenaBakedLightSubsystem* Light = UArenaBakedLightSubsystem::Get(this))
 			{
-				if (Desc.Skins[i].IsEmpty() || Desc.Skins[i] == TEXT("None"))
-				{
-					continue;
-				}
-				const int32 Slot = ArenaRuntimeContent::GetStaticMeshSlotForSection(Desc.StaticMesh, i);
-				if (Slot >= 0)
-				{
-					Mesh->SetMaterial(Slot, ArenaRuntimeContent::LoadMaterialByObjectPath(Desc.Skins[i]));
-				}
+				Light->LightActorMesh(Mesh, Desc.Json, Desc.StaticMesh);
 			}
 		}
 	}
@@ -195,10 +193,6 @@ void AArenaMover::PostInitUE2()
 void AArenaMover::BeginPlay()
 {
 	Super::BeginPlay();
-	if (MoveAmbientSound)
-	{
-		AmbientAudio->SetSound(MoveAmbientSound);
-	}
 	// watching / playing on a UT2004 server: only the server's SimInterpolate / RealPosition move it (SetNetMove /
 	// SetNetRest), never our own pawns standing on it, bumping it or the map's local triggers
 	bNetDriven = GetWorld() && GetWorld()->URL.HasOption(TEXT("UE2Net"));
@@ -218,6 +212,9 @@ void AArenaMover::ApplyPose(const FVector& Loc, const FRotator& Rot)
 	const FTransform T = PoseAt(Loc, Rot);
 	SetActorScale3D(T.GetScale3D());
 	SetActorLocationAndRotation(T.GetLocation(), T.GetRotation(), false, nullptr, ETeleportType::None);
+	// in solid space only (sunk into a floor, waiting above the sky): UE2 does not draw it
+	const UArenaWorldZoneSubsystem* Zones = UArenaWorldZoneSubsystem::Get(this);
+	Mesh->SetHiddenInGame(Zones && Zones->IsInSolid(AArenaSkybox::GetPlacedBounds(*Mesh).GetBox()));
 }
 
 FVector AArenaMover::GetKeyLocation(int32 I) const
@@ -235,9 +232,17 @@ float AArenaMover::GetKeyTopZ(int32 I) const
 
 void AArenaMover::PlayMoverSound(USoundBase* Sound)
 {
-	if (Sound && GetWorld() && GetWorld()->HasBegunPlay())
+	if (GetWorld() && GetWorld()->HasBegunPlay())
 	{
-		UGameplayStatics::PlaySoundAtLocation(this, Sound, Mesh->Bounds.Origin);
+		ArenaSounds::Play(GetWorld(), Sound, Mesh->Bounds.Origin, SoundVolume / 255.f, SoundRadius, SoundPitch / 64.f);
+	}
+}
+
+void AArenaMover::SetHumming(bool bOn)
+{
+	if ((bOn && !MoveAmbientSound.IsEmpty()) || Hum.IsValid())
+	{
+		AArenaAmbientSound::Play(Hum, *Mesh, { bOn ? MoveAmbientSound : FString(), SoundRadius, SoundVolume, SoundPitch });
 	}
 }
 
@@ -251,10 +256,7 @@ void AArenaMover::InterpolateTo(int32 NewKey, float Time)
 	Rate = 1.f / FMath::Max(Time, 0.01f);
 	bInterpolating = true;
 	++NetMoveSerial;
-	if (MoveAmbientSound && !AmbientAudio->IsPlaying())
-	{
-		AmbientAudio->Play();
-	}
+	SetHumming(true);
 }
 
 void AArenaMover::DoOpen()
@@ -331,7 +333,7 @@ void AArenaMover::FinishedInterpolation()
 			InterpolateTo(KeyNum + 1, MoveTime);
 			return;
 		}
-		AmbientAudio->Stop();
+		SetHumming(false);
 		PlayMoverSound(OpenedSound);
 		if (Events)
 		{
@@ -376,7 +378,7 @@ void AArenaMover::FinishedInterpolation()
 			InterpolateTo(KeyNum - 1, MoveTime);
 			return;
 		}
-		AmbientAudio->Stop();
+		SetHumming(false);
 		PlayMoverSound(ClosedSound);
 		if (Events)
 		{
@@ -493,10 +495,7 @@ void AArenaMover::SetNetMove(int32 NewKey, int32 PrevKey, float InAlpha, float I
 	Rate = FMath::Max(InRate, 0.01f);
 	bOpening = NewKey > PrevKey;
 	bInterpolating = Alpha < 1.f;
-	if (bInterpolating && MoveAmbientSound && !AmbientAudio->IsPlaying())
-	{
-		AmbientAudio->Play();
-	}
+	SetHumming(bInterpolating);
 }
 
 void AArenaMover::SetNetRest(const FVector& Location, const FRotator& Rotation)
@@ -534,7 +533,7 @@ void AArenaMover::Tick(float DeltaSeconds)
 			{
 				bInterpolating = false;
 				KeyNum = TargetKey;
-				AmbientAudio->Stop();
+				SetHumming(false);
 			}
 		}
 		return;
@@ -752,7 +751,7 @@ void AArenaMover::ResetUE2()
 {
 	KeyNum = InitialKeyNum;
 	bInterpolating = bOpening = bWaitToClose = bWaitToOpen = bTriggerOn = bTriggeredOnce = false;
-	AmbientAudio->Stop();
+	SetHumming(false);
 	if (!bRotating)
 	{
 		CurLoc = BasePos + KeyPos[KeyNum];
@@ -789,4 +788,27 @@ float AArenaMover::TakeDamage(float DamageAmount, FDamageEvent const& DamageEven
 		Trigger(DamageCauser, EventInstigator ? EventInstigator->GetPawn() : nullptr);
 	}
 	return Out;
+}
+
+bool FArenaMoverRide::Follow(const UWorld* World, FTransform& Frame)
+{
+	const auto PlaceOf = [](const AArenaMover& M) { return FTransform(M.GetActorQuat(), M.GetActorLocation()); };
+	if (!bLooked && World && !AttachTag.IsNone())
+	{
+		bLooked = true;
+		for (TActorIterator<AArenaMover> It(World); It && !Mover.IsValid(); ++It)
+		{
+			if (It->Tag == AttachTag)
+			{
+				Mover = *It;
+				Offset = Frame.GetRelativeTransform(PlaceOf(**It));
+			}
+		}
+	}
+	const AArenaMover* M = Mover.Get();
+	if (M)
+	{
+		Frame = Offset * PlaceOf(*M);
+	}
+	return M != nullptr;
 }

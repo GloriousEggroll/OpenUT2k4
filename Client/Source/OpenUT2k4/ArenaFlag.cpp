@@ -7,10 +7,15 @@
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/Texture2D.h"
+#include "ArenaBakedLight.h"
 #include "ArenaCharacter.h"
 #include "ArenaGameMode.h"
 #include "ArenaGameState.h"
+#include "ArenaMapPart.h"
+#include "ArenaRuntimeContent.h"
 #include "ArenaTypes.h"
+#include "ArenaUE2Looks.h"
+#include "ArenaUE2World.h"
 #include "Components/SceneComponent.h"
 #include "Components/SphereComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -27,6 +32,15 @@ namespace
 	const FVector FlagCarryOffset(-32.f, 0.f, 70.f);
 	const FRotator FlagCarryRotation(0.f, 90.f, 8.f);
 	constexpr float FlagCarryScale = 0.85f;
+
+	// UT2004's flag (UE2 units): CTFFlag / xRedFlag DrawScale, PrePivot and CollisionHeight, xRealCTFBase.BaseOffset, xCTFBase
+	constexpr double MapFlagScale = 0.9;
+	const FVector MapFlagPivot(2.0, 0.0, 0.5);
+	constexpr double MapFlagHeight = 30.0;
+	const FVector MapBaseOffset(2.0, 0.0, -18.0);
+	constexpr double MapPadScale = 0.4;
+	const FVector MapPadPivot(-5.0, 0.0, 0.0);
+	const FName FlagHand(TEXT("FlagHand"));
 }
 
 AArenaFlag::AArenaFlag()
@@ -132,6 +146,8 @@ void AArenaFlag::BuildModel()
 	bModelBuilt = true;
 
 	const FLinearColor TeamCol = ArenaTeam::Color(Team);
+	FlagLight->SetLightColor(TeamCol);
+	BaseLight->SetLightColor(TeamCol);
 	const int32 TeamIndex = Team == ArenaTeam::Blue ? 1 : 0;
 	const ArenaArtItems::FFlagArt& Art = ArenaArtItems::GetFlagArt();
 	if (FlagSymbol)
@@ -144,6 +160,12 @@ void AArenaFlag::BuildModel()
 		FlagSkel->DestroyComponent();
 		FlagSkel = nullptr;
 	}
+
+	if (BuildMapModel())
+	{
+		return;
+	}
+	MapBase.Reset();
 
 	// Imported flag base (team texture), else the procedural plate.
 	bool bArtBase = false;
@@ -214,9 +236,142 @@ void AArenaFlag::BuildModel()
 		AddPart(FlagModel, ArenaAssets::Cube(), FVector(0.f, 38.f, 152.f), FVector(4.f, 30.f, 12.f),
 			ArenaAssets::MakeGlow(this, FLinearColor::White, 4.f), false);
 	}
+}
 
-	FlagLight->SetLightColor(TeamCol);
-	BaseLight->SetLightColor(TeamCol);
+// ---------------------------------------------------------------------------------------------
+// The flag of a UT2004 map: xRedFlagBase / xBlueFlagBase, its pad and the flag itself
+// ---------------------------------------------------------------------------------------------
+
+void AArenaFlag::SetMapBase(const FTransform& Place, int32 Glow, bool bUnlit)
+{
+	MapBase = Place;
+	MapGlow = Glow;
+	bMapUnlit = bUnlit;
+}
+
+FArenaActorLook AArenaFlag::GetBaseLook() const
+{
+	FArenaActorLook Look;
+	Look.Glow = MapGlow;
+	Look.bUnlit = bMapUnlit;
+	Look.bDynamicLights = true;
+	return Look;
+}
+
+FVector AArenaFlag::GetLightLocation() const
+{
+	if (IsBaseShown())
+	{
+		return MapBase->GetLocation();
+	}
+	const USkeletalMeshComponent* Body = State == EArenaFlagState::Carried && IsValid(Holder) ? Holder->GetMesh() : nullptr;
+	if (Body && Body->DoesSocketExist(FlagHand))
+	{
+		return Body->GetSocketLocation(FlagHand);
+	}
+	return FlagModel->GetComponentLocation() + FVector(0.0, 0.0, MapFlagHeight * ArenaUE2World::Scale);
+}
+
+bool AArenaFlag::BuildMapModel()
+{
+	const ArenaArtItems::FFlagArt& Art = ArenaArtItems::GetFlagArt();
+	USkeletalMesh* Mesh = MapBase ? ArenaArt::Load<USkeletalMesh>(Art.Mesh) : nullptr;
+	if (!Mesh)
+	{
+		return false;
+	}
+	if (!MapPad)
+	{
+		MapPad = AArenaMapPart::Spawn(*this, Art.Base.Mesh, AArenaMapPart::MeshPlace(MapBase->GetLocation(), FRotator::ZeroRotator, -MapBaseOffset, FVector(MapPadScale), MapPadPivot));
+	}
+	if (MapPad)
+	{
+		MapPad->SetSkin(0, Art.BaseMaterial[Team == ArenaTeam::Blue ? 1 : 0]);
+	}
+	FlagSkel = NewObject<USkeletalMeshComponent>(this, TEXT("FlagSkel"));
+	FlagSkel->SetSkeletalMeshAsset(Mesh);
+	AArenaMapPart::SetUpMesh(*FlagSkel);
+	FlagSkel->bComponentUseFixedSkelBounds = true;
+	FlagSkel->SetUsingAbsoluteScale(true);
+	FlagSkel->SetupAttachment(FlagModel);
+	FlagSkel->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+	FlagSkel->RegisterComponent();
+	if (UAnimSequence* Anim = ArenaArt::Load<UAnimSequence>(Art.Anim))
+	{
+		FlagSkel->PlayAnimation(Anim, true);
+		FlagSkel->SetPlayRate(0.8f);
+	}
+	SetMapSkin();
+	PlaceMapModel();
+	return true;
+}
+
+void AArenaFlag::SetMapSkin()
+{
+	const int32 TeamIndex = Team == ArenaTeam::Blue ? 1 : 0;
+	const ArenaArtItems::FFlagArt& Art = ArenaArtItems::GetFlagArt();
+	const AArenaGameState* GS = GetWorld()->GetGameState<AArenaGameState>();
+	AppliedSymbol = GS ? GS->GetTeamSymbol(TeamIndex) : FString();
+	UMaterialInterface* Skin = ArenaRuntimeContent::LoadMaterialWithInput(Art.MapMaterial[TeamIndex], Art.MapSymbolNode[TeamIndex],
+		AppliedSymbol.IsEmpty() ? FString(Art.Symbol[TeamIndex]) : AppliedSymbol);
+	if (!Skin)
+	{
+		Skin = ArenaArtItems::LoadMaterial(Art.MapMaterial[TeamIndex]);
+	}
+	for (int32 i = 0; i < FlagSkel->GetNumMaterials(); ++i)
+	{
+		FlagSkel->SetMaterial(i, Skin);
+	}
+	if (!UArenaBakedLightSubsystem::IsActive(this))
+	{
+		// (the look without baked light only draws the first texture of a material)
+		AddFlagSymbol(FlagSkel->GetSkeletalMeshAsset(), TeamIndex);
+	}
+}
+
+void AArenaFlag::PlaceMapModel()
+{
+	if (!MapBase || !FlagSkel)
+	{
+		return;
+	}
+	const auto Place = [](const FVector& Location, const FRotator& Rotation)
+	{
+		return AArenaMapPart::MeshPlace(Location, Rotation, FVector::ZeroVector, FVector(MapFlagScale), MapFlagPivot);
+	};
+	USkeletalMeshComponent* Body = State == EArenaFlagState::Carried && IsValid(Holder) ? Holder->GetMesh() : nullptr;
+	if (Body && Body->DoesSocketExist(FlagHand))
+	{
+		FlagSkel->AttachToComponent(Body, FAttachmentTransformRules::SnapToTargetNotIncludingScale, FlagHand);
+		FlagSkel->SetRelativeTransform(Place(FVector::ZeroVector, FRotator::ZeroRotator));
+	}
+	else
+	{
+		FlagSkel->AttachToComponent(FlagModel, FAttachmentTransformRules::SnapToTargetNotIncludingScale);
+		if (IsBaseShown())
+		{
+			FlagSkel->SetWorldTransform(*MapBase);
+		}
+		else if (State == EArenaFlagState::Dropped)
+		{
+			// CTFFlag.Landed: it lies on its side
+			FlagSkel->SetWorldTransform(Place(GetLightLocation(), FRotator(90.0, FlagModel->GetComponentRotation().Yaw, 0.0)));
+		}
+		else
+		{
+			FlagSkel->SetRelativeTransform(Place(FVector::ZeroVector, FRotator(0.0, 90.0, 0.0)));
+			FlagSkel->SetRelativeScale3D(FVector(MapFlagScale));
+		}
+	}
+	// lit like its base, else full bright (the light is set anew)
+	if (IsBaseShown())
+	{
+		FlagSkel->SetCustomPrimitiveDataFloat(0, 0.f);
+	}
+	else if (UArenaBakedLightSubsystem* Light = UArenaBakedLightSubsystem::Get(this))
+	{
+		Light->SetFullBright(FlagSkel, EArenaSurfaceKind::Moving);
+	}
 }
 
 void AArenaFlag::AddFlagSymbol(USkeletalMesh* Mesh, int32 TeamIndex)
@@ -241,6 +396,7 @@ void AArenaFlag::AddFlagSymbol(USkeletalMesh* Mesh, int32 TeamIndex)
 		UE_LOG(LogOpenUT2k4, Verbose, TEXT("Flag %d: no team symbol layer (symbol %s, master %s)"), TeamIndex, Symbol ? TEXT("ok") : TEXT("missing"), Master ? TEXT("ok") : TEXT("missing"));
 		return;
 	}
+	Symbol = CastChecked<UTexture2D>(ArenaRuntimeContent::GetMaterialTexture(Symbol));
 	// Team symbols are clamped textures in UT2004 (outside the symbol the TexScaler shows nothing, not a repeat).
 	if (Symbol->AddressX != TA_Clamp || Symbol->AddressY != TA_Clamp)
 	{
@@ -249,7 +405,7 @@ void AArenaFlag::AddFlagSymbol(USkeletalMesh* Mesh, int32 TeamIndex)
 		Symbol->UpdateResource();
 	}
 	UMaterialInstanceDynamic* MID = UMaterialInstanceDynamic::Create(Master, this);
-	MID->SetTextureParameterValue(TEXT("Base"), Symbol);
+	ArenaRuntimeContent::SetMaterialTexture(*MID, TEXT("Base"), Symbol);
 	MID->SetVectorParameterValue(TEXT("UVTransform"), FLinearColor(Art.SymbolScale, 0.f, 0.f, Art.SymbolScale));
 	MID->SetVectorParameterValue(TEXT("UVOffsetPan"), FLinearColor(Art.SymbolOffset.X, Art.SymbolOffset.Y, 0.f, 0.f));
 
@@ -281,6 +437,11 @@ void AArenaFlag::RefreshTeamSymbol()
 	{
 		FlagSymbol->DestroyComponent();
 		FlagSymbol = nullptr;
+	}
+	if (MapBase)
+	{
+		SetMapSkin();
+		return;
 	}
 	if (USkeletalMesh* Mesh = FlagSkel->GetSkeletalMeshAsset())
 	{
@@ -322,6 +483,7 @@ void AArenaFlag::PlaceFlagModel(const FVector& WorldLocation, float Yaw)
 	FlagModel->SetWorldScale3D(FVector::OneVector);
 	Trigger->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
 	bCheckOverlaps = true;
+	PlaceMapModel();
 }
 
 void AArenaFlag::SendHome()
@@ -465,6 +627,7 @@ void AArenaFlag::TryTouch(AArenaCharacter* Character)
 	FlagModel->AttachToComponent(AttachParent, FAttachmentTransformRules::SnapToTargetNotIncludingScale);
 	FlagModel->SetRelativeLocationAndRotation(FlagCarryOffset, FlagCarryRotation);
 	FlagModel->SetRelativeScale3D(FVector(FlagCarryScale));
+	PlaceMapModel();
 
 	if (GM)
 	{
@@ -494,6 +657,7 @@ void AArenaFlag::SetNetState(EArenaFlagState NewState, AArenaCharacter* NewHolde
 		FlagModel->AttachToComponent(AttachParent, FAttachmentTransformRules::SnapToTargetNotIncludingScale);
 		FlagModel->SetRelativeLocationAndRotation(FlagCarryOffset, FlagCarryRotation);
 		FlagModel->SetRelativeScale3D(FVector(FlagCarryScale));
+		PlaceMapModel();
 		return;
 	}
 	Holder = nullptr;
@@ -501,7 +665,7 @@ void AArenaFlag::SetNetState(EArenaFlagState NewState, AArenaCharacter* NewHolde
 	{
 		State = EArenaFlagState::Dropped;
 		DroppedTime = GetWorld()->GetTimeSeconds();
-		PlaceFlagModel(Location, FlagModel->GetComponentRotation().Yaw);
+		PlaceFlagModel(Location - FVector(0.0, 0.0, MapFlagHeight * ArenaUE2World::Scale), FlagModel->GetComponentRotation().Yaw);
 	}
 	else
 	{
@@ -515,6 +679,16 @@ void AArenaFlag::SetNetState(EArenaFlagState NewState, AArenaCharacter* NewHolde
 void AArenaFlag::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+	if (MapBase && FlagSkel)
+	{
+		// hidden from its carrier like the carrier's own body
+		const USkeletalMeshComponent* Body = State == EArenaFlagState::Carried && IsValid(Holder) ? Holder->GetMesh() : nullptr;
+		if (AActor* Carrier = Body ? Holder.Get() : nullptr; Carrier != GetOwner())
+		{
+			SetOwner(Carrier);
+		}
+		FlagSkel->SetOwnerNoSee(Body && Body->bOwnerNoSee);
+	}
 	if (bNetDriven)
 	{
 		return;

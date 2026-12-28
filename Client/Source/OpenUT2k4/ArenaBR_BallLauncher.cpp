@@ -26,6 +26,7 @@ AArenaBR_BallLauncher::AArenaBR_BallLauncher()
 	AmmoPickupAmount = 0;
 	bInfiniteAmmo = true;
 	Priority = 5.f;
+	PutDownTime = 0.2f;
 	WeaponColor = FLinearColor(0.85f, 0.65f, 0.2f);
 	MuzzleOffset = FVector(62.f, 14.f, -12.f);
 

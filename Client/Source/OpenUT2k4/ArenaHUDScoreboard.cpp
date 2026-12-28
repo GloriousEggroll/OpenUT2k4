@@ -16,6 +16,7 @@
 #include "ArenaPlayerController.h"
 #include "ArenaPlayerState.h"
 #include "ArenaUserSettings.h"
+#include "Net/UE2NetJoin.h"
 
 #include "Engine/Canvas.h"
 #include "Engine/World.h"
@@ -208,7 +209,8 @@ static void DrawUTScoreTitle(const ArenaHUDScoreboardLocal::FBoard& B, AArenaHUD
 	{
 		const APawn* Pawn = PC ? PC->GetPawn() : nullptr;
 		const AArenaCharacter* Char = Cast<AArenaCharacter>(Pawn);
-		const bool bDead = MyPS && !MyPS->IsSpectator() && (!Pawn || (Char && !Char->IsAlive()));
+		FString Round;
+		const bool bDead = MyPS && !MyPS->IsSpectator() && (!Pawn || (Char && !Char->IsAlive())) && !ArenaNet::IsRoundOver(GS->GetWorld(), Round);
 		if (bDead)
 		{
 			const FString Restart = MyPS->bEliminated

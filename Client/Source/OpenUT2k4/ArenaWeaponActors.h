@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/Pawn.h"
+#include "ArenaScriptEffects.h"
 #include "ArenaWeaponActors.generated.h"
 
 class USphereComponent;
@@ -50,6 +51,8 @@ public:
 	int32 GetStagesDone() const { return NextStage; }
 	/** The stock effect classes show the blast (ArenaUE2Effects): no procedural rings. */
 	void SetUE2Effect(bool b) { bUE2Effect = b; }
+	/** UT2004's kind of damage ("XWeapons.DamTypeRedeemer"). */
+	void SetDamageType(const FString& Type) { DamageType = Type; }
 protected:
 	TArray<FStage> Stages;
 	int32 NextStage = 0;
@@ -59,6 +62,7 @@ protected:
 	float Momentum = 0.f;
 	bool bNuke = false;
 	bool bUE2Effect = false;
+	FString DamageType;
 	TWeakObjectPtr<AController> InstigatorController;
 	FString WeaponName;
 };
@@ -85,7 +89,7 @@ public:
 	UPROPERTY() TObjectPtr<USphereComponent> Collision;
 	UPROPERTY() TObjectPtr<UStaticMeshComponent> Mesh;
 	UPROPERTY() TObjectPtr<UPointLightComponent> Light;
-	UPROPERTY() TObjectPtr<UAudioComponent> FlightSound;
+	TWeakObjectPtr<class AArenaAmbientSound> Hum;
 	virtual FVector GetVelocity() const override { return Velocity; }
 	/** RedeemerProjectile.Timer (every 0.5 s): enemy bots of skill 2+ with nothing else to shoot at fire at it. */
 	void WarnBots();
@@ -140,7 +144,7 @@ public:
 	UPROPERTY() TObjectPtr<USphereComponent> Collision;
 	UPROPERTY() TObjectPtr<UStaticMeshComponent> Mesh;
 	UPROPERTY() TObjectPtr<UCameraComponent> Camera;
-	UPROPERTY() TObjectPtr<UAudioComponent> FlightSound;
+	TWeakObjectPtr<class AArenaAmbientSound> Hum;
 protected:
 	/** RedeemerWarhead.UpdateRocketAcceleration (UE2 units: aTurn / aLookUp, rotator units). */
 	void UpdateRocketAcceleration(float DeltaTime, float YawChange, float PitchChange);
@@ -167,31 +171,68 @@ protected:
 	TWeakObjectPtr<AActor> SmokeTrail;
 };
 
-/** UT2004 IonCannon: one per level, 2000 UU above where it was first needed; fires its FireSequence at a painted mark. */
+/** UT2004 IonCannon: one per level, the map's own or one 2000 UU above where the first painter needed it; fires its FireSequence at a mark. */
 UCLASS()
 class OPENUT2K4_API AArenaIonCannon : public AActor
 {
 	GENERATED_BODY()
 public:
 	AArenaIonCannon();
-	/** Painter.CheckMark: the level's cannon (spawned at Near + 2000 UU). */
-	static AArenaIonCannon* FindOrSpawn(UWorld* World, const FVector& Near);
+	/** Painter.CheckMark: the level's cannon, else a new one 2000 UU above that painter. */
+	static AArenaIonCannon* FindOrSpawn(UWorld* World, const FVector& Painter);
+	/** One that the map has. (The first one removes all others: IonCannon.PostBeginPlay.) */
+	static AArenaIonCannon* Place(UWorld* World, const FVector& At);
 	/** IonCannon.Ready.CheckMark: the sky above Mark is open up to the cannon; with bFire the strike starts. */
 	bool CheckMark(AController* Aimer, const FVector& Mark, bool bFire, const FString& InWeaponName);
 	bool IsFiring() const { return bFiring; }
 	virtual void Tick(float DeltaSeconds) override;
 	int32 GetStrikes() const { return Strikes; }
 protected:
-	/** FireSequence.SpawnEffect: the IonEffects (AArenaIonEffect) from the sky to the mark. */
+	/** FireSequence.SpawnEffect: up to three XEffects.IonEffect from the sky to the mark. */
 	void SpawnEffect();
 	bool bUE2Effect = false;
 	bool bFiring = false;
 	float FireStart = 0.f;
-	int32 Stage = 0;
+	TWeakObjectPtr<class AArenaIonBlast> Blast;
 	FVector MarkLocation = FVector::ZeroVector;
 	TWeakObjectPtr<AController> Aimer;
 	FString WeaponName;
 	int32 Strikes = 0;
+};
+
+/**
+ * What the beam of an ion cannon does where it arrives (IonCannon and FX_Turret_IonCannon_BeamFire, state FireSequence): from half a
+ * second after it has left the cannon on six blasts of 150 points, each of them reaching farther, up to 2000 UU.
+ */
+UCLASS(NotPlaceable, Transient)
+class OPENUT2K4_API AArenaIonBlast : public AActor
+{
+	GENERATED_BODY()
+public:
+	struct FBeam
+	{
+		FVector At = FVector::ZeroVector;
+		TWeakObjectPtr<AController> Instigator;
+		FString WeaponName;
+		FString DamageType;
+		/** Whom it does not hurt. */
+		TWeakObjectPtr<AActor> Spared;
+		/** The second blast's sound comes from there, as far as Radius (UU). Without a radius every player hears it. */
+		FVector SoundAt = FVector::ZeroVector;
+		float SoundRadius = 0.f;
+		/** UT2004's own effect shows it: none of ours. */
+		bool bShown = true;
+	};
+	AArenaIonBlast();
+	/** The beam leaves the cannon. */
+	static AArenaIonBlast* Start(UWorld* World, const FBeam& InBeam);
+	virtual void Tick(float DeltaSeconds) override;
+	/** For every player at once (PlayGlobalSound: PlayerController.ClientPlaySound, at the player's own place). */
+	static void PlayGlobalSound(UWorld* World, const TCHAR* Sound);
+protected:
+	FBeam Beam;
+	double StartTime = 0.0;
+	int32 Stage = 0;
 };
 
 /** UT2004 ONSAVRiLRocket: accelerating, homes while the launcher keeps its lock (vehicles). */
@@ -204,8 +245,10 @@ public:
 	void Launch(class AWeap_SeekerLauncher* InLauncher, AController* InInstigator, const FString& InWeaponName, const FVector& Dir);
 	virtual void Tick(float DeltaSeconds) override;
 	virtual float TakeDamage(float DamageAmount, struct FDamageEvent const& DamageEvent, AController* EventInstigator, AActor* DamageCauser) override;
-	void Explode(const FVector& At);
+	/** Hit: what it ran into, null: it was shot or its time is up. */
+	void Explode(const FVector& At, const FHitResult* Hit = nullptr);
 	FVector GetVelocityCm() const { return VelUU * ArenaWeaponActors::UU; }
+	virtual FVector GetVelocity() const override { return GetVelocityCm(); }
 	/** Seconds of flight integrated so far (tests: the speed curve is 550 + 375 t^2 UU/s). */
 	float GetFlightTime() const { return FlightTime; }
 	UPROPERTY() TObjectPtr<USphereComponent> Collision;
@@ -248,6 +291,11 @@ public:
 protected:
 	void Stick(AActor* Other);
 	void UnStick();
+	/** What the code of its class does then, with its sounds, sparks and marks. After: how it left it. */
+	bool Happen(UArenaScriptEffects::EHappens What, const FVector& Normal, const AActor* Other, bool bGoesOn, UArenaScriptEffects::FAfter* After = nullptr);
+	UPROPERTY() TObjectPtr<class UArenaProjectileLook> Look;
+	/** What stands for it there (UArenaScriptEffects.RunProjectile). */
+	int32 Script = 0;
 	TWeakObjectPtr<class AWeap_StickyLauncher> Launcher;
 	TWeakObjectPtr<AController> InstigatorController;
 	TWeakObjectPtr<APawn> InstigatorPawn;

@@ -4,6 +4,7 @@
 #include "GameFramework/PlayerController.h"
 #include "ArenaTypes.h"
 #include "ArenaLocalMessages.h"
+#include "ArenaZoom.h"
 #include "ArenaPlayerController.generated.h"
 
 class UInputAction;
@@ -85,6 +86,8 @@ public:
 	 * style replaces the message of the same ClassName.
 	 */
 	void AddCustomLocalMessage(const FString& Text, const ArenaLocalMessages::FStyle& Style, int32 FontSize, FName ClassName);
+	/** UnrealGame.StartupMessage (ClientReceive): the line of that stage, the beeps of the countdown, "Play!", the fanfare of the overtime. */
+	void ReceiveStartupMessage(int32 Stage);
 	/** Our shot hit an enemy (hit sound + crosshair marker). */
 	void NotifyHitEnemy(float Damage, bool bHeadshot);
 	/** We took damage from a direction (damage indicator). */
@@ -109,13 +112,20 @@ public:
 	void SetScoreboardHeld(bool bHeld) { bScoreboardHeld = bHeld; }
 	bool IsPauseMenuOpen() const { return bPauseMenuOpen; }
 	int32 GetPauseMenuSelection() const { return PauseMenuSelection; }
-	/**
-	 * FOV for a camera component with the default 16:9 AspectRatio (vehicles): the settings or weapon zoom FOV
-	 * (4:3 horizontal, UT2004 style) converted for the current viewport (ArenaDisplay::GetCameraFOV).
-	 */
-	float GetDesiredFOV() const;
-	/** Settings FOV or weapon zoom FOV in UT2004 terms (horizontal degrees at 4:3). */
-	float GetDesiredFOV43() const;
+	// ---- the angle of the view and its zoom (ArenaZoom.h) ----
+	const FArenaZoom& GetZoom() const { return Zoom; }
+	/** A weapon's button for the zoom goes down and up again, the weapon goes (ToggleZoomWithMax, StopZoom, EndZoom). */
+	void PressZoom(float Most = FArenaZoom::Usual);
+	void ReleaseZoom();
+	void EndZoom();
+	/** The weapon has a way of its own to zoom (Onslaught.ONSAVRiLAltFire): the angle that the view shall have now, 0: the player's. */
+	void SetZoomFOV(float FOV);
+	/** How black the view is since a zoom began or ended (HudCDeathmatch.ZoomFadeOut), 0 to 1. */
+	float GetZoomFade() const;
+	/** The angle of the view for a camera with the default AspectRatio of 16:9 (vehicles) in the current viewport (ArenaDisplay::GetCameraFOV). */
+	float GetCameraFOV() const;
+	/** The angle that the view shall have: the player's own or that of the zoom, in UT2004's terms (horizontal degrees at 4:3). */
+	float GetDesiredFOV43() const { return Zoom.DesiredFOV; }
 
 	// ---- pause menu helpers (used by AArenaHUD for mouse support) ----
 	const TArray<FString>& GetPauseMenuItems() const;
@@ -146,6 +156,8 @@ public:
 
 	virtual void SetupInputComponent() override;
 	virtual void PlayerTick(float DeltaTime) override;
+	using APlayerController::InputKey;
+	virtual bool InputKey(const FInputKeyEventArgs& Params) override;
 	/** Console commands we do not know go to a UT2004 server mod's exec functions (UTComp's "mymenu"): Net/UE2NetModMenus.h. */
 	virtual bool ProcessConsoleExec(const TCHAR* Cmd, FOutputDevice& Ar, UObject* Executor) override;
 	virtual void BeginPlay() override;
@@ -160,6 +172,7 @@ protected:
 	void ConfigureInputMappings();
 	// input handlers
 	void OnMove(const FInputActionValue& Value);
+	virtual bool IsLookInputIgnored() const override; // (nobody turns in the second after he has died on a server)
 	void OnLook(const FInputActionValue& Value);
 	void OnJumpPressed();
 	void OnJumpReleased();
@@ -203,7 +216,16 @@ protected:
 	class AArenaCharacter* GetArenaCharacter() const;
 	void AddMappingContextToSubsystem();
 	void ExpireMessages();
-	float CurrentFOV = 0.f;
+
+	FArenaZoom Zoom;
+	/** The player's setting as Zoom has it. */
+	float OwnFOV = 90.f;
+	/** The next view has its angle at once. */
+	bool bSnapView = true;
+	double ZoomFadeStart = -100.0;
+	void TickZoom(float DeltaTime);
+	/** HudCDeathmatch.FadeZoom */
+	void FadeZoom();
 
 	UPROPERTY() TObjectPtr<UInputMappingContext> MappingContext;
 	UPROPERTY() TMap<FName, TObjectPtr<UInputAction>> Actions;

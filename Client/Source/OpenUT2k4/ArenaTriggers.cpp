@@ -1,9 +1,11 @@
 #include "ArenaTriggers.h"
 #include "OpenUT2k4.h"
+#include "ArenaCharacter.h"
 #include "ArenaGameMode.h"
 #include "ArenaPlayerController.h"
 #include "ArenaRules_AS.h"
 #include "ArenaRuntimeContent.h"
+#include "ArenaSounds.h"
 #include "Components/CapsuleComponent.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
@@ -535,6 +537,10 @@ void AArenaTeleporter::Touch(APawn* Other)
 		return;
 	}
 	AArenaTeleporter* D = Dest[FMath::RandHelper(Dest.Num())];
+	if (AArenaCharacter* C = Cast<AArenaCharacter>(Other))
+	{
+		C->ShowArrival(false); // (UT2004 shows it here too, before it moves them; it goes along: there are two at the other end)
+	}
 	D->Accept(Other, this);
 }
 
@@ -578,6 +584,10 @@ bool AArenaTeleporter::Accept(APawn* Incoming, AArenaTeleporter* Source)
 	if (C && C->GetCharacterMovement())
 	{
 		C->GetCharacterMovement()->Velocity = Vel;
+	}
+	if (AArenaCharacter* Player = Cast<AArenaCharacter>(Incoming))
+	{
+		Player->ShowArrival(false);
 	}
 	// no bounce back while standing in the destination teleporter
 	Touching.Add(Incoming);
@@ -748,7 +758,7 @@ void AArenaScriptedTrigger::Run()
 		{
 			if (A.Sound)
 			{
-				UGameplayStatics::PlaySoundAtLocation(this, A.Sound, GetActorLocation(), A.Volume);
+				ArenaSounds::Play(GetWorld(), A.Sound, GetActorLocation(), A.Volume);
 			}
 		}
 		else if (C.Equals(TEXT("ACTION_GotoAction"), ESearchCase::IgnoreCase))

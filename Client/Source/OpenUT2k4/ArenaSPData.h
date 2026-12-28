@@ -190,6 +190,8 @@ namespace ArenaSP
 	OPENUT2K4_API FString SymbolTexture(const FString& Symbol);
 	/** A class default of a stock class as text (objects as path names), e.g. ("GUI2K4.UT2K4SP_Message", "sounds", 3). */
 	OPENUT2K4_API FString GetStockValue(const FString& Class, const TCHAR* Prop, int32 Index = 0);
+	/** The text of a Color ("(R=255,G=128)"). */
+	OPENUT2K4_API FColor ToColor(const FString& StructText);
 	/** A dynamic array class default of a stock class, one text per element (structs as "(Key=Value,...)"). */
 	OPENUT2K4_API TArray<FString> GetStockArray(const FString& Class, const TCHAR* Prop);
 	/** Value of Key in a "(Key=Value,Key2=\"Text\")" struct text (quotes removed). */

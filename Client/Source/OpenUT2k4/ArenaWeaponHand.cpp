@@ -33,6 +33,7 @@ FString ArenaWeaponHand::UE2WeaponClass(const UClass* WeaponClass)
 		{ TEXT("Weap_ArcLinker"), TEXT("XWeapons.LinkGun") }, { TEXT("Weap_RotaryGun"), TEXT("XWeapons.Minigun") },
 		{ TEXT("Weap_ShardCannon"), TEXT("XWeapons.FlakCannon") }, { TEXT("Weap_RocketLauncher"), TEXT("XWeapons.RocketLauncher") },
 		{ TEXT("Weap_RailRifle"), TEXT("XWeapons.SniperRifle") }, { TEXT("Weap_InstaRifle"), TEXT("XWeapons.SuperShockRifle") },
+		{ TEXT("Weap_ZoomInstaRifle"), TEXT("XWeapons.ZoomSuperShockRifle") },
 		{ TEXT("Weap_WarheadLauncher"), TEXT("XWeapons.Redeemer") }, { TEXT("Weap_OrbitalDesignator"), TEXT("XWeapons.Painter") },
 		{ TEXT("Weap_MarksmanRifle"), TEXT("UTClassic.ClassicSniperRifle") }, { TEXT("Weap_SeekerLauncher"), TEXT("Onslaught.ONSAVRiL") },
 		{ TEXT("Weap_StickyLauncher"), TEXT("Onslaught.ONSGrenadeLauncher") }, { TEXT("Weap_CrawlerLayer"), TEXT("Onslaught.ONSMineLayer") },
@@ -90,6 +91,8 @@ const ArenaWeaponHand::FViewParams& ArenaWeaponHand::GetViewParams(const UClass*
 			P.CenteredYaw = FCString::Atoi(*ArenaSP::GetStockValue(Cls, TEXT("CenteredYaw")));
 			const float Fov = FCString::Atof(*ArenaSP::GetStockValue(Cls, TEXT("DisplayFOV")));
 			P.DisplayFOV = Fov > 1.f ? Fov : 60.f;
+			const FString Bob = ArenaSP::GetStockValue(Cls, TEXT("BobDamping"));
+			P.BobDamping = Bob.IsEmpty() ? P.BobDamping : FCString::Atof(*Bob);
 		}
 	}
 	return Cache.Add(WeaponClass, P);

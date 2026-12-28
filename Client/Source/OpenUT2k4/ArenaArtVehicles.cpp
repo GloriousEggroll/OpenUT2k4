@@ -4,6 +4,9 @@
 #include "ArenaAssets.h"
 #include "ArenaONS_Vehicle.h"
 #include "ArenaCharacter.h"
+#include "ArenaRuntimeContent.h"
+#include "ArenaUE2Effects.h"
+#include "ArenaUE2World.h"
 #include "Components/PoseableMeshComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/MaterialBillboardComponent.h"
@@ -41,18 +44,33 @@ namespace ArenaArtVehiclesPrivate
 		// ---- Wisp: hover scout ----
 		{
 			FVehicleArt& A = T[int32(EArenaONS_VehicleType::Wisp)];
+			A.UE2Class = TEXT("Onslaught.ONSHoverBike");
+			A.BuildEffect = TEXT("Onslaught.ONSHoverBikeBuildEffect");
 			A.Mesh = TEXT("SkeletalMeshes/ONSVehicles-A/HoverBike");
 			A.MeshOffset = FVector(20.f, 0.f, -25.f);
-			A.Skins = { { TEXT("Materials/VMVehicles-TX/HoverBikeGroup_HoverBikeChassisFinalRED"), TEXT("Materials/VMVehicles-TX/HoverBikeGroup_HoverBikeChassisFinalBLUE"),
-				TEXT("Textures/VMVehicles-TX/HoverBikeGroup_NewHoverCraftNOcolor") } };
+			A.Skins = { { TEXT("Materials/VMVehicles-TX/HoverBikeGroup_HoverBikeChassisFinalRED"), TEXT("Materials/VMVehicles-TX/HoverBikeGroup_HoverBikeChassisFinalBLUE") } };
 			// Lift fans under the wings, plus the tail exhaust.
 			A.Glows = {
 				{ FVector(60.f, 150.f, -62.f), 150.f, TEXT("Textures/AW-2004Particles/Weapons_PlasmaFlare"), true },
 				{ FVector(60.f, -150.f, -62.f), 150.f, TEXT("Textures/AW-2004Particles/Weapons_PlasmaFlare"), true },
 				{ FVector(-190.f, 0.f, 40.f), 70.f, TEXT("Textures/EpicParticles/Flares_SoftFlare"), true },
 			};
+			{
+				// (the mesh is invisible: it only says where the shots come from)
+				FGun G;
+				G.Mesh = TEXT("SkeletalMeshes/ONSWeapons-A/PlasmaGun");
+				G.AttachBone = TEXT("PlasmaGunAttachment");
+				G.Aim = EAim::Driver;
+				G.YawBone = TEXT("PlasmaGunBarrel");
+				G.PitchBone = TEXT("PlasmaGunBarrel");
+				G.MuzzleBone = TEXT("PlasmaGunBarrel");
+				G.MuzzleOffset = FVector(50.f, 0.f, 0.f);
+				G.MuzzleSpread = 100.f;
+				G.ServesGuns = { 0 };
+				G.bTeamSkin = false;
+				A.Guns.Add(G);
+			}
 			A.Wreck = TEXT("StaticMeshes/ONSDeadVehicles-SM/HoverBikeDead");
-			A.EngineSound = TEXT("Sounds/ONSVehicleSounds-S/HoverBike_HoverBikeEng01");
 			A.StartSound = TEXT("Sounds/ONSVehicleSounds-S/HoverBike_HoverBikeStart01");
 			A.StopSound = TEXT("Sounds/ONSVehicleSounds-S/HoverBike_HoverBikeStop01");
 			A.ExplodeSound = TEXT("Sounds/ONSVehicleSounds-S/Explosions_VehicleExplosion02");
@@ -73,10 +91,11 @@ namespace ArenaArtVehiclesPrivate
 		// ---- Dustrunner: 4-wheel buggy ----
 		{
 			FVehicleArt& A = T[int32(EArenaONS_VehicleType::Dustrunner)];
+			A.UE2Class = TEXT("Onslaught.ONSRV");
+			A.BuildEffect = TEXT("Onslaught.ONSRVBuildEffect");
 			A.Mesh = TEXT("SkeletalMeshes/ONSVehicles-A/RV");
 			A.MeshOffset = FVector(10.f, 0.f, -10.f);
-			A.Skins = { { TEXT("Materials/VMVehicles-TX/RVGroup_RVChassisFinalRED"), TEXT("Materials/VMVehicles-TX/RVGroup_RVChassisFinalBLUE"),
-				TEXT("Textures/VMVehicles-TX/RVGroup_NEWrvNoCOLOR") } };
+			A.Skins = { { TEXT("Materials/VMVehicles-TX/RVGroup_RVChassisFinalRED"), TEXT("Materials/VMVehicles-TX/RVGroup_RVChassisFinalBLUE") } };
 			A.Wheels = { { TEXT("tire"), 0, true }, { TEXT("tire03"), 1, true }, { TEXT("tire02"), 2, false }, { TEXT("tire04"), 3, false } };
 			{
 				FGun G;
@@ -91,7 +110,6 @@ namespace ArenaArtVehiclesPrivate
 				A.Guns.Add(G);
 			}
 			A.Wreck = TEXT("StaticMeshes/ONSDeadVehicles-SM/RVDead");
-			A.EngineSound = TEXT("Sounds/ONSVehicleSounds-S/RV_RVEng01");
 			A.StartSound = TEXT("Sounds/ONSVehicleSounds-S/RV_RVStart01");
 			A.StopSound = TEXT("Sounds/ONSVehicleSounds-S/RV_RVStop01");
 			A.ExplodeSound = TEXT("Sounds/ONSVehicleSounds-S/Explosions_VehicleExplosion01");
@@ -114,10 +132,11 @@ namespace ArenaArtVehiclesPrivate
 		// ---- Bulwark: tank ----
 		{
 			FVehicleArt& A = T[int32(EArenaONS_VehicleType::Bulwark)];
+			A.UE2Class = TEXT("Onslaught.ONSHoverTank");
+			A.BuildEffect = TEXT("Onslaught.ONSTankBuildEffect");
 			A.Mesh = TEXT("SkeletalMeshes/ONSVehicles-A/HoverTank");
 			A.MeshOffset = FVector(0.f, 0.f, -40.f);
-			A.Skins = { { TEXT("Materials/VMVehicles-TX/HoverTankGroup_HoverTankChassisFinalRED"), TEXT("Materials/VMVehicles-TX/HoverTankGroup_HoverTankChassisFinalBLUE"),
-				TEXT("Textures/VMVehicles-TX/HoverTankGroup_TankNoColor") } };
+			A.Skins = { { TEXT("Materials/VMVehicles-TX/HoverTankGroup_HoverTankChassisFinalRED"), TEXT("Materials/VMVehicles-TX/HoverTankGroup_HoverTankChassisFinalBLUE") } };
 			for (const TCHAR* Bone : { TEXT("RollerR1"), TEXT("RollerR2"), TEXT("RollerR3"), TEXT("RollerR4"), TEXT("RollerR5") })
 			{
 				A.Spinners.Add({ Bone, 57.f, 1.f });
@@ -153,7 +172,6 @@ namespace ArenaArtVehiclesPrivate
 				A.Guns.Add(G);
 			}
 			A.Wreck = TEXT("StaticMeshes/ONSDeadVehicles-SM/TankDead");
-			A.EngineSound = TEXT("Sounds/ONSVehicleSounds-S/Tank_TankEng01");
 			A.StartSound = TEXT("Sounds/ONSVehicleSounds-S/Tank_TankStart01");
 			A.StopSound = TEXT("Sounds/ONSVehicleSounds-S/Tank_TankStop01");
 			A.ExplodeSound = TEXT("Sounds/ONSVehicleSounds-S/Explosions_VehicleExplosion01");
@@ -176,16 +194,31 @@ namespace ArenaArtVehiclesPrivate
 		// ---- Kestrel: gunship ----
 		{
 			FVehicleArt& A = T[int32(EArenaONS_VehicleType::Kestrel)];
+			A.UE2Class = TEXT("Onslaught.ONSAttackCraft");
+			A.BuildEffect = TEXT("Onslaught.ONSAttackCraftBuildEffect");
 			A.Mesh = TEXT("SkeletalMeshes/ONSVehicles-A/AttackCraft");
 			A.MeshOffset = FVector(110.f, 0.f, -10.f);
-			A.Skins = { { TEXT("Materials/VMVehicles-TX/AttackCraftGroup_AttackCraftChassisFinalRED"), TEXT("Materials/VMVehicles-TX/AttackCraftGroup_AttackCraftChassisFInalBLUE"),
-				TEXT("Textures/VMVehicles-TX/AttackCraftGroup_AttackCraftNoColor") } };
+			A.Skins = { { TEXT("Materials/VMVehicles-TX/AttackCraftGroup_AttackCraftChassisFinalRED"), TEXT("Materials/VMVehicles-TX/AttackCraftGroup_AttackCraftChassisFInalBLUE") } };
 			A.Glows = {
 				{ FVector(-185.f, 72.f, 100.f), 120.f, TEXT("Textures/EpicParticles/Flares_SoftFlare"), true },
 				{ FVector(-185.f, -72.f, 100.f), 120.f, TEXT("Textures/EpicParticles/Flares_SoftFlare"), true },
 			};
+			{
+				// (the mesh is invisible: it only says where the shots come from)
+				FGun G;
+				G.Mesh = TEXT("SkeletalMeshes/ONSWeapons-A/PlasmaGun");
+				G.AttachBone = TEXT("PlasmaGunAttachment");
+				G.Aim = EAim::Driver;
+				G.YawBone = TEXT("PlasmaGunBarrel");
+				G.PitchBone = TEXT("PlasmaGunBarrel");
+				G.MuzzleBone = TEXT("PlasmaGunBarrel");
+				G.MuzzleOffset = FVector(0.f, 0.f, 0.f);
+				G.MuzzleSpread = 200.f;
+				G.ServesGuns = { 0, 1 };
+				G.bTeamSkin = false;
+				A.Guns.Add(G);
+			}
 			A.Wreck = TEXT("StaticMeshes/ONSDeadVehicles-SM/AttackCraftDead");
-			A.EngineSound = TEXT("Sounds/ONSVehicleSounds-S/AttackCraft_AttackCraftEng01");
 			A.StartSound = TEXT("Sounds/ONSVehicleSounds-S/AttackCraft_AttackCraftStartUp");
 			A.StopSound = TEXT("Sounds/ONSVehicleSounds-S/AttackCraft_AttackCraftShutDown");
 			A.ExplodeSound = TEXT("Sounds/ONSVehicleSounds-S/Explosions_VehicleExplosion03");
@@ -205,10 +238,12 @@ namespace ArenaArtVehiclesPrivate
 		// ---- Caravan: transport with a rear gunner ----
 		{
 			FVehicleArt& A = T[int32(EArenaONS_VehicleType::Caravan)];
+			A.UE2Class = TEXT("Onslaught.ONSPRV");
+			A.BuildEffect = TEXT("Onslaught.ONSPRVBuildEffect");
 			A.Mesh = TEXT("SkeletalMeshes/ONSVehicles-A/PRVchassis");
-			A.MeshOffset = FVector(50.f, 0.f, -40.f);
-			A.Skins = { { TEXT("Materials/VMVehicles-TX/NEWprvGroup_newPRVredSHAD"), TEXT("Materials/VMVehicles-TX/NEWprvGroup_newPRVshad"),
-				TEXT("Textures/VMVehicles-TX/NEWprvGroup_newPRVnoColor") } };
+			A.MeshOffset = FVector(40.f, 0.f, -32.f);
+			A.Scale = 0.8f;
+			A.Skins = { { TEXT("Materials/VMVehicles-TX/NEWprvGroup_newPRVredSHAD"), TEXT("Materials/VMVehicles-TX/NEWprvGroup_newPRVshad") } };
 			// Licence tag panel: no material on the mesh (the source game fills it in from script).
 			A.SlotMaterials = { { 3, TEXT("Materials/VMVehicles-TX/NEWprvGroup_PRVtag") } };
 			A.Wheels = { { TEXT("RightFrontTIRE"), 0, true }, { TEXT("LeftFrontTIRE"), 1, true }, { TEXT("RightRearTIRe"), 2, false }, { TEXT("LeftRearTIRE"), 3, false } };
@@ -232,47 +267,57 @@ namespace ArenaArtVehiclesPrivate
 				A.Guns.Add(G);
 			}
 			A.Wreck = TEXT("StaticMeshes/ONSDeadVehicles-SM/newPRVdead");
-			A.EngineSound = TEXT("Sounds/ONSVehicleSounds-S/PRV_PRVEng01");
 			A.StartSound = TEXT("Sounds/ONSVehicleSounds-S/PRV_PRVStart01");
 			A.StopSound = TEXT("Sounds/ONSVehicleSounds-S/PRV_PRVStop01");
 			A.ExplodeSound = TEXT("Sounds/ONSVehicleSounds-S/Explosions_VehicleExplosion04");
 			A.GunSound[0] = TEXT("Sounds/ONSVehicleSounds-S/PRV_PRVFire02");
 			A.GunSound[1] = TEXT("Sounds/ONSVehicleSounds-S/PRV_PRVFire04");
 			A.GunSoundInterval[0] = 0.25f;
-			A.HalfExtent = FVector(410.f, 230.f, 110.f);
-			A.SuspensionPoints = { FVector(286.4f, 205.4f, -78.5f), FVector(286.4f, -205.4f, -78.5f), FVector(-243.6f, 205.4f, -78.5f), FVector(-243.6f, -205.4f, -78.5f) };
-			A.RestLength = 45.f;
+			A.HalfExtent = FVector(328.f, 184.f, 88.f);
+			A.SuspensionPoints = { FVector(229.1f, 164.3f, -62.8f), FVector(229.1f, -164.3f, -62.8f), FVector(-194.9f, 164.3f, -62.8f), FVector(-194.9f, -164.3f, -62.8f) };
+			A.RestLength = 36.f;
 			A.RestCompression = 0.45f;
-			A.WheelRadius = 89.f;
-			A.CameraDistance = 1050.f;
-			A.CameraHeight = 360.f;
-			A.RearTurretPivot = FVector(-267.4f, -8.3f, -20.9f);
-			A.RearBarrelPivot = FVector(27.6f, -2.2f, 178.5f);
-			A.RearSeatOffset = FVector(0.f, 0.f, 200.f);
-			A.Muzzles[0] = { FVector(176.f, 12.f, 52.f), FVector(176.f, -12.f, 52.f) };
-			A.Muzzles[1] = { FVector(176.f, 0.f, 60.f) };
+			A.WheelRadius = 71.f;
+			A.CameraDistance = 840.f;
+			A.CameraHeight = 290.f;
+			A.RearTurretPivot = FVector(-213.9f, -6.6f, -16.7f);
+			A.RearBarrelPivot = FVector(22.1f, -1.8f, 142.8f);
+			A.RearSeatOffset = FVector(0.f, 0.f, 160.f);
+			A.Muzzles[0] = { FVector(141.f, 9.6f, 41.6f), FVector(141.f, -9.6f, 41.6f) };
+			A.Muzzles[1] = { FVector(141.f, 0.f, 48.f) };
 		}
 		return T;
 	}
 
 }
 
-USoundAttenuation* ArenaArtVehicles::GetAttenuation()
+uint8 ArenaArtVehicles::GetEnginePitch(const FString& UE2Class, double Speed)
 {
+	struct FRule
 	{
-		static TStrongObjectPtr<USoundAttenuation> Att;
-		if (!Att.IsValid())
+		double MaxSpeed = 0.0, From = 64.0, To = 128.0;
+	};
+	static TMap<FString, FRule> Rules;
+	const FRule* Rule = Rules.Find(UE2Class);
+	if (!Rule)
+	{
+		FRule Now;
+		FArenaUE2ActorDesc Desc;
+		if (ArenaUE2Effects::GetAnyClassDesc(UE2Class, Desc))
 		{
-			USoundAttenuation* A = NewObject<USoundAttenuation>(GetTransientPackage(), TEXT("ArenaVehicleAttenuation"));
-			A->Attenuation.bAttenuate = true;
-			A->Attenuation.bSpatialize = true;
-			A->Attenuation.AttenuationShape = EAttenuationShape::Sphere;
-			A->Attenuation.AttenuationShapeExtents = FVector(600.f, 0.f, 0.f);
-			A->Attenuation.FalloffDistance = 6000.f;
-			Att.Reset(A);
+			Now.MaxSpeed = Desc.Props.Num(TEXT("MaxPitchSpeed")) * ArenaUE2World::Scale;
+			Now.From = Desc.IsA(TEXT("ONSBomber")) ? 96.0 : 64.0;
+			Now.To = Desc.IsA(TEXT("ONSAttackCraft")) ? 96.0 : 128.0;
+			if (Desc.IsA(TEXT("ONSWheeledCraft")))
+			{
+				// (by the engine's speed in the gear it is in, which is not known here)
+				Now.MaxSpeed = 1600.0 * ArenaUE2World::Scale;
+				Now.To = 96.0;
+			}
 		}
-		return Att.Get();
+		Rule = &Rules.Add(UE2Class, Now);
 	}
+	return uint8(Rule->MaxSpeed > 0.0 ? FMath::Lerp(Rule->From, Rule->To, FMath::Min(Speed / Rule->MaxSpeed, 1.0)) : Rule->From);
 }
 
 const ArenaArtVehicles::FVehicleArt* ArenaArtVehicles::Find(EArenaONS_VehicleType Type)
@@ -385,6 +430,7 @@ bool FArenaVehicleArtRig::Build(AActor* Owner, USceneComponent* Parent, EArenaON
 	}
 	Art = A;
 	Chassis = MakePoseable(Owner, Parent, Mesh, NAME_None, A->MeshOffset);
+	Chassis->SetRelativeScale3D(FVector(A->Scale));
 	for (const TPair<int32, const TCHAR*>& SM : A->SlotMaterials)
 	{
 		if (UMaterialInterface* M = ArenaArt::Load<UMaterialInterface>(SM.Value))
@@ -434,7 +480,7 @@ bool FArenaVehicleArtRig::Build(AActor* Owner, USceneComponent* Parent, EArenaON
 				continue;
 			}
 			UMaterialInstanceDynamic* MID = UMaterialInstanceDynamic::Create(Additive, Owner);
-			MID->SetTextureParameterValue(TEXT("Base"), Tex);
+			ArenaRuntimeContent::SetMaterialTexture(*MID, TEXT("Base"), Tex);
 			MID->SetScalarParameterValue(TEXT("Intensity"), 1.f);
 			UMaterialBillboardComponent* B = NewObject<UMaterialBillboardComponent>(Owner);
 			B->SetupAttachment(Parent);
@@ -446,18 +492,6 @@ bool FArenaVehicleArtRig::Build(AActor* Owner, USceneComponent* Parent, EArenaON
 			Glows.Add(B);
 			GlowMaterials.Add(MID);
 		}
-	}
-
-	// Engine loop (restarted while running; most engine samples are not flagged as looping).
-	if (USoundBase* EngineSnd = LoadSound(A->EngineSound))
-	{
-		Engine = NewObject<UAudioComponent>(Owner);
-		Engine->SetupAttachment(Parent);
-		Engine->bAutoActivate = false;
-		Engine->bStopWhenOwnerDestroyed = true;
-		Engine->SetSound(EngineSnd);
-		Engine->AttenuationSettings = GetAttenuation();
-		Engine->RegisterComponent();
 	}
 
 	SkinTeam = -2;
@@ -474,75 +508,20 @@ void FArenaVehicleArtRig::SetTeam(int32 Team)
 		return;
 	}
 	SkinTeam = Team;
-	const FLinearColor TeamCol = (Team == 0 || Team == 1) ? ArenaTeam::Color(Team) : FLinearColor(0.6f, 0.6f, 0.6f);
-
-	// Rebuilt skins (once): uncoloured diffuse, tinted per team.
-	AActor* Owner = Chassis->GetOwner();
-	if (SkinMaterials.Num() != Art->Skins.Num())
-	{
-		SkinMaterials.Reset();
-		UMaterialInterface* Opaque = ArenaArt::Load<UMaterialInterface>(TEXT("Materials/Masters/M_ImportedOpaque"));
-		for (const FSkin& S : Art->Skins)
-		{
-			UTexture* Diffuse = S.Diffuse ? ArenaArt::Load<UTexture>(S.Diffuse) : nullptr;
-			UMaterialInstanceDynamic* Base = nullptr;
-			if (Opaque && Diffuse)
-			{
-				Base = UMaterialInstanceDynamic::Create(Opaque, Owner);
-				Base->SetTextureParameterValue(TEXT("Base"), Diffuse);
-				Base->SetScalarParameterValue(TEXT("Roughness"), 0.55f);
-				Base->SetScalarParameterValue(TEXT("Specular"), 0.45f);
-			}
-			SkinMaterials.Add(Base);
-		}
-	}
-	const FLinearColor DiffuseTint = Team == 0 ? FLinearColor(1.f, 0.56f, 0.5f) : Team == 1 ? FLinearColor(0.5f, 0.64f, 1.f) : FLinearColor::White;
-	for (UMaterialInstanceDynamic* M : SkinMaterials)
-	{
-		if (M)
-		{
-			M->SetVectorParameterValue(TEXT("Tint"), DiffuseTint);
-		}
-	}
-	if (Team == 0 || Team == 1)
-	{
-		if (!SkinRim)
-		{
-			SkinRim = ArenaAssets::MakeGlow(Owner, TeamCol, 0.3f, 0.12f);
-		}
-		else
-		{
-			SkinRim->SetVectorParameterValue(TEXT("Color"), TeamCol);
-		}
-	}
-
+	// ONSVehicle.TeamChanged and ONSWeapon.SetTeam only change Skins[0]
 	auto Apply = [this, Team](UPoseableMeshComponent* C)
 	{
 		const USkeletalMesh* Mesh = C ? Cast<USkeletalMesh>(C->GetSkinnedAsset()) : nullptr;
-		if (!Mesh)
+		const UMaterialInterface* Own = Mesh && Mesh->GetMaterials().Num() ? Mesh->GetMaterials()[0].MaterialInterface.Get() : nullptr;
+		const FString Path = ArenaRuntimeContent::GetSourcePath(Own);
+		const auto IsOwn = [Own, &Path](const UMaterialInterface* M) { return M && (M == Own || (!Path.IsEmpty() && Path.Equals(ArenaRuntimeContent::GetSourcePath(M), ESearchCase::IgnoreCase))); };
+		for (const FSkin& S : Art->Skins)
 		{
-			return;
-		}
-		const TArray<FSkeletalMaterial>& Slots = Mesh->GetMaterials();
-		for (int32 i = 0; i < Slots.Num(); ++i)
-		{
-			const UMaterialInterface* Orig = Slots[i].MaterialInterface;
-			const FString OrigName = Orig ? Orig->GetName() : FString();
-			for (int32 k = 0; k < Art->Skins.Num(); ++k)
+			if (Own && (IsOwn(LoadSkin(S, 0)) || IsOwn(LoadSkin(S, 1))))
 			{
-				const FSkin& S = Art->Skins[k];
-				if (OrigName != FPaths::GetBaseFilename(S.Red) && !(S.Blue && OrigName == FPaths::GetBaseFilename(S.Blue)))
+				if (UMaterialInterface* M = LoadSkin(S, Team))
 				{
-					continue;
-				}
-				if (UMaterialInstanceDynamic* Base = SkinMaterials.IsValidIndex(k) ? SkinMaterials[k].Get() : nullptr)
-				{
-					C->SetMaterial(i, Base);
-					C->SetOverlayMaterial((Team == 0 || Team == 1) ? SkinRim.Get() : nullptr, true, i);
-				}
-				else if (UMaterialInterface* M = LoadSkin(S, Team))
-				{
-					C->SetMaterial(i, M);
+					C->SetMaterial(0, M);
 				}
 			}
 		}
@@ -555,7 +534,7 @@ void FArenaVehicleArtRig::SetTeam(int32 Team)
 			Apply(Guns[g]);
 		}
 	}
-	const FLinearColor Tint = (Team == 0 || Team == 1) ? TeamCol : FLinearColor(0.6f, 0.8f, 1.f);
+	const FLinearColor Tint = (Team == 0 || Team == 1) ? ArenaTeam::Color(Team) : FLinearColor(0.6f, 0.8f, 1.f);
 	for (UMaterialInstanceDynamic* MID : GlowMaterials)
 	{
 		if (MID)
@@ -632,7 +611,7 @@ void FArenaVehicleArtRig::UpdatePose(const FArenaVehicleArtPose& Pose)
 			const float Offset = Pose.WheelOffsets.IsValidIndex(W.SuspensionIndex) ? Pose.WheelOffsets[W.SuspensionIndex] : 0.f;
 			const FQuat Delta = FRotator(0.f, W.bSteer ? Pose.SteerDegrees : 0.f, 0.f).Quaternion() * FRotator(-Pose.WheelSpin, 0.f, 0.f).Quaternion();
 			CS.SetRotation(Delta * CS.GetRotation());
-			CS.AddToTranslation(FVector(0.f, 0.f, Offset));
+			CS.AddToTranslation(FVector(0.f, 0.f, Offset / Art->Scale));
 			PoseBone(Chassis, Bone, CS, Posed);
 		}
 		if (Art->Spinners.Num() > 0)
@@ -716,24 +695,18 @@ void FArenaVehicleArtRig::UpdatePose(const FArenaVehicleArtPose& Pose)
 	}
 }
 
-void FArenaVehicleArtRig::UpdateEngine(bool bRunning, float Load)
+void FArenaVehicleArtRig::UpdateEngine(bool bRunning, double Speed)
 {
-	if (!Engine)
+	// (ONSVehicle.KDriverEnter: AmbientSound = IdleSound)
+	FArenaUE2ActorDesc Desc;
+	if (bRunning && IsValid() && ArenaUE2Effects::GetAnyClassDesc(Art->UE2Class, Desc))
 	{
-		return;
+		AArenaAmbientSound::Play(EngineHum, *Chassis, { Desc.Props.Str(TEXT("IdleSound")), float(Desc.Props.Num(TEXT("SoundRadius"), 64.0)), uint8(Desc.Props.Num(TEXT("SoundVolume"), 128.0)),
+			ArenaArtVehicles::GetEnginePitch(Art->UE2Class, Speed) });
 	}
-	if (bRunning)
+	else if (EngineHum.IsValid())
 	{
-		Engine->SetPitchMultiplier(0.85f + 0.4f * FMath::Clamp(Load, 0.f, 1.f));
-		Engine->SetVolumeMultiplier(0.55f);
-		if (!Engine->IsPlaying())
-		{
-			Engine->Play();
-		}
-	}
-	else if (Engine->IsPlaying())
-	{
-		Engine->Stop();
+		EngineHum->Destroy();
 	}
 }
 
@@ -809,6 +782,18 @@ bool FArenaVehicleArtRig::GetMuzzle(int32 GunIndex, int32 Shot, FVector& OutLoca
 		return true;
 	}
 	return false;
+}
+
+UPoseableMeshComponent* FArenaVehicleArtRig::GetGun(int32 GunIndex) const
+{
+	for (int32 g = 0; IsValid() && g < Guns.Num() && g < Art->Guns.Num(); ++g)
+	{
+		if (Guns[g] && Art->Guns[g].ServesGuns.Contains(GunIndex))
+		{
+			return Guns[g];
+		}
+	}
+	return nullptr;
 }
 
 FTransform FArenaVehicleArtRig::GetChassisTransform() const

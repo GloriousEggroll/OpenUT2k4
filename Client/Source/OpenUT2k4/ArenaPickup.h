@@ -25,6 +25,36 @@ enum class EArenaPickupType : uint8
 };
 
 /**
+ * What UT2004 shows at a pickup (map.json "pickups"[].item, Convert/ArenaConvLevel.cpp Item): the pickup class's own
+ * mesh, where it is and how it turns. Items hover still over their base; only those with PHYS_Rotating spin, all in step.
+ */
+struct OPENUT2K4_API FArenaPickupItem
+{
+	FString Mesh;
+	TArray<FString> Skins;
+	/** DrawScale x DrawScale3D. */
+	FVector Scale = FVector::OneVector;
+	FVector PrePivot = FVector::ZeroVector;
+	/** The item's Location and Rotation in the world. */
+	FVector Place = FVector::ZeroVector;
+	FRotator Rotation = FRotator::ZeroRotator;
+	/** Degrees per second (RotationRate.Yaw). */
+	float Spin = 0.f;
+	uint8 Glow = 0;
+	bool bUnlit = false;
+	/** How far it is seen (cm, 0: from everywhere; ArenaUE2World::IsTooFar). */
+	float CullDistance = 0.f;
+	/** One of the weapons hanging at a weapon locker. */
+	bool bLocker = false;
+	/** The collision cylinder around Place. */
+	float Radius = 0.f, HalfHeight = 0.f;
+
+	bool IsSet() const { return !Mesh.IsEmpty(); }
+	/** From an entry of "pickups"; not set when the map was converted without items. */
+	static FArenaPickupItem Read(const TSharedPtr<class FJsonObject>& Pickup);
+};
+
+/**
  * Generic floating pickup with a procedural model, respawn timer and bot desirability.
  * Spawn with SpawnActorDeferred, call Setup(), then FinishSpawning (or call Setup before BeginPlay).
  */
@@ -39,6 +69,14 @@ public:
 	void Setup(EArenaPickupType InType, TSubclassOf<AArenaWeapon> InWeaponClass = nullptr);
 	/** Whether the item sits on a pickup base / charger (imported maps know this; otherwise it depends on the type). */
 	void SetOnBase(bool bOnBase);
+
+	/** Shows exactly what UT2004 has there instead of our own floating model (when its mesh can be loaded). */
+	void SetItem(const FArenaPickupItem& InItem);
+	/** An item of a base with bDelayedSpawn (shields, UDamage, super health, Redeemer): it only appears some time after the match has started. */
+	void DelaySpawn();
+	const FArenaPickupItem& GetItem() const { return Item; }
+	/** Where the item is (the actor itself floats a fixed height above the floor). */
+	FVector GetItemLocation() const { return Item.IsSet() ? Item.Place : GetActorLocation(); }
 
 	EArenaPickupType GetPickupType() const { return PickupType; }
 	TSubclassOf<AArenaWeapon> GetWeaponClass() const { return WeaponClass; }
@@ -71,6 +109,10 @@ protected:
 	bool GiveTo(AArenaCharacter* Character);
 	void SetAvailable(bool bNewAvailable);
 	void BuildModel();
+	/** The mesh of Item at its place. */
+	bool BuildItem();
+	/** Turns Item to where it is by now. */
+	void TurnItem();
 	float GetRespawnTime() const;
 
 	/** Re-test characters already standing in the trigger (after respawn). */
@@ -88,10 +130,13 @@ protected:
 	bool bArtModel = false;
 	/** -1 = by type, 0 = no base, 1 = base. */
 	int8 BaseHint = -1;
+	FArenaPickupItem Item;
 
 	EArenaPickupType PickupType = EArenaPickupType::HealthPack;
 	UPROPERTY() TSubclassOf<AArenaWeapon> WeaponClass;
 	bool bAvailable = true;
 	float RespawnAt = 0.f;
+	/** DelaySpawn, before the match (Pickup.uc state WaitingForMatch). */
+	bool bWaitingForMatch = false;
 	float BobPhase = 0.f;
 };

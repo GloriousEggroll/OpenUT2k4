@@ -79,7 +79,9 @@ def get_or_create_material(name, folder=None):
             raise RuntimeError("could not create material " + path)
         log("created " + path)
     else:
-        MEL.delete_all_material_expressions(mat)
+        # (one call leaves every other node: the engine removes them from the list it is going through)
+        while MEL.get_num_material_expressions(mat) > 0:
+            MEL.delete_all_material_expressions(mat)
         log("rebuilding " + path)
     return mat
 
@@ -147,6 +149,442 @@ def finish_material(mat):
     else:
         log("%s compiled OK" % mat.get_name())
     EAL.save_loaded_asset(mat, only_if_is_dirty=False)
+
+
+# -----------------------------------------------------------------------------
+# UE2 light and blending. UE2 does all pixel arithmetic on 8 bit gamma values: a lit surface is
+# texture * 2 * light, and translucent surfaces blend with the gamma values already in the frame buffer. On a level
+# shown with its baked light (MPC_UE2 "Baked" = 1) the masters do the same: they convert to gamma, calculate, and
+# convert back to the linear values UE5 works with. "Baked" = 0 leaves every master as a plain UE5 material.
+# -----------------------------------------------------------------------------
+
+UE2_COLLECTION = "MPC_UE2"
+UE2_KIND_BASE = 76  # the lowest specular byte (0.3) that is a kind of surface, see build_ut2004_master
+
+# G: linear -> gamma, L: gamma -> linear (sRGB curve, continued above 1)
+UE2_GAMMA = """struct FUE2
+{
+	float3 G(float3 c) { c = max(c, 0.0); return lerp(c * 12.92, 1.055 * pow(max(c, 1e-5), 1.0 / 2.4) - 0.055, step(0.0031308, c)); }
+	float3 L(float3 g) { g = max(g, 0.0); return lerp(g / 12.92, pow((max(g, 1e-5) + 0.055) / 1.055, 2.4), step(0.04045, g)); }
+	// a texture's gamma values; Bit: its bit in "SRGB", see UE2_SRGB
+	float3 T(float3 c, float Flags, uint Bit) { return (uint(Flags + 0.5) & Bit) != 0u ? G(c) : c; }
+};
+FUE2 U;
+"""
+
+
+# On levels with baked light ("Baked" 1) the whole scene holds UE2's own gamma values: every material writes them as they are,
+# what blends does so directly in the scene colour (before depth of field, not in the buffers for later passes), like UE2 did
+# in its picture. M_ArenaUE2Picture makes linear values of it at the end. Without baked light all is linear.
+#
+# UE2's picture ends at 1 after each thing that is drawn: ten flames over each other are as bright as one that is white, and the
+# smoke before them darkens that. So the scene of such a level has a format that ends at 1, too (UArenaBakedLightSubsystem).
+
+def before_dof(mat):
+    mat.set_editor_property("translucency_pass", unreal.MaterialTranslucencyPass.MTP_BEFORE_DOF)
+
+
+def build_ue2_picture_material():
+    """Turns the scene of a level with baked light, which holds UE2's gamma values, into linear colours."""
+    mat = get_or_create_material("M_ArenaUE2Picture", UT2004_MATERIAL_DIR)
+    mat.set_editor_property("material_domain", unreal.MaterialDomain.MD_POST_PROCESS)
+    mat.set_editor_property("blendable_location", unreal.BlendableLocation.BL_SCENE_COLOR_BEFORE_DOF)
+    out = custom(mat, "UE2 picture", UE2_GAMMA + "return U.L(saturate(Scene.rgb));", 3,
+                 [("Scene", scene_texture(mat, unreal.SceneTextureId.PPI_POST_PROCESS_INPUT0, -700, 0), "")], -300, 0)
+    to_prop(out, unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+    finish_material(mat)
+
+
+def build_ue2_collection():
+    """MPC_UE2, set by Source/OpenUT2k4/ArenaBakedLight.*: Baked (0 / 1), the UE2 light at the camera, used by primitives
+    without light of their own, and UE2's distance fog of the camera's zone and of the sky box: colour (gamma values, a: 1
+    on) and range (start in centimetres of view depth, 1 / length). SkyTurn: how the view into the sky zone is turned against
+    that into the level (quaternion). SolidOrder: the number of solid things without one of their own (ue2_covered)."""
+    path = "%s/%s" % (UT2004_MATERIAL_DIR, UE2_COLLECTION)
+    if not EAL.does_directory_exist(UT2004_MATERIAL_DIR):
+        EAL.make_directory(UT2004_MATERIAL_DIR)
+    scalars = [("Baked", 0.0), ("SolidOrder", 65.0)]
+    vectors = [("ViewAmbient", (0.5, 0.5, 0.5, 0.0)), ("ViewLightDir", (0.0, 0.0, 1.0, 0.0)), ("ViewLightColor", (0.0, 0.0, 0.0, 0.0)),
+               ("FogColor", (0.5, 0.5, 0.5, 0.0)), ("FogRange", (0.0, 0.0, 0.0, 0.0)),
+               ("SkyFogColor", (0.5, 0.5, 0.5, 0.0)), ("SkyFogRange", (0.0, 0.0, 0.0, 0.0)),
+               ("SkyTurn", (0.0, 0.0, 0.0, 1.0))]
+    mpc = EAL.load_asset(path) if EAL.does_asset_exist(path) else None
+    if mpc is not None:
+        have = [str(x.get_editor_property("parameter_name")) for x in list(mpc.get_editor_property("scalar_parameters"))
+                + list(mpc.get_editor_property("vector_parameters"))]
+        if have == [n for n, _ in scalars + vectors]:
+            return mpc  # materials refer to parameters by guid: keep them
+    else:
+        mpc = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
+            UE2_COLLECTION, UT2004_MATERIAL_DIR, unreal.MaterialParameterCollection, unreal.MaterialParameterCollectionFactoryNew())
+        if mpc is None:
+            raise RuntimeError("could not create " + path)
+    sp, vp = [], []
+    for n, v in scalars:
+        x = unreal.CollectionScalarParameter()
+        x.set_editor_property("parameter_name", n)
+        x.set_editor_property("default_value", v)
+        sp.append(x)
+    for n, v in vectors:
+        x = unreal.CollectionVectorParameter()
+        x.set_editor_property("parameter_name", n)
+        x.set_editor_property("default_value", unreal.LinearColor(*v))
+        vp.append(x)
+    mpc.set_editor_property("scalar_parameters", sp)
+    mpc.set_editor_property("vector_parameters", vp)
+    EAL.save_loaded_asset(mpc, only_if_is_dirty=False)
+    log("created " + path)
+    return mpc
+
+
+# UE2 filters the bytes of its textures as they are. The runtime content provider (ArenaRuntimeContent::SetMaterialTexture)
+# gives these materials textures without sRGB decoding and clears their bit in the scalar "SRGB"; every bit is set by default,
+# for textures that are sRGB assets.
+UE2_SRGB = {"Base": 1, "Base2": 2, "Layer1": 4, "Layer2": 8, "Layer3": 16, "Layer4": 32, "Cube": 64, "Detail": 128}
+
+
+def ue2_srgb(mat, x, y):
+    return ("SRGB", scalar_param(mat, "SRGB", 255.0, x, y), "")
+
+
+def ue2_global(mat, name, x, y):
+    e = expr(mat, unreal.MaterialExpressionCollectionParameter, x, y)
+    e.set_editor_property("collection", build_ue2_collection())
+    e.set_editor_property("parameter_name", name)
+    return e
+
+
+def custom(mat, name, code, outputs, inputs, x, y):
+    """Custom HLSL node. outputs: 1 to 4 components; inputs: list of (name, expression, output name)."""
+    e = expr(mat, unreal.MaterialExpressionCustom, x, y, description=name, code=code,
+             output_type={1: unreal.CustomMaterialOutputType.CMOT_FLOAT1, 2: unreal.CustomMaterialOutputType.CMOT_FLOAT2, 3: unreal.CustomMaterialOutputType.CMOT_FLOAT3,
+                          4: unreal.CustomMaterialOutputType.CMOT_FLOAT4}[outputs])
+    pins = []
+    for n, _src, _out in inputs:
+        pin = unreal.CustomInput()
+        pin.set_editor_property("input_name", n)
+        pins.append(pin)
+    e.set_editor_property("inputs", pins)
+    for n, src, out in inputs:
+        link(src, e, n, out)
+    return e
+
+
+def mask(mat, src, channels, x, y):
+    m = expr(mat, unreal.MaterialExpressionComponentMask, x, y, r="r" in channels, g="g" in channels, b="b" in channels, a="a" in channels)
+    link(src, m)
+    return m
+
+
+def texture_param(mat, name, x, y, uv=None, mip=None):
+    t = expr(mat, unreal.MaterialExpressionTextureSampleParameter2D, x, y, parameter_name=name)
+    white = unreal.load_asset("/Engine/EngineResources/WhiteSquareTexture")
+    if white is not None:
+        t.set_editor_property("texture", white)
+    if uv is not None:
+        link(uv, t, "UVs")
+    if mip is not None:
+        t.set_editor_property("mip_value_mode", unreal.TextureMipValueMode.TMVM_MIP_LEVEL)
+        link(mip, t, "Level")
+    return t
+
+
+def texture_object(mat, name, x, y):
+    """A texture for a custom node to sample."""
+    t = expr(mat, unreal.MaterialExpressionTextureObjectParameter, x, y, parameter_name=name)
+    white = unreal.load_asset("/Engine/EngineResources/WhiteSquareTexture")
+    if white is not None:
+        t.set_editor_property("texture", white)
+    return t
+
+
+def primitive_vector(mat, name, index, x, y):
+    """Four floats of the component's custom primitive data."""
+    return expr(mat, unreal.MaterialExpressionVectorParameter, x, y, parameter_name=name, default_value=unreal.LinearColor(0, 0, 0, 0),
+                use_custom_primitive_data=True, primitive_data_index=index)
+
+
+def ue2_data(mat, index, x, y):
+    """Floats 4 * index ... + 3 of the UE2 custom primitive data (ArenaBakedLight.h describes them)."""
+    return primitive_vector(mat, "UE2Data%d" % index, index * 4, x, y)
+
+
+def ue2_kind(pin):
+    """The kind of surface (EArenaSurfaceKind) in floats 4 to 7, a pin of a custom node."""
+    return "(uint(%s.w + 0.01) & 15u)" % pin
+
+
+def ue2_store_kind(kind):
+    """The specular value of a kind of surface. UE5 stores it with a noise of half a byte: each kind takes two."""
+    return "((%d.5 + 2.0 * (%s)) / 255.0)" % (UE2_KIND_BASE, kind)
+
+
+def ue2_stored_kind(specular):
+    """The kind of surface from the stored specular value (0 to 15, else it is none)."""
+    return "floor((round(%s * 255.0) - %d.0) * 0.5)" % (specular, UE2_KIND_BASE)
+
+
+def ue2_order(pin):
+    """The number in the order UT2004 draws things in (UArenaDrawOrder), in floats 4 to 7 as well: 1 to 63 in the sky, from 64
+    in the level, 0 none."""
+    return "(uint(%s.w + 0.01) >> 4u)" % pin
+
+
+def ue2_normal(mat, x, y):
+    """The vertex normal in world space, right on a stretched mesh as well (DrawScale3D; more than a third of all in the
+    maps): the engine's own is only turned with the mesh, UE2 also divides it by the scale before it lights or reflects."""
+    return custom(mat, "UE2 normal", """const float3 X = TransformLocalVectorToWorld(Parameters, float3(1.0, 0.0, 0.0));
+const float3 Y = TransformLocalVectorToWorld(Parameters, float3(0.0, 1.0, 0.0));
+const float3 Z = TransformLocalVectorToWorld(Parameters, float3(0.0, 0.0, 1.0));
+const float3 Size = max(float3(length(X), length(Y), length(Z)), 1e-6);
+return normalize(X * (dot(N, X) / (Size.x * Size.x * Size.x)) + Y * (dot(N, Y) / (Size.y * Size.y * Size.y)) + Z * (dot(N, Z) / (Size.z * Size.z * Size.z)));""", 3,
+                  [("N", expr(mat, unreal.MaterialExpressionVertexNormalWS, x - 200, y), "")], x, y)
+
+
+def ue2_light(mat, x, y):
+    """The light UE2 multiplies the texture with (rgb, 1 = the texture itself) and whether it applies (a).
+
+    Custom primitive data 0 selects its source, 1-3 is ambient light (zone, AmbientGlow):
+      0: nothing set, the light at the camera; 1: baked, 2 * lightmap (texture "LightMap", UV 1) * vertex colour + ambient,
+      + the lights of 3 that move or appear in the game; 2: full brightness (unlit surfaces); 3: ambient + lights, their
+      number in data 4 (-1: there is a lightmap), 5 the colour scale, 8-15 their directions (towards the light, octahedral, 12
+      bits each), 16-23 their colours (3 * 8 bits) and 24-31 their distances (12 bits: 8 cm * 2^(n * 14 / 4094), 4095 = the
+      sun; 12 bits: share of the light that is the same at any distance, 4095 = strength 1 / distance^2), all as seen from the
+      middle of the component. Data 6 is the number of spotlights, which come first (up to 4), + 8 * a bit for each light that
+      darkens; 32-35 are the directions (2 * 9 bits) and cones (6 bits) of the spotlights. What belongs to the sky zone is
+      drawn turned back by "SkyTurn" and 65536 times as large (AArenaSkybox).
+    Terrain has a falloff of its own, 1 / (2.5 + 20 * (distance / radius)^2): there the second 12 bits of a distance are the
+    light's radius, and data 6 has another bit for each light (2048 * ...) without the 2.5 (LE_QuadraticNonIncidence).
+    Lights are calculated per vertex, and limited to 2 there, like UE2 did; those of an xEmitter's mesh particles to 1 (data 6:
+    + 524288)."""
+    data = [ue2_data(mat, i, x - 1300, y + 130 * i) for i in range(9)]
+    normal = ue2_normal(mat, x - 1300, y + 1050)
+    relative = unreal.WorldPositionIncludedOffsets.WPT_CAMERA_RELATIVE_NO_OFFSETS
+    place = expr(mat, unreal.MaterialExpressionSubtract, x - 1100, y + 1400)
+    link(expr(mat, unreal.MaterialExpressionWorldPosition, x - 1300, y + 1400, world_position_shader_offset=relative), place, "A")
+    link(expr(mat, unreal.MaterialExpressionObjectPositionWS, x - 1300, y + 1500, origin_type=unreal.PositionOrigin.CAMERA_RELATIVE), place, "B")
+    vertex = custom(mat, "UE2 lights", """struct FUnpack
+{
+	float3 Direction(float2 o)
+	{
+		float3 v = float3(o, 1.0 - abs(o.x) - abs(o.y));
+		if (v.z < 0.0)
+			v.xy = float2((1.0 - abs(o.y)) * (o.x >= 0.0 ? 1.0 : -1.0), (1.0 - abs(o.x)) * (o.y >= 0.0 ? 1.0 : -1.0));
+		return normalize(v);
+	}
+} U;
+const bool Stored = P0.x > 0.5 && P0.x < 1.5;
+const float3 Baked = 2.0 * VC.rgb + P0.yzw;
+float3 light = 0.0;
+float3 n = normalize(N);
+if (P0.x > 2.5 || (Stored && P1.x > 0.5))
+{
+	light = Stored ? Baked : P0.yzw;
+	const uint Kind = """ + ue2_kind("P1") + """;
+	const bool Ground = Stored && Kind == 3u;
+	if (Kind == 5u)
+	{
+		n += 2.0 * cross(Turn.xyz, cross(Turn.xyz, n) + Turn.w * n);
+		Place = (Place + 2.0 * cross(Turn.xyz, cross(Turn.xyz, Place) + Turn.w * Place)) / 65536.0;
+	}
+	float D[8] = { D0.x, D0.y, D0.z, D0.w, D1.x, D1.y, D1.z, D1.w };
+	float C[8] = { C0.x, C0.y, C0.z, C0.w, C1.x, C1.y, C1.z, C1.w };
+	float E[8] = { E0.x, E0.y, E0.z, E0.w, E1.x, E1.y, E1.z, E1.w };
+	float S[4] = { S0.x, S0.y, S0.z, S0.w };
+	int Num = min(int(P1.x + 0.5), 8);
+	uint kinds = uint(P1.z);
+	for (int i = 0; i < Num; ++i)
+	{
+		// (whole numbers of 24 bits: adding 0.5 would round the big ones up)
+		uint d = uint(D[i]), c = uint(C[i]), e = uint(E[i]);
+		// the light from this vertex, in units of its distance from the middle
+		uint code = e & 4095u, same = e >> 12u;
+		float3 v = U.Direction(float2(d & 4095u, d >> 12u) / 2047.0 - 1.0) - Place * (code == 4095u ? 0.0 : exp2(-14.0 / 4094.0 * code) / 8.0);
+		float r = max(length(v), 0.02);
+		float strength = same == 4095u ? 1.0 / (r * r) : 1.0 / lerp(r, 1.0, same / 4094.0);
+		if (Ground)
+		{
+			float x = r * exp2(14.0 / 4094.0 * (float(code) - float(same)));
+			strength = 1.0 / (((kinds >> (11u + i)) & 1u ? 0.0 : 2.5) + 20.0 * x * x);
+		}
+		if (i < int(kinds & 7u) && i < 4)
+		{
+			uint s = uint(S[i]);
+			float beam = -dot(v, U.Direction(float2(s & 511u, (s >> 9u) & 511u) / 255.0 - 1.0)) / r;
+			strength *= beam > cos(1.5707963 / 64.0 * (s >> 18u)) ? beam * beam : 0.0;
+		}
+		if ((kinds >> (3u + i)) & 1u)
+			strength = -strength;
+		light += float3(c & 255u, (c >> 8u) & 255u, c >> 16u) * (P1.y / 255.0 * strength) * saturate(dot(n, v) / r);
+	}
+}
+else if (Stored)
+	light = Baked;
+else if (P0.x > 1.5)
+	light = 1.0;
+else
+	light = ViewAmbient.rgb + ViewColor.rgb * saturate(dot(n, ViewDir.xyz));
+light = clamp(light, 0.0, P0.x > 2.5 && ((uint(P1.z) >> 19u) & 1u) != 0u ? 1.0 : 2.0);
+// (what the pixel shader adds to the baked light)
+return !Stored ? light : P1.x < -0.5 ? 0.0 : light - Baked;""", 3, [("P0", data[0], "RGBA"), ("P1", data[1], "RGBA"), ("D0", data[2], "RGBA"), ("D1", data[3], "RGBA"),
+                      ("C0", data[4], "RGBA"), ("C1", data[5], "RGBA"), ("E0", data[6], "RGBA"), ("E1", data[7], "RGBA"),
+                      ("S0", data[8], "RGBA"), ("VC", expr(mat, unreal.MaterialExpressionVertexColor, x - 1300, y + 1600), ""),
+                      ("N", normal, ""), ("Place", place, ""), ("Turn", ue2_global(mat, "SkyTurn", x - 1300, y + 1300), ""),
+                      ("ViewAmbient", ue2_global(mat, "ViewAmbient", x - 1300, y + 1000), ""),
+                      ("ViewColor", ue2_global(mat, "ViewLightColor", x - 1300, y + 1100), ""),
+                      ("ViewDir", ue2_global(mat, "ViewLightDir", x - 1300, y + 1200), "")], x - 900, y)
+    interpolated = expr(mat, unreal.MaterialExpressionVertexInterpolator, x - 600, y)
+    link(vertex, interpolated)
+    uv1 = expr(mat, unreal.MaterialExpressionTextureCoordinate, x - 900, y + 400, coordinate_index=1)
+    lightmap = texture_param(mat, "LightMap", x - 700, y + 400, uv1)
+    vc = expr(mat, unreal.MaterialExpressionVertexColor, x - 700, y + 650)
+    code = """float3 light = Lights + (P.x > 0.5 && P.x < 1.5 ? 2.0 * LM * VC + P.yzw : 0.0);
+return float4(clamp(light, 0.0, 2.0), Baked);"""
+    return custom(mat, "UE2 light", code, 4, [("P", data[0], "RGBA"), ("Lights", interpolated, ""), ("LM", lightmap, "RGB"), ("VC", vc, ""),
+                                              ("Baked", ue2_global(mat, "Baked", x - 700, y + 800), "")], x, y)
+
+
+def ue2_vertex_alpha(mat, x, y):
+    """Alpha of the light: meshes with baked light have one in their vertex colours, which UE2 multiplies with the alpha of
+    the texture it lights (ArenaMaterialProgram.cpp). 1 for all others."""
+    return custom(mat, "UE2 vertex alpha", "return P.x > 0.5 && P.x < 1.5 ? VC : 1.0;", 1,
+                  [("P", ue2_data(mat, 0, x - 300, y), "RGBA"), ("VC", expr(mat, unreal.MaterialExpressionVertexColor, x - 300, y + 100), "A")], x, y)
+
+
+def ue2_fog(mat, x, y, scene=False):
+    """UE2 distance fog: its colour (gamma values, rgb) and amount (a, linear in the view depth) at the pixel, or at the
+    scene behind it (scene). UE2 fogs opaque and alpha blended surfaces to the fog's colour, modulating ones to middle
+    grey and all that add or darken to black."""
+    depth = expr(mat, unreal.MaterialExpressionSceneDepth if scene else unreal.MaterialExpressionPixelDepth, x - 300, y)
+    # (sprites have no custom primitive data, their material tells)
+    particle = [("InSky", scalar_param(mat, "Sky", 0.0, x - 300, y + 600), "")] if mat.get_name().startswith("M_ArenaParticle") else []
+    return custom(mat, "UE2 fog", """bool Sky = """ + ("InSky > 0.5 || " if particle else "") + ue2_kind("P") + """ == 5u;
+float4 Range = Sky ? SkyRange : MainRange;
+float4 Color = Sky ? SkyColor : MainColor;
+return float4(Color.rgb, Color.a * saturate((Depth - Range.x) * Range.y));""", 4,
+                  [("Depth", depth, ""), ("P", ue2_data(mat, 1, x - 300, y + 100), "RGBA"),
+                   ("MainColor", ue2_global(mat, "FogColor", x - 300, y + 200), ""), ("MainRange", ue2_global(mat, "FogRange", x - 300, y + 300), ""),
+                   ("SkyColor", ue2_global(mat, "SkyFogColor", x - 300, y + 400), ""),
+                   ("SkyRange", ue2_global(mat, "SkyFogRange", x - 300, y + 500), "")] + particle, x, y)
+
+
+def ue2_covered(mat, x, y, particles=False):
+    """1 where UE2 does not draw a see-through surface, because something that was drawn before is in front of it, or something
+    that was drawn after it has covered it again.
+
+    Most see-through surfaces write their depth. The custom depth has the nearest of them, the custom stencil its number. What
+    is clearly see-through is only in every second pixel (build_ut2004_master), the others have what lies behind it: two pixels
+    are looked at. What is solid tells in the G-buffer whether it is BSP (specular) and else its number (metallic): it covers
+    those with lower numbers in front of it, unless they wrote their depth. Particles come last, but for those on a bone, which
+    have the number of what carries them. Solid mesh particles have the numbers from 240, the others 256 + how many of these
+    were drawn before them."""
+    pair = custom(mat, "UE2 other pixel", """const float2 At = GetViewportUV(Parameters);
+return At + float2((uint(Parameters.SvPosition.x) & 1u) != 0u ? -1.0 : 1.0, 0.0) * View.ViewSizeAndInvSize.zw;""", 2, [], x - 600, y)
+    depth, stencil, depth2, stencil2 = (scene_texture(mat, which, x - 300, y + 100 * i) for i, which in enumerate(
+        (unreal.SceneTextureId.PPI_CUSTOM_DEPTH, unreal.SceneTextureId.PPI_CUSTOM_STENCIL) * 2))
+    for other in (depth2, stencil2):
+        link(pair, other)
+    pins = [("NearestA", depth, ""), ("StencilA", stencil, ""), ("NearestB", depth2, ""), ("StencilB", stencil2, ""),
+            ("Depth", expr(mat, unreal.MaterialExpressionPixelDepth, x - 300, y + 400), ""), ("Baked", ue2_global(mat, "Baked", x - 300, y + 500), "")]
+    if particles:
+        code = "uint Own = 256u;\n"
+        if mat.get_name().startswith("M_ArenaParticle"):
+            pins += [("InSky", scalar_param(mat, "Sky", 0.0, x - 300, y + 600), ""), ("P", ue2_data(mat, 1, x - 300, y + 700), "RGBA")]
+            code = "uint Own = %s;\nif (Own == 0u) Own = InSky > 0.5 ? 64u : 256u;\n" % ue2_order("P")
+    else:
+        pins += [("P", ue2_data(mat, 1, x - 300, y + 600), "RGBA"), ("Kind", scene_texture(mat, unreal.SceneTextureId.PPI_STORED_SPECULAR, x - 300, y + 700), ""),
+                 ("Number", scene_texture(mat, unreal.SceneTextureId.PPI_METALLIC, x - 300, y + 800), ""),
+                 ("SolidOrder", ue2_global(mat, "SolidOrder", x - 300, y + 900), ""), ("WritesDepth", scalar_param(mat, "WritesDepth", 0.0, x - 300, y + 1000), "")]
+        code = """uint Own = %s;
+if (Own == 0u) Own = %s == 5u ? 64u : 256u;
+""" % (ue2_order("P"), ue2_kind("P"))
+    code += """if (Baked < 0.5) return 0.0;
+for (uint i = 0u; i < 2u; ++i)
+{
+	const uint Before = uint((i == 0u ? StencilA.r : StencilB.r) + 0.5);
+	if (Before > 0u && Before < Own && (i == 0u ? NearestA.r : NearestB.r) < Depth * 0.99999 - 0.1) return 1.0;
+}
+"""
+    if particles and mat.get_name().startswith("M_ArenaParticle"):
+        pins.append(("Number", scene_texture(mat, unreal.SceneTextureId.PPI_METALLIC, x - 300, y + 800), ""))
+        code += """const uint Splinter = uint(Number.r * 255.0 + 0.5);
+if (Splinter >= 240u && Splinter + 16u >= Own) return 1.0;
+"""
+    if not particles:
+        code += """if (WritesDepth < 0.5)
+{
+	// (the level itself, kinds 1 and 3, comes before all others; 5: the sky)
+	const float Code = %s, Surface = Code > 7.5 ? Code - 8.0 : Code;
+	const uint Solid = uint(Number.r * 255.0 + 0.5);
+	if (Code > -0.5 && Code < 15.5 && Surface != 1.0 && Surface != 3.0 && (Solid > 0u || Surface == 5.0 ? Solid : uint(SolidOrder + 0.5)) > Own) return 1.0;
+}
+""" % ue2_stored_kind("Kind.r")
+    return custom(mat, "UE2 covered", code + "return 0.0;", 1, pins, x, y)
+
+
+def scene_color(mat, x, y):
+    """The scene behind a translucent surface (linear)."""
+    return expr(mat, unreal.MaterialExpressionSceneColor, x, y)
+
+
+def ue2_dual_output(mat, code, pins, opacity=None):
+    """An unlit effect that changes each colour of the scene by itself: code defines "Add" and "Mul", and the scene becomes
+    Add + Mul * scene. opacity: a node that returns 0.5, for what it cuts out.
+
+    Only UE5's thin translucent shading model can do that (dual source blending). It calculates (diffuse + emissive) * opacity
+    and transmittance ^ (1 / N.V) * (1 - opacity): with a black, matt surface that faces the camera and an opacity of a half,
+    half of twice the values given here."""
+    mat.set_editor_property("blend_mode", unreal.BlendMode.BLEND_TRANSLUCENT)
+    mat.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_THIN_TRANSLUCENT)
+    mat.set_editor_property("translucency_lighting_mode", unreal.TranslucencyLightingMode.TLM_SURFACE_PER_PIXEL_LIGHTING)
+    mat.set_editor_property("tangent_space_normal", False)
+    before_dof(mat)
+    to_prop(custom(mat, "UE2 add", code + "\nreturn 2.0 * Add;", 3, pins, -300, 0), unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+    to_prop(opacity or expr(mat, unreal.MaterialExpressionConstant, -100, 150, r=0.5), unreal.MaterialProperty.MP_OPACITY)
+    for prop, value in ((unreal.MaterialProperty.MP_SPECULAR, 0.0), (unreal.MaterialProperty.MP_METALLIC, 0.0), (unreal.MaterialProperty.MP_ROUGHNESS, 1.0)):
+        to_prop(expr(mat, unreal.MaterialExpressionConstant, -100, 150, r=value), prop)
+    to_prop(expr(mat, unreal.MaterialExpressionConstant3Vector, -100, 250, constant=unreal.LinearColor(0.0, 0.0, 0.0, 1.0)), unreal.MaterialProperty.MP_BASE_COLOR)
+    to_prop(expr(mat, unreal.MaterialExpressionCameraVectorWS, -100, 350), unreal.MaterialProperty.MP_NORMAL)
+    keep = custom(mat, "UE2 multiply", code + "\nreturn max(2.0 * Mul, 1e-6);", 3, pins, -300, 500)
+    out = expr(mat, unreal.MaterialExpressionThinTranslucentMaterialOutput, 0, 500)
+    link(keep, out, "TransmittanceColor")
+    link(expr(mat, unreal.MaterialExpressionConstant, -100, 650, r=1.0), out, "SurfaceCoverage")
+
+
+def ue2_modulate_output(mat, code, pins, opacity=None):
+    """Multiplies the scene with "F", which code defines, up to 2 like FB_Modulate ("Classic": the linear factor without baked
+    light). A target that ends at 1 lets no factor above 1 blend into it, so what F has above 1 is added: that share of the solid
+    scene, as it is before anything see-through."""
+    ue2_dual_output(mat, code + """
+float3 Add = max(F - 1.0, 0.0) * Scene * Baked;
+float3 Mul = lerp(Classic, min(F, 1.0), Baked);""", pins + [("Scene", scene_color(mat, -700, 750), "")], opacity)
+
+
+def ue2_additive_output(mat, code, pins, fogged=True):
+    """An additive, unlit effect. code defines "Classic" (linear) and "S" (gamma values), which UE2 adds with FB_Translucent:
+    S + scene * (1 - S), or if code sets Weight to -1 plainly: S + scene. UE2 does not fog light coronas (fogged=False), and
+    nothing covers them."""
+    opacity = custom(mat, "UE2 not covered", "clip(0.5 - Covered);\nreturn 0.5;", 1, [("Covered", ue2_covered(mat, -700, 1700, True), "")], -300, 150) if fogged else None
+    ue2_dual_output(mat, UE2_GAMMA + "float Weight = 1.0;\n" + code + ("\nS *= 1.0 - Fog.a;" if fogged else "") + """
+float3 Add = lerp(Classic, S, Baked);
+float3 Mul = Weight < 0.0 ? 1.0 : 1.0 - S * Baked;""",
+                    pins + [("Baked", ue2_global(mat, "Baked", -700, 800), "")]
+                    + ([("Fog", ue2_fog(mat, -700, 900), "")] if fogged else []), opacity)
+
+
+def ue2_translucent_output(mat, code, pins):
+    """Colour and opacity (premultiplied) of an alpha blended, unlit effect: code defines "Classic" (linear colour, opacity)
+    and "S" (gamma values), and may set Premultiplied to 1 (S + scene * (1 - opacity))."""
+    mat.set_editor_property("blend_mode", unreal.BlendMode.BLEND_ALPHA_COMPOSITE)
+    before_dof(mat)
+    out = custom(mat, "UE2 blend", UE2_GAMMA + "clip(0.5 - Covered);\nfloat Premultiplied = 0.0;\n" + code + """
+float a = saturate(Classic.a);
+S = Premultiplied > 0.5 ? S * (1.0 - Fog.a) : lerp(S, Fog.rgb, Fog.a) * a;
+return float4(lerp(Classic.rgb * a, S, Baked), a);""", 4,
+                 pins + [("Baked", ue2_global(mat, "Baked", -700, 800), ""), ("Fog", ue2_fog(mat, -700, 900), ""),
+                         ("Covered", ue2_covered(mat, -700, 1700, True), "")], -300, 0)
+    to_prop(mask(mat, out, "rgb", -100, 0), unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+    to_prop(mask(mat, out, "a", -100, 150), unreal.MaterialProperty.MP_OPACITY)
 
 
 def build_surface_material():
@@ -220,13 +658,16 @@ def build_surface_material():
     to_prop(base, unreal.MaterialProperty.MP_BASE_COLOR)
     to_prop(roughness, unreal.MaterialProperty.MP_ROUGHNESS)
     to_prop(metallic, unreal.MaterialProperty.MP_METALLIC)
-    to_prop(emissive, unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+    glow = custom(mat, "UE2 shade", UE2_GAMMA + """float3 S = lerp(saturate(U.G(Color) * Light.rgb + U.G(Emissive)), Fog.rgb, Fog.a);
+return lerp(Emissive, S, Light.a);""", 3,
+                  [("Color", base, ""), ("Emissive", emissive, "RGB"), ("Light", ue2_light(mat, -700, 900), ""),
+                   ("Fog", ue2_fog(mat, -700, 700), "")], -300, 500)
+    to_prop(glow, unreal.MaterialProperty.MP_EMISSIVE_COLOR)
     finish_material(mat)
 
 
 def build_glow_material():
     mat = get_or_create_material("M_ArenaGlow")
-    mat.set_editor_property("blend_mode", unreal.BlendMode.BLEND_ADDITIVE)
     mat.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_UNLIT)
     mat.set_editor_property("two_sided", True)
     # Keep the normal depth test (glow is occluded by walls); additive translucency never writes depth,
@@ -245,19 +686,9 @@ def build_glow_material():
     falloff = expr(mat, unreal.MaterialExpressionLinearInterpolate, -600, 250, const_a=0.08, const_b=1.0)
     link(facing, falloff, "Alpha")
 
-    ci = expr(mat, unreal.MaterialExpressionMultiply, -600, -100)
-    link(color, ci, "A")
-    link(intensity, ci, "B")
-    cio = expr(mat, unreal.MaterialExpressionMultiply, -450, -50)
-    link(ci, cio, "A")
-    link(opacity, cio, "B")
-    final = expr(mat, unreal.MaterialExpressionMultiply, -300, 50)
-    link(cio, final, "A")
-    link(falloff, final, "B")
-
-    to_prop(final, unreal.MaterialProperty.MP_EMISSIVE_COLOR)
-    # Opacity is ignored for additive blending but keep it wired for clarity / blend mode changes.
-    to_prop(opacity, unreal.MaterialProperty.MP_OPACITY)
+    ue2_additive_output(mat, """float3 Classic = GlowColor * Intensity * Opacity * Falloff;
+float3 S = saturate(U.G(GlowColor)) * saturate(Intensity * Opacity) * Falloff;""",
+                        [("GlowColor", color, ""), ("Intensity", intensity, ""), ("Opacity", opacity, ""), ("Falloff", falloff, "")])
     finish_material(mat)
 
 
@@ -270,8 +701,6 @@ def build_sprite_material(name, translucent):
     * Opacity (times Base.a when "UseAlpha" is 1); the translucent version uses Base.a * Opacity as opacity.
     """
     mat = get_or_create_material(name)
-    mat.set_editor_property("blend_mode", unreal.BlendMode.BLEND_TRANSLUCENT if translucent
-                            else unreal.BlendMode.BLEND_ADDITIVE)
     mat.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_UNLIT)
     mat.set_editor_property("two_sided", True)
     mat.set_editor_property("disable_depth_test", False)
@@ -338,32 +767,16 @@ def build_sprite_material(name, translucent):
     intensity = scalar_param(mat, "Intensity", 1.0, -1450, 250)
     opacity = scalar_param(mat, "Opacity", 1.0, -1450, 350)
 
-    rgb = expr(mat, unreal.MaterialExpressionMultiply, -1150, -150)
-    link(base, rgb, "A", "RGB")
-    link(tint, rgb, "B", "RGB")
-    lit = expr(mat, unreal.MaterialExpressionMultiply, -1000, -50)
-    link(rgb, lit, "A")
-    link(intensity, lit, "B")
-
+    pins = [("TexA", base, "RGBA"), ("TintColor", tint, ""), ("Intensity", intensity, ""), ("Opacity", opacity, "")]
+    surface = """float3 S = saturate(U.G(TexA.rgb * TintColor) * saturate(Intensity));
+"""
     if translucent:
-        to_prop(lit, unreal.MaterialProperty.MP_EMISSIVE_COLOR)
-        alpha = expr(mat, unreal.MaterialExpressionMultiply, -1000, 300)
-        link(base, alpha, "A", "A")
-        link(opacity, alpha, "B")
-        to_prop(alpha, unreal.MaterialProperty.MP_OPACITY)
+        ue2_translucent_output(mat, surface + "float4 Classic = float4(TexA.rgb * TintColor * Intensity, TexA.a * Opacity);", pins)
     else:
-        use_alpha = scalar_param(mat, "UseAlpha", 0.0, -1450, 450)
-        alpha_w = expr(mat, unreal.MaterialExpressionLinearInterpolate, -1150, 350, const_a=1.0)
-        link(base, alpha_w, "B", "A")
-        link(use_alpha, alpha_w, "Alpha")
-        fade = expr(mat, unreal.MaterialExpressionMultiply, -1000, 250)
-        link(opacity, fade, "A")
-        link(alpha_w, fade, "B")
-        final = expr(mat, unreal.MaterialExpressionMultiply, -850, 50)
-        link(lit, final, "A")
-        link(fade, final, "B")
-        to_prop(final, unreal.MaterialProperty.MP_EMISSIVE_COLOR)
-        to_prop(opacity, unreal.MaterialProperty.MP_OPACITY)
+        pins.append(("UseAlpha", scalar_param(mat, "UseAlpha", 0.0, -1450, 450), ""))
+        ue2_additive_output(mat, surface + """float Fade = Opacity * lerp(1.0, TexA.a, UseAlpha);
+float3 Classic = TexA.rgb * TintColor * Intensity * Fade;
+S *= saturate(Fade);""", pins)
     finish_material(mat)
 
 
@@ -960,64 +1373,62 @@ def build_audio():
 # Masters for UT2004 content (our own material graphs, no UT2004 data)
 # =============================================================================
 
-def build_particle_material(name, blend):
-    """UE2 particle material for Source/OpenUT2k4/ArenaEmitters.* (UArenaParticleComponent).
+def build_particle_material(name, blend, on_top=False, two_sided=True):
+    """UE2 particle material for Source/OpenUT2k4/ArenaEmitters.* (sprites and, with two_sided False, meshes), unlit: S = texture
+    "Base" (UV 0) x vertex colour x "Tint". With "Frames" 1 the picture at UV 1 fades in, UV 2 x is its share.
 
-    Unlit, two-sided; texture "Base" (UV 0) times the vertex colour, scalar "Intensity". blend "add": additive,
-    Base.rgb * VertexColor.rgb * VertexColor.a; "alpha": translucent, opacity Base.a * VertexColor.a;
-    "mod": modulate, lerp(1, Base.rgb * VertexColor.rgb, VertexColor.a); "darken": modulate by
-    1 - Base.rgb * VertexColor.rgb * VertexColor.a (UE2 PTDS_Darken: dest * (1 - src), so black texels leave the
-    scene unchanged).
-    """
+    "add": S + scene, with "Screen" 1 (PTDS_Brighten) and on_top (light coronas: drawn over everything but the own weapon, their
+    visibility is traced) S + scene x (1 - S), with "ByAlpha" 1 (STY_Additive) S x the texture's alpha + scene. "alpha": alpha = that of the
+    texture x that of the vertex colour; "Solid" 1 (PTDS_Regular) without the texture's, "Premultiplied" 1 (PTDS_AlphaModulate)
+    S + scene x (1 - alpha), "Cut" 1 (STY_Masked) opaque where alpha is at least 0.5. "mod": 2 x scene x the texture,
+    which the vertex alpha fades to the vertex colour. "darken": scene x (1 - S)."""
     mat = get_or_create_material(name)
-    modes = {"add": unreal.BlendMode.BLEND_ADDITIVE, "alpha": unreal.BlendMode.BLEND_TRANSLUCENT,
-             "mod": unreal.BlendMode.BLEND_MODULATE, "darken": unreal.BlendMode.BLEND_MODULATE}
-    mat.set_editor_property("blend_mode", modes[blend])
+    if blend in ("mod", "darken"):
+        mat.set_editor_property("blend_mode", unreal.BlendMode.BLEND_MODULATE)
+        before_dof(mat)
     mat.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_UNLIT)
-    mat.set_editor_property("two_sided", True)
+    mat.set_editor_property("two_sided", two_sided)
+    mat.set_editor_property("disable_depth_test", on_top)
     set_usages(mat)
 
-    tc = expr(mat, unreal.MaterialExpressionTextureCoordinate, -1600, 0)
-    base = expr(mat, unreal.MaterialExpressionTextureSampleParameter2D, -1400, 0, parameter_name="Base")
-    default_tex = EAL.load_asset("/Engine/EngineResources/WhiteSquareTexture")
-    if default_tex is not None:
-        base.set_editor_property("texture", default_tex)
-    link(tc, base, "UVs")
-    vc = expr(mat, unreal.MaterialExpressionVertexColor, -1400, 300)
-    intensity = scalar_param(mat, "Intensity", 1.0, -1400, 450)
+    def coordinate(index, y):
+        return expr(mat, unreal.MaterialExpressionTextureCoordinate, -1600, y, coordinate_index=index)
 
-    rgb = expr(mat, unreal.MaterialExpressionMultiply, -1100, 0)
-    link(base, rgb, "A", "RGB")
-    link(vc, rgb, "B", "")
-    if blend == "add":
-        faded = expr(mat, unreal.MaterialExpressionMultiply, -950, 50)
-        link(rgb, faded, "A")
-        link(vc, faded, "B", "A")
-        lit = expr(mat, unreal.MaterialExpressionMultiply, -800, 50)
-        link(faded, lit, "A")
-        link(intensity, lit, "B")
-        to_prop(lit, unreal.MaterialProperty.MP_EMISSIVE_COLOR)
-    elif blend == "alpha":
-        lit = expr(mat, unreal.MaterialExpressionMultiply, -800, 0)
-        link(rgb, lit, "A")
-        link(intensity, lit, "B")
-        to_prop(lit, unreal.MaterialProperty.MP_EMISSIVE_COLOR)
-        alpha = expr(mat, unreal.MaterialExpressionMultiply, -800, 250)
-        link(base, alpha, "A", "A")
-        link(vc, alpha, "B", "A")
-        to_prop(alpha, unreal.MaterialProperty.MP_OPACITY)
-    elif blend == "darken":
-        faded = expr(mat, unreal.MaterialExpressionMultiply, -950, 50)
-        link(rgb, faded, "A")
-        link(vc, faded, "B", "A")
-        inv = expr(mat, unreal.MaterialExpressionOneMinus, -800, 50)
-        link(faded, inv, "")
-        to_prop(inv, unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+    vc = expr(mat, unreal.MaterialExpressionVertexColor, -1400, 300)
+    pins = [("First", texture_param(mat, "Base", -1400, 0, coordinate(0, 0)), "RGBA"), ("Colour", vc, ""), ("Alpha", vc, "A"),
+            ("Tint", vec_param(mat, "Tint", (1.0, 1.0, 1.0, 1.0), -1400, 500), "RGBA"), ue2_srgb(mat, -1400, 650)]
+    if not on_top:
+        pins += [("Following", texture_param(mat, "Base", -1400, 150, coordinate(1, 150)), "RGBA"), ("Share", coordinate(2, 300), ""),
+                 ("Frames", scalar_param(mat, "Frames", 0.0, -1400, 450), "")]
+    # (the vertex colour is UE2's own: gamma values)
+    source = ("float4 TexA = First;\n" if on_top else "float4 TexA = lerp(First, Following, saturate(Frames * Share.x));\n") + (
+        "float3 TexG = U.T(TexA.rgb, SRGB, 1u);\nfloat4 Tone = float4(Colour, Alpha) * Tint;\nfloat3 S = saturate(TexG * Tone.rgb);\n")
+    if blend in ("mod", "darken"):
+        pins += [("Fog", ue2_fog(mat, -1100, 600), ""), ("Baked", ue2_global(mat, "Baked", -1100, 1400), "")]
+        covered = ("Covered", ue2_covered(mat, -1100, 1700, True), "")
+        code = UE2_GAMMA + source + "float3 F = %s;\nfloat3 Classic = U.L(saturate(F));\n" % (
+            "2.0 * lerp(0.5, lerp(Tone.rgb, TexG, Tone.a), 1.0 - Fog.a)" if blend == "mod" else "1.0 - S * Tone.a * (1.0 - Fog.a)")
+        if blend == "mod":
+            ue2_modulate_output(mat, code, pins, custom(mat, "UE2 not covered", "clip(0.5 - Covered);\nreturn 0.5;", 1, [covered], -300, 150))
+        else:
+            to_prop(custom(mat, "UE2 darken", code + "clip(0.5 - Covered);\nreturn lerp(Classic, F, Baked);", 3, pins + [covered], -800, 0),
+                    unreal.MaterialProperty.MP_EMISSIVE_COLOR)
     else:
-        mix = expr(mat, unreal.MaterialExpressionLinearInterpolate, -800, 50, const_a=1.0)
-        link(rgb, mix, "B")
-        link(vc, mix, "Alpha", "A")
-        to_prop(mix, unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+        pins.append(("Intensity", scalar_param(mat, "Intensity", 1.0, -1400, 750), ""))
+        if blend == "add":
+            code = source + "%sS *= Tone.a * saturate(Intensity);\nfloat3 Classic = U.L(TexG) * Tone.rgb * (Tone.a * Intensity);\n" % (
+                "clip(0.5 - Own.r);\n" if on_top else "Tone.a *= lerp(1.0, TexA.a, ByAlpha);\n")
+            if on_top:
+                pins += [("Own", scene_texture(mat, unreal.SceneTextureId.PPI_IS_FIRST_PERSON, -1400, 850), "")]
+            else:
+                code += "if (Screen < 0.5) Weight = -1.0;\n"
+                pins += [("Screen", scalar_param(mat, "Screen", 0.0, -1400, 850), ""), ("ByAlpha", scalar_param(mat, "ByAlpha", 0.0, -1400, 950), "")]
+            ue2_additive_output(mat, code, pins, not on_top)
+        else:
+            ue2_translucent_output(mat, source + "float4 Classic = float4(U.L(TexG) * Tone.rgb * Intensity, max(TexA.a, Solid) * Tone.a);\n"
+                                   "Classic.a = lerp(Classic.a, step(0.5, Classic.a), Cut);\nPremultiplied = PremultipliedColor;",
+                                   pins + [("PremultipliedColor", scalar_param(mat, "Premultiplied", 0.0, -1400, 850), ""),
+                                           ("Solid", scalar_param(mat, "Solid", 0.0, -1400, 950), ""), ("Cut", scalar_param(mat, "Cut", 0.0, -1400, 1050), "")])
     finish_material(mat)
 
 
@@ -1043,26 +1454,11 @@ def build_sky_face_material():
     finish_material(mat)
 
 
-def build_ut2004_master(name, blend, unlit, two_sided):
-    """One base texture ("Base") with UT2004 TexScaler / TexRotator / TexPanner UVs and the parameters the
-    runtime content provider sets (Source/OpenUT2k4/ArenaRuntimeMaterials.cpp, same graph as the editor
-    importer's masters in Tools/ImportUT2004.py build_master). Two-sidedness cannot be changed on dynamic
-    instances in cooked builds, hence the _2S variants."""
-    mat = get_or_create_material(name, UT2004_MATERIAL_DIR)
-    mat.set_editor_property("blend_mode", blend)
-    mat.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_UNLIT if unlit
-                            else unreal.MaterialShadingModel.MSM_DEFAULT_LIT)
-    mat.set_editor_property("two_sided", two_sided)
-    if blend == unreal.BlendMode.BLEND_MASKED:
-        mat.set_editor_property("opacity_mask_clip_value", 0.5)
-    set_usages(mat)
+def ue2_uv(mat, tc=None):
+    """UE2 texture coordinates (tc: UV 0 of the mesh by default): TexScaler / TexRotator / TexPanner in one transform.
 
-    base = expr(mat, unreal.MaterialExpressionTextureSampleParameter2D, -900, 0, parameter_name="Base")
-    white = unreal.load_asset("/Engine/EngineResources/WhiteSquareTexture")
-    if white is not None:
-        base.set_editor_property("texture", white)
-    # uv' = (u a + v c + e, u b + v d + f) + frac(time * pan); UVTransform = (a, b, c, d), UVOffsetPan = (e, f, pan u, pan v)
-    tc = expr(mat, unreal.MaterialExpressionTextureCoordinate, -2100, 0)
+    uv' = (u a + v c + e, u b + v d + f) + frac(time * pan); UVTransform = (a, b, c, d), UVOffsetPan = (e, f, pan u, pan v)"""
+    tc = tc or expr(mat, unreal.MaterialExpressionTextureCoordinate, -2100, 0)
     xf = vec_param(mat, "UVTransform", (1.0, 0.0, 0.0, 1.0), -2100, 150)
     op = vec_param(mat, "UVOffsetPan", (0.0, 0.0, 0.0, 0.0), -2100, 350)
     u = expr(mat, unreal.MaterialExpressionComponentMask, -1850, -50, r=True, g=False, b=False, a=False)
@@ -1101,58 +1497,688 @@ def build_ut2004_master(name, blend, unlit, two_sided):
     uv = expr(mat, unreal.MaterialExpressionAdd, -1150, 150)
     link(off, uv, "A")
     link(pf, uv, "B")
-    link(uv, base, "UVs")
-    tint = vec_param(mat, "Tint", (1.0, 1.0, 1.0, 1.0), -900, -250)
-    color = expr(mat, unreal.MaterialExpressionMultiply, -600, -100)
-    link(base, color, "A", "RGB")
-    link(tint, color, "B", "RGB")
+    return uv
 
-    if unlit:
-        intensity = scalar_param(mat, "Intensity", 1.0, -900, 250)
-        em = expr(mat, unreal.MaterialExpressionMultiply, -400, 0)
-        link(color, em, "A")
-        link(intensity, em, "B")
-        to_prop(em, unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+
+def ue2_texture(mat, uv, x, y, mip=None, split=False):
+    """The surface's texture times "Tint" as UE2 gamma values (rgb) and its alpha (a). A MaterialSequence fades from
+    "Base" to "Base2" with "SeqBlend" (0 to 1). split: also returns the share of Base2 in it, which UE2 does not light."""
+    base = texture_param(mat, "Base", x - 300, y, uv, mip)
+    base2 = texture_param(mat, "Base2", x - 300, y + 250, uv, mip)
+    tint = vec_param(mat, "Tint", (1.0, 1.0, 1.0, 1.0), x - 300, y - 250)
+    blend = scalar_param(mat, "SeqBlend", 0.0, x - 300, y + 500)
+    srgb = ue2_srgb(mat, x - 300, y + 600)
+    code = UE2_GAMMA + """float4 t = lerp(float4(U.T(TexA.rgb, SRGB, 1u), TexA.a), float4(U.T(TexB.rgb, SRGB, 2u), TexB.a), Blend);
+return float4(saturate(t.rgb * U.G(TintColor)), t.a);"""
+    whole = custom(mat, "UE2 texture", code, 4, [("TexA", base, "RGBA"), ("TexB", base2, "RGBA"), ("Blend", blend, ""),
+                                                 ("TintColor", tint, ""), srgb], x, y)
+    if not split:
+        return whole
+    unlit = custom(mat, "UE2 next in the sequence", UE2_GAMMA + "return U.T(TexB.rgb, SRGB, 2u) * U.G(TintColor) * Blend * (1.0 - SeqLit);", 3,
+                   [("TexB", base2, "RGBA"), ("Blend", blend, ""), ("TintColor", tint, ""), srgb,
+                    ("SeqLit", scalar_param(mat, "SeqLit", 0.0, x - 300, y + 550), "")], x, y + 200)
+    return whole, unlit
+
+
+def ue2_detail(mat, uv, x, y):
+    """The detail texture of a texture or Shader as gamma values (rgb): UE2 multiplies the lit surface with 2 * detail, at any
+    distance. "DetailScale" = (u, v: repeats over the coordinates, 0: none; z 1: of the texture as "Base" shows it (uv), 0: of
+    the mesh, which is what a Shader uses whatever its diffuse texture does, 2: the mesh's second UV set, 3: a corner)."""
+    scale = vec_param(mat, "DetailScale", (0.0, 0.0, 0.0, 0.0), x - 900, y)
+    code = UE2_GAMMA + """if (Scale.x == 0.0)
+	return 0.5;
+const float2 At = (Scale.z > 2.5 ? 0.0 : Scale.z > 1.5 ? TC1 : lerp(TC, UV, Scale.z)) * Scale.xy;
+uint W, H;
+Tex.GetDimensions(W, H);
+// (UE2 filters it alike in all directions, which is what lets it vanish on floors; the bias is that of the upscaler, without
+// what it adds to sharpen)
+const float2 Px = DDX(At) * float2(W, H), Py = DDY(At) * float2(W, H);
+const float Mip = 0.5 * log2(max(max(dot(Px, Px), dot(Py, Py)), 1e-8)) + min(View.MaterialTextureMipBias + 0.3, 0.0);
+return U.T(Texture2DSampleLevel(Tex, TexSampler, At, Mip).rgb, SRGB, 128u);"""
+    return custom(mat, "UE2 detail", code, 3,
+                  [("Tex", texture_object(mat, "Detail", x - 350, y), ""), ("TC", expr(mat, unreal.MaterialExpressionTextureCoordinate, x - 900, y + 200), ""),
+                   ("TC1", expr(mat, unreal.MaterialExpressionTextureCoordinate, x - 900, y + 300, coordinate_index=1), ""), ("UV", uv, ""), ("Scale", scale, "RGBA"), ue2_srgb(mat, x - 350, y + 300)], x, y)
+
+
+UE2_LAYERS = 4  # textures besides "Base"
+UE2_OPS = 8
+
+
+def ue2_program(mat, tex, light, detail, x, y, tc=None, alpha=None, unlit=None, behind=False):
+    """A UE2 material with several stages (Shader, Combiner, TexEnvMap, ColorModifier...), calculated like UE2 did. The
+    runtime content provider compiles the material into a small program (ArenaMaterialProgram.*):
+
+    registers 0: "Base" (tex), 1-4: textures "Layer1".."Layer4", 5: "Cube", 6, 7: constants "Const0", "Const1", 8: the light (its alpha: alpha),
+    9: ones, 10-17: results of "Op0".."Op7", 18: zeros, 19: the detail texture. Op = (operation + 16 * alpha operation, A, B, mask register + 1,
+    negative: inverted). Operations 1, 2, 3: A * B * 1, 2, 4; 4: A + B * mask; 5: B - A; 6: lerp(A, B, mask);
+    7: B + B alpha * A; 8: A * mask; 9: A * B * 2, on an unlit surface (unlit) A * B. Alpha 0: A's, 1: B's, 2: the mask, 3: A * B, 4: A + B. "Output" = colour and alpha register, and (behind) that
+    of a second colour, the output "Behind", and the register + 1 of a third one, which is half of the output "Limit" (0: that is 1).
+
+    "LayerSource": coordinates of the layers, 0: UV 0 with "UVTransform<i>", "UVOffsetPan<i>"; 1: TexEnvMap, camera space, with the
+    same transform; 2: TexEnvMap, world space, which UE2 broke for flat textures: they show one corner; 3: like 0 with UV 1; 4: like 1,
+    projected. "CubeCamera": the cube map's space, 0: the world, 1: the camera, 2: a cube map without a TexEnvMap, whose direction are
+    the mesh's texture coordinates (u, v, 0). "CubeTurn<row>": the matrix of the modifiers around the cube map. The reflected view
+    direction is calculated per vertex, like UE2 did. (What modifiers do to reflections: ArenaMaterialProgram.cpp.)
+    tc: the coordinates to use instead of the mesh's. Returns the colour (rgb, gamma values) and alpha (a)."""
+    normal = ue2_normal(mat, x - 2700, y)
+    vertex = expr(mat, unreal.MaterialExpressionWorldPosition, x - 2700, y + 100,
+                  world_position_shader_offset=unreal.WorldPositionIncludedOffsets.WPT_CAMERA_RELATIVE_NO_OFFSETS)
+    world = expr(mat, unreal.MaterialExpressionVertexInterpolator, x - 2100, y)
+    link(custom(mat, "UE2 reflection", "return reflect(normalize(Pos), normalize(N));", 3, [("N", normal, ""), ("Pos", vertex, "")],
+                x - 2400, y), world)
+    view = custom(mat, "UE2 reflection in view space",
+                  "return float3(dot(R, ResolvedView.ViewRight), dot(R, ResolvedView.ViewUp), dot(R, ResolvedView.ViewForward));", 3,
+                  [("R", world, "")], x - 1900, y)
+    source = vec_param(mat, "LayerSource", (0.0, 0.0, 0.0, 0.0), x - 2100, y + 200)
+    tc1 = tc or expr(mat, unreal.MaterialExpressionTextureCoordinate, x - 2100, y + 450, coordinate_index=1)
+    tc = tc or expr(mat, unreal.MaterialExpressionTextureCoordinate, x - 2100, y + 400)
+    time = expr(mat, unreal.MaterialExpressionTime, x - 2100, y + 500)
+    pins = [("T0", tex, ""), ("Light", light, ""), ("Detail", detail, ""),
+            ("LightAlpha", alpha or expr(mat, unreal.MaterialExpressionConstant, x - 1300, y + 4600, r=1.0), ""),
+            ("Unlit", unlit or expr(mat, unreal.MaterialExpressionConstant, x - 1300, y + 4700, r=0.0), "")]
+    for i in range(1, UE2_LAYERS + 1):
+        yy = y + 600 + 350 * i
+        uv = custom(mat, "UE2 coordinates %d" % i, """if (Source > 1.5 && Source < 2.5)
+	return float3(0.0, 1.0, 0.0);
+if (Source < 0.5 || (Source > 2.5 && Source < 3.5))
+{
+	const float2 UV = Source > 2.5 ? TC1 : TC;
+	return float3(UV.x * Xf.xy + UV.y * Xf.zw + Off.xy + frac(T * Off.zw), 0.0);
+}
+const bool bProjected = Source > 3.5;
+const float Z = bProjected ? (abs(R.z) < 1e-4 ? 1e-4 : R.z) : R.z + 1.0;
+const float2 E = (R.x * Xf.xy + R.y * Xf.zw + (Off.xy + T * Off.zw) * Z) / (bProjected ? Z : 1.0);
+return float3(E.x, 1.0 - E.y, 0.0);""", 3,
+                    [("Source", source, "RGBA"[i - 1]), ("R", view, ""), ("TC", tc, ""), ("TC1", tc1, ""), ("T", time, ""),
+                     ("Xf", vec_param(mat, "UVTransform%d" % i, (1.0, 0.0, 0.0, 1.0), x - 2100, yy), "RGBA"),
+                     ("Off", vec_param(mat, "UVOffsetPan%d" % i, (0.0, 0.0, 0.0, 0.0), x - 2100, yy + 150), "RGBA")], x - 1700, yy)
+        pins.append(("T%d" % i, texture_param(mat, "Layer%d" % i, x - 1300, yy, mask(mat, uv, "rg", x - 1500, yy)), "RGBA"))
+    cube_uv = custom(mat, "UE2 cube map", """if (Space > 1.5)
+	return float3(TC, 0.0);
+if (Space > 0.5)
+	return R.x * M0 + R.y * M1 + R.z * M2 + float3(M2.xy, 0.0);
+float3 World = dot(R, M0) * ResolvedView.ViewRight + dot(R, M1) * ResolvedView.ViewUp + dot(R, M2) * ResolvedView.ViewForward;
+if (""" + ue2_kind("P") + """ == 5u) // (the world of the sky zone)
+	World += 2.0 * cross(Turn.xyz, cross(Turn.xyz, World) + Turn.w * World);
+return World;""", 3,
+                     [("R", view, ""), ("TC", tc, ""), ("Space", scalar_param(mat, "CubeCamera", 0.0, x - 2100, y + 2400), ""),
+                      ("P", ue2_data(mat, 1, x - 2100, y + 2500), "RGBA"), ("Turn", ue2_global(mat, "SkyTurn", x - 2100, y + 2600), "")]
+                     + [("M%d" % i, vec_param(mat, "CubeTurn%d" % i, tuple(1.0 if k == i else 0.0 for k in range(3)) + (0.0,), x - 2400, y + 2400 + 100 * i), "")
+                        for i in range(3)], x - 1700, y + 2400)
+    cube = expr(mat, unreal.MaterialExpressionTextureSampleParameterCube, x - 1300, y + 2400, parameter_name="Cube")
+    default_cube = unreal.load_asset("/Engine/EngineResources/DefaultTextureCube")
+    if default_cube is not None:
+        cube.set_editor_property("texture", default_cube)
+    link(cube_uv, cube, "UVs")
+    pins += [("T5", cube, "RGBA"), ("K0", vec_param(mat, "Const0", (1.0, 1.0, 1.0, 1.0), x - 1300, y + 2600), "RGBA"),
+             ("K1", vec_param(mat, "Const1", (1.0, 1.0, 1.0, 1.0), x - 1300, y + 2800), "RGBA")]
+    pins += [("O%d" % i, vec_param(mat, "Op%d" % i, (0.0, 0.0, 0.0, 0.0), x - 1300, y + 3000 + 150 * i), "RGBA") for i in range(UE2_OPS)]
+    pins.append(("Out", vec_param(mat, "Output", (0.0, 0.0, 0.0, 0.0), x - 1300, y + 4300), "RGBA"))
+    pins.append(ue2_srgb(mat, x - 1300, y + 4500))
+    names = ["Layer%d" % i for i in range(1, UE2_LAYERS + 1)] + ["Cube"]
+    samples = "".join("R[%d] = float4(U.T(T%d.rgb, SRGB, %du), T%d.a);\n" % (i + 1, i + 1, UE2_SRGB[n], i + 1) for i, n in enumerate(names))
+    code = UE2_GAMMA + """float4 R[20];
+R[0] = T0;
+""" + samples + """R[6] = K0;
+R[7] = K1;
+R[8] = float4(Light.rgb, LightAlpha);
+R[9] = 1.0;
+R[10] = R[11] = R[12] = R[13] = R[14] = R[15] = R[16] = R[17] = R[18] = 0.0;
+R[19] = float4(Detail, 1.0);
+const float4 Ops[8] = { O0, O1, O2, O3, O4, O5, O6, O7 };
+for (int i = 0; i < 8; ++i)
+{
+	const int Code = int(Ops[i].x + 0.5), Op = Code & 15, AlphaOp = Code >> 4;
+	if (Op == 0)
+		break;
+	const float4 A = R[int(Ops[i].y + 0.5)], B = R[int(Ops[i].z + 0.5)];
+	float M = R[max(int(abs(Ops[i].w) + 0.5) - 1, 0)].a;
+	if (Ops[i].w < 0.0)
+		M = 1.0 - M;
+	float3 C;
+	if (Op <= 3)
+		C = A.rgb * B.rgb * (Op == 1 ? 1.0 : Op == 2 ? 2.0 : 4.0);
+	else if (Op == 4)
+		C = A.rgb + B.rgb * M;
+	else if (Op == 5)
+		C = B.rgb - A.rgb;
+	else if (Op == 6)
+		C = lerp(A.rgb, B.rgb, M);
+	else if (Op == 7)
+		C = B.rgb + B.a * A.rgb;
+	else if (Op == 9)
+		C = A.rgb * B.rgb * (2.0 - Unlit);
+	else
+		C = A.rgb * M;
+	R[10 + i] = float4(saturate(C), saturate(AlphaOp == 0 ? A.a : AlphaOp == 1 ? B.a : AlphaOp == 2 ? M : AlphaOp == 3 ? A.a * B.a : A.a + B.a));
+}
+""" + ("Behind = R[int(Out.z + 0.5)].rgb;\nLimit = Out.w > 0.5 ? min(R[int(Out.w - 0.5)].rgb * 2.0, 1.0) : 1.0;\n" if behind else "") + "return float4(R[int(Out.x + 0.5)].rgb, R[int(Out.y + 0.5)].a);"
+    program = custom(mat, "UE2 program", code, 4, pins, x, y)
+    if behind:
+        outputs = []
+        for name in ("Behind", "Limit"):
+            output = unreal.CustomOutput()
+            output.set_editor_property("output_name", name)
+            output.set_editor_property("output_type", unreal.CustomMaterialOutputType.CMOT_FLOAT3)
+            outputs.append(output)
+        program.set_editor_property("additional_outputs", outputs)
+    return program
+
+
+def build_ut2004_master(name, blend, two_sided, layered):
+    """A UE2 material: one texture with UE2 modifiers, or with layered several (ue2_program), UE2 light (ue2_light) and fog,
+    and the parameters the runtime content provider sets (Source/OpenUT2k4/ArenaRuntimeMaterials.cpp). blend: "opaque",
+    "masked" (alpha up to "MaskRef" is cut out, like in "translucent" and "additive"), "translucent" (alpha blending; scalar
+    "Premultiplied" 1: FB_AlphaModulate, 2: colour * alpha + light on top), "additive" (FB_Translucent; "Plain" 1:
+    OB_Translucent; "Brighten" 1: FB_Brighten, adds colour * alpha; with layers also what is drawn in passes: "Under" 1: 2 * Behind * scene
+    + colour, 2: (1 - Behind) * scene + colour), "modulate" (2 * texture * scene; "Darken" 1: scene * (1 - texture)).
+    Two-sidedness cannot be changed on dynamic instances in cooked builds, hence the _2S variants.
+
+    "Detail" is a detail texture (ue2_detail). Levels without baked light use "Base" alone with "Emissive", "EmissiveAlpha", "Roughness", "Specular" and UE5 lights;
+    on baked levels UE2's "UnlitSurface" and "GlowAlpha" (full brightness where the texture's alpha is set) apply. "SeqLit" 1: the
+    next item of a MaterialSequence is lit while it fades in (inside a Shader; UE2 does not light it on a bare surface).
+    "ParticleColor": the colour of a mesh particle, 2 x is multiplied with the finished material, and its alpha.
+    "WritesDepth" 1: a see-through material that covers what UE2 draws after it (ue2_covered)."""
+    mat = get_or_create_material(name, UT2004_MATERIAL_DIR)
+    modes = {"opaque": unreal.BlendMode.BLEND_OPAQUE, "masked": unreal.BlendMode.BLEND_MASKED,
+             "translucent": unreal.BlendMode.BLEND_ALPHA_COMPOSITE, "additive": unreal.BlendMode.BLEND_TRANSLUCENT,
+             "modulate": unreal.BlendMode.BLEND_MODULATE}
+    lit = blend in ("opaque", "masked", "translucent")
+    mat.set_editor_property("blend_mode", modes[blend])
+    if blend not in ("opaque", "masked"):
+        before_dof(mat)
+    mat.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_DEFAULT_LIT if lit
+                            else unreal.MaterialShadingModel.MSM_UNLIT)
+    mat.set_editor_property("two_sided", two_sided)
+    if blend == "masked":
+        mat.set_editor_property("opacity_mask_clip_value", 0.5)
+    elif blend != "opaque":
+        # (into the custom depth all of it is drawn, however transparent, see ue2_covered)
+        mat.set_editor_property("allow_translucent_custom_depth_writes", True)
+        mat.set_editor_property("opacity_mask_clip_value", 0.0)
+    set_usages(mat)
+
+    # "BaseUV" 1: the texture uses the mesh's second UV set (the second texture of a UE2 actor), 2: one corner everywhere
+    uv = ue2_uv(mat, custom(mat, "UE2 UV set", "return BaseUV > 1.5 ? 0.0 : BaseUV > 0.5 ? TC1 : TC;", 2,
+                            [("BaseUV", scalar_param(mat, "BaseUV", 0.0, -2600, -100), ""),
+                             ("TC", expr(mat, unreal.MaterialExpressionTextureCoordinate, -2600, 0), ""),
+                             ("TC1", expr(mat, unreal.MaterialExpressionTextureCoordinate, -2600, 100, coordinate_index=1), "")], -2350, 0))
+    tex, following = ue2_texture(mat, uv, -700, 0, split=True)
+    detail = ue2_detail(mat, uv, -900, -900)
+    light = ue2_light(mat, -900, 900)
+    unlit = scalar_param(mat, "UnlitSurface", 0.0, -900, 300)
+    program = tex
+    if layered:
+        full = custom(mat, "UE2 light or unlit", "return float4(lerp(Light.rgb, 1.0, UnlitSurface), Light.a);", 4,
+                      [("Light", light, ""), ("UnlitSurface", unlit, "")], -800, 900)
+        full_bright = custom(mat, "UE2 unlit", "return max(UnlitSurface, P0.x > 1.5 && P0.x < 2.5 ? 1.0 : 0.0);", 1,
+                             [("UnlitSurface", unlit, ""), ("P0", ue2_data(mat, 0, -1100, 1800), "RGBA")], -900, 1800)
+        program = ue2_program(mat, tex, full, detail, -800, 2500, alpha=ue2_vertex_alpha(mat, -900, 1700), unlit=full_bright,
+                              behind=blend == "additive")
     else:
-        to_prop(color, unreal.MaterialProperty.MP_BASE_COLOR)
-        to_prop(scalar_param(mat, "Roughness", 0.8, -600, 150), unreal.MaterialProperty.MP_ROUGHNESS)
-        to_prop(scalar_param(mat, "Specular", 0.3, -600, 250), unreal.MaterialProperty.MP_SPECULAR)
-        emissive = scalar_param(mat, "Emissive", 0.0, -600, 350)
-        # EmissiveAlpha: glow where the Base alpha is set (self-illumination masked by the diffuse alpha)
-        em_alpha = scalar_param(mat, "EmissiveAlpha", 0.0, -600, 450)
-        ea = expr(mat, unreal.MaterialExpressionMultiply, -500, 450)
-        link(base, ea, "A", "A")
-        link(em_alpha, ea, "B")
-        em_sum = expr(mat, unreal.MaterialExpressionAdd, -450, 380)
-        link(emissive, em_sum, "A")
-        link(ea, em_sum, "B")
-        em = expr(mat, unreal.MaterialExpressionMultiply, -400, 300)
-        link(color, em, "A")
-        link(em_sum, em, "B")
-        to_prop(em, unreal.MaterialProperty.MP_EMISSIVE_COLOR)
-    if blend in (unreal.BlendMode.BLEND_MASKED, unreal.BlendMode.BLEND_TRANSLUCENT):
-        opacity = scalar_param(mat, "Opacity", 1.0, -900, 400)
-        alpha = expr(mat, unreal.MaterialExpressionMultiply, -400, 450)
-        link(base, alpha, "A", "A")
-        link(opacity, alpha, "B")
-        to_prop(alpha, unreal.MaterialProperty.MP_OPACITY_MASK if blend == unreal.BlendMode.BLEND_MASKED
-                else unreal.MaterialProperty.MP_OPACITY)
+        # (the texture's own alpha, multiplied by the light's where there is light)
+        program = custom(mat, "UE2 texture alpha", "return float4(T.rgb, T.a * lerp(VA, 1.0, saturate(UnlitSurface)));", 4,
+                         [("T", tex, ""), ("VA", ue2_vertex_alpha(mat, -900, 1700), ""), ("UnlitSurface", unlit, "")], -800, 900)
+    particle = ("ParticleColor", vec_param(mat, "ParticleColor", (0.5, 0.5, 0.5, 1.0), -700, 2000), "RGBA")
+    pins = [("T", tex, ""), ("P", program, ""), ("Light", light, ""), ("UnlitSurface", unlit, ""),
+            ("GlowAlpha", scalar_param(mat, "GlowAlpha", 0.0, -700, 420), ""), ("Fog", ue2_fog(mat, -700, 1900), ""), particle]
+    # S: UE2's colour before fog and blending, Alpha: its alpha
+    shade = UE2_GAMMA + "float Baked = Light.a;\nfloat Alpha = lerp(T.a, P.a, Baked) * ParticleColor.a;\nfloat3 S = " + (
+        "P.rgb;\n" if layered else
+        "saturate(2.0 * Detail * saturate((T.rgb - Next) * lerp(Light.rgb, 1.0, saturate(UnlitSurface + GlowAlpha * T.a)) + Next));\n")
+    shade += "S = saturate(S * 2.0 * ParticleColor.rgb);\nT.rgb = saturate(T.rgb * 2.0 * ParticleColor.rgb);\n"
+    if not layered:
+        pins += [("Next", following, ""), ("Detail", detail, "")]
+    if blend not in ("opaque", "masked"):
+        pins += [("Covered", ue2_covered(mat, -700, 2400), ""), ("WritesDepth", scalar_param(mat, "WritesDepth", 0.0, -700, 2300), "")]
+    # (the pass that draws the custom depth is the one without scene textures; what is clearly see-through leaves every second
+    # pixel to what lies behind it, ue2_covered)
+    not_covered = """#if SCENE_TEXTURES_DISABLED
+clip(WritesDepth - 0.5);
+if (%s && ((uint(Parameters.SvPosition.x) + uint(Parameters.SvPosition.y)) & 1u) != 0u) clip(-1.0);
+#endif
+clip(0.5 - Covered);
+""" % ("Alpha < 0.75" if blend == "translucent" else "true")
+    if blend == "modulate":
+        pins.append(("Darken", scalar_param(mat, "Darken", 0.0, -700, 300), ""))
+        ue2_modulate_output(mat, shade + """S = lerp(T.rgb, S, Baked);
+float Fade = 1.0 - Fog.a * Baked;
+float3 F = Darken > 0.5 ? 1.0 - S * Fade : 2.0 * lerp(0.5, S, Fade);
+float3 Classic = U.L(F);""", pins, custom(mat, "UE2 not covered", shade + not_covered + "return 0.5;", 1, pins, -300, 150))
+        finish_material(mat)
+        return
+
+    pins += [("Emissive", scalar_param(mat, "Emissive", 0.0, -700, 350), ""), ("EmissiveAlpha", scalar_param(mat, "EmissiveAlpha", 0.0, -700, 450), "")]
+    shade += "float Glow = Emissive + EmissiveAlpha * T.a;\n"
+    if lit:
+        # (a see-through one is blended with what its shader gives, already multiplied by the opacity)
+        base = custom(mat, "UE2 base colour", UE2_GAMMA + "return U.L(saturate(T.rgb * (Baked > 0.5 ? 1.0 : 4.0 * Detail * ParticleColor.rgb)))"
+                      + (" * (Baked > 0.5 ? 1.0 : saturate(T.a * Opacity));" if blend == "translucent" else ";"), 3,
+                      [("T", tex, ""), ("Detail", detail, ""), ("Baked", ue2_global(mat, "Baked", -700, -200), ""), particle]
+                      + ([("Opacity", scalar_param(mat, "Opacity", 1.0, -700, 550), "")] if blend == "translucent" else []), -300, -300)
+        to_prop(base, unreal.MaterialProperty.MP_BASE_COLOR)
+        roughness = scalar_param(mat, "Roughness", 0.8, -700, 150)
+        if blend == "translucent":
+            to_prop(roughness, unreal.MaterialProperty.MP_ROUGHNESS)
+        else:
+            # A moving projector that UE2 multiplies with the texture of a BSP surface takes the colour at UV 0, 0 for all of
+            # it. On baked levels nothing uses metallic, roughness and ambient occlusion: they carry it (build_projector_material).
+            # Of other surfaces the first one tells when they are drawn (ue2_covered); sections of a mesh that come after a
+            # see-through one cover that, too (custom primitive data 7: + 0.25 if all solid ones do, else AfterThrough of theirs).
+            corner = texture_param(mat, "Base", -900, -500, expr(mat, unreal.MaterialExpressionConstant2Vector, -1100, -500, r=0.0, g=0.0),
+                                   expr(mat, unreal.MaterialExpressionConstant, -1100, -400, r=0.0))
+            carried = custom(mat, "UE2 texture corner", UE2_GAMMA + """float Bsp = %s == 1u ? Light.a : 0.0;
+const uint Order = %s;
+return lerp(float3(Order > 0u ? (Order + (max(frac(P1.w), AfterThrough) > 0.1 ? 1.0 : 0.0)) / 255.0 * Light.a : 0.0, Roughness, 1.0), U.T(Corner, SRGB, 1u), Bsp);""" % (ue2_kind("P1"), ue2_order("P1")), 3,
+                             [("Corner", corner, "RGB"), ("Roughness", roughness, ""), ("P1", ue2_data(mat, 1, -900, 150), "RGBA"),
+                              ("AfterThrough", scalar_param(mat, "AfterThrough", 0.0, -900, 250), ""),
+                              ("Light", light, ""), ue2_srgb(mat, -900, -200)], -500, 100)
+            for channel, prop in (("r", unreal.MaterialProperty.MP_METALLIC), ("g", unreal.MaterialProperty.MP_ROUGHNESS),
+                                  ("b", unreal.MaterialProperty.MP_AMBIENT_OCCLUSION)):
+                to_prop(mask(mat, carried, channel, -300, 150), prop)
+        # On baked levels the specular level, which nothing uses there, tells projectors and lights (build_projector_material)
+        # what kind of surface it is: custom primitive data 7 = 0 anything that moves, 1 BSP, 2 static mesh, 3 terrain,
+        # 4 takes no projectors, 5 the sky box, 8 a picture of its own (EArenaSurfaceKind); + 8 for unlit surfaces.
+        spec = custom(mat, "UE2 surface kind", """float Unlit = max(UnlitSurface, P0.x > 1.5 && P0.x < 2.5 ? 1.0 : 0.0);
+return lerp(Specular, %s, Light.a);""" % ue2_store_kind("float%s + 8.0 * Unlit" % ue2_kind("P1")), 1,
+                      [("Specular", scalar_param(mat, "Specular", 0.3, -700, 250), ""), ("UnlitSurface", unlit, ""),
+                       ("P0", ue2_data(mat, 0, -700, 700), "RGBA"), ("P1", ue2_data(mat, 1, -700, 800), "RGBA"), ("Light", light, "")], -300, 250)
+        to_prop(spec, unreal.MaterialProperty.MP_SPECULAR)
+    if blend in ("opaque", "masked"):
+        # (projectors read it, build_projector_material)
+        mat.set_editor_property("tangent_space_normal", False)
+        normal = expr(mat, unreal.MaterialExpressionVertexInterpolator, -700, 2600)
+        link(ue2_normal(mat, -900, 2600), normal)
+        to_prop(custom(mat, "UE2 surface normal", "return normalize(N) * Side;", 3,
+                       [("N", normal, ""), ("Side", expr(mat, unreal.MaterialExpressionTwoSidedSign, -700, 2700), "")], -300, 700), unreal.MaterialProperty.MP_NORMAL)
+        pins.append(("P1", ue2_data(mat, 1, -700, 2100), "RGBA"))
+        out = custom(mat, "UE2 shade", shade + """// (8: for a picture of its own, linear and without fog)
+return lerp(U.L(T.rgb) * Glow, """ + ue2_kind("P1") + """ == 8u ? U.L(S) : lerp(S, Fog.rgb, Fog.a), Baked);""", 3, pins, -300, 400)
+        to_prop(out, unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+        if blend == "masked":
+            alpha = custom(mat, "UE2 alpha test", "return lerp(T.a, P.a - MaskRef + 0.5, Light.a) * Opacity;", 1,
+                           [("T", tex, ""), ("P", program, ""), ("Light", light, ""), ("MaskRef", scalar_param(mat, "MaskRef", 0.5, -700, 600), ""),
+                            ("Opacity", scalar_param(mat, "Opacity", 1.0, -700, 550), "")], -300, 600)
+            to_prop(alpha, unreal.MaterialProperty.MP_OPACITY_MASK)
+    elif blend == "translucent":
+        pins += [("Opacity", scalar_param(mat, "Opacity", 1.0, -700, 550), ""),
+                 ("Premultiplied", scalar_param(mat, "Premultiplied", 0.0, -700, 650), ""),
+                 ("MaskRef", scalar_param(mat, "MaskRef", 0.0, -700, 600), "")]
+        out = custom(mat, "UE2 shade", shade + not_covered + """float a = saturate(Alpha * Opacity);
+clip(Baked > 0.5 && MaskRef > 0.0 ? Alpha - MaskRef : 1.0);
+// (the scene becomes this + scene * (1 - a). The target ends at 1 and so does what is blended into it: what isn't multiplied by its alpha
+// can't be made up for by a division)
+S = Premultiplied > 1.5 ? S * (1.0 - Fog.a) + Fog.rgb * (Fog.a * a) : Premultiplied > 0.5 ? S * (1.0 - Fog.a) : lerp(S, Fog.rgb, Fog.a) * a;
+float Seen = saturate(T.a * Opacity);
+return lerp(float4(U.L(T.rgb) * Glow * Seen, Seen), float4(S, a), Baked);""", 4, pins, -300, 400)
+        to_prop(mask(mat, out, "rgb", -100, 400), unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+        to_prop(mask(mat, out, "a", -100, 550), unreal.MaterialProperty.MP_OPACITY)
+    else:
+        pins += [("Intensity", scalar_param(mat, "Intensity", 1.0, -700, 550), ""), ("Plain", scalar_param(mat, "Plain", 0.0, -700, 600), ""),
+                 ("Brighten", scalar_param(mat, "Brighten", 0.0, -700, 650), ""),
+                 ("MaskRef", scalar_param(mat, "MaskRef", 0.0, -700, 600), "")]
+        opacity = custom(mat, "UE2 alpha test", shade + not_covered + "clip(Baked > 0.5 && MaskRef > 0.0 ? Alpha - MaskRef : 1.0);\nreturn 0.5;", 1, pins, -300, 150)
+        ue2_dual_output(mat, shade + """S *= lerp(1.0, Alpha, Brighten) * saturate(Intensity) * (1.0 - Fog.a);
+float3 Add = lerp(U.L(T.rgb) * Intensity * lerp(1.0, T.a, Brighten), S, Baked);
+float3 Mul = max(Brighten, Plain) > 0.5 ? 1.0 : 1.0 - S * Baked;""" + ("""
+if (Under > 0.5)
+{
+	float3 F = lerp(T.rgb, saturate(Behind * 2.0 * ParticleColor.rgb), Baked);
+	float Fade = 1.0 - Fog.a * Baked;
+	F = Under > 1.5 ? 1.0 - F * Fade : 2.0 * lerp(0.5, F, Fade);
+	Mul = lerp(U.L(F), min(F, 1.0), Baked);
+	// (what an earlier pass and the scene add up to ends at 1 before this one multiplies it; for more than 1 see ue2_modulate_output)
+	float3 End = lerp(Limit, 1.0, Fog.a);
+	Add = (select(End < 1.0, min(S, max(End - Scene * F, 0.0)), S) + max(F - 1.0, 0.0) * Scene) * Baked;
+}""" if layered else ""), pins + ([("Behind", program, "Behind"), ("Limit", program, "Limit"), ("Under", scalar_param(mat, "Under", 0.0, -700, 850), ""),
+                                                                ("Scene", scene_color(mat, -700, 750), "")] if layered else []), opacity)
+    finish_material(mat)
+
+
+UE2_TERRAIN_LAYERS = 20
+
+
+def build_terrain_master():
+    """UE2 terrain (Source/OpenUT2k4/ArenaTerrain.*): the textures "Layer0" to "Layer19" cover each other in this order, by
+    their alpha maps, four in each of "Weights0" to "Weights4" (r, g, b, a; "WeightMap" = scale and offset from the world
+    position to its coordinates); the first one is solid. "LayerU<i>", "LayerV<i>" make the texture coordinates from the world
+    position in centimetres. Every layer is lit by itself, like in UE2. "LayerCount": how many there are; "LayerSRGB": bit i is
+    set if layer i is an sRGB texture and not plain UE2 bytes."""
+    mat = get_or_create_material("M_ImportedTerrain", UT2004_MATERIAL_DIR)
+    mat.set_editor_property("blend_mode", unreal.BlendMode.BLEND_OPAQUE)
+    mat.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_DEFAULT_LIT)
+    light = ue2_light(mat, -900, 900)
+    pix = expr(mat, unreal.MaterialExpressionWorldPosition, -2000, 0,
+               world_position_shader_offset=unreal.WorldPositionIncludedOffsets.WPT_CAMERA_RELATIVE_NO_OFFSETS)
+    pins = [("P", local_position(mat, pix, -1700, 0), ""), ("Light", light, ""),
+            ("WeightMap", vec_param(mat, "WeightMap", (0.0, 0.0, 0.0, 0.0), -1700, 200), "RGBA"),
+            ("Count", scalar_param(mat, "LayerCount", 1.0, -1700, 400), ""), ("LayerSRGB", scalar_param(mat, "LayerSRGB", 0.0, -1700, 500), "")]
+    # from the top down, so that covered layers are not even sampled
+    code = UE2_GAMMA + """float2 At = P.xy * WeightMap.xy + WeightMap.zw;
+const float3 Px = DDX(P), Py = DDY(P);
+const uint Srgb = uint(LayerSRGB + 0.5);
+float Left = 1.0;
+float3 Own = 0.0;
+Lit = 0.0;
+"""
+    for i in reversed(range(UE2_TERRAIN_LAYERS)):
+        y = -3000 + 300 * i
+        pins += [("T%d" % i, texture_object(mat, "Layer%d" % i, -1300, y), ""),
+                 ("Ru%d" % i, vec_param(mat, "LayerU%d" % i, (0.001, 0.0, 0.0, 0.0), -1000, y), "RGBA"),
+                 ("Rv%d" % i, vec_param(mat, "LayerV%d" % i, (0.0, 0.001, 0.0, 0.0), -800, y), "RGBA")]
+        if i % 4 == 3:
+            k = i // 4
+            pins.append(("W%d" % k, texture_object(mat, "Weights%d" % k, -1300, y + 150), ""))
+            code += """float4 w%d = 0.0;
+BRANCH
+if (Count > %d.5 && Left > 0.002)
+	w%d = Texture2DSampleLevel(W%d, View.MaterialTextureBilinearClampedSampler, At, 0);
+""" % (k, max(i - 3, 0), k, k)
+        weight = "w%d.%s" % (i // 4, "xyzw"[i % 4]) if i else "1.0"
+        code += """BRANCH
+if (Count > %d.5 && Left * %s > 0.002)
+{
+	float3 c = Texture2DSampleGrad(T%d, View.MaterialTextureBilinearWrapedSampler, float2(dot(Ru%d.xyz, P) + Ru%d.w, dot(Rv%d.xyz, P) + Rv%d.w),
+		float2(dot(Ru%d.xyz, Px), dot(Rv%d.xyz, Px)), float2(dot(Ru%d.xyz, Py), dot(Rv%d.xyz, Py))).rgb;
+	c = (Srgb >> %du & 1u) != 0u ? U.G(c) : c;
+	Own += c * (Left * %s);
+	Lit += saturate(c * Light.rgb) * (Left * %s);
+	Left *= 1.0 - %s;
+}
+""" % ((i, weight) + (i,) * 10 + (weight,) * 3) if i else """{
+	float3 c = Texture2DSampleGrad(T0, View.MaterialTextureBilinearWrapedSampler, float2(dot(Ru0.xyz, P) + Ru0.w, dot(Rv0.xyz, P) + Rv0.w),
+		float2(dot(Ru0.xyz, Px), dot(Rv0.xyz, Px)), float2(dot(Ru0.xyz, Py), dot(Rv0.xyz, Py))).rgb;
+	c = (Srgb & 1u) != 0u ? U.G(c) : c;
+	Own += c * Left;
+	Lit += saturate(c * Light.rgb) * Left;
+}
+"""
+    layers = custom(mat, "UE2 terrain layers", code + "return Own;", 3, pins, -400, 0)
+    lit = unreal.CustomOutput()
+    lit.set_editor_property("output_name", "Lit")
+    lit.set_editor_property("output_type", unreal.CustomMaterialOutputType.CMOT_FLOAT3)
+    layers.set_editor_property("additional_outputs", [lit])
+    to_prop(custom(mat, "UE2 base colour", UE2_GAMMA + "return U.L(Own);", 3, [("Own", layers, "return")], -100, -200), unreal.MaterialProperty.MP_BASE_COLOR)
+    to_prop(expr(mat, unreal.MaterialExpressionConstant, -100, -50, r=0.8), unreal.MaterialProperty.MP_ROUGHNESS)
+    to_prop(custom(mat, "UE2 surface kind", "return lerp(0.3, %s, Light.a);" % ue2_store_kind("float" + ue2_kind("P1")), 1,
+                   [("P1", ue2_data(mat, 1, -400, 300), "RGBA"), ("Light", light, "")], -100, 100), unreal.MaterialProperty.MP_SPECULAR)
+    to_prop(custom(mat, "UE2 shade", "return lerp(Lit, Fog.rgb, Fog.a) * Light.a;", 3,
+                   [("Lit", layers, "Lit"), ("Light", light, ""), ("Fog", ue2_fog(mat, -400, 1900), "")], -100, 250),
+            unreal.MaterialProperty.MP_EMISSIVE_COLOR)
     finish_material(mat)
 
 
 def build_ut2004_masters():
     if not EAL.does_directory_exist(UT2004_MATERIAL_DIR):
         EAL.make_directory(UT2004_MATERIAL_DIR)
-    specs = [
-        ("M_ImportedOpaque", unreal.BlendMode.BLEND_OPAQUE, False),
-        ("M_ImportedMasked", unreal.BlendMode.BLEND_MASKED, False),
-        ("M_ImportedTranslucent", unreal.BlendMode.BLEND_TRANSLUCENT, False),
-        ("M_ImportedAdditive", unreal.BlendMode.BLEND_ADDITIVE, True),
-        ("M_ImportedModulate", unreal.BlendMode.BLEND_MODULATE, True),
-    ]
-    for name, blend, unlit in specs:
-        build_ut2004_master(name, blend, unlit, False)
-        build_ut2004_master(name + "_2S", blend, unlit, True)
+    build_terrain_master()
+    for blend in ("opaque", "masked", "translucent", "additive", "modulate"):
+        for layered in (False, True):
+            name = "M_Imported" + blend.capitalize() + ("Layers" if layered else "")
+            build_ut2004_master(name, blend, False, layered)
+            build_ut2004_master(name + "_2S", blend, True, layered)
+
+# Where a projector's rays meet the scene, in the space of the mesh that encloses its volume. Pix / PixDepth: this pixel of
+# that mesh, camera relative.
+def projected_position(mat, x, y):
+    pix = expr(mat, unreal.MaterialExpressionWorldPosition, x - 400, y,
+               world_position_shader_offset=unreal.WorldPositionIncludedOffsets.WPT_CAMERA_RELATIVE_NO_OFFSETS)
+    pos = custom(mat, "Scene position", "return Pix * (Depth / max(PixDepth, 1.0));", 3,
+                 [("Pix", pix, ""), ("Depth", expr(mat, unreal.MaterialExpressionSceneDepth, x - 400, y + 100), ""),
+                  ("PixDepth", expr(mat, unreal.MaterialExpressionPixelDepth, x - 400, y + 200), "")], x - 200, y)
+    return local_position(mat, pos, x, y)
+
+
+def local_position(mat, pos, x, y):
+    local = expr(mat, unreal.MaterialExpressionTransformPosition, x, y,
+                 transform_source_type=unreal.MaterialPositionTransformSource.TRANSFORMPOSSOURCE_TRANSLATED_WORLD,
+                 transform_type=unreal.MaterialPositionTransformSource.TRANSFORMPOSSOURCE_LOCAL)
+    link(pos, local)
+    return local
+
+
+def scene_texture(mat, which, x, y):
+    return expr(mat, unreal.MaterialExpressionSceneTexture, x, y, scene_texture_id=which)
+
+
+def projector_direction(mat, x, y):
+    """The direction a projector shines in: the x axis of its component."""
+    axis = expr(mat, unreal.MaterialExpressionTransform, x, y,
+                transform_source_type=unreal.MaterialVectorCoordTransformSource.TRANSFORMSOURCE_LOCAL,
+                transform_type=unreal.MaterialVectorCoordTransform.TRANSFORM_WORLD)
+    link(expr(mat, unreal.MaterialExpressionConstant3Vector, x - 200, y, constant=unreal.LinearColor(1, 0, 0, 0)), axis)
+    return axis
+
+
+# How much a surface that faces the projector gets, "Facing" (1 with bProjectOnBackfaces): the cosine on BSP and terrain (on
+# static meshes, too, but at the corners of the triangles: ArenaProjectors.cpp). On meshes that move UE2 looks vectors up in a
+# cube map that also depend on where the camera looks.
+UE2_FACING = """float3 N = normalize(Normal), D = normalize(Dir);
+float Facing = -dot(N, D);
+if (Backfaces > 0.5) Facing = bMesh || Facing > 0.0 ? 1.0 : 0.0;
+else if (bMesh && Facing > 0.0)
+{
+	float3 V = N + ResolvedView.ViewForward;
+	float Along = dot(V, D);
+	Facing /= sqrt(max(Facing * Facing + dot(V, V) - Along * Along, 1e-6));
+}
+Facing = saturate(Facing);
+"""
+
+# Whether the surface at the pixel takes the projector ("Takes"; kinds of surfaces: see build_ut2004_master)
+UE2_RECEIVES = """float Code = %s;
+if (Code < 0.0 || Code > 15.0) Code = 0.0;
+bool bUnlit = Code >= 8.0;
+if (bUnlit) Code -= 8.0;
+bool bMesh = Code < 0.5 || Code == 2.0 || Code == 6.0;
+float Takes = Code < 0.5 ? Receivers.r : Code == 1.0 ? Receivers.g : Code == 2.0 || Code == 6.0 ? Receivers.b : Code == 3.0 ? Receivers.a : 0.0;
+if (bUnlit && !bMesh && OnUnlit < 0.5) Takes = 0.0;
+""" % ue2_stored_kind("Spec.r") + UE2_FACING + "Takes *= Facing;\n"
+
+
+def projector_receiver(mat, x, y):
+    return [("Spec", scene_texture(mat, unreal.SceneTextureId.PPI_STORED_SPECULAR, x - 600, y), ""),
+            ("Normal", mask(mat, scene_texture(mat, unreal.SceneTextureId.PPI_WORLD_NORMAL, x - 600, y + 200), "rgb", x - 400, y + 200), ""),
+            ("Dir", projector_direction(mat, x - 400, y + 300), ""),
+            ("Receivers", vec_param(mat, "Receivers", (1.0, 1.0, 1.0, 1.0), x - 600, y + 400), "RGBA"),
+            ("Backfaces", scalar_param(mat, "Backfaces", 0.0, x - 600, y + 600), ""),
+            ("OnUnlit", scalar_param(mat, "OnUnlit", 0.0, x - 600, y + 700), "")]
+
+
+def build_projector_material(name, blend, geometry, layered=False, marks=False):
+    """A UE2 Projector (Source/OpenUT2k4/ArenaProjectors.*). geometry: drawn on a copy of the level's surfaces it hits, in the
+    projector's own space (x along the projection, centimetres); UV 0 = how much the surface gets, 1: calculate that from the
+    normal, UV 1 = (1 for terrain, which UE2 takes for white; 1 for a surface that blends and so is not in the depth buffer,
+    but has a place in the drawing order).
+    marks: the same for many projectors at once (UArenaMarksComponent). The triangles are in the world, with the direction of
+    their projector as the colour (-1..1 as 0..1). UV 0 = how much the surface gets, when the mark came (real time); UV 1 = 1 for terrain
+    + 2 for a surface that blends + 4 to calculate how much it gets, how much of the mark comes per second; UV 2 = y, z and
+    UV 3 x in the projector's space, when the mark ends (game time; it fades out during the last second).
+    Else on what is in the depth buffer inside a box: a cube of
+    half size 1 with the projector's rotation, scaled; "BoxExtent", "BoxCentre" place it in the projector's space.
+
+    "ProjSize" = (half width, half height at the projector, their growth per centimetre); "ProjRange" = (length, texels per
+    centimetre at the projector, fading along the projection: 0 none, 1 linear like Engine.GRADIENT_Fade, 2 by the alpha of
+    "Gradient"; 1: only within the texture's square and the length); "ProjShift" = what is added to u, v. "MaterialOp": how the texture is combined with the
+    surface's own: 0 it is not, 1 modulate, 2 alpha blend, 3 add, which UE2 shows as the texture alone. blend: how the result
+    goes into the picture. All measured in UT2004."""
+    mat = get_or_create_material(name, UT2004_MATERIAL_DIR)
+    mat.set_editor_property("blend_mode", {"modulate": unreal.BlendMode.BLEND_MODULATE, "add": unreal.BlendMode.BLEND_ADDITIVE,
+                                           "alpha": unreal.BlendMode.BLEND_TRANSLUCENT}[blend])
+    before_dof(mat)
+    mat.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_UNLIT)
+    mat.set_editor_property("disable_depth_test", not geometry)
+    mat.set_editor_property("two_sided", geometry)
+    if not marks:  # (a component of its own draws them)
+        set_usages(mat)
+    size = vec_param(mat, "ProjSize", (100.0, 100.0, 0.0, 0.0), -3000, 300)
+    span = vec_param(mat, "ProjRange", (1000.0, 1.0, 0.0, 0.0), -3000, 500)
+    scene_depth = expr(mat, unreal.MaterialExpressionSceneDepth, -3000, 700)
+    if geometry:
+        pix = expr(mat, unreal.MaterialExpressionWorldPosition, -3400, 0,
+                   world_position_shader_offset=unreal.WorldPositionIncludedOffsets.WPT_CAMERA_RELATIVE_NO_OFFSETS)
+        def coords(index):
+            return expr(mat, unreal.MaterialExpressionTextureCoordinate, -3400, 200 + 100 * index, coordinate_index=index)
+        pos = custom(mat, "Projector space", "return float3(X.x, YZ);", 3, [("YZ", coords(2), ""), ("X", coords(3), "")], -3000, 0) if marks \
+            else local_position(mat, pix, -3000, 0)
+        # (towards the camera along the view ray: the picture stays the same, the depth test passes)
+        to_prop(custom(mat, "Towards the camera", "return Pos * -0.002;", 3, [("Pos", pix, "")], -300, 700),
+                unreal.MaterialProperty.MP_WORLD_POSITION_OFFSET)
+    else:
+        pix = None
+        box = projected_position(mat, -3400, 0)
+        pos = custom(mat, "Projector space", "return Pos * Extent.xyz + Centre.xyz;", 3,
+                     [("Pos", box, ""), ("Extent", vec_param(mat, "BoxExtent", (1.0, 1.0, 1.0, 0.0), -3400, 300), ""),
+                      ("Centre", vec_param(mat, "BoxCentre", (0.0, 0.0, 0.0, 0.0), -3400, 500), "")], -3000, 0)
+    # u, v: 0..1 over the texture; z: 1 inside the projector; w: mip level (pixel size over texel size on the surface)
+    proj = custom(mat, "Project", """float2 Half = max(Size.xy + Size.zw * max(Pos.x, 0.0), 0.01);
+float2 UV = float2(0.5, 0.5) + float2(Pos.y, -Pos.z) * 0.5 / Half + Shift.xy;
+float Inside = Range.w < 0.5 || (Pos.x >= 0.0 && Pos.x <= Range.x && all(UV >= 0.0) && all(UV <= 1.0)) ? 1.0 : 0.0;
+float Pixel = Depth * ResolvedView.ClipToView[0][0] * 2.0 * ResolvedView.ViewSizeAndInvSize.z;
+return float4(UV, Inside, log2(max(Pixel * Range.y * Size.x / Half.x, 1.0)));""", 4,
+                  [("Pos", pos, ""), ("Size", size, "RGBA"), ("Range", span, "RGBA"), ("Depth", scene_depth, ""),
+                   ("Shift", vec_param(mat, "ProjShift", (0.0, 0.0, 0.0, 0.0), -3000, 600), "")], -2700, 0)
+    flat = mask(mat, proj, "rg", -2400, 0)
+    tex = ue2_texture(mat, ue2_uv(mat, flat), -700, 0, None if geometry else mask(mat, proj, "a", -2400, 200))
+    if layered:
+        ones = expr(mat, unreal.MaterialExpressionConstant4Vector, -1000, 2300, constant=unreal.LinearColor(1, 1, 1, 1))
+        half = expr(mat, unreal.MaterialExpressionConstant3Vector, -1000, 2400, constant=unreal.LinearColor(0.5, 0.5, 0.5, 0))
+        tex = ue2_program(mat, tex, ones, half, -800, 2500, flat)
+    # the gradient texture runs along the projection
+    along = custom(mat, "Gradient UV", "return float3(0.0, saturate(Pos.x / Range.x), 0.0);", 3,
+                   [("Pos", pos, ""), ("Range", span, "RGBA")], -2700, 900)
+    gradient = texture_param(mat, "Gradient", -2300, 900, mask(mat, along, "rg", -2500, 900),
+                             expr(mat, unreal.MaterialExpressionConstant, -2500, 1000, r=0.0))
+    pins = [("T", tex, ""), ("P", proj, ""), ("Pos", pos, ""), ("Grad", gradient, "A"), ("Range", span, "RGBA"),
+            ("MaterialOp", scalar_param(mat, "MaterialOp", 0.0, -700, 500), ""),
+            ("Surface", scene_texture(mat, unreal.SceneTextureId.PPI_STORED_BASE_COLOR, -700, 600), ""),
+            ("Fog", ue2_fog(mat, -700, 1700, not geometry), "")]
+    if geometry:
+        pins += [("UV0", expr(mat, unreal.MaterialExpressionTextureCoordinate, -1000, 1100), ""),
+                 ("UV1", expr(mat, unreal.MaterialExpressionTextureCoordinate, -1000, 1200, coordinate_index=1), ""),
+                 ("Normal", expr(mat, unreal.MaterialExpressionVertexNormalWS, -1000, 1300), ""),
+                 ("Dir", custom(mat, "Its direction", "return normalize(C * 2.0 - 1.0);", 3,
+                                [("C", expr(mat, unreal.MaterialExpressionVertexColor, -1200, 1400), "")], -1000, 1400) if marks
+                  else projector_direction(mat, -1000, 1400), ""),
+                 ("Pix", pix, ""), ("Depth", scene_depth, ""), ("Covered", ue2_covered(mat, -700, 2700), "")]
+        code = """bool bMesh = true;
+float Backfaces = 0.0;
+""" + UE2_FACING + ("""uint Flags = uint(UV1.x + 0.5);
+float2 Got = float2(UV0.x, (Flags >> 2) & 1u), White = float2(Flags & 1u, (Flags >> 1) & 1u);
+""" if marks else "float2 Got = UV0, White = UV1;\n") + """float Takes = Got.y > 0.5 ? Facing : saturate(Got.x);
+// only where this surface is what the picture shows (not what stands in front of it or shows through its holes)
+float Own = dot(Pix, ResolvedView.ViewForward);
+if (White.y < 0.5 ? abs(Depth - Own) > 0.5 + 0.001 * Own : Covered > 0.5) Takes = 0.0;
+float3 M = White.x > 0.5 ? 1.0 : U.G(Surface.rgb);
+float Op = MaterialOp;
+"""
+        if marks:
+            pins.append(("UV3", coords(3), ""))
+            code += "Takes *= saturate((ResolvedView.RealTime - UV0.y) * UV1.y) * saturate(UV3.y - ResolvedView.GameTime);\n"
+    else:
+        pins += projector_receiver(mat, -700, 900) + [("Box", box, "")]
+        pins += [("Corner" + c, scene_texture(mat, which, -700, 1500), "") for c, which in (
+            ("R", unreal.SceneTextureId.PPI_METALLIC), ("G", unreal.SceneTextureId.PPI_ROUGHNESS), ("B", unreal.SceneTextureId.PPI_MATERIAL_AO))]
+        # (a projector that moves: of a BSP surface it has the texture's corner, terrain gets its texture as it is)
+        code = UE2_RECEIVES + """if (any(abs(Box) > 1.0)) Takes = 0.0;
+float3 M = Code == 1.0 ? float3(CornerR.r, CornerG.r, CornerB.r) : U.G(Surface.rgb);
+float Op = Code == 3.0 ? 0.0 : MaterialOp;
+"""
+    code = UE2_GAMMA + code + """float Alpha = T.a;
+float3 S = T.rgb;
+if (Op > 1.5 && Op < 2.5) S = lerp(M, S, Alpha);
+else if (Op > 0.5 && Op < 1.5) S = saturate(2.0 * M * S);
+if (Op > 0.5) Alpha = 1.0;
+Takes *= P.z * (Range.z > 1.5 ? Grad : Range.z > 0.5 ? saturate(1.0 - Pos.x / Range.x) : 1.0);
+"""
+    if blend == "modulate":
+        ue2_modulate_output(mat, code + "float3 F = 2.0 * lerp(0.5, S, Takes * (1.0 - Fog.a)), Classic = F;\nfloat Baked = 1.0;", pins)
+    elif blend == "add":
+        out = custom(mat, "UE2 project", code + "return S * Takes * (1.0 - Fog.a);", 3, pins, -300, 0)
+        to_prop(out, unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+    else:
+        out = custom(mat, "UE2 project", code + "return float4(lerp(S, Fog.rgb, Fog.a), saturate(Takes * Alpha));", 4, pins, -300, 0)
+        to_prop(mask(mat, out, "rgb", -100, 0), unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+        to_prop(mask(mat, out, "a", -100, 150), unreal.MaterialProperty.MP_OPACITY)
+    finish_material(mat)
+
+
+def build_projector_materials():
+    for blend in ("modulate", "add", "alpha"):
+        for layered in (False, True):
+            build_projector_material("M_ArenaProjector" + blend.capitalize() + ("Layers" if layered else ""), blend, False, layered)
+            build_projector_material("M_ArenaProjected" + blend.capitalize() + ("Layers" if layered else ""), blend, True, layered)
+            build_projector_material("M_ArenaMark" + blend.capitalize() + ("Layers" if layered else ""), blend, True, layered, True)
+    build_pawn_shadow_material()
+    build_dynamic_light_material()
+    build_ue2_picture_material()
+
+
+def build_pawn_shadow_material():
+    """UE2's ShadowProjector (Source/OpenUT2k4/ArenaProjectors.*): what is in the depth buffer inside a box around it gets the
+    shadow of a player or vehicle, black, fading out linearly along the projection. "Shape": the actor as the light sees it,
+    white on black (FArenaSilhouette draws it). The other parameters like build_projector_material's."""
+    mat = get_or_create_material("M_ArenaPawnShadow", UT2004_MATERIAL_DIR)
+    mat.set_editor_property("blend_mode", unreal.BlendMode.BLEND_MODULATE)
+    before_dof(mat)
+    mat.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_UNLIT)
+    mat.set_editor_property("disable_depth_test", True)
+    set_usages(mat)
+    box = projected_position(mat, -3400, 0)
+    pos = custom(mat, "Projector space", "return Pos * Extent.xyz + Centre.xyz;", 3,
+                 [("Pos", box, ""), ("Extent", vec_param(mat, "BoxExtent", (1.0, 1.0, 1.0, 0.0), -3400, 300), ""),
+                  ("Centre", vec_param(mat, "BoxCentre", (0.0, 0.0, 0.0, 0.0), -3400, 500), "")], -3000, 0)
+    span = vec_param(mat, "ProjRange", (1000.0, 1.0, 0.0, 0.0), -3000, 500)
+    # u, v: 0..1 over the texture; z: how much of the shadow is left here
+    proj = custom(mat, "Project", """float2 Half = max(Size.xy + Size.zw * max(Pos.x, 0.0), 0.01);
+float2 UV = float2(0.5, 0.5) + float2(Pos.y, -Pos.z) * 0.5 / Half;
+float Inside = Pos.x >= 0.0 && all(UV >= 0.0) && all(UV <= 1.0) && all(abs(Box) <= 1.0) ? 1.0 : 0.0;
+return float3(UV, Inside * saturate(1.0 - Pos.x / Range.x));""", 3,
+                  [("Pos", pos, ""), ("Size", vec_param(mat, "ProjSize", (100.0, 100.0, 0.0, 0.0), -3000, 300), "RGBA"),
+                   ("Range", span, "RGBA"), ("Box", box, "")], -2700, 0)
+    shape = texture_param(mat, "Shape", -2300, 0, mask(mat, proj, "rg", -2500, 0), expr(mat, unreal.MaterialExpressionConstant, -2500, 200, r=0.0))
+    pins = [("P", proj, ""), ("Shape", shape, "R"), ("Darkness", scalar_param(mat, "Darkness", 1.0, -700, 500), ""),
+            ("Fog", ue2_fog(mat, -700, 1700, True), "")]
+    pins += projector_receiver(mat, -700, 900)
+    code = UE2_RECEIVES + "return 1.0 - Shape * P.z * Takes * Darkness * (1.0 - Fog.a);"
+    to_prop(custom(mat, "UE2 shadow", code, 3, pins, -300, 0), unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+    finish_material(mat)
+
+
+def build_dynamic_light_material():
+    """A UE2 light that moves or appears during the game (rocket, flag, explosion), on the level's BSP: drawn on the inside of a
+    unit sphere scaled to the light's radius. "LightColor": its colour * brightness (1 = 255); "Quadratic" 1:
+    LE_QuadraticNonIncidence.
+
+    UE2 draws the lit surfaces again: S + scene * (1 - S), S = the texture without its detail texture * a light spot whose
+    brightness falls off linearly along the surface (measured in UT2004; spotlights have none). It does not matter which side
+    of a surface the light is on, so that it also shines through walls. Meshes and terrain are lit per vertex (ue2_light)."""
+    mat = get_or_create_material("M_ArenaDynamicLight", UT2004_MATERIAL_DIR)
+    mat.set_editor_property("disable_depth_test", True)
+    set_usages(mat)
+    pins = [("Pos", projected_position(mat, -1500, 0), ""), ("LightColor", vec_param(mat, "LightColor", (1.0, 1.0, 1.0, 1.0), -700, 300), ""),
+            ("Quadratic", scalar_param(mat, "Quadratic", 0.0, -700, 500), ""),
+            ("Surface", scene_texture(mat, unreal.SceneTextureId.PPI_STORED_BASE_COLOR, -700, 600), ""),
+            ("Fog", ue2_fog(mat, -700, 1700, True), ""),
+            ("Spec", scene_texture(mat, unreal.SceneTextureId.PPI_STORED_SPECULAR, -1300, 900), "")]
+    normal = expr(mat, unreal.MaterialExpressionTransform, -900, 1100,
+                  transform_source_type=unreal.MaterialVectorCoordTransformSource.TRANSFORMSOURCE_WORLD,
+                  transform_type=unreal.MaterialVectorCoordTransform.TRANSFORM_LOCAL)
+    link(mask(mat, scene_texture(mat, unreal.SceneTextureId.PPI_WORLD_NORMAL, -1300, 1100), "rgb", -1100, 1100), normal)
+    pins.append(("Normal", normal, ""))
+    ue2_dual_output(mat, UE2_GAMMA + """float Kind = %s;
+float3 N = normalize(Normal);
+float Height = -dot(N, Pos);
+float Light = 0.0;
+if (Kind == 1.0 && dot(Pos, Pos) < 1.0)
+{
+	float Edge = sqrt(max(1.0 - Height * Height, 1e-4));
+	Light = (Quadratic > 0.5 ? 1.575 * Edge : 3.17 * sqrt(1.0 - abs(Height))) * max(1.0 - length(Pos + N * Height) / (0.952 * Edge), 0.0);
+}
+float3 Add = saturate(U.G(Surface.rgb) * LightColor.rgb * Light) * (1.0 - Fog.a);
+float3 Mul = 1.0 - Add;""" % ue2_stored_kind("Spec.r"), pins)
+    finish_material(mat)
+
 
 # =============================================================================
 # Maps
@@ -1205,9 +2231,10 @@ def main():
         ("glow material", build_glow_material),
         ("sprite material", lambda: build_sprite_material("M_ArenaSprite", False)),
         ("sprite alpha material", lambda: build_sprite_material("M_ArenaSpriteAlpha", True)),
-        ("particle materials", lambda: [build_particle_material("M_ArenaParticle" + n, b)
-                                        for n, b in (("Add", "add"), ("Alpha", "alpha"), ("Mod", "mod"))]),
-        ("darken particle material", lambda: build_particle_material("M_ArenaParticleDarken", "darken")),
+        ("particle materials", lambda: [build_particle_material("M_ArenaParticle" + n + ("" if t else "_1S"), b, two_sided=t)
+                                        for n, b in (("Add", "add"), ("Alpha", "alpha"), ("Mod", "mod"), ("Darken", "darken")) for t in (True, False)]),
+        ("corona material", lambda: build_particle_material("M_ArenaCorona", "add", True)),
+        ("projector materials", build_projector_materials),
         ("sky face material", build_sky_face_material),
         ("ut2004 masters", build_ut2004_masters),
         ("audio", build_audio),
@@ -1225,8 +2252,10 @@ def main():
             import traceback
             error("%s failed: %s\n%s" % (label, ex, traceback.format_exc()))
 
-    for d in (MATERIAL_DIR, AUDIO_DIR):
-        EAL.save_directory(d, only_if_is_dirty=False, recursive=True)
+    labels = [label for label, _ in steps]
+    for d, used in ((MATERIAL_DIR, any("material" in l or "masters" in l for l in labels)), (AUDIO_DIR, "audio" in labels)):
+        if used:  # a partial run leaves the other files alone
+            EAL.save_directory(d, only_if_is_dirty=False, recursive=True)
 
     if _errors:
         raise RuntimeError("GenerateContent finished with %d error(s)" % len(_errors))

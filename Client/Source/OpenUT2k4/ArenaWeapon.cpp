@@ -1,21 +1,27 @@
 #include "ArenaWeapon.h"
+#include "ArenaSounds.h"
 #include "ArenaWeaponAnimInstance.h"
-#include "ArenaUE2Effects.h"
-#include "ArenaEmitters.h"
+#include "ArenaWeaponEffects.h"
 #include "ArenaWeaponHand.h"
 #include "ArenaWeapons.h"
 #include "ArenaViewShake.h"
 #include "OpenUT2k4.h"
+#include "ArenaRuntimeContent.h"
+#include "ArenaScriptEffects.h"
+#include "ArenaUE2Effects.h"
+#include "ArenaUE2World.h"
 #include "ArenaAssets.h"
 #include "ArenaCharacter.h"
 #include "ArenaDamage.h"
 #include "ArenaFX.h"
+#include "ArenaHits.h"
 #include "ArenaProjectile.h"
 #include "ArenaMover.h"
 #include "ArenaArt.h"
 #include "ArenaArtFX.h"
 #include "ArenaBotController.h"
 #include "ArenaGameMode.h"
+#include "ArenaPlayerController.h"
 #include "EngineUtils.h"
 #include "Animation/AnimSequence.h"
 #include "Camera/CameraComponent.h"
@@ -63,6 +69,10 @@ void AArenaWeapon::BeginPlay()
 void AArenaWeapon::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
 	HideLiveBeam();
+	if (UArenaScriptEffects* Effects = UArenaScriptEffects::Get(this))
+	{
+		Effects->Drop(KeptEffect); // WeaponFire.DestroyEffects
+	}
 	Super::EndPlay(EndPlayReason);
 }
 
@@ -77,6 +87,11 @@ AController* AArenaWeapon::GetOwnerController() const
 	return ArenaOwner ? ArenaOwner->GetController() : nullptr;
 }
 
+AArenaPlayerController* AArenaWeapon::GetPlayer() const
+{
+	return Cast<AArenaPlayerController>(GetOwnerController());
+}
+
 // ------------------------------------------------------------------------------------------------
 // Inventory
 // ------------------------------------------------------------------------------------------------
@@ -86,6 +101,7 @@ void AArenaWeapon::GiveTo(AArenaCharacter* NewOwner)
 	ArenaOwner = NewOwner;
 	SetOwner(NewOwner);
 	SetInstigator(NewOwner);
+	GivenAt = NewOwner ? NewOwner->GetActorLocation() : GetActorLocation();
 
 	if (bInfiniteAmmo)
 	{
@@ -126,13 +142,14 @@ void AArenaWeapon::Equip()
 	EquipTime = GetWorldTime();
 	// UE2: the previous weapon's PutDownTime, then this one's BringUpTime
 	NextFireTime = FMath::Max(NextFireTime, EquipTime + EquipDelay + BringUpTime);
+	SelectSoundTime = HasSelectSound() ? EquipTime + EquipDelay : -1.f;
+	UpTime = EquipTime + EquipDelay + BringUpTime;
 	EquipDelay = 0.f;
-	RecoilOffset = 0.f;
-	if (NetStandIn.SelectSound)
+	if (const AArenaPlayerController* PC = GetPlayer())
 	{
-		// a mod weapon's Weapon.SelectSound (Net/UE2NetModWeapons.h)
-		UGameplayStatics::PlaySoundAtLocation(this, NetStandIn.SelectSound, ArenaOwner->GetActorLocation());
+		LastFOV = PC->GetDesiredFOV43();
 	}
+	RecoilOffset = 0.f;
 	if (ViewRoot)
 	{
 		ViewRoot->SetVisibility(true, true);
@@ -148,11 +165,16 @@ void AArenaWeapon::Equip()
 				ShowAt = FMath::Max(ShowAt, Other->GetPutDownEndTime());
 			}
 		}
-		ShowViewTime = ShowAt;
+		// (it can be this one that still goes down: it does, and comes back up)
+		const bool bGoesDown = PutDownEndTime > EquipTime;
+		ShowViewTime = bGoesDown ? FMath::Max(ShowAt, PutDownEndTime) : ShowAt;
 		bViewShown = false;
 		PutDownEndTime = -1.f;
 		HoldAnimMode = 255;
-		ViewMesh->SetHiddenInGame(true);
+		if (!bGoesDown)
+		{
+			ViewMesh->SetHiddenInGame(true);
+		}
 		ApplyViewFOV();
 		TickViewModel(0.f);
 	}
@@ -161,8 +183,14 @@ void AArenaWeapon::Equip()
 void AArenaWeapon::Unequip()
 {
 	StopAllFire();
+	if (AArenaPlayerController* PC = bEquipped && HasZoom() ? GetPlayer() : nullptr)
+	{
+		PC->EndZoom();
+		PlayZoomSound();
+	}
 	const bool bWasShown = bEquipped && bViewShown;
 	bEquipped = false;
+	SelectSoundTime = -1.f;
 	if (ViewRoot)
 	{
 		ViewRoot->SetVisibility(false, true);
@@ -173,14 +201,29 @@ void AArenaWeapon::Unequip()
 		HoldAnimMode = 255;
 		bViewShown = false;
 		PutDownEndTime = -1.f;
-		if (bWasShown && ArenaOwner && !ArenaOwner->IsDead() && PlayViewAnim(Art->PutDownAnim, false, Art->LowerRate > 0.f ? 0.f : 0.2f, 0.f,
-			Art->LowerRate > 0.f ? Art->LowerRate : 1.f))
+		// Weapon.PutDown: one that is still coming up goes back to where it came from
+		const bool bGoesBack = Art->SelectRate > 0.f && GetWorldTime() < UpTime;
+		if (bWasShown && ArenaOwner && !ArenaOwner->IsDead() && (bGoesBack ? PlayViewAnim(Art->SelectAnim, false, 0.f, 0.f, 1.f, PutDownTime)
+			: PlayViewAnim(Art->PutDownAnim, false, Art->LowerRate > 0.f ? 0.f : 0.2f, 0.f, Art->LowerRate > 0.f ? Art->LowerRate : 1.f)))
 		{
-			// Keep the mesh up while it is put away; the next weapon appears afterwards.
+			// Keep the mesh up while it is put away; the next weapon appears afterwards. (One that was zoomed is seen again.)
 			ViewMesh->SetVisibility(true);
-			PutDownEndTime = Art->LowerRate > 0.f ? GetWorldTime() + PutDownTime : ViewAnimEndTime;
+			ViewMesh->SetHiddenInGame(IsViewHidden());
+			ViewMesh->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::OnlyTickPoseWhenRendered;
+			PutDownEndTime = bGoesBack || Art->LowerRate > 0.f ? GetWorldTime() + PutDownTime : ViewAnimEndTime;
 		}
 	}
+}
+
+float AArenaWeapon::GetTimeToPutDown() const
+{
+	const float Left = bEquipped ? UpTime - BringUpTime - GetWorldTime() : 0.f;
+	return Left > 0.f ? Left : PutDownTime;
+}
+
+bool AArenaWeapon::IsViewHidden() const
+{
+	return !ArenaOwner || !ArenaOwner->IsViewedInFirstPerson() || GetHand() > 1.f;
 }
 
 void AArenaWeapon::AddAmmo(int32 Amount)
@@ -354,6 +397,8 @@ void AArenaWeapon::StartFire(uint8 Mode)
 
 	if (FM.FireType == EArenaFireType::Zoom)
 	{
+		bZoomWaits = ZoomsWith(Mode);
+		TickZoom();
 		return;
 	}
 
@@ -393,7 +438,7 @@ void AArenaWeapon::StartViewHold(uint8 Mode)
 {
 	if (Art && Art->HoldAnim[Mode] && bViewShown &&
 		PlayViewAnim(Art->HoldAnim[Mode], Art->bLoopHold[Mode], 0.f, 0.f,
-			Art->HoldRate[Mode] / (Art->bScaleHoldWithRefire ? GetRefireScale() : 1.f), Art->FireTweenTime))
+			Art->HoldRate[Mode] / (Art->bScaleHoldWithRefire ? GetRefireScale() : 1.f), Art->HoldTween[Mode]))
 	{
 		HoldAnimMode = Mode;
 	}
@@ -420,6 +465,15 @@ void AArenaWeapon::StopFire(uint8 Mode)
 	}
 	bFireHeld[Mode] = false;
 	const FArenaFireMode& FM = FireModes[Mode];
+
+	if (ZoomsWith(Mode))
+	{
+		if (AArenaPlayerController* PC = bZoomWaits ? nullptr : GetPlayer())
+		{
+			PC->ReleaseZoom();
+		}
+		bZoomWaits = false;
+	}
 
 	if (HoldAnimMode == Mode)
 	{
@@ -454,7 +508,59 @@ void AArenaWeapon::StopAllFire()
 {
 	bFireHeld[0] = false;
 	bFireHeld[1] = false;
+	bZoomWaits = false;
 	HideLiveBeam();
+}
+
+// ------------------------------------------------------------------------------------------------
+// Zoom
+// ------------------------------------------------------------------------------------------------
+
+float AArenaWeapon::GetZoomFOV() const
+{
+	// (hidden: its owner drives a vehicle, which may have a zoom of its own)
+	const AArenaPlayerController* PC = bEquipped && !IsHidden() && HasZoom() ? GetPlayer() : nullptr;
+	return PC && PC->GetZoom().IsZoomed() ? PC->GetZoom().DesiredFOV : 0.f;
+}
+
+void AArenaWeapon::SetOptics(EArenaOptics Now)
+{
+	if (Now == EArenaOptics::ScriptWithGun && GetZoomFOV() <= 0.f)
+	{
+		Now = FMath::Max(Optics, EArenaOptics::Script);
+	}
+	Optics = Now;
+}
+
+void AArenaWeapon::TickZoom()
+{
+	if (!bEquipped || IsHidden())
+	{
+		return;
+	}
+	if (bZoomWaits && GetWorldTime() >= UpTime)
+	{
+		// (UT2004's engine gives a weapon the button that is held once it is up)
+		bZoomWaits = false;
+		if (AArenaPlayerController* PC = GetPlayer())
+		{
+			PC->PressZoom();
+		}
+	}
+	PlayZoomSound();
+}
+
+void AArenaWeapon::PlayZoomSound()
+{
+	// RenderOverlays: it starts anew in every picture for which the zoom has changed, and cuts itself off
+	const AArenaPlayerController* PC = Optics == EArenaOptics::Own && (ZoomsWith(0) || ZoomsWith(1)) ? GetPlayer() : nullptr;
+	if (!PC || PC->GetDesiredFOV43() == LastFOV || !ArenaOwner->IsViewedInFirstPerson())
+	{
+		return;
+	}
+	const TCHAR* const Sound = PC->GetDesiredFOV43() < LastFOV ? TEXT("WeaponSounds.LightningGun.LightningZoomIn") : TEXT("WeaponSounds.LightningGun.LightningZoomOut");
+	LastFOV = PC->GetDesiredFOV43();
+	PlayItsSound(Sound, ArenaSounds::ESlot::Misc);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -466,6 +572,48 @@ void AArenaWeapon::Tick(float DeltaSeconds)
 	Super::Tick(DeltaSeconds);
 
 	const float Now = GetWorldTime();
+
+	if (SelectSoundTime >= 0.f && Now >= SelectSoundTime)
+	{
+		SelectSoundTime = -1.f;
+		if (ArenaOwner && !ArenaOwner->IsDead())
+		{
+			PlayItsSound(FindSelectSound(), ArenaSounds::ESlot::Interact, ArenaSounds::DefaultVolume, ArenaSounds::DefaultRadius);
+		}
+	}
+	for (int32 i = 0; i < LateSounds.Num();)
+	{
+		if (Now < LateSounds[i].At)
+		{
+			++i;
+			continue;
+		}
+		const FLateSound Late = LateSounds[i];
+		LateSounds.RemoveAt(i);
+		if (ArenaOwner && !ArenaOwner->IsDead())
+		{
+			PlayItsSound(Late.Sound, ArenaSounds::ESlot::None, ArenaSounds::DefaultVolume, Late.Radius);
+		}
+	}
+	if (ReloadTime >= 0.f && Now >= ReloadTime)
+	{
+		// (ONSAVRiLFire.Timer: only a gun that is up)
+		ReloadTime = -1.f;
+		if (bEquipped && Now >= UpTime && ArenaOwner && !ArenaOwner->IsDead() && Art && Art->ReloadAnim)
+		{
+			if (ViewMesh && bViewShown)
+			{
+				PlayViewAnim(Art->ReloadAnim, false, 0.f, 0.f, Art->ReloadRate);
+			}
+			if (Art->ReloadSound)
+			{
+				// (also on a server, which doesn't send it)
+				PlayItsSound(Art->ReloadSound, ArenaSounds::ESlot::None, ArenaSounds::DefaultVolume, 512.f);
+			}
+		}
+	}
+
+	TickZoom();
 
 	// View model: recoil kick and bring-up animation.
 	RecoilOffset = FMath::FInterpTo(RecoilOffset, 0.f, DeltaSeconds, 9.f);
@@ -482,6 +630,13 @@ void AArenaWeapon::Tick(float DeltaSeconds)
 		ViewRoot->SetRelativeLocationAndRotation(
 			FVector(-RecoilOffset, 0.f, -RecoilOffset * 0.12f - Lower),
 			FRotator(RecoilOffset * 0.8f - Lower * 0.6f, 0.f, 0.f));
+		for (UStaticMeshComponent* Part : ViewParts)
+		{
+			if (Part)
+			{
+				Part->SetHiddenInGame(IsHiddenByZoom());
+			}
+		}
 	}
 
 	if (!bEquipped || !ArenaOwner || ArenaOwner->IsDead())
@@ -644,13 +799,13 @@ void AArenaWeapon::PlayFireEffects(uint8 Mode, float ChargeAlpha)
 {
 	const FArenaFireMode& FM = FireModes[Mode];
 	const FVector Muzzle = GetMuzzleLocation();
-	PlayFireSound(Mode, Muzzle, 1.f, FMath::FRandRange(0.96f, 1.04f));
-
-	if (FM.FireType != EArenaFireType::Melee)
+	if (!NetState.bSoundsItself)
 	{
-		const float FlashScale = FMath::Clamp(0.6f + FM.BeamWidth * 0.12f + FM.NumShots * 0.05f, 0.6f, 2.f);
-		SpawnViewMuzzleFlash(FM.Color, FlashScale, Mode);
+		PlayFireSound(Mode, Muzzle, 1.f, FMath::FRandRange(0.96f, 1.04f));
 	}
+
+	LastShotTime[Mode] = GetWorldTime();
+	ShowMuzzleFlash(Mode, FM.FireType == EArenaFireType::Melee ? 1.f + 2.f * ChargeAlpha : FMath::Clamp(0.6f + FM.BeamWidth * 0.12f + FM.NumShots * 0.05f, 0.6f, 2.f));
 
 	if (ViewMesh && Art && bViewShown && Art->FireAnim[Mode] && HoldAnimMode != Mode)
 	{
@@ -658,10 +813,15 @@ void AArenaWeapon::PlayFireEffects(uint8 Mode, float ChargeAlpha)
 		const float Refire = FMath::Max(0.05f, FM.RefireTime * GetRefireScale());
 		const float Rate = Art->ShotRate[Mode];
 		if (PlayViewAnim(GetShotAnim(Mode, ChargeAlpha), false, 0.f, Rate > 0.f ? 0.f : Refire,
-			Rate > 0.f ? Rate / GetRefireScale() : 1.f, Art->FireTweenTime))
+			Rate > 0.f ? Rate / GetRefireScale() : 1.f, Art->ShotTween[Mode]))
 		{
 			HoldAnimMode = 255;
 		}
+	}
+
+	if (Mode == 0 && Art && Art->ReloadAnim)
+	{
+		ReloadTime = GetWorldTime() + Art->ReloadDelay * GetRefireScale();
 	}
 
 	const float ShotDamage = (FM.FireType == EArenaFireType::Projectile ? FM.Projectile.Damage : FM.Damage) * FMath::Max(1, FM.NumShots);
@@ -698,8 +858,11 @@ void AArenaWeapon::PlayNetFireEffects(uint8 Mode)
 	const FVector End = Start + Dir * FM.Range;
 	FHitResult Hit;
 	const bool bHit = WeaponTrace(Start, End, Hit);
-	ArenaFX::SpawnBeam(World, GetMuzzleLocation(), bHit ? FVector(Hit.ImpactPoint) : End, FM.Color, FM.BeamWidth,
-		FMath::Clamp(FM.BeamWidth * 0.06f, 0.05f, 0.6f), GetArtBeamStyle(Mode));
+	const FVector Place = bHit ? FVector(Hit.ImpactPoint) : End;
+	if (!ArenaWeaponEffects::Trace(*this, Mode, Place))
+	{
+		ArenaFX::SpawnBeam(World, GetMuzzleLocation(), Place, FM.Color, FM.BeamWidth, FMath::Clamp(FM.BeamWidth * 0.06f, 0.05f, 0.6f), GetArtBeamStyle(Mode));
+	}
 }
 
 bool AArenaWeapon::IsNetAutoFire(uint8 Mode) const
@@ -785,6 +948,35 @@ void AArenaWeapon::GetAim(FVector& OutStart, FVector& OutDir) const
 	}
 }
 
+// The view model's muzzle attach point. A stock weapon uses the stand-in's named socket ("tip"). A mod weapon's own
+// first-person mesh (grafted on by Net/UE2NetModWeapons) rarely has that socket, so fall back to the mesh's own muzzle
+// bone — UT2004 weapon rigs name it Muzzle / *Flash* / tip — found by DoesSocketExist (which matches bones too). Keeps
+// the flash and the tracer on the barrel instead of at the model's origin (the hands). NAME_None: neither exists, and
+// the caller uses the component transform / MuzzleOffset.
+static FName ResolveMuzzleSocket(const USkeletalMeshComponent* Mesh, const FName& Preferred)
+{
+	if (!Mesh)
+	{
+		return NAME_None;
+	}
+	if (!Preferred.IsNone() && Mesh->DoesSocketExist(Preferred))
+	{
+		return Preferred;
+	}
+	const TArray<FName> Names = Mesh->GetAllSocketNames();
+	for (const TCHAR* Key : { TEXT("muzzle"), TEXT("flash"), TEXT("barrel"), TEXT("tip") })
+	{
+		for (const FName& N : Names)
+		{
+			if (N.ToString().Contains(Key)) // FString::Contains ignores case by default
+			{
+				return N;
+			}
+		}
+	}
+	return NAME_None;
+}
+
 FVector AArenaWeapon::GetMuzzleLocation() const
 {
 	if (ArenaOwner)
@@ -794,12 +986,17 @@ FVector AArenaWeapon::GetMuzzleLocation() const
 			// Weapon.GetEffectStart: WeaponCentered (Hidden hand) -> CenteredEffectStart, the pawn's location
 			return ArenaOwner->GetActorLocation();
 		}
+		if (ArenaOwner->IsViewedInFirstPerson() && ViewEffects && bViewShown)
+		{
+			// (in the world: UT2004 does not care that the gun has a field of view of its own, and shots start beside its muzzle)
+			return ViewEffects->GetEffectStart();
+		}
 		if (ArenaOwner->IsViewedInFirstPerson())
 		{
 			// First person: the imported view model's muzzle, mapped to where it appears on screen
 			// (the model is drawn with its own field of view and scale).
-			const FName Socket = Art && Art->MuzzleSocket ? FName(Art->MuzzleSocket) : NAME_None;
-			if (ViewMesh && bViewShown && !Socket.IsNone() && ViewMesh->DoesSocketExist(Socket) && ArenaOwner->Camera)
+			const FName Socket = ResolveMuzzleSocket(ViewMesh, Art && Art->MuzzleSocket ? FName(Art->MuzzleSocket) : NAME_None);
+			if (ViewMesh && bViewShown && !Socket.IsNone() && ArenaOwner->Camera)
 			{
 				FMinimalViewInfo View;
 				ArenaOwner->Camera->GetCameraView(0.f, View);
@@ -822,6 +1019,53 @@ FVector AArenaWeapon::GetMuzzleLocation() const
 		return ViewRoot->GetComponentTransform().TransformPosition(MuzzleOffset);
 	}
 	return GetActorLocation();
+}
+
+bool AArenaWeapon::GetViewPlace(const FVector& EffectOffset, FVector& Out) const
+{
+	const ArenaWeaponHand::FViewParams& P = NetStandIn.View ? *NetStandIn.View : ArenaWeaponHand::GetViewParams(GetClass());
+	const float Hand = GetHand();
+	if (!ArenaOwner || !ArenaOwner->IsViewedInFirstPerson() || !P.bValid || Hand > 1.f)
+	{
+		return false; // (2: hidden)
+	}
+	// Weapon.RenderOverlays: PlayerViewOffset (SmallViewOffset), Y x Hand or CenteredOffsetY; Pawn.CalcDrawOffset scales it by
+	// 0.9 / DisplayFOV * 100 from the eye (Location + EyeHeight)
+	FVector Offset = ArenaWeaponHand::UseSmallWeapons(ArenaOwner->GetController()) ? P.SmallOffset : P.Offset;
+	Offset.Y = Hand == 0.f ? P.CenteredOffsetY : Offset.Y * Hand;
+	Offset *= 90.f / P.DisplayFOV;
+	Offset += FVector(EffectOffset.X, EffectOffset.Y * Hand, EffectOffset.Z);
+	FVector Eye, Dir;
+	GetAim(Eye, Dir);
+	Out = Eye + ArenaOwner->GetViewRotation().RotateVector(Offset * ArenaUE2World::Scale);
+	return true;
+}
+
+FVector AArenaWeapon::GetKeptEffectStart(const FString& Effect) const
+{
+	FArenaUE2ActorDesc Desc;
+	if (ArenaOwner && ArenaOwner->IsViewedInFirstPerson() && GetHand() > 1.f)
+	{
+		return ArenaOwner->GetActorLocation(); // (WeaponCentered)
+	}
+	FVector Place;
+	return ArenaUE2Effects::GetAnyClassDesc(Effect, Desc) && GetViewPlace(Desc.Props.Vec(TEXT("EffectOffset")), Place) ? Place : GetMuzzleLocation();
+}
+
+FVector AArenaWeapon::GetPlace() const
+{
+	FVector Place;
+	return GetViewPlace(FVector::ZeroVector, Place) ? Place : GivenAt;
+}
+
+bool AArenaWeapon::GetAimedPlace(float Range, FVector& OutPlace, FHitResult& OutHit) const
+{
+	FVector Eye, Dir;
+	GetAim(Eye, Dir);
+	const FVector Start = Eye + Dir * (ArenaOwner ? ArenaOwner->GetSimpleCollisionRadius() : 0.f), End = Start + Dir * Range;
+	const bool bHit = WeaponTrace(Start, End, OutHit);
+	OutPlace = bHit ? FVector(OutHit.ImpactPoint) : End;
+	return bHit;
 }
 
 bool AArenaWeapon::WeaponTrace(const FVector& Start, const FVector& End, FHitResult& OutHit, const AActor* ExtraIgnore, bool bIgnoreOwner) const
@@ -881,6 +1125,13 @@ bool AArenaWeapon::WeaponTrace(const FVector& Start, const FVector& End, FHitRes
 // Fire types
 // ------------------------------------------------------------------------------------------------
 
+FString AArenaWeapon::GetDamageType(uint8 Mode, bool bHead) const
+{
+	const ArenaWeaponEffects::FRules* Rules = ArenaWeaponEffects::FindRules(*this);
+	const ArenaWeaponEffects::FMode* Fire = Rules && Mode < 2 ? &Rules->Modes[Mode] : nullptr;
+	return !Fire ? FString() : bHead && !Fire->HeadDamage.IsEmpty() ? Fire->HeadDamage : Fire->Damage;
+}
+
 void AArenaWeapon::ProcessHitscanHit(uint8 Mode, const FHitResult& Hit, const FVector& ShotDir, float BaseDamage)
 {
 	AActor* Victim = Hit.GetActor();
@@ -892,6 +1143,7 @@ void AArenaWeapon::ProcessHitscanHit(uint8 Mode, const FHitResult& Hit, const FV
 
 	FArenaHitInfo Info;
 	Info.WeaponName = WeaponName;
+	Info.DamageType = GetDamageType(Mode);
 	Info.Momentum = ShotDir.GetSafeNormal() * FM.Momentum;
 	Info.bRadial = false;
 	Info.HitLocation = Hit.ImpactPoint;
@@ -912,6 +1164,7 @@ void AArenaWeapon::ProcessHitscanHit(uint8 Mode, const FHitResult& Hit, const FV
 			{
 				Damage *= FM.HeadshotMultiplier;
 				Info.bHeadshot = true;
+				Info.DamageType = GetDamageType(Mode, true);
 			}
 		}
 	}
@@ -977,12 +1230,19 @@ void AArenaWeapon::FireHitscan(uint8 Mode, float ChargeAlpha)
 			AArenaCharacter* HitChar = bHit ? Cast<AArenaCharacter>(Hit.GetActor()) : nullptr;
 			const bool bReflect = FM.bReflective && HitChar && ReflectNum < 4
 				&& HitChar->CheckShieldReflect(HitPoint, RefNormal, int32(FM.Damage * 0.25f));
+			const bool bStockBeam = ArenaBeams::Shoot(*this, Mode, bHit && !bReflect ? &Hit : nullptr, HitPoint, ReflectNum > 0 ? &BeamFrom : nullptr);
 			if (bHit && !bReflect)
 			{
 				ProcessHitscanHit(Mode, Hit, SegDir, Damage);
+			}
+			if (!bStockBeam && !bReflect && !ArenaHits::Show(*this, Mode, bHit ? &Hit : nullptr, HitPoint) && bHit)
+			{
 				ArenaFX::SpawnImpact(World, Hit.ImpactPoint, Hit.ImpactNormal, FM.Color, 8.f + FM.BeamWidth * 3.f, GetArtImpactStyle(Mode));
 			}
-			ArenaFX::SpawnBeam(World, BeamFrom, HitPoint, FM.Color, FM.BeamWidth, BeamLife, GetArtBeamStyle(Mode));
+			if (!bStockBeam && !ArenaWeaponEffects::Trace(*this, Mode, HitPoint))
+			{
+				ArenaFX::SpawnBeam(World, BeamFrom, HitPoint, FM.Color, FM.BeamWidth, BeamLife, GetArtBeamStyle(Mode));
+			}
 			if (ReflectNum == 0 && i == 0)
 			{
 				// hosting for UT2004 clients: the shot's line (beam effects, WeaponAttachment.mHitLocation)
@@ -1151,7 +1411,10 @@ void AArenaWeapon::FireBeamTick(uint8 Mode, float DeltaSeconds)
 	if (bBeamHit)
 	{
 		ProcessHitscanHit(Mode, Hit, Dir, FM.Damage * GetDamageScale());
-		ArenaFX::SpawnImpact(World, Hit.ImpactPoint, Hit.ImpactNormal, FM.Color, 6.f + FM.BeamWidth * 2.f, GetArtImpactStyle(Mode));
+		if (!HeldBeam.IsValid())
+		{
+			ArenaFX::SpawnImpact(World, Hit.ImpactPoint, Hit.ImpactNormal, FM.Color, 6.f + FM.BeamWidth * 2.f, GetArtImpactStyle(Mode));
+		}
 	}
 	AddRecoil(0.4f);
 }
@@ -1164,6 +1427,31 @@ void AArenaWeapon::UpdateLiveBeam(uint8 Mode)
 		return;
 	}
 	const FArenaFireMode& FM = FireModes[Mode];
+	const FVector Muzzle = GetLiveBeamStart();
+	if (GetWorldTime() >= NextLiveBeamFlash)
+	{
+		// (every shot of the beam starts some)
+		NextLiveBeamFlash = GetWorldTime() + FMath::Max(0.05f, FM.RefireTime * GetRefireScale());
+		ShowMuzzleFlash(Mode, 1.f);
+	}
+
+	if (const ArenaWeaponEffects::FRules* Rules = HeldBeam.IsValid() || !ArenaUE2Effects::IsAvailable() ? nullptr : ArenaWeaponEffects::FindRules(*this))
+	{
+		HeldBeam = AArenaLinkBeam::Make(World, Rules->Modes[Mode].Beam, [Weapon = TWeakObjectPtr<AArenaWeapon>(this), Mode](AArenaLinkBeam::FState& Out)
+		{
+			if (!Weapon.IsValid() || !Weapon->bBeamActive || !Weapon->ArenaOwner)
+			{
+				return false;
+			}
+			Weapon->GetHeldBeam(Mode, Out);
+			return true;
+		});
+	}
+	if (HeldBeam.IsValid())
+	{
+		bBeamActive = true;
+		return;
+	}
 
 	// Imported-art beam: textured quads turned to the viewer.
 	if (!bLiveBeamArtTried)
@@ -1198,7 +1486,6 @@ void AArenaWeapon::UpdateLiveBeam(uint8 Mode)
 		FHitResult Hit;
 		const FVector End = Start + Dir * FM.Range;
 		const FVector HitPoint = WeaponTrace(Start, End, Hit) ? FVector(Hit.ImpactPoint) : End;
-		const FVector Muzzle = GetMuzzleLocation();
 		const float Now = GetWorldTime();
 		for (UArenaSpriteComponent* C : LiveBeamSprites)
 		{
@@ -1210,15 +1497,21 @@ void AArenaWeapon::UpdateLiveBeam(uint8 Mode)
 				C->SetComponentTickEnabled(true);
 			}
 		}
-		if (Now >= NextLiveBeamFlash)
-		{
-			NextLiveBeamFlash = Now + 0.12f;
-			SpawnViewMuzzleFlash(FM.Color, 1.f, Mode);
-		}
 		bBeamActive = true;
 		return;
 	}
 
+	FVector Start, Dir;
+	GetAim(Start, Dir);
+	FHitResult Hit;
+	const FVector End = Start + Dir * FM.Range;
+	ShowPlainBeam(Mode, Muzzle, WeaponTrace(Start, End, Hit) ? FVector(Hit.ImpactPoint) : End);
+	bBeamActive = true;
+}
+
+void AArenaWeapon::ShowPlainBeam(uint8 Mode, const FVector& From, const FVector& To)
+{
+	const FArenaFireMode& FM = FireModes[Mode];
 	if (!LiveBeam)
 	{
 		LiveBeam = NewObject<UStaticMeshComponent>(this, TEXT("LiveBeam"));
@@ -1242,21 +1535,50 @@ void AArenaWeapon::UpdateLiveBeam(uint8 Mode)
 	{
 		LiveBeamMaterial->SetVectorParameterValue(TEXT("Color"), FM.Color);
 	}
-
-	FVector Start, Dir;
-	GetAim(Start, Dir);
-	FHitResult Hit;
-	const FVector End = Start + Dir * FM.Range;
-	const FVector HitPoint = WeaponTrace(Start, End, Hit) ? FVector(Hit.ImpactPoint) : End;
-
-	const float Now = GetWorldTime();
-	const float Width = FM.BeamWidth * (1.f + 0.2f * FMath::Sin(Now * 45.f));
-	ArenaFX::OrientBeamMesh(LiveBeam, GetMuzzleLocation(), HitPoint, Width);
+	ArenaFX::OrientBeamMesh(LiveBeam, From, To, FM.BeamWidth * (1.f + 0.2f * FMath::Sin(GetWorldTime() * 45.f)));
 	if (!LiveBeam->IsVisible())
 	{
 		LiveBeam->SetVisibility(true);
 	}
-	bBeamActive = true;
+}
+
+bool AArenaWeapon::KeepEffect(const TCHAR* Class)
+{
+	UArenaScriptEffects* Effects = UArenaScriptEffects::Get(this);
+	if (!Effects || Effects->IsKept(KeptEffect))
+	{
+		return Effects != nullptr;
+	}
+	UArenaScriptEffects::FActor Effect;
+	Effect.Class = Class;
+	Effect.Location = GetKeptEffectStart(Class);
+	Effect.Instigator = ArenaOwner;
+	return Effects->Keep(Effect, KeptEffect, [Weapon = TWeakObjectPtr<const AArenaWeapon>(this), Name = Effect.Class](FArenaKeptEffect& Out)
+	{
+		const AArenaWeapon* It = Weapon.Get();
+		if (It)
+		{
+			Out.Shooter = It->ArenaOwner;
+			Out.Muzzle = It->GetKeptEffectStart(Name);
+			It->GetKeptEffect(Out);
+		}
+		return It != nullptr;
+	});
+}
+
+void AArenaWeapon::GetHeldBeam(uint8 Mode, AArenaLinkBeam::FState& Out) const
+{
+	FVector Start, Dir;
+	GetAim(Start, Dir);
+	FHitResult Hit;
+	const FVector End = Start + Dir * FireModes[Mode].Range;
+	Out.Holder = ArenaOwner;
+	Out.bHitSomething = WeaponTrace(Start, End, Hit);
+	Out.End = Out.bHitSomething ? FVector(Hit.ImpactPoint) : End;
+	Out.Links = GetLinkCount();
+	Out.Color = GetLinkTeam() + 1;
+	Out.bOwn = ArenaOwner->IsPlayerControlled() && ArenaOwner->IsLocallyControlled();
+	Out.bNet = NetState.bValid;
 }
 
 void AArenaWeapon::HideLiveBeam()
@@ -1295,6 +1617,8 @@ void AArenaWeapon::FireMelee(uint8 Mode, float ChargeAlpha)
 	const float Damage = FMath::Lerp(FM.Damage * (40.f / 150.f), FM.Damage, Scale);
 	float Force = FMath::Lerp(FM.Momentum * 0.65f, FM.Momentum, Scale);
 	const float Charge = 0.35f + 0.65f * Scale;
+	// (where a shield gun hits there is nothing to see or to hear in UT2004 but its own discharge)
+	const bool bStockEffects = ArenaUE2Effects::IsAvailable() && ArenaWeaponEffects::FindRules(*this) != nullptr;
 
 	FVector EyeStart, Dir;
 	GetAim(EyeStart, Dir);
@@ -1310,16 +1634,20 @@ void AArenaWeapon::FireMelee(uint8 Mode, float ChargeAlpha)
 		return;
 	}
 	AActor* Other = Hit.GetActor();
-	if (IsValid(Other) && Cast<APawn>(Other))
+	if (IsValid(Other) && ArenaHits::IsPawn(Other))
 	{
 		// Hit someone: TakeDamage(Damage, Force * (X + (0,0,0.5)))
 		FArenaHitInfo Info;
 		Info.WeaponName = WeaponName;
+		Info.DamageType = GetDamageType(Mode);
 		Info.Momentum = Force * (Dir + FVector(0.f, 0.f, 0.5f));
 		Info.HitLocation = Hit.ImpactPoint;
 		ArenaDamage::ApplyDamage(Other, Damage * GetDamageScale(), GetOwnerController(), this, Info);
-		ArenaFX::SpawnImpact(World, Hit.ImpactPoint, Hit.ImpactNormal, FM.Color, 20.f + 30.f * Charge, GetArtImpactStyle(Mode));
-		ArenaAssets::PlaySoundAt(this, TEXT("S_Impact"), Hit.ImpactPoint, 0.9f, 0.8f);
+		if (!bStockEffects)
+		{
+			ArenaFX::SpawnImpact(World, Hit.ImpactPoint, Hit.ImpactNormal, FM.Color, 20.f + 30.f * Charge, GetArtImpactStyle(Mode));
+			ArenaAssets::PlaySoundAt(this, TEXT("S_Impact"), Hit.ImpactPoint, 0.9f, 0.8f);
+		}
 		return;
 	}
 
@@ -1331,6 +1659,7 @@ void AArenaWeapon::FireMelee(uint8 Mode, float ChargeAlpha)
 	}
 	FArenaHitInfo Self;
 	Self.WeaponName = WeaponName;
+	Self.DamageType = GetDamageType(Mode);
 	Self.Momentum = -Force * Dir;
 	ArenaDamage::ApplyDamage(ArenaOwner, (8.f + 0.3f * Damage) * GetDamageScale(), GetOwnerController(), this, Self);
 	// Damageable game objects (UE2 DestroyableObjective) are hit as well.
@@ -1338,11 +1667,15 @@ void AArenaWeapon::FireMelee(uint8 Mode, float ChargeAlpha)
 	{
 		FArenaHitInfo Info;
 		Info.WeaponName = WeaponName;
+		Info.DamageType = GetDamageType(Mode);
 		Info.Momentum = Force * (Dir + FVector(0.f, 0.f, 0.5f));
 		ArenaDamage::ApplyDamage(Other, Damage * GetDamageScale(), GetOwnerController(), this, Info);
 	}
-	ArenaFX::SpawnImpact(World, Hit.ImpactPoint, Hit.ImpactNormal, FM.Color, 30.f + 40.f * Charge, GetArtImpactStyle(Mode));
-	ArenaAssets::PlaySoundAt(this, TEXT("S_Impact"), Hit.ImpactPoint, 0.8f, 0.7f);
+	if (!bStockEffects)
+	{
+		ArenaFX::SpawnImpact(World, Hit.ImpactPoint, Hit.ImpactNormal, FM.Color, 30.f + 40.f * Charge, GetArtImpactStyle(Mode));
+		ArenaAssets::PlaySoundAt(this, TEXT("S_Impact"), Hit.ImpactPoint, 0.8f, 0.7f);
+	}
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1638,6 +1971,7 @@ void AArenaWeapon::SetupImportedViewModel()
 			ViewMesh->SetMaterial(i, NetStandInSkins[i]);
 		}
 	}
+	ArenaRuntimeContent::DrawInOrder(*ViewMesh);
 	ViewMesh->SetRelativeLocationAndRotation(Art->ViewOffset, Art->ViewRotation);
 	ViewMesh->SetRelativeScale3D(FVector(Art->ViewScale));
 	ViewMesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
@@ -1646,22 +1980,20 @@ void AArenaWeapon::SetupImportedViewModel()
 	ViewMesh->SetCastShadow(false);
 	ViewMesh->SetReceivesDecals(false);
 	ViewMesh->SetOnlyOwnerSee(true);
-	// Drawn with its own field of view and scaled towards the camera so it never pokes into walls.
-	ViewMesh->SetFirstPersonPrimitiveType(EFirstPersonPrimitiveType::FirstPerson);
-	if (Art->bMechanicalView || Art->FireTweenTime > 0.f)
-	{
-		ViewMesh->SetAnimInstanceClass(UArenaWeaponAnimInstance::StaticClass());
-	}
-	else
-	{
-		ViewMesh->SetAnimationMode(EAnimationMode::AnimationSingleNode);
-	}
+	// Drawn with its own field of view and close to the eye, so it never pokes into walls (ApplyViewDepth).
+	ArenaUE2World::SetFirstPerson(*ViewMesh);
+	ViewMesh->SetAnimInstanceClass(UArenaWeaponAnimInstance::StaticClass());
 	ViewMesh->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::OnlyTickPoseWhenRendered;
 	ViewMesh->bComponentUseFixedSkelBounds = true;
 	ViewMesh->SetVisibility(bEquipped);
 	ViewMesh->SetHiddenInGame(!bEquipped);
 	ViewMesh->RegisterComponent();
 	AddInstanceComponent(ViewMesh);
+	if (ArenaWeaponEffects::FindRules(*this))
+	{
+		ViewEffects = NewObject<UArenaViewEffects>(this, TEXT("ViewEffects"));
+		ViewEffects->RegisterComponent();
+	}
 
 	// The procedural parts stay as a fallback but are not drawn.
 	for (UStaticMeshComponent* Part : ViewParts)
@@ -1717,12 +2049,13 @@ bool AArenaWeapon::PlayViewAnim(const TCHAR* Name, bool bLoop, float Duration, f
 	{
 		Rate = Length / MaxTime;
 	}
-	if (Art && Art->FireTweenTime > 0.f)
+	if (ViewEffects)
 	{
-		if (auto* Instance = Cast<UArenaWeaponAnimInstance>(ViewMesh->GetSingleNodeInstance()))
-		{
-			Instance->BeginTween(TweenTime);
-		}
+		ViewEffects->AnimationStarts(GetWorldTime() >= ViewAnimEndTime);
+	}
+	if (auto* Instance = Cast<UArenaWeaponAnimInstance>(ViewMesh->GetSingleNodeInstance()))
+	{
+		Instance->BeginTween(TweenTime);
 	}
 	ViewMesh->SetAnimation(Seq);
 	ViewMesh->Play(bLoop);
@@ -1740,10 +2073,14 @@ void AArenaWeapon::TickViewModel(float DeltaSeconds)
 	const float Now = GetWorldTime();
 	if (!bEquipped)
 	{
-		if (PutDownEndTime > 0.f && Now >= PutDownEndTime)
+		if (PutDownEndTime > 0.f)
 		{
-			PutDownEndTime = -1.f;
-			ViewMesh->SetVisibility(false);
+			ViewMesh->SetHiddenInGame(IsViewHidden());
+			if (Now >= PutDownEndTime)
+			{
+				PutDownEndTime = -1.f;
+				ViewMesh->SetVisibility(false);
+			}
 		}
 		return;
 	}
@@ -1752,6 +2089,8 @@ void AArenaWeapon::TickViewModel(float DeltaSeconds)
 		if (Now >= ShowViewTime)
 		{
 			bViewShown = true;
+			ApplyHandToViewModel();
+			ApplyViewDepth();
 			ViewMesh->SetHiddenInGame(false);
 			ViewMesh->SetVisibility(true);
 			if (!PlayViewAnim(Art->SelectAnim, false, Art->SelectRate > 0.f ? 0.f : 0.3f, 0.f,
@@ -1771,12 +2110,20 @@ void AArenaWeapon::TickViewModel(float DeltaSeconds)
 	}
 	else if (HoldAnimMode == 255 && Now >= ViewAnimEndTime)
 	{
-		PlayViewAnim(Art->IdleAnim, true, 0.f, 0.f, Art->IdleRate);
+		PlayViewAnim(Art->IdleAnim, true, 0.f, 0.f, Art->IdleRate, Art->IdleTween);
 	}
 	ApplyHandToViewModel();
-	// Only drawn (and animated) while someone looks through the owner's eyes; Weapon.RenderOverlays draws nothing for
-	// the Hidden hand (Hand > 1)
-	ViewMesh->SetHiddenInGame(!ArenaOwner || !ArenaOwner->IsViewedInFirstPerson() || GetHand() > 1.f);
+	ApplyViewDepth();
+	// Only drawn (and animated) while someone looks through the owner's eyes, and those that zoom draw only their optics then
+	ViewMesh->SetHiddenInGame(IsViewHidden() || IsHiddenByZoom());
+	// (its animation goes on behind the optics)
+	ViewMesh->VisibilityBasedAnimTickOption = IsHiddenByZoom() ? EVisibilityBasedAnimTickOption::AlwaysTickPose : EVisibilityBasedAnimTickOption::OnlyTickPoseWhenRendered;
+}
+
+bool AArenaWeapon::IsReadyToFire(uint8 Mode) const
+{
+	const float Now = GetWorldTime();
+	return Mode < 2 && Now >= NextFireTime && Now >= LastShotTime[Mode] + FireModes[Mode].RefireTime * GetRefireScale();
 }
 
 float AArenaWeapon::GetHand() const
@@ -1850,8 +2197,46 @@ void AArenaWeapon::ApplyViewFOV()
 	const float FOV = FMath::RadiansToDegrees(2.f * FMath::Atan(FMath::Tan(HalfRad) * 0.75f * CamAspect));
 	Cam->SetEnableFirstPersonFieldOfView(true);
 	Cam->SetFirstPersonFieldOfView(FMath::Clamp(FOV, 30.f, 150.f));
+}
+
+void AArenaWeapon::ApplyViewDepth()
+{
+	// Weapon.RenderOverlays draws the weapon over everything else, also when its barrel would reach through the wall the player
+	// stands at. Here all of it is drawn in front of what the player can touch: shrunk towards the eye until it fits into their
+	// capsule. Only as much as that takes, because what comes nearer to the eye than the near plane is cut away: at the most
+	// what is nearer than 8 units, or the nearest part of a weapon that is held farther away.
+	const USkeletalMesh* Mesh = ViewMesh ? ViewMesh->GetSkeletalMeshAsset() : nullptr;
+	UCameraComponent* Cam = ArenaOwner ? ArenaOwner->Camera : nullptr;
+	if (!Mesh || !Cam)
+	{
+		return;
+	}
+	const FTransform ToEye = ViewMesh->GetComponentTransform().GetRelativeTransform(Cam->GetComponentTransform());
+	// (the bounds are those of the reference pose; many animations hold the whole weapon somewhere else)
+	const TArray<FTransform>& Pose = ViewMesh->GetComponentSpaceTransforms();
+	const FTransform Held = Pose.Num() > 0 ? Mesh->GetRefSkeleton().GetRefBonePose()[0].Inverse() * Pose[0] : FTransform::Identity;
+	const FBox Box = Mesh->GetImportedBounds().GetBox().TransformBy(Held * ToEye);
+	const double Farthest = FVector::Max(Box.Min.GetAbs(), Box.Max.GetAbs()).Size();
+	const double Nearest = FMath::Max(Box.Min.X * 0.9, 8.0 * ArenaUE2World::Scale);
+	ViewReach = Farthest;
+	const double Fits = ArenaTuning::CapsuleRadius * 0.95 / FMath::Max3(Farthest, ViewEffects ? ViewEffects->GetReach() : 0.0, 1.0);
 	Cam->SetEnableFirstPersonScale(true);
-	Cam->SetFirstPersonScale(0.4f);
+	Cam->SetFirstPersonScale(float(FMath::Min(FMath::Max(Fits, GNearClippingPlane / Nearest), 0.4)));
+}
+
+ArenaSounds::FVoice AArenaWeapon::GetVoice(ArenaSounds::ESlot Through) const
+{
+	return NetState.Voice ? ArenaSounds::FVoice(NetState.Voice, Through, false) : ArenaSounds::FVoice(this, Through);
+}
+
+USoundBase* AArenaWeapon::FindSelectSound() const
+{
+	if (NetStandIn.SelectSound)
+	{
+		return NetStandIn.SelectSound; // (a mod weapon's: Net/UE2NetModWeapons.h)
+	}
+	const ArenaWeaponEffects::FRules* Rules = ArenaWeaponEffects::FindRules(*this);
+	return Rules && !Rules->SelectSound.IsEmpty() ? ArenaRuntimeContent::LoadSoundByObjectPath(Rules->SelectSound) : nullptr;
 }
 
 void AArenaWeapon::PlayFireSound(uint8 Mode, const FVector& Location, float Volume, float Pitch)
@@ -1860,20 +2245,48 @@ void AArenaWeapon::PlayFireSound(uint8 Mode, const FVector& Location, float Volu
 	{
 		return;
 	}
-	if (Art && Art->FireSound[Mode])
+	// (WeaponFire.PlayFiring)
+	const ArenaWeaponEffects::FRules* Rules = ArenaWeaponEffects::FindRules(*this);
+	const ArenaWeaponEffects::FMode Stock;
+	const ArenaWeaponEffects::FMode& Rule = Rules ? Rules->Modes[Mode] : Stock;
+	const FString& Its = GetLinkCount() > 0 && !Rule.LinkedSound.IsEmpty() ? Rule.LinkedSound : Rule.Sound;
+	USoundBase* Sound = Its.IsEmpty() ? nullptr : ArenaRuntimeContent::LoadSoundByObjectPath(Its);
+	if (!Sound && Art && Art->FireSound[Mode])
 	{
-		if (USoundBase* Sound = ArenaArt::LoadOneShotSound(Art->FireSound[Mode]))
+		// (what hums in UT2004: here that sound over and over)
+		Sound = ArenaArt::LoadOneShotSound(Art->FireSound[Mode]);
+		const float Now = GetWorldTime();
+		if (Sound && Now - LastImportedSoundTime[Mode] < Art->SoundInterval[Mode])
 		{
-			const float Now = GetWorldTime();
-			if (Now - LastImportedSoundTime[Mode] >= Art->SoundInterval[Mode])
-			{
-				LastImportedSoundTime[Mode] = Now;
-				UGameplayStatics::PlaySoundAtLocation(this, Sound, Location, Volume, Pitch);
-			}
 			return;
 		}
+		LastImportedSoundTime[Mode] = Now;
 	}
-	ArenaAssets::PlaySoundAt(this, FireModes[Mode].FireSound, Location, Volume, Pitch);
+	if (!Sound)
+	{
+		ArenaAssets::PlaySoundAt(this, FireModes[Mode].FireSound, Location, Volume, Pitch);
+		return;
+	}
+	// (its pitch follows the speed of the fire animation: Default.FireAnimRate / FireAnimRate)
+	PlayItsSound(Sound, ArenaSounds::ESlot::Interact, Volume * Rule.SoundVolume, Rule.SoundRadius, GetRefireScale());
+	if (Rule.bCharges && Ammo > 0)
+	{
+		PlayItsSound(TEXT("WeaponSounds.LightningGun.LightningGunChargeUp"), ArenaSounds::ESlot::Misc, ArenaSounds::DefaultVolume, ArenaSounds::DefaultRadius, 1.1f);
+	}
+}
+
+void AArenaWeapon::PlayItsSound(USoundBase* Sound, ArenaSounds::ESlot Through, float Volume, float Radius, float Pitch) const
+{
+	if (ArenaOwner)
+	{
+		// (measured. The place where a shot's effects begin, on the other hand, can lie in the ground, where nothing is heard)
+		ArenaSounds::Play(GetWorld(), Sound, ArenaOwner->GetActorLocation(), Volume, Radius, Pitch, ArenaOwner->IsViewedInFirstPerson(), GetVoice(Through));
+	}
+}
+
+void AArenaWeapon::PlayItsSound(const TCHAR* Sound, ArenaSounds::ESlot Through, float Volume, float Radius, float Pitch) const
+{
+	PlayItsSound(ArenaRuntimeContent::LoadSoundByObjectPath(Sound), Through, Volume, Radius, Pitch);
 }
 
 FName AArenaWeapon::GetArtImpactStyle(uint8 Mode) const
@@ -1886,6 +2299,14 @@ FName AArenaWeapon::GetArtBeamStyle(uint8 Mode) const
 {
 	const ArenaArtFX::FWeaponFX* F = ArenaArtFX::FindWeaponFX(GetClass(), Mode);
 	return F && F->Beam ? FName(F->Beam) : NAME_None;
+}
+
+void AArenaWeapon::ShowMuzzleFlash(uint8 Mode, float Scale)
+{
+	if (!ArenaWeaponEffects::Fire(*this, Mode))
+	{
+		SpawnViewMuzzleFlash(FireModes[Mode].Color, Scale, Mode);
+	}
 }
 
 void AArenaWeapon::SpawnViewMuzzleFlash(const FLinearColor& Color, float Scale, uint8 Mode)
@@ -1910,32 +2331,19 @@ void AArenaWeapon::SpawnViewMuzzleFlash(const FLinearColor& Color, float Scale, 
 		}
 	}
 
-	const FName Socket = Art && Art->MuzzleSocket ? FName(Art->MuzzleSocket) : NAME_None;
-	if (Mode < 2 && !NetStandIn.FlashEmitterClass[Mode].IsEmpty() && ViewMesh && bViewShown)
+	if (IsHiddenByZoom())
 	{
-		// a mod weapon's own muzzle flash (WeaponFire.FlashEmitterClass, its emitters: ArenaUE2Effects) on the barrel
-		static const FName Tip(TEXT("tip"));
-		const FName At = !Socket.IsNone() && ViewMesh->DoesSocketExist(Socket) ? Socket : (ViewMesh->DoesSocketExist(Tip) ? Tip : NAME_None);
-		const FTransform T = At.IsNone() ? ViewMesh->GetComponentTransform() : ViewMesh->GetSocketTransform(At);
-		AActor* E = ArenaUE2Effects::SpawnMeshXEmitter(GetWorld(), NetStandIn.FlashEmitterClass[Mode], T.GetLocation(), T.Rotator());
-		if (!E)
-		{
-			E = ArenaUE2Effects::SpawnEmitter(GetWorld(), NetStandIn.FlashEmitterClass[Mode], T.GetLocation(), T.Rotator(), 1.f);
-		}
-		if (E)
-		{
-			E->AttachToComponent(ViewMesh, FAttachmentTransformRules::KeepWorldTransform, At);
-			TInlineComponentArray<UPrimitiveComponent*> Prims(E);
-			for (UPrimitiveComponent* P : Prims)
-			{
-				P->SetFirstPersonPrimitiveType(EFirstPersonPrimitiveType::FirstPerson);
-			}
-			return;
-		}
+		return;
 	}
-	if (ViewMesh && bViewShown && !Socket.IsNone() && ViewMesh->DoesSocketExist(Socket))
+	// The stand-in's muzzle (NAME_None means the weapon has none, e.g. the translocator) and, for a mod weapon whose own
+	// mesh lacks that socket, the mesh's own muzzle bone (ResolveMuzzleSocket), so the flash sits on the barrel.
+	const FName Preferred = Art && Art->MuzzleSocket ? FName(Art->MuzzleSocket) : NAME_None;
+	const FName Socket = ResolveMuzzleSocket(ViewMesh, Preferred);
+	// the stand-in's own muzzle flash art, when the weapon has a muzzle: on the resolved muzzle (a mod mesh's bone), or
+	// the model origin when the mod's mesh offers no muzzle bone at all (better than a flash that never shows)
+	if (ViewMesh && bViewShown && !ViewMesh->bHiddenInGame && !Preferred.IsNone())
 	{
-		const FVector Local = ViewMesh->GetSocketTransform(Socket, RTS_Component).GetLocation();
+		const FVector Local = Socket.IsNone() ? FVector::ZeroVector : ViewMesh->GetSocketTransform(Socket, RTS_Component).GetLocation();
 		if (!Style.IsNone() && ArenaArtFX::SpawnAttachedEffect(ViewMesh, Style, Local, ArtScale, true, false, true))
 		{
 			return;
@@ -1946,7 +2354,7 @@ void AArenaWeapon::SpawnViewMuzzleFlash(const FLinearColor& Color, float Scale, 
 			TInlineComponentArray<UPrimitiveComponent*> Prims(FX);
 			for (UPrimitiveComponent* P : Prims)
 			{
-				P->SetFirstPersonPrimitiveType(EFirstPersonPrimitiveType::FirstPerson);
+				ArenaUE2World::SetFirstPerson(*P);
 			}
 		}
 		return;

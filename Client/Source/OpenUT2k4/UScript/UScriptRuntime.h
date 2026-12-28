@@ -42,6 +42,8 @@ public:
 	int32 FindDynamicExport(FName Leaf, FUSClass* RequiredClass);
 	FName NameAt(int32 I) const { return Names.IsValidIndex(I) ? Names[I] : FName(); }
 	int32 NumExports() const { return Exports.Num(); }
+	/** Every class of it that is loaded by now. */
+	void VisitLoadedClasses(TFunctionRef<void(FUSClass*)> Visit) const;
 	/** True for exports that are top-level classes. */
 	bool IsTopLevelClass(int32 Ei) const;
 	/** Class object of an export (null for classes themselves or non-script classes). */
@@ -205,7 +207,8 @@ public:
 	/**
 	 * Object.SaveConfig / StaticSaveConfig: the config properties of Obj (or of the class defaults, Obj null) into our own
 	 * per-user ini (<Saved>/UE2Config/User.ini, sections as UT2004's: the class path, globalconfig ones under the declaring
-	 * class). The player's UT2004 install is never written.
+	 * class). The player's UT2004 install is never written. The class's own defaults become what was saved; those of a globalconfig
+	 * property also in the class that declares it and in all that are derived from that one (measured).
 	 */
 	void SaveConfig(FUSClass* Class, const uint8* Data);
 	/** Our per-user ini (where SaveConfig writes). */

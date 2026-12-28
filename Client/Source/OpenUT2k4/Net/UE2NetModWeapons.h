@@ -5,6 +5,7 @@
 #include "../ArenaWeaponHand.h"
 
 class UStaticMesh;
+struct FArenaPickupItem;
 class UMaterialInterface;
 
 /**
@@ -46,8 +47,7 @@ namespace UE2NetModWeapons
 		bool bIcon = false;
 		FVector4f IconCoords = FVector4f(0.f);
 		FString IconTexture;
-		/** Fire modes' FlashEmitterClass where it differs ("Pkg.Class"), SelectSound ("Pkg.Group.Name"). */
-		FString FlashEmitterClass[2];
+		/** SelectSound ("Pkg.Group.Name"). */
 		FString SelectSound;
 		/** What is the mod's and what fell back, for the log. */
 		TArray<FString> Notes;
@@ -75,6 +75,9 @@ namespace UE2NetModWeapons
 	/** A mod pickup's PrePivot less its nearest stock ancestor's (UE2 units; zero for stock classes): where UE2 draws its
 	 *  mesh against the stock pickup's place (BallisticV25.AP_6Magnum: 70 UU up). */
 	OPENUT2K4_API FVector PickupPrePivotDelta(const FString& UE2Class);
+	/** What a mod's pickup class shows (its mesh, scale, pivot, skins, spin and glow); false for a stock class and when
+	 *  its mesh cannot be converted. Item's place stays. */
+	OPENUT2K4_API bool ReadPickupItem(const FString& UE2Class, FArenaPickupItem& Item);
 	/** A class of UT2004's own script packages ("XWeapons.ShockRifle"), not a mod's. */
 	OPENUT2K4_API bool IsStockClass(const FString& ClassPath);
 	/** Loads the materials of a Skins list (null entries: the mesh's own), converting a mod's that are not in the cache yet. */
@@ -118,7 +121,7 @@ namespace UE2NetModWeapons
 		/** Skins, and per team when the class has RedSkins / BlueSkins arrays (its SetTeam). */
 		TArray<FString> Skins, RedSkins, BlueSkins;
 	};
-	/** "Animations/Pkg/Set_" of a skeletal mesh's animation set (the converter's record), empty when it has none. */
+	/** "Animations/Pkg/Set_" of a mesh's animation set (the converter's record; of a VertMesh its own name), empty when it has none. */
 	OPENUT2K4_API FString AnimPrefixForMesh(const FString& MeshObjectPath);
 	/** "Kind/Pkg/Group_Name": the content cache's art path of a UE2 object ("SkeletalMeshes", "Pkg.Group.Name"). */
 	OPENUT2K4_API FString ArtPathOf(const TCHAR* Kind, const FString& ObjectPath);

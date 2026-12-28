@@ -58,8 +58,9 @@ public:
 protected:
 	void ProcessTouches();
 	void ScorePoint(int32 Team);
-	bool FindPositions(AArenaLevelBuilder* Builder, FVector OutPos[2]) const;
-	AArenaDOM_ControlPoint* SpawnPoint(const FVector& Floor, const FString& InLabel);
+	/** OutPlaces: where the map has the points themselves (not on the floor below), if it does. */
+	bool FindPositions(AArenaLevelBuilder* Builder, FVector OutPos[2], TOptional<FTransform> OutPlaces[2]) const;
+	AArenaDOM_ControlPoint* SpawnPoint(const FVector& Floor, const FString& InLabel, const TOptional<FTransform>& MapPlace);
 	float ServerTime() const;
 	/** Bots must be able to walk to both points: move a point the nav graph can't reach to the closest reachable spot. */
 	void EnsureReachable();

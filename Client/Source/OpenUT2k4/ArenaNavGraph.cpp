@@ -947,8 +947,7 @@ void AArenaNavGraph::Build(const FBox& InBounds, AArenaLevelBuilder* Builder, co
 		// below its zone's KillZ (CTF-Citadel's canyon zone) a node is as deadly as lava
 		for (int32 i = 0; i < Nodes.Num(); ++i)
 		{
-			const AArenaZoneInfo* Zone = Zones->GetZoneAt(Nodes[i].Location);
-			Hazard[i] = Zone && Nodes[i].Location.Z - (NodeHeight - CapsuleHalfHeight) <= Zone->KillZ + 20.f;
+			Hazard[i] = Zones->HasBspTree() && Nodes[i].Location.Z - (NodeHeight - CapsuleHalfHeight) <= Zones->GetKillZAt(Nodes[i].Location) + 20.f;
 		}
 		if (Zones->HasVolumes())
 		{

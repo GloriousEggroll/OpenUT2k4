@@ -7,8 +7,6 @@
 #include "ArenaUE2Effects.generated.h"
 
 class AArenaEmitter;
-class UArenaSpriteComponent;
-class UPointLightComponent;
 class UWorld;
 
 /**
@@ -20,9 +18,7 @@ class UWorld;
  * (ArenaEmitters.h). Nothing is shipped: without the cache (or with arena.UE2Effects 0) every call returns null and
  * the caller keeps its own effect.
  *
- * Effect actors without an Emitter body are native here, following their script: AArenaIonEffect is
- * XEffects.IonEffect (IonCore falling from the cannon, the IonShaft and IonLightBeam xEmitter beams, then
- * NewIonEffect where it lands).
+ * Effect actors without an Emitter body (XEffects.IonEffect ...) are run by their own script: ArenaScriptEffects.h.
  */
 namespace ArenaUE2Effects
 {
@@ -33,70 +29,29 @@ namespace ArenaUE2Effects
 	 * class defaults, Json holds the "subobjects" (emitters) and ClassDefaults the defaults of their classes. Cached.
 	 */
 	OPENUT2K4_API bool GetClassDesc(const FString& PkgClass, FArenaUE2ActorDesc& Out);
+	/** The same for any class: a mod's package is made readable first (AddPackageFile). */
+	OPENUT2K4_API bool GetAnyClassDesc(const FString& PkgClass, FArenaUE2ActorDesc& Out);
 	/**
 	 * Spawns an Emitter (or xEmitter) class at Location / Rotation (UE coordinates). Its life ends when its particles
-	 * are done (UE2 AutoDestroy; at most MaxLife seconds), or after the class's LifeSpan. Null when unavailable.
+	 * are done (UE2 AutoDestroy; at most MaxLife seconds), or after the class's LifeSpan. MaxLife 0: it stays (the
+	 * sparks of a pickup base). Skin: replaces the class's Skins(0). DrawScale: replaces the class's. Null when unavailable.
 	 */
-	OPENUT2K4_API AArenaEmitter* SpawnEmitter(UWorld* World, const FString& PkgClass, const FVector& Location, const FRotator& Rotation, float MaxLife = 12.f);
+	OPENUT2K4_API AArenaEmitter* SpawnEmitter(UWorld* World, const FString& PkgClass, const FVector& Location, const FRotator& Rotation, float MaxLife = 12.f, const FString& Skin = FString(),
+		TOptional<float> DrawScale = {});
+	/** The same with a description of its own (GetClassDesc, then changed). */
+	OPENUT2K4_API AArenaEmitter* SpawnEmitter(UWorld* World, const FArenaUE2ActorDesc& Desc, float MaxLife);
 	/** "Textures/<Pkg>/<Group>_<Name>" (ArenaArtFX sprite path) of a UE2 texture or of a material's base texture. */
 	OPENUT2K4_API FString SpriteTexturePath(const FString& UE2Path);
 	/** UE2 rotator units (65536 per turn) to degrees: Rot(0, 16384, 0) is FRotator(0, 90, 0). */
 	inline FRotator UE2Rot(int32 Pitch, int32 Yaw, int32 Roll) { return FRotator(Pitch * 360.f / 65536.f, Yaw * 360.f / 65536.f, Roll * 360.f / 65536.f); }
-	/**
-	 * A one-particle sprite xEmitter class (XEffects.IonCore ...): its texture (Skins), mSizeRange, mColorRange, Style
-	 * and LifeSpan, facing the camera, fading out when mAttenuate. Null when unavailable.
-	 */
-	OPENUT2K4_API AActor* SpawnSpriteXEmitter(UWorld* World, const FString& PkgClass, const FVector& Location);
 	/** Makes a mod's script package (a downloaded .u, path on disk) readable for its effect classes (a mod's emitters
 	 *  spawned by its client-side code: Net/UE2NetScriptVisuals.h). */
 	OPENUT2K4_API void AddPackageFile(const FString& File);
-	/**
-	 * An xEmitter of mesh particles (mParticleType PT_Mesh: the weapons' muzzle flashes, e.g. MinigunMuzFlash1st): its
-	 * first mMeshNodes static mesh with the class's Skins[0], DrawScale x mSizeRange, a random roll, for mLifeRange (one
-	 * burst, as its Trigger gives). Null when the class is not one.
-	 */
-	OPENUT2K4_API AActor* SpawnMeshXEmitter(UWorld* World, const FString& PkgClass, const FVector& Location, const FRotator& Rotation);
 	/** Loads the descriptions of every stock effect class the game uses (UArenaUE2EffectsSubsystem). */
 	OPENUT2K4_API void Preload();
 	/** Effects spawned since start (tests). */
 	OPENUT2K4_API int32 GetSpawnCount(const FString& PkgClass);
 }
-
-/**
- * XEffects.IonEffect: the ion cannon's strike from the cannon (Location) to the mark (HitLocation). IonCore (shock_core
- * sprite) drops to the mark over DropTime (0.5 s) with the IonShaft beams following it from the top and the IonLightBeam
- * from the top to the mark; then the core goes, both beams fade (mAttenuate) and NewIonEffect is spawned 100 UU above
- * the mark. Blue dynamic light (LightHue 160, LightRadius 12) for its 2 s LifeSpan.
- */
-UCLASS(NotPlaceable, Transient)
-class OPENUT2K4_API AArenaIonEffect : public AActor
-{
-	GENERATED_BODY()
-
-public:
-	AArenaIonEffect();
-	/** IonEffect.AimAt(HitLocation, HitNormal) (UE coordinates). False when the stock classes are unavailable. */
-	bool AimAt(const FVector& InHitLocation, const FVector& InHitNormal);
-	virtual void Tick(float DeltaSeconds) override;
-	bool HasLanded() const { return bLanded; }
-
-	UPROPERTY() TObjectPtr<UPointLightComponent> Light;
-	UPROPERTY() TObjectPtr<UArenaSpriteComponent> Core;
-	UPROPERTY() TArray<TObjectPtr<UArenaSpriteComponent>> Shaft;
-	UPROPERTY() TArray<TObjectPtr<UArenaSpriteComponent>> LightBeam;
-
-protected:
-	FVector Top = FVector::ZeroVector;
-	FVector HitLocation = FVector::ZeroVector;
-	FVector HitNormal = FVector::UpVector;
-	float StartTime = 0.f;
-	float DropTime = 1.f;
-	bool bLanded = false;
-	float LandTime = 0.f;
-	float ShaftWidth = 140.f;
-	float LightBeamWidth = 44.f;
-	float FadeTime = 1.3f;
-};
 
 /**
  * Reads the stock effect classes the game spawns (Redeemer, ion cannon, ONS weapon and vehicle explosions) when a match

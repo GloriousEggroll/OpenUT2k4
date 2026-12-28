@@ -117,6 +117,9 @@ namespace ArenaLocalMessages
 	 */
 	OPENUT2K4_API FString GetDeathString(const FString& Killer, const FString& Victim, const FString& WeaponName, bool bHeadshot);
 
+	/** That damage type ("XWeapons.DamTypeRocket"), Engine.DamageType for a cause that has none. */
+	OPENUT2K4_API FString GetDamageType(const FString& WeaponName, bool bHeadshot);
+
 	/** A string of System/<Package>.int ([Section] Key=...), quotes removed. False when the file or key is missing. */
 	OPENUT2K4_API bool Localize(const FString& Package, const FString& Section, const FString& Key, FString& OutValue);
 	/** True when the install's System/<Package>.int can be read. */

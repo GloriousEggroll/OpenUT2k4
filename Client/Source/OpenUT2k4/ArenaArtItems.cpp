@@ -241,6 +241,10 @@ const ArenaArtItems::FFlagArt& ArenaArtItems::GetFlagArt()
 		A.BaseMaterial[1] = TEXT("Materials/XGameTextures/FlagBaseTexB");
 		A.Symbol[0] = TEXT("Textures/TeamSymbols_UT2004/Team_phoenix");
 		A.Symbol[1] = TEXT("Textures/TeamSymbols_UT2004/Team_RAPTOR");
+		A.MapMaterial[0] = TEXT("Materials/XGameShaders2004/CTFShaders_RedFlagShader_F");
+		A.MapMaterial[1] = TEXT("Materials/XGameShaders2004/CTFShaders_BlueFlagShader_F");
+		A.MapSymbolNode[0] = TEXT("XGameShaders.TexScaler0");
+		A.MapSymbolNode[1] = TEXT("XGameShaders.TexScaler1");
 		// XGameShaders.TexScaler0/1: UScale = VScale = 0.5, UOffset -110, VOffset -40 (of a 256 texel symbol)
 		A.SymbolScale = 2.f;
 		A.SymbolOffset = FVector2f(-110.f / 256.f, -40.f / 256.f);

@@ -1,7 +1,9 @@
 #include "ArenaViewShake.h"
+#include "ArenaDisplay.h"
 #include "OpenUT2k4.h"
 #include "ArenaCharacter.h"
 #include "ArenaONS_Vehicle.h"
+#include "ArenaPlayerController.h"
 #include "ArenaUserSettings.h"
 #include "ArenaWeapon.h"
 #include "Engine/World.h"
@@ -70,6 +72,20 @@ namespace ArenaViewShakeLocal
 // ---------------------------------------------------------------------------------------------
 // Camera manager
 // ---------------------------------------------------------------------------------------------
+
+float AArenaPlayerCameraManager::GetFOVAngle() const
+{
+	const float FOV43 = ReferenceFOV43 > 0.f ? ReferenceFOV43 : ViewFOV43;
+	return FOV43 > 0.f ? ArenaDisplay::GetCameraFOV(FOV43, GetCameraCacheView().AspectRatio) : Super::GetFOVAngle();
+}
+
+double AArenaPlayerCameraManager::GetFOV43(const UWorld* World)
+{
+	const APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
+	const AArenaPlayerCameraManager* Manager = PC ? Cast<AArenaPlayerCameraManager>(PC->PlayerCameraManager) : nullptr;
+	const double FOV = Manager ? (Manager->ReferenceFOV43 > 0.f ? Manager->ReferenceFOV43 : Manager->ViewFOV43) : 0.0;
+	return FOV > 0.0 ? FOV : 90.0;
+}
 
 void AArenaPlayerCameraManager::ShakeView(const FArenaViewShake& S)
 {
@@ -144,25 +160,28 @@ void AArenaPlayerCameraManager::UpdateViewTarget(FTViewTarget& OutVT, float Delt
 	}
 	const FVector Ambient = AmbientOffsetUU;
 	AmbientOffsetUU = FVector::ZeroVector;
-	if (ShakeRotUU.IsZero() && ShakeOffsetUU.IsZero() && Ambient.IsZero())
-	{
-		return;
-	}
 	// CalcFirstPersonView / Vehicle.SpecialCalc*View: only the player's own pawn or vehicle
 	const APlayerController* PC = GetOwningPlayerController();
-	const APawn* Own = PC ? PC->GetPawn() : nullptr;
+	APawn* Own = PC ? PC->GetPawn() : nullptr;
 	AActor* Target = OutVT.Target.Get();
 	const bool bOwnView = Target && (Target == Own || (PC && Target == ArenaONS::GetControlledVehicle(PC)));
-	const AArenaCharacter* Char = Cast<AArenaCharacter>(Own);
+	AArenaCharacter* Char = Cast<AArenaCharacter>(Own);
 	if (!bOwnView || (Char && Char->IsDead()))
 	{
 		return;
 	}
 	const FRotator Base = OutVT.POV.Rotation;
-	const FRotationMatrix M(Base);
-	const FVector Off = ShakeOffsetUU + Ambient;
-	OutVT.POV.Location += (M.GetUnitAxis(EAxis::X) * Off.X + M.GetUnitAxis(EAxis::Y) * Off.Y + M.GetUnitAxis(EAxis::Z) * Off.Z) * UU;
+	if (Char && Target == Char)
+	{
+		Char->PlaceGun(Base, Base.RotateVector(ShakeOffsetUU * UU));
+	}
+	if (ShakeRotUU.IsZero() && ShakeOffsetUU.IsZero() && Ambient.IsZero())
+	{
+		return;
+	}
+	OutVT.POV.Location += Base.RotateVector((ShakeOffsetUU + Ambient) * UU);
 	OutVT.POV.Rotation = (Base + FRotator(ShakeRotUU.X * RotToDeg, ShakeRotUU.Y * RotToDeg, ShakeRotUU.Z * RotToDeg)).GetNormalized();
+	SetActorLocationAndRotation(OutVT.POV.Location, OutVT.POV.Rotation, false); // (what is mounted on the view shakes with it)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -190,20 +209,8 @@ void ArenaViewShake::WeaponShakeView(AController* Controller, const FArenaViewSh
 	{
 		return;
 	}
-	// ZoomLevel: UE2 DesiredFOV = DefaultFOV - ZoomLevel x 88
-	float ZoomLevel = 0.f;
-	if (const AArenaCharacter* Char = Cast<AArenaCharacter>(Controller->GetPawn()))
-	{
-		if (const AArenaWeapon* W = Char->GetCurrentWeapon())
-		{
-			const float Zoom = W->GetZoomFOV();
-			if (Zoom > 0.f)
-			{
-				ZoomLevel = FMath::Clamp((90.f - Zoom) / 88.f, 0.f, 1.f);
-			}
-		}
-	}
-	ShakeView(Controller, Shake.Scaled(1.f - ZoomLevel));
+	const AArenaPlayerController* PC = Cast<AArenaPlayerController>(Controller);
+	ShakeView(Controller, Shake.Scaled(1.f - (PC ? PC->GetZoom().Level : 0.f)));
 }
 
 void ArenaViewShake::DamageShake(AController* Controller, int32 Damage)

@@ -389,10 +389,26 @@ namespace USCoreNatives
 	US_NATIVE(QuatProduct) { USP_GET_STRUCT(FUSQuat, A); USP_GET_STRUCT(FUSQuat, B); USP_FINISH; US_RESULT(FUSQuat) = FromFQuat(ToFQuat(A) * ToFQuat(B)); }
 	US_NATIVE(QuatInvert) { USP_GET_STRUCT(FUSQuat, A); USP_FINISH; US_RESULT(FUSQuat) = FromFQuat(ToFQuat(A).Inverse()); }
 	US_NATIVE(QuatRotateVector) { USP_GET_STRUCT(FUSQuat, A); USP_GET_VECTOR(B); USP_FINISH; US_RESULT(FUSVector) = FUSVector(ToFQuat(A).RotateVector(B.ToFVector())); }
-	US_NATIVE(QuatFindBetween) { USP_GET_VECTOR(A); USP_GET_VECTOR(B); USP_FINISH; US_RESULT(FUSQuat) = FromFQuat(FQuat::FindBetweenVectors(A.ToFVector(), B.ToFVector())); }
+	US_NATIVE(QuatFindBetween)
+	{
+		USP_GET_VECTOR(A); USP_GET_VECTOR(B); USP_FINISH;
+		// (by the sine: two opposite directions are no turn)
+		const FVector Cross = FVector::CrossProduct(A.ToFVector(), B.ToFVector());
+		const double Sine = Cross.Size();
+		const double Angle = FMath::Asin(FMath::Min(Sine, 1.0));
+		const bool bBack = FVector::DotProduct(A.ToFVector(), B.ToFVector()) < 0.0;
+		US_RESULT(FUSQuat) = FromFQuat(Sine > 1e-3 ? FQuat(Cross / Sine, bBack ? UE_DOUBLE_PI - Angle : Angle) : FQuat::Identity);
+	}
 	US_NATIVE(QuatFromAxisAndAngle) { USP_GET_VECTOR(Axis); USP_GET_FLOAT(Angle); USP_FINISH; US_RESULT(FUSQuat) = FromFQuat(FQuat(SafeNormal(Axis).ToFVector(), Angle)); }
-	US_NATIVE(QuatFromRotator) { USP_GET_ROTATOR(A); USP_FINISH; US_RESULT(FUSQuat) = FromFQuat(ToFRotator(A).Quaternion()); }
-	US_NATIVE(QuatToRotator) { USP_GET_STRUCT(FUSQuat, A); USP_FINISH; US_RESULT(FUSRotator) = FromFRotator(ToFQuat(A).Rotator()); }
+	// A quaternion of UE2 stands for the turn back (measured): QuatRotateVector(QuatFromRotator(R), V) is V << R. So the turn that comes first is
+	// on the right of a product of quaternions made from axes, and on the left of one of quaternions made from rotators.
+	US_NATIVE(QuatFromRotator)
+	{
+		USP_GET_ROTATOR(A); USP_FINISH;
+		const FQuat Back = ToFRotator(A).Quaternion().Inverse();
+		US_RESULT(FUSQuat) = FromFQuat(Back.W < 0.0 ? Back * -1.0 : Back);
+	}
+	US_NATIVE(QuatToRotator) { USP_GET_STRUCT(FUSQuat, A); USP_FINISH; US_RESULT(FUSRotator) = FromFRotator(ToFQuat(A).Inverse().Rotator()); }
 	US_NATIVE(QuatSlerp) { USP_GET_STRUCT(FUSQuat, A); USP_GET_STRUCT(FUSQuat, B); USP_GET_FLOAT(Alpha); USP_FINISH; US_RESULT(FUSQuat) = FromFQuat(FQuat::Slerp(ToFQuat(A), ToFQuat(B), Alpha)); }
 
 	/** InterpCurve { array<InterpCurvePoint {InVal, OutVal}> Points; } */

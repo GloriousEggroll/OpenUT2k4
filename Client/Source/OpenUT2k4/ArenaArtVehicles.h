@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "ArenaEmitters.h"
 #include "ArenaArtVehicles.generated.h"
 
 class AActor;
@@ -11,9 +12,7 @@ class USkeletalMesh;
 class UMaterialBillboardComponent;
 class UMaterialInstanceDynamic;
 class UMaterialInterface;
-class UAudioComponent;
 class USoundBase;
-class USoundAttenuation;
 class UAnimSequence;
 class AArenaCharacter;
 enum class EArenaONS_VehicleType : uint8;
@@ -84,26 +83,24 @@ namespace ArenaArtVehicles
 		bool bThruster = true;
 	};
 
-	/**
-	 * Team skin for the material slots that show the Red or Blue material. The source game adds a team colour mask
-	 * to an uncoloured diffuse in a combiner the importer does not reproduce, and the imported blue masks are empty,
-	 * so the skin is rebuilt here as the uncoloured diffuse tinted towards the team colour, plus a faint team-coloured
-	 * rim (the same convention as player models without team textures). Without the diffuse texture the slots get
-	 * the Red / Blue material as imported.
-	 */
+	/** Skins[0] of the chassis and its guns by team, where it shows one of these materials (RedSkin, BlueSkin). */
 	struct FSkin
 	{
 		const TCHAR* Red = nullptr;
 		const TCHAR* Blue = nullptr;
-		/** "Textures/<Pkg>/<Name>" uncoloured diffuse. */
-		const TCHAR* Diffuse = nullptr;
 	};
 
 	struct FVehicleArt
 	{
+		/** The class of UT2004 it looks and sounds like. */
+		const TCHAR* UE2Class = nullptr;
+		/** What builds it up at its bay, without the "Red" or "Blue" at the end (ONSVehicleFactory.RedBuildEffectClass). */
+		const TCHAR* BuildEffect = nullptr;
 		const TCHAR* Mesh = nullptr;
 		/** Mesh placement relative to the vehicle's collision box centre (actor origin). */
 		FVector MeshOffset = FVector::ZeroVector;
+		/** DrawScale of the UE2 class. */
+		float Scale = 1.f;
 		TArray<FSkin> Skins;
 		/** Chassis material slots that need another material (e.g. slots without one in the source). */
 		TArray<TPair<int32, const TCHAR*>> SlotMaterials;
@@ -114,7 +111,6 @@ namespace ArenaArtVehicles
 		const TCHAR* Wreck = nullptr;
 
 		// ---- sounds ("Sounds/<Pkg>/<Name>") ----
-		const TCHAR* EngineSound = nullptr;
 		const TCHAR* StartSound = nullptr;
 		const TCHAR* StopSound = nullptr;
 		const TCHAR* ExplodeSound = nullptr;
@@ -162,8 +158,8 @@ namespace ArenaArtVehicles
 	/** Material for a skin slot of the given team. */
 	OPENUT2K4_API UMaterialInterface* LoadSkin(const FSkin& Skin, int32 Team);
 
-	/** Distance falloff shared by the vehicle sounds. */
-	OPENUT2K4_API USoundAttenuation* GetAttenuation();
+	/** SoundPitch of a vehicle class at that speed (cm/s), as its Tick sets it. */
+	OPENUT2K4_API uint8 GetEnginePitch(const FString& UE2Class, double Speed);
 
 	/** One-shot sound by relative path (nullptr if missing). */
 	OPENUT2K4_API USoundBase* LoadSound(const TCHAR* Path);
@@ -208,9 +204,6 @@ struct OPENUT2K4_API FArenaVehicleArtRig
 	UPROPERTY() TArray<TObjectPtr<UMaterialBillboardComponent>> Glows;
 	UPROPERTY() TArray<TObjectPtr<UMaterialInstanceDynamic>> GlowMaterials;
 	/** Per skin: tinted diffuse material; shared team rim overlay. */
-	UPROPERTY() TArray<TObjectPtr<UMaterialInstanceDynamic>> SkinMaterials;
-	UPROPERTY() TObjectPtr<UMaterialInstanceDynamic> SkinRim;
-	UPROPERTY() TObjectPtr<UAudioComponent> Engine;
 	UPROPERTY() TObjectPtr<USkeletalMeshComponent> Driver;
 
 	const ArenaArtVehicles::FVehicleArt* Art = nullptr;
@@ -221,12 +214,14 @@ struct OPENUT2K4_API FArenaVehicleArtRig
 	bool Build(AActor* Owner, USceneComponent* Parent, EArenaONS_VehicleType Type, int32 Team);
 	void SetTeam(int32 Team);
 	void UpdatePose(const FArenaVehicleArtPose& Pose);
-	/** Engine loop on / off and pitch (0..1 load). */
-	void UpdateEngine(bool bRunning, float Load);
+	/** The engine's sound, at that speed (cm/s). */
+	void UpdateEngine(bool bRunning, double Speed);
 	/** Seat (or clear, with nullptr) the driver's model. True if a model is shown. */
 	bool SetDriver(const AArenaCharacter* Char);
 	/** World muzzle of a vehicle gun from the gun meshes, if one serves it. Shot alternates between barrels. */
 	bool GetMuzzle(int32 GunIndex, int32 Shot, FVector& OutLocation) const;
+	/** The gun mesh that serves a vehicle gun, null without. */
+	UPoseableMeshComponent* GetGun(int32 GunIndex) const;
 	/** Current world transform of the chassis mesh (for the wreck). */
 	FTransform GetChassisTransform() const;
 
@@ -235,6 +230,7 @@ private:
 	FTransform GetRefComponentSpace(const UPoseableMeshComponent* Mesh, int32 BoneIndex) const;
 
 	int32 SkinTeam = -2;
+	TWeakObjectPtr<AArenaAmbientSound> EngineHum;
 	TWeakObjectPtr<const AArenaCharacter> SeatedChar;
 	TArray<int32> WheelBones;
 	TArray<int32> SpinnerBones;

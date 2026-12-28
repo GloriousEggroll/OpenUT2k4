@@ -21,6 +21,9 @@ class OPENUT2K4_API AArenaBR_Ball : public AArenaCarryable
 public:
 	AArenaBR_Ball();
 
+	/** The place of the map's xBombSpawn, before BeginPlay: UT2004's own base and ball are built there, like the script does. */
+	void SetMapPlace(const FTransform& Place);
+
 	/** Throw from a character's hands. HomingTarget (optional) is a teammate the ball curves towards. */
 	void LaunchFrom(AArenaCharacter* Thrower, const FVector& Start, const FVector& Velocity, AArenaCharacter* HomingTarget);
 
@@ -50,6 +53,9 @@ public:
 protected:
 	virtual void Tick(float DeltaSeconds) override;
 	void UpdateBeaconColor();
+	bool BuildMapModel();
+	/** xBombFlag: a ball, or the ring in the team's colour around who carries it. */
+	void UpdateMapModel(int32 CarrierTeam);
 
 	UPROPERTY() TObjectPtr<UMaterialInstanceDynamic> BeaconMaterial;
 	UPROPERTY() TObjectPtr<UMaterialInstanceDynamic> CoreGlowMaterial;
@@ -62,4 +68,8 @@ protected:
 	FTransform OwnBallTransform;
 	/** Imported ball spawn pad at the home spot (not part of the moving model). */
 	UPROPERTY() TObjectPtr<class UStaticMeshComponent> SpawnPad;
+	TOptional<FTransform> MapPlace;
+	bool bOnMap = false;
+	/** The base and the core of the map's xBombSpawn, each lit for itself. */
+	UPROPERTY() TArray<TObjectPtr<class AArenaMapPart>> MapParts;
 };

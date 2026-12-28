@@ -283,17 +283,6 @@ namespace ArenaConvPackageLocal
 			return false;
 		};
 
-		if (bRelaxed)
-		{
-			FConvProp Res;
-			if (TryStructs(Res))
-			{
-				Out = MoveTemp(Res);
-				return true;
-			}
-			return R.Fail(TEXT("relaxed struct array failed"));
-		}
-
 		auto TryIndices = [&](bool bNames, FConvProp& Res) -> bool
 		{
 			FConvReader Sub = R;
@@ -304,7 +293,7 @@ namespace ArenaConvPackageLocal
 			{
 				Idx.Add(Sub.Index());
 			}
-			if (Sub.bError || Sub.Pos != Sub.End)
+			if (Sub.bError || (Sub.Pos != Sub.End && !bRelaxed))
 			{
 				return false;
 			}
@@ -340,6 +329,18 @@ namespace ArenaConvPackageLocal
 			Res = MoveTemp(Arr);
 			return true;
 		};
+
+		if (bRelaxed)
+		{
+			const bool bNames = Hint == TEXT("name");
+			FConvProp Res;
+			if (bNames || Hint == TEXT("object") ? TryIndices(bNames, Res) : TryStructs(Res))
+			{
+				Out = MoveTemp(Res);
+				return true;
+			}
+			return R.Fail(TEXT("relaxed array failed"));
+		}
 
 		auto TryStrings = [&](FConvProp& Res) -> bool
 		{
@@ -537,7 +538,8 @@ namespace ArenaConvProps
 			return true;
 		}
 		const uint8 Info = T.U8();
-		return !T.bError && (Info & 0x0F) != 0;
+		FString Struct;
+		return !T.bError && (Info & 0x0F) != 0 && ((Info & 0x0F) != PT_STRUCT || (Pkg->NameAt(T.Index(), Struct) && !T.bError));
 	}
 
 	bool ReadProperties(FConvReader& R, FConvPackage* Pkg, FConvProps& Out, const TMap<FString, FString>* Hints,
@@ -630,7 +632,8 @@ namespace ArenaConvProps
 			}
 			// value
 			const int64 Start = R.Pos;
-			if (Size < 0 || Start + Size > EndLimit)
+			const bool bComposed = Type == PT_ARRAY || Type == PT_STRUCT;
+			if (Size < 0 || Start + (bComposed ? 0 : Size) > EndLimit)
 			{
 				return R.Fail(FString::Printf(TEXT("property %s size %d overruns object"), *Name, Size));
 			}
@@ -642,33 +645,38 @@ namespace ArenaConvProps
 			else
 			{
 				int64 End = Start + Size;
-				FConvReader Sub(R.Buf, Start, End);
-				bool bOk = ReadValue(Sub, Pkg, Type, StructName, Size, Name, Hints, false, Value);
-				if (!bOk || Value.IsRaw())
+				FConvReader Sub(R.Buf, Start, FMath::Min(End, EndLimit));
+				bool bOk = ReadValue(Sub, Pkg, Type, StructName, Size, Name, Hints, false, Value) && !Value.IsRaw();
+				if (bComposed && (!bOk || Sub.Pos != End))
 				{
-					bOk = false;
-					if (Type == PT_ARRAY || Type == PT_STRUCT)
+					// UE2 quirk: the stored size of what is itself made of tags or indices is only an estimate (some indices
+					// were shorter or longer when it was taken). The engine never uses it: it reads on where the data really
+					// ends. XWeapons.FX_WeaponLocker stores 68 bytes for the 65 of a RangeVector; an array is read up to the
+					// object's end: DM-Big_City-Final-(Eisbaer)'s BigCitySMPCTastatur1 stores 916 bytes for 1006 of Materials
+					// (103 StaticMeshMaterial structs)
+					FConvReader Sub2(R.Buf, Start, Type == PT_ARRAY ? EndLimit : FMath::Min(EndLimit, End + 64));
+					FConvProp V2;
+					// (only a few bytes off: a struct of raw numbers, like the Matrix of a TexModifier, reads as an empty list)
+					if (ReadValue(Sub2, Pkg, Type, StructName, Size, Name, Hints, true, V2) && !V2.IsRaw() && (Type == PT_ARRAY || 2 * FMath::Abs(Sub2.Pos - End) <= FMath::Max<int64>(Size, 16)))
 					{
-						// UE2 quirk: the stored size of struct/array data is sometimes smaller than the data (UE2 reads
-						// the value itself and only skips by the size). An array is read element by element, up to the
-						// object's end: DM-Big_City-Final-(Eisbaer)'s BigCitySMPCTastatur1 stores 916 bytes for
-						// 1006 of Materials (103 StaticMeshMaterial structs)
-						FConvReader Sub2(R.Buf, Start, Type == PT_ARRAY ? EndLimit : FMath::Min(EndLimit, End + 64));
-						FConvProp V2;
-						// accept data read past the stored size only when a property tag follows it: otherwise the relaxed
-						// parse ran into the next property (binary structs such as WetTexture drops)
-						if (ReadValue(Sub2, Pkg, Type, StructName, Size, Name, Hints, true, V2) && !V2.IsRaw()
-							&& (Sub2.Pos <= End || PlausibleTag(R.Buf, Sub2.Pos, EndLimit, Pkg)))
+						// only when the next property follows: otherwise this ran into the next one (binary structs such as
+						// WetTexture drops)
+						const bool bFollows = PlausibleTag(R.Buf, Sub2.Pos, EndLimit, Pkg);
+						if (bFollows || (!bOk && Sub2.Pos <= End))
 						{
 							Value = MoveTemp(V2);
-							End = FMath::Max(End, Sub2.Pos);
+							End = bFollows ? Sub2.Pos : End;
 							bOk = true;
 						}
 					}
-					if (!bOk)
-					{
-						Value = RawValue(Size, Type);
-					}
+				}
+				if (End > EndLimit)
+				{
+					return R.Fail(FString::Printf(TEXT("property %s size %d overruns object"), *Name, Size));
+				}
+				if (!bOk)
+				{
+					Value = RawValue(Size, Type);
 				}
 				R.Pos = End;
 			}
@@ -1359,6 +1367,28 @@ TArray<int32> FConvPackage::ExportsOfClass(std::initializer_list<const TCHAR*> C
 		}
 	}
 	return Out;
+}
+
+bool FConvPackage::ReadActors(TArray<int32>& OutActors, FConvReader& OutRest)
+{
+	OutActors.Reset();
+	const TArray<int32> Levels = ExportsOfClass({ TEXT("Level") });
+	if (Levels.IsEmpty())
+	{
+		return OutRest.Fail(TEXT("no level"));
+	}
+	OutRest = GetObject(Levels[0])->NativeReader();
+	const int32 Num = OutRest.I32();
+	OutRest.I32();
+	if (!OutRest.bError && (Num < 0 || Num > OutRest.Remaining()))
+	{
+		return OutRest.Fail(TEXT("bad actor count"));
+	}
+	for (int32 i = 0; i < Num && !OutRest.bError; ++i)
+	{
+		OutActors.Add(OutRest.Index());
+	}
+	return !OutRest.bError;
 }
 
 bool FConvPackage::ResolveRef(int32 Index, FConvPackage*& OutPkg, int32& OutEi)

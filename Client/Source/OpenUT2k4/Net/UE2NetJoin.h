@@ -36,6 +36,11 @@ namespace ArenaNet
 	 * The server decides player admission after its checks.
 	 */
 	OPENUT2K4_API FString FindSpawnBlockingAntiCheat(const FString& Text);
+	/**
+	 * A round is over on the server we play on (PlayerController's state RoundEnded): we have no pawn, but are not dead either.
+	 * OutText: how it ended, as the name of a text of UT2k4Assault.ASGameReplicationInfo (empty: this game type says nothing).
+	 */
+	OPENUT2K4_API bool IsRoundOver(const UWorld* World, FString& OutText);
 	/** A server mod's status line for the playing HUD (UTComp's warmup: "Warmup: 2 of 4 ready ..."), else empty. */
 	OPENUT2K4_API FString GetModStatusText(const UWorld* World);
 

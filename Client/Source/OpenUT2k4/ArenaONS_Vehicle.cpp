@@ -1,4 +1,6 @@
 #include "ArenaONS_Vehicle.h"
+#include "ArenaSounds.h"
+#include "ArenaUE2Looks.h"
 #include "ArenaAS_Turret.h"
 #include "ArenaUE2Effects.h"
 #include "ArenaViewShake.h"
@@ -9,6 +11,7 @@
 #include "ArenaRules_ONS.h"
 #include "ArenaAssets.h"
 #include "ArenaFX.h"
+#include "ArenaHitBoxes.h"
 #include "ArenaDamage.h"
 #include "ArenaProjectile.h"
 #include "ArenaCharacter.h"
@@ -21,8 +24,11 @@
 #include "ArenaNavGraph.h"
 #include "ArenaArt.h"
 #include "ArenaArtVehicles.h"
+#include "ArenaSPData.h"
+#include "ArenaUE2World.h"
 #include "Components/PoseableMeshComponent.h"
 #include "Kismet/GameplayStatics.h"
+#include "PhysicalMaterials/PhysicalMaterial.h"
 #include "Sound/SoundBase.h"
 #include "Camera/CameraActor.h"
 #include "Components/BoxComponent.h"
@@ -47,6 +53,37 @@
 
 namespace ArenaONSVeh
 {
+	/** Shows and plays the explosion of a vehicle or of its wreck. bGone: nothing is left of it. */
+	void ShowExplosion(const AActor& Vehicle, const ArenaArtVehicles::FVehicleArt* Art, bool bGone)
+	{
+		UWorld* World = Vehicle.GetWorld();
+		const FVector Loc = Vehicle.GetActorLocation();
+		// ONSVehicle.ClientVehicleExplosion: view shake within ExplosionRadius (300 UU) x 2.5 (ShakeRotMag ... defaults)
+		ArenaViewShake::ShakeViewersNear(World, Loc, 300.f * 2.f, 2.5f, ArenaViewShake::Blast());
+		// (the vehicle's own code shows and plays the explosion)
+		if (UArenaScriptEffects* Effects = UArenaScriptEffects::Get(&Vehicle); Effects && Effects->Explode(Vehicle, bGone))
+		{
+			return;
+		}
+		ArenaFX::SpawnExplosion(World, Loc, FLinearColor(1.f, 0.45f, 0.1f), 550.f, TEXT("Explosion.Rocket"));
+		ArenaFX::SpawnExplosion(World, Loc + FVector(0.f, 0.f, 60.f), FLinearColor(1.f, 0.85f, 0.5f), 300.f, TEXT("Explosion.Grenade"));
+		if (USoundBase* Sound = Art && Art->ExplodeSound ? ArenaArtVehicles::LoadSound(Art->ExplodeSound) : nullptr)
+		{
+			ArenaSounds::Play(World, Sound, Loc, 1.5f, 200.f);
+		}
+		else
+		{
+			ArenaAssets::PlaySoundAt(&Vehicle, TEXT("S_ExplosionBig"), Loc, 1.4f, 0.85f);
+		}
+	}
+
+	/** What the explosion does to those near it (ONSVehicle.VehicleExplosion). */
+	void HurtNear(AActor& Vehicle, const UArenaScriptEffects::FWreckRules& Rules, AController* Killer, const FString& KillName)
+	{
+		ArenaDamage::ApplyRadialDamage(Vehicle.GetWorld(), Vehicle.GetActorLocation(), Rules.Damage, Rules.Radius * ArenaUE2World::Scale, Rules.Momentum / 100.f * ArenaUE2World::Scale,
+			Killer, &Vehicle, KillName, 1.f, &Vehicle, TEXT("Onslaught.DamTypeONSVehicleExplosion"));
+	}
+
 	FArenaProjectileParams MakeProjectile(float Speed, float Damage, float Radius, float Size, const FLinearColor& Color,
 		float Gravity = 0.f, float Momentum = 0.f, float LifeSpan = 3.f, FName Sound = NAME_None)
 	{
@@ -99,6 +136,7 @@ namespace ArenaONSVeh
 			G.Name = TEXT("Wisp Plasma");
 			G.Projectile = MakeProjectile(5200.f, 24.f, 0.f, 8.f, FLinearColor(0.3f, 1.f, 0.85f), 0.f, 200.f, 2.5f, TEXT("S_Impact"));
 			G.Projectile.Style = TEXT("LinkBolt"); // Manta plasma
+			G.Projectile.UE2Class = TEXT("Onslaught.ONSHoverBikePlasmaProjectile");
 			G.RefireTime = 0.18f;
 			G.HeatPerShot = 0.06f;
 			G.CoolRate = 0.4f;
@@ -106,6 +144,7 @@ namespace ArenaONSVeh
 			G.AimCone = 22.f;
 			G.Color = G.Projectile.Color;
 			G.Sound = TEXT("S_Fire_Link");
+			G.UE2Class = TEXT("Onslaught.ONSHoverBikePlasmaGun");
 			S.Guns.Add(G);
 		}
 
@@ -138,6 +177,7 @@ namespace ArenaONSVeh
 			G.Name = TEXT("Spark Bolts");
 			G.Projectile = MakeProjectile(4200.f, 34.f, 0.f, 10.f, FLinearColor(1.f, 0.75f, 0.2f), 0.f, 300.f, 2.5f, TEXT("S_Impact"));
 			G.Projectile.Style = TEXT("KrallBolt"); // yellow energy bolt
+			G.Projectile.UE2Class = TEXT("SkaarjPack.KrallBolt");
 			G.RefireTime = 0.32f;
 			G.HeatPerShot = 0.11f;
 			G.CoolRate = 0.35f;
@@ -145,6 +185,7 @@ namespace ArenaONSVeh
 			G.AimCone = 55.f;
 			G.Color = G.Projectile.Color;
 			G.Sound = TEXT("S_Fire_Pulse");
+			G.UE2Class = TEXT("Onslaught.ONSRVWebLauncher");
 			S.Guns.Add(G);
 			FArenaONS_GunSpec B;
 			B.Name = TEXT("Nitro");
@@ -197,12 +238,14 @@ namespace ArenaONSVeh
 			G.bTurret = true;
 			G.Projectile = MakeProjectile(5200.f, 230.f, 520.f, 18.f, FLinearColor(1.f, 0.5f, 0.15f), 0.35f, 1200.f, 5.f, TEXT("S_ExplosionBig"));
 			G.Projectile.Style = TEXT("Rocket"); // tank shell
+			G.Projectile.UE2Class = TEXT("Onslaught.ONSRocketProjectile");
 			G.RefireTime = 2.4f;
 			G.HeatPerShot = 0.95f;
 			G.CoolRate = 0.42f;
 			G.Muzzles = { FVector(330.f, 0.f, 0.f) };
 			G.Color = G.Projectile.Color;
 			G.Sound = TEXT("S_Fire_Rocket");
+			G.UE2Class = TEXT("Onslaught.ONSHoverTankCannon");
 			S.Guns.Add(G);
 			FArenaONS_GunSpec C;
 			C.Name = TEXT("Coax Repeater");
@@ -221,6 +264,8 @@ namespace ArenaONSVeh
 			C.Muzzles = { FVector(120.f, 42.f, -8.f) };
 			C.Color = FLinearColor(1.f, 0.9f, 0.5f);
 			C.Sound = TEXT("S_Fire_Chaingun");
+			C.UE2Class = TEXT("Onslaught.ONSTankSecondaryTurret");
+			C.DamageType = TEXT("Onslaught.DamTypeONSChainGun");
 			S.Guns.Add(C);
 		}
 
@@ -254,6 +299,7 @@ namespace ArenaONSVeh
 			G.Name = TEXT("Pulse Cannon");
 			G.Projectile = MakeProjectile(6500.f, 26.f, 0.f, 9.f, FLinearColor(0.4f, 0.7f, 1.f), 0.f, 200.f, 2.5f, TEXT("S_Impact"));
 			G.Projectile.Style = TEXT("IceSkaarjBolt"); // Raptor plasma (blue)
+			G.Projectile.UE2Class = TEXT("Onslaught.ONSAttackCraftPlasmaProjectileBlue"); // (red team: FireGunShot)
 			G.RefireTime = 0.16f;
 			G.HeatPerShot = 0.05f;
 			G.CoolRate = 0.4f;
@@ -261,12 +307,14 @@ namespace ArenaONSVeh
 			G.AimCone = 30.f;
 			G.Color = G.Projectile.Color;
 			G.Sound = TEXT("S_Fire_Pulse");
+			G.UE2Class = TEXT("Onslaught.ONSAttackCraftGun");
 			S.Guns.Add(G);
 			FArenaONS_GunSpec R;
 			R.Name = TEXT("Hunter Rockets");
 			R.FireMode = 1;
 			R.Projectile = MakeProjectile(3800.f, 90.f, 280.f, 12.f, FLinearColor(1.f, 0.45f, 0.2f), 0.f, 600.f, 4.f, TEXT("S_Explosion"));
 			R.Projectile.Style = TEXT("Rocket");
+			R.Projectile.UE2Class = TEXT("Onslaught.ONSAttackCraftMissle");
 			R.RefireTime = 0.9f;
 			R.HeatPerShot = 0.3f;
 			R.CoolRate = 0.3f;
@@ -274,6 +322,8 @@ namespace ArenaONSVeh
 			R.AimCone = 30.f;
 			R.Color = R.Projectile.Color;
 			R.Sound = TEXT("S_Fire_Rocket");
+			R.UE2Class = TEXT("Onslaught.ONSAttackCraftGun");
+			R.bUE2Alt = true;
 			S.Guns.Add(R);
 		}
 
@@ -323,6 +373,10 @@ namespace ArenaONSVeh
 			G.Muzzles = { FVector(110.f, 12.f, 0.f), FVector(110.f, -12.f, 0.f) };
 			G.Color = FLinearColor(0.6f, 1.f, 0.4f);
 			G.Sound = TEXT("S_Fire_Chaingun");
+			// (no vehicle of UT2004 has it: a tank's machine gun on the barrel of the Hellbender's rear gun)
+			G.UE2Class = TEXT("Onslaught.ONSTankSecondaryTurret");
+			G.UE2Values = { { TEXT("WeaponFireAttachmentBone"), TEXT("Dummy02") }, { TEXT("WeaponFireOffset"), TEXT("0") }, { TEXT("DualFireOffset"), TEXT("6") } };
+			G.DamageType = TEXT("Onslaught.DamTypeONSChainGun");
 			S.Guns.Add(G);
 			FArenaONS_GunSpec M;
 			M.Name = TEXT("Burst Mortar");
@@ -332,12 +386,15 @@ namespace ArenaONSVeh
 			M.bTurret = true;
 			M.Projectile = MakeProjectile(3200.f, 75.f, 320.f, 13.f, FLinearColor(0.7f, 1.f, 0.3f), 0.6f, 600.f, 5.f, TEXT("S_Explosion"));
 			M.Projectile.Style = TEXT("PulseCore"); // Hellbender sky mine
+			M.Projectile.UE2Class = TEXT("Onslaught.ONSSkyMine");
 			M.RefireTime = 1.2f;
 			M.HeatPerShot = 0.35f;
 			M.CoolRate = 0.3f;
 			M.Muzzles = { FVector(110.f, 0.f, 8.f) };
 			M.Color = M.Projectile.Color;
 			M.Sound = TEXT("S_Fire_Goo");
+			M.UE2Class = TEXT("Onslaught.ONSPRVSideGun");
+			M.UE2Values = { { TEXT("WeaponFireAttachmentBone"), TEXT("Dummy02") } };
 			S.Guns.Add(M);
 		}
 		return Specs;
@@ -413,6 +470,23 @@ const FArenaONS_VehicleSpec& AArenaONS_Vehicle::GetSpec(EArenaONS_VehicleType Ty
 const FArenaONS_VehicleSpec& AArenaONS_Vehicle::GetSpec(EArenaONS_VehicleType Type)
 {
 	return GetSpec(Type, ArenaArtVehicles::IsAvailable(Type));
+}
+
+FArenaVehicleState AArenaONS_Vehicle::GetState() const
+{
+	FArenaVehicleState Out;
+	Out.bDriven = HasDriver() || ReplicatedDriver != nullptr;
+	Out.Team = GetTeam();
+	// (ONSWheeledCraft: the brake is on without throttle, also at rest, and against the way it rolls)
+	const double Ahead = GetVelocity() | GetActorForwardVector();
+	Out.bBrakes = FMath::Abs(Input.Throttle) < 0.01f || Input.Throttle * Ahead < -20.0;
+	Out.bReverses = !Out.bBrakes && Input.Throttle < 0.f;
+	return Out;
+}
+
+const UMeshComponent* AArenaONS_Vehicle::GetBodyMesh() const
+{
+	return ArtRig.Chassis;
 }
 
 bool AArenaONS_Vehicle::UsesArtModel() const
@@ -619,82 +693,56 @@ FVector ArenaONS::FindExitLocation(const AArenaONS_Vehicle* Vehicle, const AActo
 	return Center + FVector(0.f, 0.f, E.Z + HalfHeight + 40.f);
 }
 
-void ArenaONS::FireGunShot(AArenaONS_Vehicle* Vehicle, const FArenaONS_GunSpec& Gun, AController* Instigator, const FVector& Muzzle, const FVector& InDir)
+FHitResult ArenaONS::FireGunShot(AArenaONS_Vehicle* Vehicle, const FArenaONS_GunSpec& Gun, AController* Instigator, const FVector& Muzzle, const FVector& InDir)
 {
 	UWorld* World = Vehicle ? Vehicle->GetWorld() : nullptr;
 	if (!World)
 	{
-		return;
+		return FHitResult();
 	}
+	const AArenaCharacter* Rider = Vehicle->GetSeatCharacter(Gun.Seat);
+	const float DamageScale = Rider && Rider->HasDoubleDamage() ? 2.f : 1.f; // (Vehicle.HasUDamage)
 	const FVector Dir = Gun.Spread > 0.f ? FMath::VRandCone(InDir, FMath::DegreesToRadians(Gun.Spread)) : InDir;
 	if (!Gun.bHitscan)
 	{
 		FArenaProjectileParams P = Gun.Projectile;
 		P.WeaponName = Gun.Name;
+		if (Vehicle->GetTeam() == 0)
+		{
+			P.UE2Class.ReplaceInline(TEXT("PlasmaProjectileBlue"), TEXT("PlasmaProjectileRed")); // (TeamProjectileClasses)
+		}
 		const FTransform T(Dir.Rotation(), Muzzle);
 		AArenaProjectile* Proj = World->SpawnActorDeferred<AArenaProjectile>(AArenaProjectile::StaticClass(), T, Vehicle, Vehicle,
 			ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
 		if (Proj)
 		{
-			Proj->Init(P, Instigator, 1.f);
+			Proj->Init(P, Instigator, DamageScale);
 			Proj->FinishSpawning(T);
 		}
-		return;
+		return FHitResult(Muzzle, Muzzle + Dir * P.Speed);
 	}
 
 	FCollisionQueryParams QP(SCENE_QUERY_STAT(ArenaONSGun), false, Vehicle);
 	Vehicle->AddIgnoredActors(QP);
-	const FVector End = Muzzle + Dir * Gun.Range;
 	FHitResult Hit;
-	bool bHit = false;
-	for (int32 Attempt = 0; Attempt < 6; ++Attempt)
+	if (!ArenaDamage::TraceShot(World, Muzzle, Muzzle + Dir * Gun.Range, QP, Hit))
 	{
-		if (!World->LineTraceSingleByChannel(Hit, Muzzle, End, ECC_Weapon, QP))
-		{
-			break;
-		}
-		AActor* HitActor = Hit.GetActor();
-		UPrimitiveComponent* HitComp = Hit.GetComponent();
-		bool bSolid = true;
-		if (HitComp && !Cast<APawn>(HitActor) && !Cast<AArenaProjectile>(HitActor))
-		{
-			bSolid = HitComp->GetCollisionResponseToChannel(ECC_Pawn) == ECR_Block || HitComp->ComponentHasTag(ARENA_SHOT_BLOCKER_TAG);
-		}
-		if (bSolid)
-		{
-			bHit = true;
-			break;
-		}
-		if (HitActor)
-		{
-			QP.AddIgnoredActor(HitActor);
-		}
-		else if (HitComp)
-		{
-			QP.AddIgnoredComponent(HitComp);
-		}
-		else
-		{
-			break;
-		}
+		return Hit;
 	}
-	const FVector HitPoint = bHit ? FVector(Hit.ImpactPoint) : End;
-	if (bHit)
+	if (AArenaProjectile* Proj = Cast<AArenaProjectile>(Hit.GetActor()))
 	{
-		if (AArenaProjectile* Proj = Cast<AArenaProjectile>(Hit.GetActor()))
-		{
-			Proj->TriggerCombo(Instigator);
-		}
-		else if (AActor* Victim = Hit.GetActor())
-		{
-			FArenaHitInfo Info;
-			Info.WeaponName = Gun.Name;
-			Info.Momentum = Dir * Gun.Momentum;
-			ArenaDamage::ApplyDamage(Victim, Gun.Damage, Instigator, Vehicle, Info);
-		}
-		ArenaFX::SpawnImpact(World, Hit.ImpactPoint, Hit.ImpactNormal, Gun.Color, 10.f, TEXT("Impact.Bullet"));
+		Proj->TriggerCombo(Instigator);
 	}
-	ArenaFX::SpawnBeam(World, Muzzle, HitPoint, Gun.Color, Gun.BeamWidth, 0.07f, TEXT("Tracer.Bullet"));
+	else if (AActor* Victim = Hit.GetActor())
+	{
+		FArenaHitInfo Info;
+		Info.WeaponName = Gun.Name;
+		Info.DamageType = Gun.DamageType;
+		Info.HitLocation = Hit.ImpactPoint;
+		Info.Momentum = Dir * Gun.Momentum;
+		ArenaDamage::ApplyDamage(Victim, Gun.Damage * DamageScale, Instigator, Vehicle, Info);
+	}
+	return Hit;
 }
 
 // =============================================================================================
@@ -802,13 +850,24 @@ void AArenaONS_Vehicle::BeginPlay()
 		}
 	}
 	TurretYaw = 0.f;
-	RearTurretYaw = 180.f;
+	RearTurretYaw = 0.f; // (an unmanned gun rests forward in UT2004)
 	BuildModel();
 	UpdateTeamLook();
+	for (int32 i = 0; i < S.Guns.Num() && i < 4; ++i)
+	{
+		ShowGun(i, UArenaScriptEffects::EFires::Ready);
+	}
 }
 
 void AArenaONS_Vehicle::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	if (UArenaScriptEffects* Effects = UArenaScriptEffects::Get(this))
+	{
+		for (int32& Gun : ScriptGuns)
+		{
+			Effects->Drop(Gun);
+		}
+	}
 	if (SeatPawn)
 	{
 		SeatPawn->Destroy();
@@ -1028,7 +1087,7 @@ bool AArenaONS_Vehicle::EnterSeat(AArenaCharacter* Char, int32 Seat)
 	ArenaAssets::PlaySoundAt(this, TEXT("S_WeaponSwitch"), GetActorLocation(), 0.8f, 0.7f);
 	if (Seat == 0 && ArtRig.IsValid())
 	{
-		PlayArtSound(ArtRig.Art->StartSound, GetActorLocation(), 0.9f);
+		PlayArtSound(ArtRig.Art->StartSound, GetActorLocation(), 1.f);
 	}
 	const APlayerState* PS = C->PlayerState;
 	UE_LOG(LogOpenUT2k4, Log, TEXT("ONS: %s entered %s (seat %d, team %d)"), PS ? *PS->GetPlayerName() : TEXT("?"), *GetVehicleName(), Seat, Team);
@@ -1055,7 +1114,7 @@ AArenaCharacter* AArenaONS_Vehicle::LeaveSeat(int32 Seat, bool bForced)
 	{
 		if (ArtRig.IsValid() && !bWrecked)
 		{
-			PlayArtSound(ArtRig.Art->StopSound, GetActorLocation(), 0.9f);
+			PlayArtSound(ArtRig.Art->StopSound, GetActorLocation(), 1.f);
 		}
 		DriverChar.Reset();
 		ReplicatedDriver = nullptr;
@@ -1157,6 +1216,7 @@ void AArenaONS_Vehicle::Explode(AController* Killer, const FString& WeaponName)
 		return;
 	}
 	bWrecked = true;
+	const float Left = FMath::Min(Health, 0.f);
 	Health = 0.f;
 	UWorld* World = GetWorld();
 	const FVector Loc = GetActorLocation();
@@ -1182,29 +1242,12 @@ void AArenaONS_Vehicle::Explode(AController* Killer, const FString& WeaponName)
 		}
 	}
 
-	// ONSVehicle.ClientVehicleExplosion: view shake within ExplosionRadius (300 UU) x 2.5 (ShakeRotMag ... defaults)
-	ArenaViewShake::ShakeViewersNear(World, Loc, 300.f * 2.f, 2.5f, ArenaViewShake::Blast());
-	// ONSVehicle.ClientVehicleExplosion: DestructionEffectClass (ONSHoverBike / ONSRV: ONSSmallVehicleExplosionEffect;
-	// ONSHoverTank / ONSAttackCraft / ONSPRV: ONSVehicleExplosionEffect) through ArenaUE2Effects, else our own
-	const bool bSmall = GetVehicleType() == EArenaONS_VehicleType::Wisp || GetVehicleType() == EArenaONS_VehicleType::Dustrunner;
-	if (!ArenaUE2Effects::SpawnEmitter(World, bSmall ? TEXT("Onslaught.ONSSmallVehicleExplosionEffect") : TEXT("Onslaught.ONSVehicleExplosionEffect"), Loc, GetActorRotation()))
+	// (the wreck does the rest)
+	if (!ArtRig.IsValid() || !AArenaONS_VehicleWreck::SpawnFor(this, Left, Killer, KillName))
 	{
-		ArenaFX::SpawnExplosion(World, Loc, FLinearColor(1.f, 0.45f, 0.1f), 550.f, TEXT("Explosion.Rocket"));
-		ArenaFX::SpawnExplosion(World, Loc + FVector(0.f, 0.f, 60.f), FLinearColor(1.f, 0.85f, 0.5f), 300.f, TEXT("Explosion.Grenade"));
+		ArenaONSVeh::HurtNear(*this, UArenaScriptEffects::FWreckRules(), Killer, KillName);
+		ArenaONSVeh::ShowExplosion(*this, ArtRig.IsValid() ? ArtRig.Art : nullptr, false);
 	}
-	if (ArtRig.IsValid() && ArtRig.Art->ExplodeSound && ArenaArtVehicles::LoadSound(ArtRig.Art->ExplodeSound))
-	{
-		PlayArtSound(ArtRig.Art->ExplodeSound, Loc, 1.f);
-	}
-	else
-	{
-		ArenaAssets::PlaySoundAt(this, TEXT("S_ExplosionBig"), Loc, 1.4f, 0.85f);
-	}
-	if (ArtRig.IsValid())
-	{
-		AArenaONS_VehicleWreck::SpawnFor(this);
-	}
-	ArenaDamage::ApplyRadialDamage(World, Loc, 80.f, 500.f, 900.f, Killer, this, KillName, 0.5f, this);
 	if (AArenaONS_VehicleFactory* F = Factory.Get())
 	{
 		F->NotifyVehicleDestroyed(this);
@@ -1232,6 +1275,11 @@ void AArenaONS_Vehicle::Tick(float DeltaSeconds)
 		ArenaViewShake::ProximityShake(World, this, GetActorLocation(), PS.ProximityShakeRadius, PS.ProximityShakeOffsetMag, PS.ProximityShakeFreq);
 	}
 
+	UpdateFire(DeltaSeconds);
+	if (bWrecked)
+	{
+		return;
+	}
 	if (HasAuthority())
 	{
 		// Riders whose controller vanished (player left)
@@ -1297,7 +1345,7 @@ void AArenaONS_Vehicle::Tick(float DeltaSeconds)
 	{
 		if (LPC->IsLocalController() && Camera)
 		{
-			Camera->SetFieldOfView(LPC->GetDesiredFOV());
+			Camera->SetFieldOfView(LPC->GetCameraFOV());
 		}
 	}
 }
@@ -1774,27 +1822,80 @@ bool AArenaONS_Vehicle::TryFireGun(int32 GunIndex, AController* InInstigator, co
 	{
 		Dir = BaseFwd;
 	}
-	ArenaONS::FireGunShot(this, Gun, InInstigator, Muzzle, Dir);
+	const FHitResult Shot = ArenaONS::FireGunShot(this, Gun, InInstigator, Muzzle, Dir);
 	ArenaViewShake::WeaponShakeView(InInstigator, Gun.Shake);
-	ArenaFX::SpawnImpact(World, Muzzle, Dir, Gun.Color, Gun.bTurret && !Gun.bHitscan ? 40.f : 12.f, Gun.bHitscan ? TEXT("Muzzle.Minigun") : TEXT("Muzzle.Rocket"));
-	const TCHAR* ArtSound = ArtRig.IsValid() ? ArtRig.Art->GunSound[GunIndex] : nullptr;
-	if (ArtSound && ArenaArtVehicles::LoadSound(ArtSound))
+	bGunFires[GunIndex] = true;
+	if (ShowGun(GunIndex, Gun.bUE2Alt ? UArenaScriptEffects::EFires::AltShot : UArenaScriptEffects::EFires::Shot, InInstigator, Dir, &Shot))
 	{
-		if (Now - LastGunSoundTime[GunIndex] >= ArtRig.Art->GunSoundInterval[GunIndex])
+		// (players bleed: that belongs to the damage)
+		if (Gun.bHitscan && Shot.bBlockingHit && !Cast<ACharacter>(Shot.GetActor()))
 		{
-			LastGunSoundTime[GunIndex] = Now;
-			PlayArtSound(ArtSound, Muzzle, 0.9f);
+			ShowGun(GunIndex, UArenaScriptEffects::EFires::Hit, InInstigator, Dir, &Shot);
 		}
 	}
-	else if (!Gun.Sound.IsNone())
+	else
 	{
-		ArenaAssets::PlaySoundAt(this, Gun.Sound, Muzzle, 0.8f, Gun.bTurret && !Gun.bHitscan ? 0.7f : 1.f);
+		ArenaFX::SpawnImpact(World, Muzzle, Dir, Gun.Color, Gun.bTurret && !Gun.bHitscan ? 40.f : 12.f, Gun.bHitscan ? TEXT("Muzzle.Minigun") : TEXT("Muzzle.Rocket"));
+		if (Gun.bHitscan)
+		{
+			if (Shot.bBlockingHit)
+			{
+				ArenaFX::SpawnImpact(World, Shot.ImpactPoint, Shot.ImpactNormal, Gun.Color, 10.f, TEXT("Impact.Bullet"));
+			}
+			ArenaFX::SpawnBeam(World, Muzzle, Shot.bBlockingHit ? FVector(Shot.ImpactPoint) : FVector(Shot.TraceEnd), Gun.Color, Gun.BeamWidth, 0.07f, TEXT("Tracer.Bullet"));
+		}
+		const TCHAR* ArtSound = ArtRig.IsValid() ? ArtRig.Art->GunSound[GunIndex] : nullptr;
+		if (ArtSound && ArenaArtVehicles::LoadSound(ArtSound))
+		{
+			if (Now - LastGunSoundTime[GunIndex] >= ArtRig.Art->GunSoundInterval[GunIndex])
+			{
+				LastGunSoundTime[GunIndex] = Now;
+				PlayArtSound(ArtSound, Muzzle, 0.9f);
+			}
+		}
+		else if (!Gun.Sound.IsNone())
+		{
+			ArenaAssets::PlaySoundAt(this, Gun.Sound, Muzzle, 0.8f, Gun.bTurret && !Gun.bHitscan ? 0.7f : 1.f);
+		}
+	}
+	if (bOverheated[GunIndex])
+	{
+		CeaseFire(GunIndex);
 	}
 	if (Gun.bTurret && !Gun.bHitscan && Body)
 	{
 		Body->AddImpulse(-BaseFwd * 120.f, NAME_None, true); // recoil
 	}
 	return true;
+}
+
+bool AArenaONS_Vehicle::ShowGun(int32 GunIndex, UArenaScriptEffects::EFires What, AController* InInstigator, const FVector& Direction, const FHitResult* Shot)
+{
+	UArenaScriptEffects* Effects = UArenaScriptEffects::Get(this);
+	const FArenaONS_VehicleSpec& S = GetSpec();
+	USceneComponent* Barrel = ArtRig.GetGun(GunIndex);
+	if (!Effects || !S.Guns.IsValidIndex(GunIndex) || !Barrel)
+	{
+		return false;
+	}
+	UArenaScriptEffects::FGun Gun;
+	Gun.Class = S.Guns[GunIndex].UE2Class;
+	Gun.Values = S.Guns[GunIndex].UE2Values;
+	Gun.Body = Barrel;
+	Gun.Vehicle = InInstigator && InInstigator->GetPawn() ? InInstigator->GetPawn() : this;
+	Gun.Direction = Direction;
+	Gun.Target = !Shot ? Barrel->GetComponentLocation() + Direction * 10000.0 : Shot->bBlockingHit ? FVector(Shot->ImpactPoint) : FVector(Shot->TraceEnd);
+	Gun.Team = Team;
+	return Effects->RunGun(Gun, What, ScriptGuns[GunIndex], Shot && Shot->bBlockingHit ? FVector(Shot->ImpactNormal) : FVector::ZeroVector, Shot ? Shot->GetActor() : nullptr);
+}
+
+void AArenaONS_Vehicle::CeaseFire(int32 GunIndex)
+{
+	if (GunIndex >= 0 && GunIndex < 4 && bGunFires[GunIndex])
+	{
+		bGunFires[GunIndex] = false;
+		ShowGun(GunIndex, UArenaScriptEffects::EFires::Stop);
+	}
 }
 
 void AArenaONS_Vehicle::UpdateWeapons(float DeltaSeconds)
@@ -1811,6 +1912,13 @@ void AArenaONS_Vehicle::UpdateWeapons(float DeltaSeconds)
 	AController* C = GetController();
 	if (!C)
 	{
+		for (int32 i = 0; i < S.Guns.Num() && i < 4; ++i)
+		{
+			if (S.Guns[i].Seat == 0)
+			{
+				CeaseFire(i);
+			}
+		}
 		return;
 	}
 	// Turret follows the aim
@@ -1841,6 +1949,10 @@ void AArenaONS_Vehicle::UpdateWeapons(float DeltaSeconds)
 		if (bPressed)
 		{
 			TryFireGun(i, C, Input.AimPoint);
+		}
+		else
+		{
+			CeaseFire(i);
 		}
 	}
 }
@@ -2723,6 +2835,8 @@ void AArenaONS_Vehicle::UpdateTeamLook()
 	if (ArtRig.IsValid())
 	{
 		ArtRig.SetTeam(Team);
+		// ONSVehicle.TeamChanged
+		Overlay.Set(ArenaSP::GetStockValue(ArtRig.Art->UE2Class, TEXT("SpawnOverlay"), FMath::Max(Team, 0)), 1.5f, true, GetWorld()->GetTimeSeconds());
 		return;
 	}
 	const FLinearColor TeamCol = TeamTint(Team);
@@ -2742,9 +2856,58 @@ void AArenaONS_Vehicle::UpdateTeamLook()
 	}
 }
 
+void AArenaONS_Vehicle::ShowHit(const FString& DamageType)
+{
+	// (Vehicle.TakeDamage: only the light ones show it)
+	if (ArtRig.IsValid() && !DamageType.IsEmpty() && ArenaSP::GetStockValue(ArtRig.Art->UE2Class, TEXT("bShowDamageOverlay")).ToBool())
+	{
+		Overlay.Set(ArenaSP::GetStockValue(DamageType, TEXT("DamageOverlayMaterial")), FCString::Atof(*ArenaSP::GetStockValue(DamageType, TEXT("DamageOverlayTime"))), false,
+			GetWorld()->GetTimeSeconds());
+	}
+}
+
+void AArenaONS_Vehicle::UpdateOverlays()
+{
+	const double Now = GetWorld()->GetTimeSeconds();
+	Overlay.Show(ArtRig.Chassis, Now);
+	// ONSVehicle.KDriverEnter, ONSWeaponPawn.KDriverEnter: the guns of a rider with double damage
+	const TArray<FArenaONS_GunSpec>& Specs = GetSpec().Guns;
+	for (int32 i = 0; i < ArtRig.Guns.Num() && i < UE_ARRAY_COUNT(GunOverlays); ++i)
+	{
+		const int32 Index = Specs.IndexOfByPredicate([this, i, &Specs](const FArenaONS_GunSpec& Gun) { return ArtRig.GetGun(int32(&Gun - Specs.GetData())) == ArtRig.Guns[i]; });
+		const AArenaCharacter* Rider = Index != INDEX_NONE ? GetSeatCharacter(Specs[Index].Seat) : nullptr;
+		if (const float Doubled = Rider ? Rider->GetDoubleDamageRemaining() : 0.f; Doubled > 0.f || GunOverlays[i].IsOn())
+		{
+			GunOverlays[i].Set(TEXT("XGameShaders.PlayerShaders.WeaponUDamageShader"), Doubled, true, Now);
+		}
+		GunOverlays[i].Show(ArtRig.Guns[i], Now);
+	}
+}
+
+void AArenaONS_Vehicle::UpdateFire(float DeltaSeconds)
+{
+	UArenaScriptEffects* Effects = UArenaScriptEffects::Get(this);
+	if (!Effects)
+	{
+		return;
+	}
+	Effects->SetHealth(*this, GetHealthFraction());
+	FireDamage += Effects->GetFireDamage(*this) * DeltaSeconds;
+	if (HasAuthority() && FireDamage >= 1.f)
+	{
+		FireDamage -= 1.f;
+		Health -= 1.f;
+		if (Health <= 0.f)
+		{
+			Explode(LastDamager.Get(), LastDamageWeapon);
+		}
+	}
+}
+
 void AArenaONS_Vehicle::UpdateVisuals(float DeltaSeconds)
 {
 	UpdateTeamLook();
+	UpdateOverlays();
 	const FArenaONS_VehicleSpec& S = GetSpec();
 	const FVector Vel = GetVelocity();
 	const FTransform T = GetActorTransform();
@@ -2843,7 +3006,7 @@ void AArenaONS_Vehicle::UpdateVisuals(float DeltaSeconds)
 		ArtRig.UpdatePose(Pose);
 
 		const bool bDriven = HasDriver() || ReplicatedDriver != nullptr;
-		ArtRig.UpdateEngine(bDriven, LocalVel.Size() / FMath::Max(1.f, S.MaxSpeed));
+		ArtRig.UpdateEngine(bDriven, LocalVel.Size());
 		ArtRig.SetDriver(bDriven ? (ReplicatedDriver ? ReplicatedDriver.Get() : DriverChar.Get()) : nullptr);
 	}
 
@@ -2888,6 +3051,12 @@ bool AArenaONS_Vehicle::BuildArtModel()
 	if (!ArtRig.Build(this, VisualRoot, VehicleType, Team))
 	{
 		return false;
+	}
+	if (ArenaHitBoxes::Attach(*ArtRig.Chassis, HitBoxes))
+	{
+		// (what it drives with is ours)
+		Body->SetCollisionResponseToChannel(ECC_Weapon, ECR_Ignore);
+		Body->SetCollisionResponseToChannel(ECC_Projectile, ECR_Ignore);
 	}
 	const ArenaArtVehicles::FVehicleArt& Art = *ArtRig.Art;
 	// Turret / barrel roots carry the gameplay aim (muzzle fallbacks, AI eye); put them where the model's pivots are.
@@ -3008,7 +3177,7 @@ void AArenaONS_Vehicle::PlayArtSound(const TCHAR* Path, const FVector& Location,
 {
 	if (USoundBase* Snd = ArenaArtVehicles::LoadSound(Path))
 	{
-		UGameplayStatics::PlaySoundAtLocation(this, Snd, Location, Volume, 1.f, 0.f, ArenaArtVehicles::GetAttenuation());
+		ArenaSounds::Play(GetWorld(), Snd, Location, Volume, 600.f);
 	}
 }
 
@@ -3018,19 +3187,22 @@ void AArenaONS_Vehicle::PlayArtSound(const TCHAR* Path, const FVector& Location,
 
 AArenaONS_VehicleWreck::AArenaONS_VehicleWreck()
 {
-	PrimaryActorTick.bCanEverTick = false;
+	PrimaryActorTick.bCanEverTick = true;
 	bReplicates = true;
 	SetReplicateMovement(true);
-	InitialLifeSpan = 14.f;
+	InitialLifeSpan = 9.f;
 
 	Box = CreateDefaultSubobject<UBoxComponent>(TEXT("Box"));
 	Box->SetBoxExtent(FVector(150.f, 85.f, 30.f));
-	Box->SetCollisionObjectType(ECC_PhysicsBody);
+	Box->SetCollisionObjectType(ECC_WorldDynamic); // (projectiles hit it)
 	Box->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
 	Box->SetCollisionResponseToAllChannels(ECR_Block);
 	Box->SetCollisionResponseToChannel(ECC_Pawn, ECR_Ignore);
 	Box->SetCollisionResponseToChannel(ECC_Camera, ECR_Ignore);
 	Box->SetCollisionResponseToChannel(ECC_Visibility, ECR_Ignore);
+	Box->ComponentTags.Add(ARENA_SHOT_BLOCKER_TAG);
+	Box->BodyInstance.bUseCCD = true;
+	Box->SetNotifyRigidBodyCollision(true);
 	Box->SetCanEverAffectNavigation(false);
 	Box->SetHiddenInGame(true);
 	RootComponent = Box;
@@ -3041,7 +3213,7 @@ AArenaONS_VehicleWreck::AArenaONS_VehicleWreck()
 	Mesh->SetCanEverAffectNavigation(false);
 }
 
-AArenaONS_VehicleWreck* AArenaONS_VehicleWreck::SpawnFor(AArenaONS_Vehicle* Vehicle)
+AArenaONS_VehicleWreck* AArenaONS_VehicleWreck::SpawnFor(AArenaONS_Vehicle* Vehicle, float Health, AController* Killer, const FString& WeaponName)
 {
 	UWorld* World = Vehicle ? Vehicle->GetWorld() : nullptr;
 	const ArenaArtVehicles::FVehicleArt* Art = Vehicle ? ArenaArtVehicles::Find(Vehicle->GetVehicleType()) : nullptr;
@@ -3057,7 +3229,15 @@ AArenaONS_VehicleWreck* AArenaONS_VehicleWreck::SpawnFor(AArenaONS_Vehicle* Vehi
 		return nullptr;
 	}
 	W->VehicleType = Vehicle->GetVehicleType();
-	W->LaunchVelocity = Vehicle->GetVelocity() * 0.5f + FVector(FMath::FRandRange(-150.f, 150.f), FMath::FRandRange(-150.f, 150.f), 450.f);
+	W->LaunchVelocity = Vehicle->GetVelocity();
+	W->LastSpin = Vehicle->Body->GetPhysicsAngularVelocityInRadians();
+	W->Killer = Killer;
+	W->KillName = WeaponName;
+	if (UArenaScriptEffects* Effects = UArenaScriptEffects::Get(Vehicle))
+	{
+		Effects->GetWreckRules(*Vehicle, W->Rules);
+	}
+	W->Health = int32(FMath::Min(Health, 0.f) * W->Rules.Health / FMath::Max(Vehicle->GetSpec().MaxHealth, 1.f));
 	W->FinishSpawning(T);
 	return W;
 }
@@ -3068,11 +3248,132 @@ void AArenaONS_VehicleWreck::BeginPlay()
 	BuildWreck();
 	if (HasAuthority())
 	{
+		// Its motion is that of UT2004's Karma, whose time runs slower than the game's: every speed and spin given there is less here.
+		const float Time = Rules.TimeScale;
+		UPhysicalMaterial* Surface = NewObject<UPhysicalMaterial>(this);
+		Surface->Friction = 0.5f; // (KFriction of them all)
+		Surface->Restitution = 0.f;
+		Surface->bOverrideRestitutionCombineMode = true;
+		Surface->RestitutionCombineMode = EFrictionCombineMode::Min;
+		Box->SetPhysMaterialOverride(Surface);
 		Box->SetSimulatePhysics(true);
 		Box->SetMassOverrideInKg(NAME_None, 2000.f, true);
+		Box->SetEnableGravity(false); // (Tick)
+		Box->SetLinearDamping(Rules.LinearDamping * Time);
+		Box->SetAngularDamping(Rules.AngularDamping * Time);
+		Box->SetPhysicsMaxAngularVelocityInRadians(Rules.MaxSpin * Time);
 		Box->SetPhysicsLinearVelocity(LaunchVelocity);
-		Box->SetPhysicsAngularVelocityInDegrees(FVector(FMath::FRandRange(-60.f, 60.f), FMath::FRandRange(-40.f, 40.f), FMath::FRandRange(-90.f, 90.f)));
+		Box->SetPhysicsAngularVelocityInRadians(LastSpin);
+		Box->OnComponentHit.AddDynamic(this, &AArenaONS_VehicleWreck::OnHit);
+		LastVelocity = LaunchVelocity;
+		if (UArenaScriptEffects* Effects = UArenaScriptEffects::Get(this))
+		{
+			Effects->SetHealth(*this, 0.f);
+		}
+		Blast(FVector::UpVector, 1.f);
 	}
+}
+
+void AArenaONS_VehicleWreck::Blast(const FVector& Way, float Share)
+{
+	ArenaONSVeh::HurtNear(*this, Rules, Killer.Get(), KillName);
+	if (bGone)
+	{
+		return;
+	}
+	ArenaONSVeh::ShowExplosion(*this, ArenaArtVehicles::Find(VehicleType), false);
+	UE_LOG(LogOpenUT2k4, Verbose, TEXT("ONS: wreck explodes at %s, health %d"), *GetActorLocation().ToCompactString(), Health);
+	const double Speed = Share * FMath::FRandRange(Rules.Throw.X, Rules.Throw.Y) / (100.0 * Rules.Mass);
+	Box->AddImpulse(Way * Speed * Rules.TimeScale * ArenaUE2World::Scale, NAME_None, true);
+	const FVector Turn = GetActorQuat().UnrotateVector(FMath::VRand() * Share * FMath::FRandRange(Rules.Spin.X, Rules.Spin.Y)) / (Rules.Inertia * Rules.Mass);
+	// (what a tank glides on holds it: measured are 106 to 262 degrees per second, half of what follows from its numbers)
+	const FVector Spin = Box->GetPhysicsAngularVelocityInRadians() + GetActorQuat().RotateVector(Turn) * Rules.TimeScale * (Rules.bTracks ? 0.5 : 1.0);
+	Box->SetPhysicsAngularVelocityInRadians(Spin.GetClampedToMaxSize(Rules.MaxSpin * Rules.TimeScale));
+}
+
+void AArenaONS_VehicleWreck::OnHit(UPrimitiveComponent* HitComponent, AActor* OtherActor, UPrimitiveComponent* OtherComp, FVector NormalImpulse, const FHitResult& Hit)
+{
+	// ONSVehicle.KImpact, which comes for a speed of KImpactThreshold where the two meet
+	const FVector Arm = FVector(Hit.ImpactPoint) - Box->GetCenterOfMass();
+	const double Speed = (LastVelocity + (LastSpin ^ Arm)).Size() / (ArenaUE2World::Scale * Rules.TimeScale);
+	if (Speed > Rules.ImpactSpeed)
+	{
+		ImpactNormal = FVector(Hit.ImpactNormal) * ((Hit.ImpactNormal | Arm) > 0.0 ? -1.0 : 1.0);
+		ImpactTicksLeft = Rules.ImpactTicks;
+	}
+}
+
+void AArenaONS_VehicleWreck::Tick(float DeltaSeconds)
+{
+	Super::Tick(DeltaSeconds);
+	if (!HasAuthority() || bGone || DeltaSeconds <= 0.f)
+	{
+		return;
+	}
+	const double Now = GetWorld()->GetTimeSeconds();
+	UArenaScriptEffects* Effects = UArenaScriptEffects::Get(this);
+	const UArenaWorldZoneSubsystem* Zones = UArenaWorldZoneSubsystem::Get(this);
+	const FVector Gravity = Zones && Zones->HasVolumes() ? Zones->GetGravityAt(GetActorLocation()) : FVector(0.0, 0.0, GetWorld()->GetGravityZ());
+	// Measured: tracks still hold a wreck up a little (400 to 750 of 855 units), and rotors, which have no gravity of their own
+	// (KActorGravScale 0), let it fall with 562.
+	const double Falls = Rules.bRotors ? 0.657 : Rules.bTracks ? 0.75 : Rules.GravityScale;
+	Box->AddForce(Gravity * ArenaTuning::GravityScale * Falls * FMath::Square(double(Rules.TimeScale)), NAME_None, true);
+
+	// ONSVehicle.TakeImpactDamage
+	const FVector Velocity = Box->GetPhysicsLinearVelocity();
+	if (ImpactTicksLeft > 0)
+	{
+		--ImpactTicksLeft;
+		const double Slowing = (Velocity - LastVelocity).Size() / (ArenaUE2World::Scale * FMath::Square(double(Rules.TimeScale)) * DeltaSeconds);
+		if (Slowing > Rules.ImpactSlowing)
+		{
+			Health -= int32(Slowing * Rules.ImpactDamage);
+			if (Effects)
+			{
+				Effects->Bump(*this);
+			}
+			if (Health < 0 && Now - LastBlast > Rules.ImpactPause)
+			{
+				Blast(ImpactNormal, 0.5f);
+				LastBlast = Now;
+			}
+		}
+	}
+	LastVelocity = Velocity;
+	LastSpin = Box->GetPhysicsAngularVelocityInRadians();
+	UE_LOG(LogOpenUT2k4, VeryVerbose, TEXT("ONS: wreck t=%.4f at %s speed %s spin %.0f health %d"), Now, *GetActorLocation().ToCompactString(), *Velocity.ToCompactString(),
+		FMath::RadiansToDegrees(LastSpin.Size()), Health);
+
+	FireDamage += Effects ? Effects->GetFireDamage(*this) * DeltaSeconds : 0.f;
+	if (FireDamage >= 1.f)
+	{
+		FireDamage -= 1.f;
+		--Health;
+	}
+	if (Health <= Rules.LeastHealth)
+	{
+		// ONSVehicle in its state VehicleDisintegrated
+		bGone = true;
+		ArenaONSVeh::ShowExplosion(*this, ArenaArtVehicles::Find(VehicleType), true);
+		if (Effects)
+		{
+			Effects->SetHealth(*this, 1.f);
+		}
+		Mesh->SetVisibility(false);
+		Box->SetSimulatePhysics(false);
+		Box->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		SetLifeSpan(0.25f);
+	}
+}
+
+float AArenaONS_VehicleWreck::TakeDamage(float DamageAmount, FDamageEvent const& DamageEvent, AController* EventInstigator, AActor* DamageCauser)
+{
+	if (!HasAuthority() || bGone || DamageAmount <= 0.f)
+	{
+		return 0.f;
+	}
+	Health -= int32(DamageAmount);
+	return DamageAmount;
 }
 
 void AArenaONS_VehicleWreck::BuildWreck()
@@ -3085,7 +3386,13 @@ void AArenaONS_VehicleWreck::BuildWreck()
 	}
 	Box->SetBoxExtent(Art->HalfExtent);
 	Mesh->SetStaticMesh(WreckMesh);
+	if (ArenaHitBoxes::MeetShots(*Mesh))
+	{
+		Box->SetCollisionResponseToChannel(ECC_Weapon, ECR_Ignore);
+		Box->SetCollisionResponseToChannel(ECC_Projectile, ECR_Ignore);
+	}
 	Mesh->SetRelativeLocation(Art->MeshOffset);
+	Mesh->SetRelativeScale3D(FVector(Art->Scale));
 }
 
 void AArenaONS_VehicleWreck::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
@@ -3174,6 +3481,13 @@ void AArenaONS_VehicleSeat::Tick(float DeltaSeconds)
 	}
 	if (!C)
 	{
+		for (int32 i = 0; i < Vehicle->GetSpec().Guns.Num(); ++i)
+		{
+			if (Vehicle->GetSpec().Guns[i].Seat == SeatIndex)
+			{
+				Vehicle->CeaseFire(i);
+			}
+		}
 		return;
 	}
 
@@ -3242,9 +3556,17 @@ void AArenaONS_VehicleSeat::Tick(float DeltaSeconds)
 	for (int32 i = 0; i < S.Guns.Num(); ++i)
 	{
 		const FArenaONS_GunSpec& G = S.Guns[i];
-		if (G.Seat == SeatIndex && ((G.FireMode == 0 && bFire) || (G.FireMode == 1 && bAlt)))
+		if (G.Seat != SeatIndex)
+		{
+			continue;
+		}
+		if ((G.FireMode == 0 && bFire) || (G.FireMode == 1 && bAlt))
 		{
 			Vehicle->TryFireGun(i, C, AimPoint);
+		}
+		else
+		{
+			Vehicle->CeaseFire(i);
 		}
 	}
 	if (bUse && Now - EnterTime > 0.6f)
@@ -3255,7 +3577,7 @@ void AArenaONS_VehicleSeat::Tick(float DeltaSeconds)
 	{
 		if (LPC->IsLocalController() && Camera)
 		{
-			Camera->SetFieldOfView(LPC->GetDesiredFOV());
+			Camera->SetFieldOfView(LPC->GetCameraFOV());
 		}
 	}
 }

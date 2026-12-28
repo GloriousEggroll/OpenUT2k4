@@ -7,13 +7,17 @@
 #include "ArenaHUD.h"
 #include "ArenaHUDWidgets.h"
 #include "ArenaArtHUD.h"
+#include "ArenaAS_Turret.h"
 #include "ArenaCharacter.h"
 #include "ArenaGameRules.h"
 #include "ArenaGameState.h"
 #include "ArenaHudFonts.h"
 #include "ArenaLocalMessages.h"
+#include "ArenaONS_Vehicle.h"
 #include "ArenaPlayerController.h"
 #include "ArenaPlayerState.h"
+#include "ArenaScriptEffects.h"
+#include "ArenaSPData.h"
 #include "Net/UE2NetDownload.h"
 #include "Net/UE2NetJoin.h"
 #include "Net/UE2NetScriptHUD.h"
@@ -21,6 +25,8 @@
 #include "ArenaTypes.h"
 #include "ArenaUserSettings.h"
 #include "ArenaWeapon.h"
+#include "ArenaWeaponHand.h"
+#include "ArenaWeaponsExtra.h"
 #include "ArenaTranslocator.h"
 
 #include "Engine/Canvas.h"
@@ -85,6 +91,17 @@ namespace ArenaHUDUTLocal
 
 	// ---- weapon bar: BarBorder[i] / BarBorderAmmoIndicator[i] / BarWeaponIcon[i], i = InventoryGroup - 1 ----
 	constexpr int32 NumBarSlots = 9;
+	/** Weapon.InventoryGroup; on a server that of its class (a mod's weapon need not have the one of ours that stands for it). */
+	int32 GroupOf(const AArenaWeapon* W)
+	{
+		return W->NetState.bValid ? W->NetState.Group : ArenaArtHUD::GetWeaponGroup(W->GetClass());
+	}
+	/** InventoryGroup 1..9 -> slot 0..8 (0 -> 8); the others (the ball launcher, 15) are not on the bar. */
+	int32 BarSlotOf(const AArenaWeapon* W)
+	{
+		const int32 Group = GroupOf(W);
+		return Group == 0 ? 8 : (Group > 0 && Group < 10 ? Group - 1 : INDEX_NONE);
+	}
 	const float BarPosX[NumBarSlots] = { 0.139f, 0.219f, 0.3f, 0.38f, 0.46f, 0.54f, 0.621f, 0.7f, 0.78f };
 	const float BarBorderScaledPosition[NumBarSlots] = { 0.32f, 0.36f, 0.4f, 0.44f, 0.48f, 0.521f, 0.561f, 0.601f, 0.641f };
 	/** default BarWeaponIcon TextureCoords and OffsetY (the stock weapon of each group: missing weapons show it in black) */
@@ -203,11 +220,10 @@ void AArenaHUD::UpdateUTAnimState(const AArenaCharacter* Char)
 			UTAnim.LastEnergy = FMath::FloorToInt(Char->Adrenaline);
 			for (const AArenaWeapon* W : Char->GetWeapons())
 			{
-				const int32 G = W ? ArenaArtHUD::GetWeaponGroup(W->GetClass()) : 0;
-				if (G >= 1 && G <= NumBarSlots)
+				if (const int32 Pos = W ? BarSlotOf(W) : INDEX_NONE; Pos != INDEX_NONE)
 				{
-					UTAnim.bHasWeapon[G - 1] = true;
-					UTAnim.bWeaponIconAnimDone[G - 1] = true;
+					UTAnim.bHasWeapon[Pos] = true;
+					UTAnim.bWeaponIconAnimDone[Pos] = true;
 				}
 			}
 		}
@@ -248,6 +264,44 @@ void AArenaHUD::UpdateUTAnimState(const AArenaCharacter* Char)
 	}
 }
 
+/** The seat of a vehicle, or the turret, that a pawn of our own games is (0: none). */
+static uint64 GetOwnSeat(const APawn* Pawn)
+{
+	return Pawn && (Pawn->IsA<AArenaAS_Turret>() || Pawn->IsA<AArenaONS_VehicleSeat>() || Pawn->IsA<AArenaONS_Vehicle>()) ? Pawn->GetUniqueID() + 1ull : 0;
+}
+
+/** What UT2004 calls it. */
+static FString GetOwnSeatName(const APawn& Pawn)
+{
+	if (const AArenaAS_Turret* Turret = Cast<AArenaAS_Turret>(&Pawn))
+	{
+		return Turret->GetTurretDesc().DisplayName;
+	}
+	const AArenaONS_VehicleSeat* Seat = Cast<AArenaONS_VehicleSeat>(&Pawn);
+	const AArenaONS_Vehicle* Vehicle = Seat ? Seat->GetVehicle() : Cast<AArenaONS_Vehicle>(&Pawn);
+	if (!Vehicle)
+	{
+		return FString();
+	}
+	FString Class = UArenaScriptEffects::GetClassOf(*Vehicle);
+	if (Seat)
+	{
+		const FArenaONS_GunSpec* Gun = Vehicle->GetSpec().Guns.FindByPredicate([Seat](const FArenaONS_GunSpec& G) { return G.Seat == Seat->GetSeatIndex(); });
+		Class = Gun ? Gun->UE2Class + TEXT("Pawn") : FString(); // (they are all called so: ONSPRVSideGun, ONSPRVSideGunPawn)
+	}
+	UArenaScriptEffects* Scripts = Pawn.GetWorld()->GetSubsystem<UArenaScriptEffects>();
+	const FString Name = Scripts ? Scripts->GetVehicleName(Class) : FString();
+	return Name.IsEmpty() ? Vehicle->GetVehicleName() : Name;
+}
+
+/** The vehicle (or gunner's seat) we sit in on a server. */
+static bool GetNetSeat(FUE2NetScriptHUD::FSeatStatus& Out)
+{
+	const FUE2NetPlay* Play = FUE2NetPlay::Get();
+	const FUE2NetScriptHUD* Scripts = FUE2NetScriptHUD::Get();
+	return Play && Scripts && Play->GetVehicleChannel() && Scripts->GetSeatStatus(Play->GetVehicleChannel(), Out);
+}
+
 // =============================================================================================
 // HUD.PostRender
 // =============================================================================================
@@ -285,6 +339,10 @@ void AArenaHUD::DrawUTHud(AArenaCharacter* Char, bool bAlive, bool bEnded, bool 
 	}
 	const APawn* Pawn = GetOwningPawn();
 	const AArenaPlayerState* MyPS = PlayerOwner ? PlayerOwner->GetPlayerState<AArenaPlayerState>() : nullptr;
+	if (!Script.bHud)
+	{
+		DrawZoomFade();
+	}
 	if (Script.bHud)
 	{
 		// the server's HUD drew the player HUD, crosshair, score pass and spectator bar, and its message lists show the
@@ -310,6 +368,26 @@ void AArenaHUD::DrawUTHud(AArenaCharacter* Char, bool bAlive, bool bEnded, bool 
 				}
 			}
 		}
+	}
+	else if (FUE2NetScriptHUD::FSeatStatus Seat; bAlive && !bEnded && GetNetSeat(Seat))
+	{
+		// in a vehicle on a server: what it draws over the view itself (HUD.PostRender), then our and its health; no weapons
+		DrawUTDamageIndicators(Char);
+		FUE2NetScriptHUD::Get()->DrawSeat(FUE2NetPlay::Get()->GetVehicleChannel(), this, Canvas);
+		UpdateUTAnimState(Char);
+		if (Seat.Charge >= 0.f)
+		{
+			DrawUTChargeBar(Seat.Charge);
+		}
+		DrawUTVehicleHud(Char, Seat.Health, Seat.HealthMax);
+		DrawUTScorePass();
+		DrawUTUDamage(Char);
+		const AArenaGameState* VGS = GetArenaGS();
+		if (!(VGS && VGS->ModeId == TEXT("AS")))
+		{
+			DrawUTTimer();
+		}
+		DrawUTPickupMessage();
 	}
 	else if (bAlive && !bEnded)
 	{
@@ -342,6 +420,19 @@ void AArenaHUD::DrawUTHud(AArenaCharacter* Char, bool bAlive, bool bEnded, bool 
 		{
 			DrawUTScorePass();
 		}
+	}
+	if (!bEnded && !Script.bHud)
+	{
+		const FUE2NetPlay* Play = FUE2NetPlay::Get();
+		const uint64 Seat = Play ? uint64(Play->GetVehicleChannel()) : GetOwnSeat(PlayerOwner ? PlayerOwner->GetPawn() : nullptr);
+		FString Name;
+		if (Seat && Seat != UTVehicleName.Of)
+		{
+			FUE2NetScriptHUD::FSeatStatus Status;
+			Name = !Play ? GetOwnSeatName(*PlayerOwner->GetPawn()) : GetNetSeat(Status) ? Status.Name : FString();
+		}
+		DrawUTWeaponName(Seat ? nullptr : Cast<AArenaCharacter>(PlayerOwner ? PlayerOwner->GetPawn() : nullptr));
+		DrawUTVehicleName(Seat, Name);
 	}
 	if (UArenaGameRules* Rules = GetRules(); Rules && !Script.bHud)
 	{
@@ -435,6 +526,11 @@ void AArenaHUD::DrawUTPlayerHud(const AArenaCharacter* Char)
 	{
 		DrawUTTimer();
 	}
+	if (const AWeap_SeekerLauncher* Launcher = Cast<AWeap_SeekerLauncher>(Char ? Char->GetWeaponInHands() : nullptr); Launcher && Launcher->ShowsLock())
+	{
+		DrawTilePath(D, TEXT("Textures/ONSInterface-TX/avrilRETICLE"), 64.f, 64.f, FMath::RoundToFloat(UTFrame.W * 0.5f) - 32.f, FMath::RoundToFloat(UTFrame.H * 0.5f) - 32.f, 64.f, 64.f,
+			0.f, 0.f, 64.f, 64.f, FLinearColor::Green);
+	}
 	// pass C: the crosshair (weapon infos of the stock weapons are not drawn)
 	const AArenaPlayerController* PC = GetArenaPC();
 	if (!(PC && PC->IsScoreboardVisible()) && !bTestScoreboard)
@@ -449,7 +545,7 @@ void AArenaHUD::DrawUTAmmo(const AArenaCharacter* Char)
 	using namespace ArenaHUDUTLocal;
 	const FDMWidgets& Def = DM();
 	const FHudFrame& F = UTFrame;
-	const AArenaWeapon* Weapon = Char ? Char->GetCurrentWeapon() : nullptr;
+	const AArenaWeapon* Weapon = Char ? Char->GetWeaponInHands() : nullptr;
 	if (!Weapon)
 	{
 		return;
@@ -458,17 +554,7 @@ void AArenaHUD::DrawUTAmmo(const AArenaCharacter* Char)
 	// and RechargeBar (HUD 0,313-170,348, SM_Left) cropped to Weapon.ChargeBar()
 	if (const AWeap_Translocator* Trans = Cast<AWeap_Translocator>(Weapon))
 	{
-		const float SF = F.HudScale * 0.135f * F.W;
-		const FColor BoxColor = F.TeamIndex == 0 ? F.HudRed : F.HudBlue;
-		DrawTile(*F.D, ETex::Hud, F.W - SF - 0.0011f * F.HudScale * F.W, (1.f - 0.0975f * F.HudScale) * F.H, SF, 0.223f * SF, 0.f, 110.f, 166.f, 53.f,
-			FLinearColor(BoxColor));
-		FSpriteWidget Recharge = Spr(ETex::Hud, 0, 313, 170, 348, 0.5f, DP_UpperRight, 1.f, 1.f, 0, -93, FColor(255, 255, 255, 220), FColor(255, 255, 255, 220));
-		Recharge.ScaleMode = SM_Left;
-		Recharge.Scale = Trans->GetChargeBar();
-		if (Recharge.Scale > 0.f)
-		{
-			DrawSprite(F, Recharge);
-		}
+		DrawUTChargeBar(Trans->GetChargeBar());
 	}
 	FSpriteWidget Border = Def.HudBorderAmmo;
 	Border.Tints[0] = F.HudRed;
@@ -753,27 +839,21 @@ void AArenaHUD::DrawUTWeaponBar(const AArenaCharacter* Char)
 	const int32 TI = F.TeamIndex;
 	const float T = Now();
 	const AArenaWeapon* Weapons[NumBarSlots] = {};
+	/** ExtraWeapon: there are more of that group. */
+	bool bMore[NumBarSlots] = {};
 	const AArenaWeapon* Pending = Char->GetCurrentWeapon();
-	// a mod weapon running as script (Net/UE2NetScriptWeapon.h) has its server InventoryGroup and its own icon
-	auto GroupOf = [](const AArenaWeapon* W) { return W->GetNetStandIn().bIcon && !ArenaArtHUD::GetWeaponIcon(W->GetClass()) ? W->Slot : ArenaArtHUD::GetWeaponGroup(W->GetClass()); };
-	auto OnBar = [](const AArenaWeapon* W) { return ArenaArtHUD::GetWeaponIcon(W->GetClass()) || W->GetNetStandIn().bIcon; };
+	auto SlotOf = [](const AArenaWeapon* W) { return W && (ArenaArtHUD::GetWeaponIcon(W->GetClass()) || W->GetNetStandIn().bIcon) ? BarSlotOf(W) : INDEX_NONE; };
 	for (const AArenaWeapon* W : Char->GetWeapons())
 	{
-		const int32 G = W ? GroupOf(W) : 0;
-		// InventoryGroup 1..9 -> slot 0..8 (0 -> 8); others (ball launcher, group 15) are not on the bar
-		const int32 Pos = G == 0 ? 8 : G - 1;
-		if (W && G >= 0 && G < 10 && OnBar(W) && !Weapons[Pos])
+		if (const int32 Pos = SlotOf(W); Pos != INDEX_NONE)
 		{
-			Weapons[Pos] = W;
+			bMore[Pos] = Weapons[Pos] != nullptr;
+			Weapons[Pos] = Weapons[Pos] ? Weapons[Pos] : W;
 		}
 	}
-	if (Pending)
+	if (const int32 Pos = SlotOf(Pending); Pos != INDEX_NONE)
 	{
-		const int32 G = GroupOf(Pending);
-		if (G >= 0 && G < 10 && OnBar(Pending))
-		{
-			Weapons[G == 0 ? 8 : G - 1] = Pending;
-		}
+		Weapons[Pos] = Pending;
 	}
 	const float HudMinScale = 0.5f;
 	const float HudScaleOffset = 1.f - (F.HudScale - HudMinScale) / HudMinScale;
@@ -829,6 +909,14 @@ void AArenaHUD::DrawUTWeaponBar(const AArenaCharacter* Char)
 				UTAnim.bWeaponIconAnimDone[i] = true;
 			}
 		}
+		if (bMore[i])
+		{
+			// the edge of a second frame: above the first one, below the one that is raised
+			FSpriteWidget Edge = Border;
+			(W == Pending ? Edge.Coords.Y1 : Edge.Coords.Y2) = W == Pending ? 80 : 48;
+			Edge.OffsetY = W == Pending ? 0 : -52;
+			DrawSprite(F, Edge);
+		}
 		if (W == Pending)
 		{
 			Border.Tints[TI] = Colors::HighLight;
@@ -859,7 +947,7 @@ void AArenaHUD::DrawUTWeaponBar(const AArenaCharacter* Char)
 
 void AArenaHUD::DrawUTCrosshair(const AArenaCharacter* Char)
 {
-	if (bLightningScope) return;
+	// also over a scope: UT2004's HUD does not ask whether the weapon is zoomed
 	using namespace ArenaHudUT;
 	using namespace ArenaHUDUTLocal;
 	// CrosshairStyle (Settings > Crosshair; 0 = the first stock crosshair), CrossHairColor white, CrosshairScale 1
@@ -1059,6 +1147,11 @@ void AArenaHUD::DrawUTSpectatingHud()
 			Info = NetInfo;
 		}
 	}
+	else if (FString Round; ArenaNet::IsRoundOver(GetWorld(), Round))
+	{
+		Info = Round.IsEmpty() ? UTString(TEXT("XInterface"), TEXT("HudBase"), TEXT("InitialViewingString"), TEXT("Press Fire to View a different Player"))
+			: UTString(TEXT("UT2k4Assault"), TEXT("ASGameReplicationInfo"), *Round, TEXT("Round over. Get ready!"));
+	}
 	else if (MyPS && MyPS->bEliminated)
 	{
 		Info = UTString(TEXT("XInterface"), TEXT("ScoreBoardDeathMatch"), TEXT("OutFireText"), TEXT("   You are out. Fire to watch the others."));
@@ -1078,6 +1171,77 @@ void AArenaHUD::DrawUTSpectatingHud()
 // =============================================================================================
 // HudCDeathmatch.DrawHudPassA in a vehicle
 // =============================================================================================
+
+void AArenaHUD::DrawUTName(const FUTName& Name)
+{
+	const float Left = Name.Until - Now();
+	if (Left > 0.f && !Name.Text.IsEmpty())
+	{
+		const int32 Font = ArenaHudFonts::MediumFontIndex(D.UTClipX());
+		const FVector2D S = D.TextSizeUT(Font, Name.Text);
+		D.TextUT(Font, Name.Text, D.W() * 0.5f - S.X * 0.5f, D.H() * 0.8f - S.Y, FArenaDraw::UTColor(Name.Color, FMath::Min(Left, 1.f)));
+	}
+}
+
+void AArenaHUD::DrawUTWeaponName(const AArenaCharacter* Char)
+{
+	DrawUTName(UTWeaponName);
+	const AArenaWeapon* Pending = Char ? Char->GetCurrentWeapon() : nullptr;
+	if (!Pending || Pending == Char->GetWeaponInHands())
+	{
+		return;
+	}
+	FUTName New;
+	New.Of = Pending->GetUniqueID() + 1ull;
+	if (New.Of == UTWeaponName.Of)
+	{
+		return;
+	}
+	New.Text = Pending->NetState.ItemName;
+	New.Color = Pending->NetState.HudColor;
+	if (!Pending->NetState.bValid)
+	{
+		const FString Class = ArenaWeaponHand::UE2WeaponClass(Pending->GetClass());
+		New.Text = ArenaSP::GetStockValue(Class, TEXT("ItemName"));
+		New.Color = ArenaSP::ToColor(ArenaSP::GetStockValue(Class, TEXT("HudColor")));
+	}
+	New.Until = New.Text == UTWeaponName.Text ? UTWeaponName.Until : Now() + 1.5f;
+	UTWeaponName = New;
+}
+
+void AArenaHUD::DrawUTVehicleName(uint64 Which, const FString& Name)
+{
+	FUTName& N = UTVehicleName;
+	const float T = Now();
+	DrawUTName(N);
+	if (Which != N.Of)
+	{
+		N.Of = Which;
+		N.Until = Which ? T + 1.5f : FMath::Min(N.Until, T + 1.f);
+		N.Text = Which ? Name : N.Text;
+	}
+}
+
+void AArenaHUD::DrawUTChargeBar(float Charge)
+{
+	using namespace ArenaHudUT;
+	using namespace ArenaHUDUTLocal;
+	const FHudFrame& F = UTFrame;
+	const FColor BoxColor = F.TeamIndex == 0 ? F.HudRed : F.HudBlue;
+	DrawTile(*F.D, ETex::Hud, F.ScreenX(1.f) - 88.5f * F.TotalScale, F.ScreenY(1.f) - 47.5f * F.TotalScale, 88.5f * F.TotalScale, 19.f * F.TotalScale,
+		0.f, 110.f, 166.f, 53.f, FLinearColor(BoxColor));
+	FSpriteWidget Recharge = Spr(ETex::Hud, 0, 313, 170, 348, 0.5f, DP_UpperRight, 1.f, 1.f, 0, -93, FColor(255, 255, 255, 220), FColor(255, 255, 255, 220));
+	Recharge.ScaleMode = SM_Left;
+	Recharge.Scale = Charge;
+	if (Charge >= 1.f)
+	{
+		Recharge.Tex = ETex::HudPulse; // (ShowReloadingPulse: it blinks when it is full)
+	}
+	if (Charge > 0.f)
+	{
+		DrawSprite(F, Recharge);
+	}
+}
 
 void AArenaHUD::DrawUTVehicleHud(const AArenaCharacter* Driver, int32 VehicleHealth, float VehicleHealthMax)
 {
@@ -1113,7 +1277,17 @@ void AArenaHUD::DrawUTVehicleHud(const AArenaCharacter* Driver, int32 VehicleHea
 		Digits.TextureScale = 0.39f;
 	}
 	DrawNumeric(F, Digits);
-	DrawUTCrosshair(Driver);
+	const AArenaPlayerController* PC = GetArenaPC();
+	if (!(PC && PC->IsScoreboardVisible()))
+	{
+		// HudCDeathmatch.DrawCrosshair: Pawn.bSpecialCrosshair
+		const FUE2NetPlay* Play = FUE2NetPlay::Get();
+		FUE2NetScriptHUD* Scripts = FUE2NetScriptHUD::Get();
+		if (!Play || !Scripts || !Play->GetVehicleChannel() || !Scripts->DrawSeatCrosshair(Play->GetVehicleChannel(), this, Canvas))
+		{
+			DrawUTCrosshair(Driver);
+		}
+	}
 }
 
 // =============================================================================================

@@ -4,21 +4,29 @@
 #include "ArenaArt.h"
 #include "ArenaAS_Objective.h"
 #include "ArenaAssets.h"
+#include "ArenaBeams.h"
 #include "ArenaCharacter.h"
 #include "ArenaDamage.h"
 #include "ArenaFX.h"
-#include "ArenaLocalMessages.h"
 #include "ArenaGameState.h"
+#include "ArenaHitBoxes.h"
+#include "ArenaLocalMessages.h"
+#include "ArenaMover.h"
 #include "ArenaONS_Vehicle.h"
 #include "ArenaPlayerController.h"
 #include "ArenaProjectile.h"
 #include "ArenaRuntimeContent.h"
+#include "ArenaSounds.h"
 #include "ArenaUE2World.h"
+#include "ArenaWeaponActors.h"
 #include "Animation/AnimSequence.h"
 #include "Camera/CameraTypes.h"
+#include "Camera/PlayerCameraManager.h"
+#include "Components/BoxComponent.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "Engine/DamageEvents.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
@@ -176,6 +184,7 @@ bool ArenaASTurret::DescribeFactory(const FString& FactoryClass, const FString& 
 		return false;
 	}
 	Out.ClassName = Vehicle->GetName();
+	Out.ClassPath = Vehicle->GetPathName();
 	Out.DisplayName = Default(Vehicle, TEXT("VehicleNameString"));
 	if (Out.DisplayName.IsEmpty())
 	{
@@ -188,30 +197,47 @@ bool ArenaASTurret::DescribeFactory(const FString& FactoryClass, const FString& 
 	Out.bAuto = bSentinel || Bool(Vehicle, TEXT("bAutoTurret"));
 	Out.bManned = !Bool(Vehicle, TEXT("bNonHumanControl")) && !bSentinel;
 	Out.GunMesh = Content(Default(Vehicle, TEXT("Mesh")), TEXT("SkeletalMeshes"));
+	Out.GunScale = Num(Vehicle, TEXT("DrawScale"), 1.f);
+	const auto GlowOf = [](FUSClass* Class) { return uint8(FMath::Clamp(Num(Class, TEXT("AmbientGlow"), 0.f), 0.f, 254.f)); };
+	Out.Glow[0] = GlowOf(Vehicle);
+	if (const float Own = Num(Factory, TEXT("VehicleAmbientGlow"), 0.f); Own > 0.f)
+	{
+		Out.Glow[0] = uint8(FMath::Min(Own, 254.f));
+	}
+	// (UE2 draws a mesh at -PrePivot in its own, scaled frame)
 	if (FUSClass* Base = FindClass(Default(Vehicle, TEXT("TurretBaseClass"))))
 	{
 		const FString DT = Default(Base, TEXT("DrawType"));
 		Out.bBaseSkeletal = DT == TEXT("2") || DT.Contains(TEXT("DT_Mesh"));
 		Out.BaseMesh = Out.bBaseSkeletal ? Content(Default(Base, TEXT("Mesh")), TEXT("SkeletalMeshes")) : Content(Default(Base, TEXT("StaticMesh")), TEXT("StaticMeshes"));
 		Out.BaseScale = Num(Base, TEXT("DrawScale"), 1.f);
-		Out.BaseOffset = Vec(Default(Base, TEXT("PrePivot"))) * S;
+		Out.Glow[1] = GlowOf(Base);
+		Out.BaseOffset = Vec(Default(Base, TEXT("PrePivot"))) * -S * Out.BaseScale;
 	}
 	if (FUSClass* Swivel = FindClass(Default(Vehicle, TEXT("TurretSwivelClass"))))
 	{
 		Out.bSwivelSkeletal = Default(Swivel, TEXT("DrawType")) == TEXT("2") || Default(Swivel, TEXT("DrawType")).Contains(TEXT("DT_Mesh"));
 		Out.SwivelMesh = Out.bSwivelSkeletal ? Content(Default(Swivel, TEXT("Mesh")), TEXT("SkeletalMeshes")) : Content(Default(Swivel, TEXT("StaticMesh")), TEXT("StaticMeshes"));
 		Out.SwivelScale = Num(Swivel, TEXT("DrawScale"), 1.f);
-		Out.SwivelOffset = Vec(Default(Swivel, TEXT("PrePivot"))) * S;
+		Out.Glow[2] = GlowOf(Swivel);
+		Out.SwivelOffset = Vec(Default(Swivel, TEXT("PrePivot"))) * -S * Out.SwivelScale;
 	}
 	Out.bDeploys = bSentinel;
 	Out.OpenCloseSound = Default(Vehicle, TEXT("OpenCloseSound"));
 	Out.PitchUp = FMath::Clamp(RotDeg(Num(Vehicle, TEXT("PitchUpLimit"), 18000.f)), 5.f, 89.f);
 	Out.PitchDown = FMath::Clamp(RotDeg(Num(Vehicle, TEXT("PitchDownLimit"), 49153.f)), -89.f, -5.f);
 	Out.EntryRadius = Num(Vehicle, TEXT("EntryRadius"), 120.f) * S;
+	Out.Size = FVector2D(Num(Vehicle, TEXT("CollisionRadius"), 80.f), Num(Vehicle, TEXT("CollisionHeight"), 80.f)) * S;
+	Out.ShieldEnergy = Num(Vehicle, TEXT("Energy"), 0.f);
+	Out.RechargeWait = Num(Vehicle, TEXT("RechargeWait"), 4.f);
+	Out.RechargeTime = FMath::Max(0.1f, Num(Vehicle, TEXT("RechargeSpeed"), 10.f));
+	Out.Looks = bSentinel ? EArenaTurretLooks::Around : IsA(FindClass(Default(Vehicle, TEXT("AutoTurretControllerClass"))), TEXT("LinkTurretController"))
+		? EArenaTurretLooks::ToAndFro : EArenaTurretLooks::UpAndDown;
 	const FVector ProjOffset = Vec(Default(Vehicle, TEXT("VehicleProjSpawnOffset")));
 	// the weapon: DefaultWeaponClassName -> FireModeClass[0] -> its projectile (TeamProjectileClasses / ProjectileClass)
 	FUSClass* Weapon = FindClass(Default(Vehicle, TEXT("DefaultWeaponClassName")));
 	FUSClass* Mode = FindClass(Default(Weapon, TEXT("FireModeClass[0]")));
+	Out.AttachmentClass = Default(Weapon, TEXT("AttachmentClass"));
 	if (Mode)
 	{
 		Out.FireInterval = FMath::Max(0.05f, Num(Mode, TEXT("FireRate"), 0.25f));
@@ -220,56 +246,78 @@ bool ArenaASTurret::DescribeFactory(const FString& FactoryClass, const FString& 
 		Out.AimError = Num(Mode, TEXT("aimerror"), 300.f) * S * 0.25f;
 		const FVector ModeOffset = Vec(Default(Mode, TEXT("ProjSpawnOffset")));
 		Out.MuzzleOffset = (ProjOffset.IsNearlyZero() ? ModeOffset : ProjOffset) * S;
-		const FString Snd = Default(Mode, TEXT("FireSound"));
-		Out.FireSound = Snd;
+		Out.FireSound = Default(Mode, TEXT("FireSound"));
+		Out.FireVolume = Num(Mode, TEXT("TransientSoundVolume"), 0.5f);
+		Out.FireRadius = Num(Mode, TEXT("TransientSoundRadius"), 400.f);
+		Out.bTwin = IsA(Mode, TEXT("FM_BallTurret_Fire"));
+		Out.HoldTime = Bool(Mode, TEXT("bFireOnRelease")) ? Num(Mode, TEXT("MaxHoldTime"), 0.f) : 0.f;
 		if (Out.bHitscan)
 		{
-			Out.Damage = Num(Mode, TEXT("Damage"), 0.f);
-			if (Out.Damage <= 0.f)
-			{
-				Out.Damage = FMath::Max(Num(Mode, TEXT("DamageMax"), 0.f), Num(Mode, TEXT("DamageMin"), 0.f));
-			}
+			Out.DamageMin = Num(Mode, TEXT("DamageMin"), 0.f);
+			Out.Damage = FMath::Max(Num(Mode, TEXT("DamageMax"), 0.f), Out.DamageMin);
 			Out.Range = Num(Mode, TEXT("TraceRange"), 10000.f) * S;
 			Out.DamageType = Default(Mode, TEXT("DamageType"));
-			Out.Momentum = Num(Mode, TEXT("MomentumTransfer"), 0.f) * S;
 		}
-		FString ProjName = Default(Mode, *FString::Printf(TEXT("TeamProjectileClasses[%d]"), Out.Team));
-		if (ProjName.IsEmpty())
+		if (FUSClass* Beam = Out.bHitscan ? FindClass(Default(Mode, TEXT("BeamEffectClass"))) : nullptr)
 		{
-			ProjName = Default(Mode, TEXT("ProjectileClass"));
+			// (the shot itself does nothing: its beam does)
+			Out.BeamClass = Default(Beam, TEXT("IonEffectClass"));
+			Out.Damage = Num(Beam, TEXT("Damage"), 150.f);
+			Out.DamageRadius = Num(Beam, TEXT("DamageRadius"), 2000.f) * S;
+			Out.DamageType = Default(Beam, TEXT("DamageType"));
+			Out.FireSound = Default(Beam, TEXT("FireSound"));
+			Out.FireVolume = Num(Beam, TEXT("TransientSoundVolume"), 1.f);
+			Out.FireRadius = Num(Beam, TEXT("TransientSoundRadius"), 2000.f);
 		}
-		if (FUSClass* Proj = Out.bHitscan ? nullptr : FindClass(ProjName))
+		for (int32 i = 0; i < UE_ARRAY_COUNT(Out.ProjectileClass) && !Out.bHitscan; ++i)
 		{
-			Out.Damage = Num(Proj, TEXT("Damage"), 20.f);
-			Out.DamageRadius = Num(Proj, TEXT("DamageRadius"), 0.f) * S;
-			Out.Momentum = Num(Proj, TEXT("MomentumTransfer"), 0.f) * S;
-			Out.ProjSpeed = Num(Proj, TEXT("Speed"), 4000.f) * S;
-			Out.ProjLifeSpan = Num(Proj, TEXT("LifeSpan"), 3.f);
-			Out.DamageType = Default(Proj, TEXT("MyDamageType"));
+			FString ProjName = Default(Mode, *FString::Printf(TEXT("TeamProjectileClasses[%d]"), i));
+			if (ProjName.IsEmpty())
+			{
+				ProjName = Default(Mode, TEXT("ProjectileClass"));
+			}
+			if (FUSClass* Proj = FindClass(ProjName))
+			{
+				Out.Damage = Num(Proj, TEXT("Damage"), 20.f);
+				Out.DamageRadius = Num(Proj, TEXT("DamageRadius"), 0.f) * S;
+				Out.Momentum = Num(Proj, TEXT("MomentumTransfer"), 0.f) / 100.f * S; // (what it does to a player, who weighs 100)
+				Out.ProjSpeed = Num(Proj, TEXT("Speed"), 4000.f) * S;
+				Out.ProjMaxSpeed = Num(Proj, TEXT("MaxSpeed"), 4000.f) * S;
+				Out.ProjThrust = AArenaProjectile::GetThrust([Proj](const TCHAR* Class) { return IsA(Proj, Class); }, [Proj](const TCHAR* Property) { return Num(Proj, Property, 0.f); }) * S;
+				Out.ProjLifeSpan = Num(Proj, TEXT("LifeSpan"), 3.f);
+				Out.ProjRadius = Num(Proj, TEXT("CollisionRadius"), 0.f) * S;
+				Out.ProjectileClass[i] = Proj->GetPathName();
+				Out.DamageType = Default(Proj, TEXT("MyDamageType"));
+			}
 		}
 	}
-	// the stock values the scripts compute instead of storing (the minigun's per-bullet damage, the ion cannon's blast)
-	if (Out.bHitscan && Out.Damage <= 0.f)
+	// ... and its other one
+	FUSClass* Other = FindClass(Default(Weapon, TEXT("FireModeClass[1]")));
+	FArenaASTurretDesc::FHeld& Held = Out.Held;
+	if (IsA(Other, TEXT("LinkFire")))
 	{
-		if (Out.ClassName.Contains(TEXT("Ion")))
-		{
-			Out.Damage = 200.f;
-			Out.DamageRadius = 500.f * S;
-		}
-		else
-		{
-			Out.Damage = 16.f;
-		}
+		Held.Beam = Default(Other, TEXT("BeamEffectClass"));
+		Held.DamageType = Default(Other, TEXT("DamageType"));
+		Held.Damage = Num(Other, TEXT("Damage"), 9.f);
+		Held.VehicleDamage = Num(Other, TEXT("VehicleDamageMult"), 1.f);
+		Held.Momentum = Num(Other, TEXT("MomentumTransfer"), 0.f) / 100.f * S;
+		Held.Interval = FMath::Max(0.02f, Num(Other, TEXT("FireRate"), 0.12f));
+		Held.Range = Num(Other, TEXT("TraceRange"), 1100.f) * S;
+		Held.Hum = Default(Other, TEXT("BeamSounds[0]"));
+		Held.HumVolume = uint8(Num(Other, TEXT("LinkVolume"), 0.f));
+	}
+	else if (IsA(Other, TEXT("FM_Turret_AltFire_Shield")))
+	{
+		Held.Power = FMath::RoundToInt(Num(FindClass(Default(Other, TEXT("AmmoClass"))), TEXT("InitialAmount"), 0.f));
+		Held.Cost = FMath::RoundToInt(Num(Other, TEXT("AmmoPerFire"), 0.f));
+		Held.Step = FMath::Max(0.02f, Num(Other, TEXT("AmmoRegenTime"), 0.2f));
+		Held.FireSound = Default(Other, TEXT("FireSound"));
+		Held.Hum = Default(Other, TEXT("ChargingSound"));
 	}
 	Out.Color = Out.Team == 0 ? FLinearColor(1.f, 0.35f, 0.25f) : FLinearColor(0.3f, 0.55f, 1.f);
 	if (Out.ClassName.Contains(TEXT("Link")))
 	{
 		Out.Color = FLinearColor(0.3f, 1.f, 0.3f);
-		// FM_LinkTurret_Fire spawns PROJ_LinkTurret_Plasma in script code (no ProjectileClass default)
-		if (Out.DamageType.IsEmpty())
-		{
-			Out.DamageType = Out.bHitscan ? TEXT("UT2k4AssaultFull.DamTypeLinkTurretBeam") : TEXT("UT2k4AssaultFull.DamTypeLinkTurretPlasma");
-		}
 	}
 	Out.SightRange = bSentinel ? 6000.f * S : 9000.f;
 	Out.TurnRate = bSentinel ? 140.f : 110.f;
@@ -324,6 +372,8 @@ void AArenaAS_Turret::InitTurret(const FArenaASTurretDesc& InDesc)
 	Desc = InDesc;
 	Team = Desc.Team;
 	Health = Desc.Health;
+	Energy = Desc.ShieldEnergy;
+	HeldPower = Desc.Held.Power;
 }
 
 void AArenaAS_Turret::BeginPlay()
@@ -331,8 +381,14 @@ void AArenaAS_Turret::BeginPlay()
 	Super::BeginPlay();
 	HomeTransform = GetActorTransform();
 	RestRotation = GetActorRotation();
-	AimRotation = FRotator(0.f, RestRotation.Yaw, 0.f);
-	BuildModel();
+	AimRotation = ScanRotation = FRotator(0.f, RestRotation.Yaw, 0.f);
+	// what blocks the way: about as big as the gun
+	if (const USkeletalMesh* M = Desc.GunMesh.IsEmpty() ? nullptr : ArenaArt::Load<USkeletalMesh>(Desc.GunMesh))
+	{
+		const FVector Extent = M->GetBounds().BoxExtent * Desc.GunScale;
+		Solid->SetCapsuleSize(FMath::Clamp(float(FMath::Max(Extent.X, Extent.Y)) * 0.7f, 40.f, 250.f), FMath::Clamp(float(Extent.Z), 50.f, 300.f));
+	}
+	SetByScript(Show(UArenaScriptEffects::ETurret::Ready));
 	if (!Desc.FireSound.IsEmpty())
 	{
 		FireSoundAsset = ArenaRuntimeContent::LoadSoundByObjectPath(Desc.FireSound);
@@ -354,14 +410,11 @@ void AArenaAS_Turret::BeginPlay()
 			AutoController->Turret = this;
 		}
 	}
-	if (Desc.bDeploys)
-	{
-		PlayTurretAnim(TEXT("IdleClosed"), true);
-	}
 }
 
 void AArenaAS_Turret::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	Show(UArenaScriptEffects::ETurret::Gone);
 	if (AutoController)
 	{
 		AutoController->Destroy();
@@ -370,7 +423,7 @@ void AArenaAS_Turret::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	Super::EndPlay(EndPlayReason);
 }
 
-float AArenaAS_Turret::PlayTurretAnim(const TCHAR* Seq, bool bLoop)
+float AArenaAS_Turret::PlayTurretAnim(const TCHAR* Seq, bool bLoop, float Rate)
 {
 	float Length = 0.f;
 	for (USkeletalMeshComponent* C : { GunComp.Get(), BaseSkel.Get(), SwivelSkel.Get() })
@@ -387,10 +440,32 @@ float AArenaAS_Turret::PlayTurretAnim(const TCHAR* Seq, bool bLoop)
 		if (A && A->GetSkeleton() == M->GetSkeleton())
 		{
 			C->PlayAnimation(A, bLoop);
+			C->SetPlayRate(Rate);
 			Length = FMath::Max(Length, A->GetPlayLength());
 		}
 	}
 	return Length;
+}
+
+bool AArenaAS_Turret::Show(UArenaScriptEffects::ETurret What, const FHitResult* Hit)
+{
+	UArenaScriptEffects* Effects = GetWorld() ? UArenaScriptEffects::Get(GetWorld()) : nullptr;
+	return Effects && Effects->RunTurret(*this, What, Hit);
+}
+
+void AArenaAS_Turret::SetByScript(bool bNow)
+{
+	bByScript = bNow;
+	// (what shots meet then are the boxes and triangles of its three parts)
+	Solid->SetCollisionResponseToChannel(ECC_Weapon, bNow ? ECR_Ignore : ECR_Block);
+	Solid->SetCollisionResponseToChannel(ECC_Projectile, bNow ? ECR_Ignore : ECR_Block);
+	if (!bNow && !GunRoot)
+	{
+		BuildModel();
+		const int32 Was = DeployState;
+		DeployState = -1;
+		SetDeployState(Desc.bDeploys ? Was : 0);
+	}
 }
 
 void AArenaAS_Turret::SetDeployState(int32 NewState)
@@ -401,23 +476,30 @@ void AArenaAS_Turret::SetDeployState(int32 NewState)
 	}
 	DeployState = NewState;
 	DeployStateTime = GetWorld()->GetTimeSeconds();
+	if (!Desc.bDeploys)
+	{
+		return;
+	}
+	if (bByScript)
+	{
+		// (it is done with that when its code says so: IsTurretSettled)
+		if (NewState == 1 || NewState == 3)
+		{
+			Show(NewState == 1 ? UArenaScriptEffects::ETurret::Open : UArenaScriptEffects::ETurret::Close);
+		}
+		return;
+	}
 	switch (NewState)
 	{
 	case 1:
 	case 3:
 	{
-		// UE2 ASVehicle_Sentinel: Open / Close with OpenCloseSound; the state ends with the animation
-		const float Len = PlayTurretAnim(NewState == 1 ? TEXT("Open") : TEXT("Close"), false);
-		DeployEndTime = DeployStateTime + FMath::Max(0.5f, Len);
-		static int32 Logged = 0;
-		if (Logged++ < 4)
-		{
-			UE_LOG(LogOpenUT2k4, Log, TEXT("AS: %s %s (animation %.2f s%s)"), *Desc.DisplayName, NewState == 1 ? TEXT("opens") : TEXT("closes"), Len,
-				OpenCloseSoundAsset ? TEXT(", sound") : TEXT(", no sound"));
-		}
+		// UE2 ASVehicle_Sentinel: Open / Close at a third of their speed with OpenCloseSound; the state ends with the animation
+		constexpr float Rate = 0.33f;
+		DeployEndTime = DeployStateTime + FMath::Max(0.5f, PlayTurretAnim(NewState == 1 ? TEXT("Open") : TEXT("Close"), false, Rate) / Rate);
 		if (OpenCloseSoundAsset)
 		{
-			UGameplayStatics::PlaySoundAtLocation(this, OpenCloseSoundAsset, GetActorLocation());
+			ArenaSounds::Play(GetWorld(), OpenCloseSoundAsset, GetActorLocation(), 0.75f, 512.f);
 		}
 		break;
 	}
@@ -504,11 +586,9 @@ void AArenaAS_Turret::BuildModel()
 		GunComp = NewObject<USkeletalMeshComponent>(this);
 		GunComp->SetSkeletalMeshAsset(M);
 		GunComp->SetupAttachment(GunRoot);
+		GunComp->SetRelativeScale3D(FVector(Desc.GunScale));
 		GunComp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 		GunComp->RegisterComponent();
-		// the damage capsule around the model
-		const FBoxSphereBounds B = M->GetBounds();
-		Solid->SetCapsuleSize(FMath::Clamp(float(FMath::Max(B.BoxExtent.X, B.BoxExtent.Y)) * 0.7f, 40.f, 250.f), FMath::Clamp(float(B.BoxExtent.Z), 50.f, 300.f));
 	}
 	if (!GunComp)
 	{
@@ -522,6 +602,51 @@ void AArenaAS_Turret::BuildModel()
 	}
 	SwivelRoot->SetWorldRotation(FRotator(0.f, AimRotation.Yaw, 0.f));
 	GunRoot->SetWorldRotation(AimRotation);
+}
+
+int32 AArenaAS_Turret::GetPartOf(const UPrimitiveComponent& Comp) const
+{
+	return &Comp == BaseComp || &Comp == BaseSkel ? 1 : &Comp == SwivelStatic || &Comp == SwivelSkel ? 2 : 0;
+}
+
+FVector AArenaAS_Turret::GetTargetPoint() const
+{
+	const UPrimitiveComponent* Best = nullptr;
+	double Largest = 0.0;
+	TInlineComponentArray<UPrimitiveComponent*> Parts(this);
+	for (const UPrimitiveComponent* Part : Parts)
+	{
+		const double Size = Part->ComponentHasTag(ARENA_SHOT_BLOCKER_TAG) ? Part->Bounds.BoxExtent.X * Part->Bounds.BoxExtent.Y * Part->Bounds.BoxExtent.Z : 0.0;
+		if (Size > Largest)
+		{
+			Largest = Size;
+			Best = Part;
+		}
+	}
+	return Best ? Best->Bounds.Origin : GetActorLocation() + FVector(0.f, 0.f, 40.f);
+}
+
+void AArenaAS_Turret::ShowHit(const FString& DamageType)
+{
+	if (UArenaScriptEffects* Effects = bByScript ? UArenaScriptEffects::Get(GetWorld()) : nullptr)
+	{
+		Effects->HitTurret(*this, DamageType, nullptr);
+	}
+}
+
+void AArenaAS_Turret::SetOrders(const FVector* AimPoint, bool bFire, bool bAltFire)
+{
+	bOrdered = true;
+	bOrderedFire = bFire;
+	bOrderedAlt = bAltFire;
+	OrderedAim = AimPoint ? *AimPoint : OrderedAim.IsZero() ? GetActorLocation() + AimRotation.Vector() * 1000.f : OrderedAim;
+}
+
+void AArenaAS_Turret::Wake(bool bAwake)
+{
+	bOrdered = true;
+	OrderedAim = OrderedAim.IsZero() ? GetActorLocation() + AimRotation.Vector() * 1000.f : OrderedAim;
+	SetDeployState(bAwake ? 1 : 3);
 }
 
 void AArenaAS_Turret::SetLinkedObjective(AArenaAS_Objective* InObjective)
@@ -600,16 +725,21 @@ void AArenaAS_Turret::ResetTurret()
 	}
 	bWrecked = false;
 	Health = Desc.Health;
+	Energy = Desc.ShieldEnergy;
+	HeldPower = Desc.Held.Power;
+	bHolding = false;
+	FlashCount = 0;
+	HeldSince = -1.f;
 	SetActorHiddenInGame(false);
 	SetActorEnableCollision(true);
 	SetActorTransform(HomeTransform);
-	AimRotation = FRotator(0.f, HomeTransform.Rotator().Yaw, 0.f);
+	AimRotation = ScanRotation = FRotator(0.f, HomeTransform.Rotator().Yaw, 0.f);
 	Target.Reset();
-	if (Desc.bDeploys)
-	{
-		DeployState = -1;
-		SetDeployState(0);
-	}
+	// (a new one: UT2004 spawns it again)
+	Show(UArenaScriptEffects::ETurret::Gone);
+	DeployState = -1;
+	SetByScript(Show(UArenaScriptEffects::ETurret::Ready));
+	SetDeployState(0);
 }
 
 float AArenaAS_Turret::TakeDamage(float DamageAmount, FDamageEvent const& DamageEvent, AController* EventInstigator, AActor* DamageCauser)
@@ -627,6 +757,23 @@ float AArenaAS_Turret::TakeDamage(float DamageAmount, FDamageEvent const& Damage
 	{
 		return 0.f; // no friendly fire on turrets
 	}
+	if (Desc.bDeploys && DeployState != 2)
+	{
+		// (ASVehicle_Sentinel: nothing hurts it but when it is open; being shot at wakes it)
+		if (DeployState == 0)
+		{
+			LastTargetTime = GetWorld()->GetTimeSeconds();
+			SetDeployState(1);
+		}
+		return 0.f;
+	}
+	const float Now = GetWorld()->GetTimeSeconds();
+	if (Now == LastDamageTime && EventInstigator == LastDamager)
+	{
+		return 0.f; // (ASVehicle.TakeDamage: "Prevent multiple damage the same tick")
+	}
+	LastDamageTime = Now;
+	LastDamager = EventInstigator;
 	if (AArenaAS_Objective* Obj = LinkedObjective.Get())
 	{
 		// the objective's vehicle: its health is the objective's
@@ -637,6 +784,41 @@ float AArenaAS_Turret::TakeDamage(float DamageAmount, FDamageEvent const& Damage
 			Target = EventInstigator->GetPawn();
 		}
 		return DamageAmount;
+	}
+	FVector Place = DamageEvent.IsOfType(FPointDamageEvent::ClassID) ? FVector(static_cast<const FPointDamageEvent&>(DamageEvent).HitInfo.ImpactPoint) : GetActorLocation();
+	if (bHolding && Desc.Held.Power > 0)
+	{
+		// Weapon_Turret.AdjustPlayerDamage: the shield takes what comes from within 68 degrees of where the gunner looks, two points for one of its power
+		const FVector Looks = (Controller && Controller->IsA<APlayerController>() ? Controller->GetControlRotation() : AimRotation).Vector();
+		if ((Looks | (GetActorLocation() - Place + FVector(0.0, 0.0, 8.0 * ArenaASTurretLocal::S)).GetSafeNormal()) < -0.37)
+		{
+			const float Drain = FMath::Min3(DamageAmount, float(HeldPower * 2), Desc.Health);
+			HeldPower = FMath::Max(0, HeldPower - FMath::FloorToInt(Drain * 0.5f));
+			Show(UArenaScriptEffects::ETurret::Parry);
+			DamageAmount -= Drain;
+			if (DamageAmount <= 0.f)
+			{
+				return 0.f;
+			}
+		}
+	}
+	if (Energy > 0.f)
+	{
+		// ASTurret_LinkTurret.TakeDamage: two thirds of what comes from the front are for the shield
+		if (Place.Equals(GetActorLocation(), 0.1))
+		{
+			Place = GetActorLocation() + AimRotation.Vector() * 50.f * ArenaASTurretLocal::S;
+		}
+		if (((Place - GetActorLocation()) | AimRotation.Vector()) >= 0.0)
+		{
+			Energy = FMath::Max(0.f, Energy - FMath::Max(FMath::FloorToFloat(DamageAmount * 0.67f), 1.f));
+			DamageAmount = FMath::Max(FMath::FloorToFloat(DamageAmount * 0.33f), 1.f);
+			LastEnergyUse = Now;
+			if (UArenaScriptEffects* Effects = bByScript ? UArenaScriptEffects::Get(GetWorld()) : nullptr)
+			{
+				Effects->HitTurret(*this, FString(), &Place);
+			}
+		}
 	}
 	Health -= DamageAmount;
 	if (Desc.bAuto && EventInstigator && EventInstigator->GetPawn())
@@ -653,6 +835,7 @@ float AArenaAS_Turret::TakeDamage(float DamageAmount, FDamageEvent const& Damage
 void AArenaAS_Turret::Wreck(AController* Killer)
 {
 	bWrecked = true;
+	bHolding = false;
 	Health = 0.f;
 	++NumDestroyed;
 	UWorld* World = GetWorld();
@@ -666,8 +849,13 @@ void AArenaAS_Turret::Wreck(AController* Killer)
 			Char->ReceiveArenaDamage(Desc.Health * 0.25f, Killer, this, Info);
 		}
 	}
-	ArenaFX::SpawnExplosion(World, GetActorLocation() + FVector(0.f, 0.f, 60.f), FLinearColor(1.f, 0.5f, 0.15f), 450.f, TEXT("Explosion.Rocket"));
-	ArenaAssets::PlaySoundAt(this, TEXT("S_ExplosionBig"), GetActorLocation(), 1.2f, 0.9f);
+	if (!Show(UArenaScriptEffects::ETurret::Dies))
+	{
+		ArenaFX::SpawnExplosion(World, GetActorLocation() + FVector(0.f, 0.f, 60.f), FLinearColor(1.f, 0.5f, 0.15f), 450.f, TEXT("Explosion.Rocket"));
+		ArenaAssets::PlaySoundAt(this, TEXT("S_ExplosionBig"), GetActorLocation(), 1.2f, 0.9f);
+	}
+	FlashCount = 0;
+	HeldSince = -1.f;
 	SetActorHiddenInGame(true);
 	SetActorEnableCollision(false);
 	const APlayerState* KPS = Killer ? Killer->PlayerState.Get() : nullptr;
@@ -737,42 +925,254 @@ void AArenaAS_Turret::AimAt(const FRotator& Desired, float DeltaSeconds)
 {
 	const float Step = Desc.TurnRate * DeltaSeconds;
 	AimRotation.Yaw = FMath::FixedTurn(AimRotation.Yaw, Desired.Yaw, Step);
-	AimRotation.Pitch = FMath::Clamp(FMath::FixedTurn(AimRotation.Pitch, FRotator::NormalizeAxis(Desired.Pitch), Step), Desc.PitchDown, Desc.PitchUp);
+	// (FixedTurn answers with 0 to 360 degrees)
+	AimRotation.Pitch = FMath::Clamp(FRotator::NormalizeAxis(FMath::FixedTurn(AimRotation.Pitch, Desired.Pitch, Step)), Desc.PitchDown, Desc.PitchUp);
 	AimRotation.Roll = 0.f;
+}
+
+void AArenaAS_Turret::LookAbout(float DeltaSeconds)
+{
+	const UWorld* World = GetWorld();
+	const float Now = World->GetTimeSeconds();
+	if (Now >= NextScanTime)
+	{
+		NextScanTime = Now + 2.f + 3.f * FMath::FRand();
+		if (bLevels)
+		{
+			// (ASSentinelController.Closing: half a second to get level)
+			bLevels = false;
+			SetDeployState(3);
+		}
+		else if (DeployState == 2 && Now - LastTargetTime > 10.f)
+		{
+			bLevels = true;
+			ScanRotation = FRotator(0.f, AimRotation.Yaw, 0.f);
+			NextScanTime = Now + 0.5f;
+		}
+		else if (Desc.Looks == EArenaTurretLooks::ToAndFro)
+		{
+			const float Left = FRotator::NormalizeAxis(RestRotation.Yaw + 45.f);
+			ScanRotation = FRotator(0.f, FMath::IsNearlyEqual(ScanRotation.Yaw, Left, 0.1f) ? FRotator::NormalizeAxis(Left - 90.f) : Left, 0.f);
+		}
+		else
+		{
+			// one of four ways, the first that is free for 2000 units, or else the farthest
+			const float First = (Desc.Looks == EArenaTurretLooks::Around ? AimRotation.Yaw : AimRotation.Pitch) + 90.f + 180.f * FMath::FRand();
+			const FCollisionQueryParams Q(SCENE_QUERY_STAT(ArenaASTurretScan), false, this);
+			double Farthest = -1.0;
+			for (const float Turn : { 0.f, 180.f, 270.f, 90.f })
+			{
+				const FRotator Way = Desc.Looks == EArenaTurretLooks::Around ? FRotator(0.f, First + Turn, 0.f) : FRotator(First + Turn, 0.f, 0.f);
+				FHitResult Hit;
+				const bool bBlocked = World->LineTraceSingleByChannel(Hit, GetActorLocation(), GetActorLocation() + Way.Vector() * 2000.f * ArenaASTurretLocal::S, ECC_Visibility, Q);
+				if (const double Far = bBlocked ? Hit.Distance : UE_BIG_NUMBER; Far > Farthest)
+				{
+					Farthest = Far;
+					ScanRotation = Way.Vector().Rotation(); // (it turns to a point out there)
+				}
+				if (!bBlocked)
+				{
+					break;
+				}
+			}
+		}
+	}
+	AimAt(ScanRotation, DeltaSeconds);
 }
 
 FVector AArenaAS_Turret::GetMuzzle() const
 {
-	const FVector Pivot = GunRoot ? GunRoot->GetComponentLocation() : GetActorLocation();
-	return Pivot + AimRotation.RotateVector(Desc.MuzzleOffset);
+	const bool bRight = Desc.bTwin && FlashCount % 2 == 1; // (FM_BallTurret_Fire.bSwitch)
+	return GetActorLocation() + AimRotation.RotateVector(bRight ? Desc.MuzzleOffset * FVector(1.0, -1.0, 1.0) : Desc.MuzzleOffset);
+}
+
+FVector AArenaAS_Turret::GetMark(const AController* InstigatorController) const
+{
+	// GetCrosshairWorldLocation is far out, right ahead of the gun; what is in the way there, as the gun or a player's eyes see it
+	const FVector Gun = GetActorLocation() + AimRotation.RotateVector(Desc.MuzzleOffset);
+	const FVector Far = Gun + AimRotation.Vector() * 65536.0 * ArenaASTurretLocal::S;
+	const APlayerController* PC = Cast<APlayerController>(InstigatorController);
+	const bool bEyes = PC && PC->PlayerCameraManager;
+	const FVector Ahead = bEyes ? PC->PlayerCameraManager->GetCameraRotation().Vector() : AimRotation.Vector();
+	FCollisionQueryParams Q(SCENE_QUERY_STAT(ArenaASTurretMark), false, this);
+	Q.AddIgnoredActor(Gunner.Get());
+	FHitResult Hit;
+	return ArenaDamage::TraceShot(GetWorld(), bEyes ? PC->PlayerCameraManager->GetCameraLocation() : Gun, Far, Q, Hit) && ((Hit.ImpactPoint - Gun) | Ahead) >= 0.0 ? FVector(Hit.ImpactPoint) : Far;
+}
+
+void AArenaAS_Turret::TickTrigger(bool bPressed, AController* InstigatorController)
+{
+	const float Now = GetWorld()->GetTimeSeconds();
+	if (Desc.HoldTime > 0.f)
+	{
+		// FM_Turret_IonCannon_Fire: it charges while the trigger is held, and fires when that is done
+		if (HeldSince < 0.f && bPressed && Now >= NextFireTime)
+		{
+			HeldSince = Now;
+			Show(UArenaScriptEffects::ETurret::Charge);
+		}
+		if (HeldSince >= 0.f && Now - HeldSince >= Desc.HoldTime)
+		{
+			HeldSince = -1.f;
+			NextFireTime = Now + Desc.FireInterval;
+			Fire(InstigatorController);
+		}
+		else if (HeldSince >= 0.f && !bPressed)
+		{
+			HeldSince = -1.f;
+			Show(UArenaScriptEffects::ETurret::Release);
+		}
+		return;
+	}
+	if (bPressed && Now >= NextFireTime)
+	{
+		NextFireTime = Now + Desc.FireInterval;
+		Fire(InstigatorController);
+	}
+	else if (!bPressed && FlashCount > 0)
+	{
+		FlashCount = 0;
+		Show(UArenaScriptEffects::ETurret::Stop);
+	}
+}
+
+void AArenaAS_Turret::SetHolding(bool bNow)
+{
+	const FArenaASTurretDesc::FHeld& Mode = Desc.Held;
+	bHolding = bNow;
+	NextHeldTime = GetWorld()->GetTimeSeconds() + (Mode.Power > 0 ? Mode.Step : 0.f);
+	Show(bNow ? UArenaScriptEffects::ETurret::Hold : UArenaScriptEffects::ETurret::LetGo);
+	if (!bNow)
+	{
+		return;
+	}
+	if (USoundBase* Sound = Mode.FireSound.IsEmpty() ? nullptr : ArenaRuntimeContent::LoadSoundByObjectPath(Mode.FireSound))
+	{
+		ArenaSounds::Play(GetWorld(), Sound, GetActorLocation(), Desc.FireVolume, Desc.FireRadius);
+	}
+	if (!Mode.Beam.IsEmpty() && !HeldBeam.IsValid())
+	{
+		HeldBeam = AArenaLinkBeam::Make(GetWorld(), Mode.Beam, [Turret = TWeakObjectPtr<AArenaAS_Turret>(this)](AArenaLinkBeam::FState& Out)
+		{
+			const AArenaAS_Turret* It = Turret.Get();
+			if (!It || !It->bHolding)
+			{
+				return false;
+			}
+			// (FX_LinkTurret_BeamEffect.SetBeamLocation)
+			Out.bTurret = true;
+			Out.Start = It->GetMuzzle();
+			Out.End = It->HeldEnd;
+			Out.bHitSomething = It->bHeldHit;
+			Out.bLockedOn = It->bHeldHurts;
+			Out.bOwn = It->Controller && It->Controller->IsLocalPlayerController();
+			return true;
+		});
+	}
+}
+
+void AArenaAS_Turret::TickHeld(bool bPressed, AController* InstigatorController)
+{
+	const FArenaASTurretDesc::FHeld& Mode = Desc.Held;
+	UWorld* World = GetWorld();
+	const float Now = World->GetTimeSeconds();
+	if (!Mode.Beam.IsEmpty())
+	{
+		if (bPressed)
+		{
+			// LinkFire.ModeTick: in every frame the beam ends somewhere else, and hurts what is there at its interval
+			const FVector Muzzle = GetMuzzle(), Dir = GetShotDirection(Muzzle, InstigatorController);
+			FCollisionQueryParams Q(SCENE_QUERY_STAT(ArenaASTurretBeam), false, this);
+			Q.AddIgnoredActor(Gunner.Get());
+			FHitResult Hit;
+			bHeldHit = ArenaDamage::TraceShot(World, Muzzle, Muzzle + Dir * Mode.Range, Q, Hit);
+			HeldEnd = bHeldHit ? FVector(Hit.ImpactPoint) : Muzzle + Dir * Mode.Range;
+			AActor* Other = bHeldHit ? Hit.GetActor() : nullptr;
+			if (!bHolding)
+			{
+				SetHolding(true);
+			}
+			if (Now >= NextHeldTime)
+			{
+				NextHeldTime = Now + Mode.Interval;
+				bHeldHurts = Other && !Other->IsRootComponentStatic() && !Other->IsA<AArenaMover>();
+				if (Other)
+				{
+					FArenaHitInfo Info;
+					Info.WeaponName = Desc.DisplayName;
+					Info.DamageType = Mode.DamageType;
+					Info.HitLocation = Hit.ImpactPoint;
+					Info.Momentum = Dir * Mode.Momentum;
+					const bool bVehicle = Other->IsA<AArenaONS_Vehicle>() || Other->IsA<AArenaAS_Turret>();
+					ArenaDamage::ApplyDamage(Other, Mode.Damage * (bVehicle ? Mode.VehicleDamage : 1.f), InstigatorController, this, Info);
+				}
+			}
+		}
+		else if (bHolding)
+		{
+			SetHolding(false);
+		}
+		return;
+	}
+	if (Mode.Power <= 0)
+	{
+		return;
+	}
+	// FM_Turret_AltFire_Shield
+	bAltReleased |= !bPressed;
+	if (bHolding && !bPressed)
+	{
+		SetHolding(false);
+	}
+	else if (!bHolding && bPressed && bAltReleased && HeldPower >= Mode.Cost)
+	{
+		bAltReleased = false;
+		HeldPower -= Mode.Cost;
+		SetHolding(true);
+	}
+	if (Now >= NextHeldTime)
+	{
+		NextHeldTime = Now + Mode.Step;
+		if (!bHolding)
+		{
+			HeldPower = bPressed ? HeldPower : FMath::Min(HeldPower + 1, Mode.Power);
+		}
+		else if (HeldPower > 0)
+		{
+			--HeldPower;
+		}
+		else
+		{
+			SetHolding(false);
+		}
+	}
 }
 
 void AArenaAS_Turret::Fire(AController* InstigatorController)
 {
 	UWorld* World = GetWorld();
 	const FVector Muzzle = GetMuzzle();
-	FVector Dir = AimRotation.Vector();
-	if (Desc.Spread > 0.f)
-	{
-		Dir = FMath::VRandCone(Dir, Desc.Spread);
-	}
+	const FVector Dir = (GetShotDirection(Muzzle, InstigatorController) + FMath::VRand() * FMath::FRand() * Desc.Spread).GetSafeNormal();
+	FHitResult Hit(Muzzle, Muzzle + Dir * Desc.Range);
 	++NumShots;
 	if (FireSoundAsset)
 	{
-		UGameplayStatics::PlaySoundAtLocation(this, FireSoundAsset, Muzzle, 0.8f);
+		ArenaSounds::Play(World, FireSoundAsset, GetActorLocation(), Desc.FireVolume, Desc.FireRadius);
 	}
-	ArenaFX::SpawnImpact(World, Muzzle, Dir, Desc.Color, Desc.bHitscan ? 14.f : 28.f, Desc.bHitscan ? TEXT("Muzzle.Minigun") : TEXT("Muzzle.Rocket"));
 	if (!Desc.bHitscan)
 	{
 		FArenaProjectileParams P;
 		P.Speed = Desc.ProjSpeed;
-		P.MaxSpeed = Desc.ProjSpeed;
+		P.MaxSpeed = FMath::Max(Desc.ProjSpeed, Desc.ProjMaxSpeed);
+		P.Acceleration = Desc.ProjThrust;
 		P.Damage = Desc.Damage;
 		P.DamageRadius = Desc.DamageRadius;
 		P.Momentum = Desc.Momentum;
 		P.LifeSpan = Desc.ProjLifeSpan;
 		P.Size = 14.f;
+		P.CollisionRadius = Desc.ProjRadius;
 		P.Color = Desc.Color;
+		P.UE2Class = Desc.ProjectileClass[Team == 0 ? 0 : 1];
 		P.WeaponName = Desc.DisplayName;
 		const FTransform T(Dir.Rotation(), Muzzle);
 		if (AArenaProjectile* Proj = World->SpawnActorDeferred<AArenaProjectile>(AArenaProjectile::StaticClass(), T, this, this, ESpawnActorCollisionHandlingMethod::AlwaysSpawn))
@@ -780,35 +1180,76 @@ void AArenaAS_Turret::Fire(AController* InstigatorController)
 			Proj->Init(P, InstigatorController, 1.f);
 			Proj->FinishSpawning(T);
 		}
-		return;
 	}
-	FCollisionQueryParams Q(SCENE_QUERY_STAT(ArenaASTurretShot), false, this);
-	if (Gunner.IsValid())
+	else
 	{
+		FCollisionQueryParams Q(SCENE_QUERY_STAT(ArenaASTurretShot), false, this);
 		Q.AddIgnoredActor(Gunner.Get());
-	}
-	const FVector End = Muzzle + Dir * Desc.Range;
-	FHitResult Hit;
-	const bool bHit = World->LineTraceSingleByChannel(Hit, Muzzle, End, ECC_Weapon, Q);
-	const FVector HitPoint = bHit ? FVector(Hit.ImpactPoint) : End;
-	if (bHit)
-	{
-		FArenaHitInfo Info;
-		Info.WeaponName = Desc.DisplayName;
-		Info.Momentum = Dir * Desc.Momentum;
+		ArenaDamage::TraceShot(World, Muzzle, Hit.TraceEnd, Q, Hit);
 		if (Desc.DamageRadius > 0.f)
 		{
-			ArenaDamage::ApplyRadialDamage(World, HitPoint, Desc.Damage, Desc.DamageRadius, Desc.Momentum, InstigatorController, this, Desc.DisplayName, 0.f, this);
-			ArenaFX::SpawnExplosion(World, HitPoint, Desc.Color, Desc.DamageRadius, TEXT("Explosion.ShockCombo"));
+			FireBeam(Muzzle, Hit, InstigatorController);
 		}
-		else if (AActor* Victim = Hit.GetActor())
+		else if (Hit.bBlockingHit && Hit.GetActor())
 		{
-			ArenaDamage::ApplyDamage(Victim, Desc.Damage, InstigatorController, this, Info);
+			FArenaHitInfo Info;
+			Info.WeaponName = Desc.DisplayName;
+			Info.DamageType = Desc.DamageType;
+			Info.HitLocation = Hit.ImpactPoint;
+			// InstantFire.DoTrace: every other shot does the least it can
+			const bool bMore = FMath::FRand() > 0.5f;
+			ArenaDamage::ApplyDamage(Hit.GetActor(), Desc.DamageMin + (bMore ? FMath::RandRange(0, FMath::RoundToInt(Desc.Damage - Desc.DamageMin)) : 0), InstigatorController, this, Info);
 		}
-		ArenaFX::SpawnImpact(World, Hit.ImpactPoint, Hit.ImpactNormal, Desc.Color, 10.f, TEXT("Impact.Bullet"));
 	}
-	ArenaFX::SpawnBeam(World, Muzzle, HitPoint, Desc.Color, Desc.DamageRadius > 0.f ? 12.f : 2.f, Desc.DamageRadius > 0.f ? 0.5f : 0.07f,
-		Desc.DamageRadius > 0.f ? TEXT("Beam.Shock") : TEXT("Tracer.Bullet"));
+	if (!Show(UArenaScriptEffects::ETurret::Shot, Desc.bHitscan ? &Hit : nullptr))
+	{
+		ArenaFX::SpawnImpact(World, Muzzle, Dir, Desc.Color, Desc.bHitscan ? 14.f : 28.f, Desc.bHitscan ? TEXT("Muzzle.Minigun") : TEXT("Muzzle.Rocket"));
+		if (Desc.bHitscan && Desc.DamageRadius <= 0.f)
+		{
+			if (Hit.bBlockingHit)
+			{
+				ArenaFX::SpawnImpact(World, Hit.ImpactPoint, Hit.ImpactNormal, Desc.Color, 10.f, TEXT("Impact.Bullet"));
+			}
+			ArenaFX::SpawnBeam(World, Muzzle, Hit.bBlockingHit ? FVector(Hit.ImpactPoint) : FVector(Hit.TraceEnd), Desc.Color, 2.f, 0.07f, TEXT("Tracer.Bullet"));
+		}
+		if (Desc.bDeploys)
+		{
+			PlayTurretAnim(TEXT("Fire"), false, 0.75f);
+		}
+	}
+	++FlashCount;
+}
+
+void AArenaAS_Turret::FireBeam(const FVector& Muzzle, const FHitResult& Hit, AController* InstigatorController)
+{
+	// FX_Turret_IonCannon_BeamFire: the beam goes to what the shot has met, and blasts 200 units before that
+	UWorld* World = GetWorld();
+	const FVector Way = (Hit.TraceEnd - Hit.TraceStart).GetSafeNormal();
+	const FVector Mark = Hit.bBlockingHit ? FVector(Hit.ImpactPoint) - Way * 0.5 * ArenaASTurretLocal::S : FVector(Hit.TraceEnd);
+	UArenaScriptEffects::FActor Beam;
+	Beam.Class = Desc.BeamClass;
+	Beam.Location = Muzzle;
+	Beam.Rotation = Way.Rotation();
+	Beam.Instigator = this;
+	UArenaScriptEffects::FCall AimAt;
+	AimAt.Function = TEXT("AimAt");
+	const bool bWorld = Hit.bBlockingHit && !(Hit.GetActor() && Hit.GetActor()->IsA<APawn>());
+	AimAt.Vectors = { Mark / ArenaUE2World::Scale, bWorld ? FVector(Hit.ImpactNormal) : FVector::ZeroVector };
+	UArenaScriptEffects* Effects = UArenaScriptEffects::Get(World);
+	AArenaIonBlast::FBeam Blast;
+	Blast.At = Mark - Way * 200.0 * ArenaASTurretLocal::S;
+	Blast.Instigator = InstigatorController;
+	Blast.WeaponName = Desc.DisplayName;
+	Blast.DamageType = Desc.DamageType;
+	Blast.Spared = this;
+	Blast.SoundAt = Muzzle;
+	Blast.SoundRadius = Desc.FireRadius;
+	Blast.bShown = Effects && !Desc.BeamClass.IsEmpty() && Effects->Spawn(Beam, MakeConstArrayView(&AimAt, 1));
+	if (!Blast.bShown)
+	{
+		ArenaFX::SpawnBeam(World, Muzzle, Mark, Desc.Color, 12.f, 0.5f, TEXT("Beam.Shock"));
+	}
+	AArenaIonBlast::Start(World, Blast);
 }
 
 FRotator AArenaAS_Turret::GetViewRotation() const
@@ -858,26 +1299,46 @@ void AArenaAS_Turret::Tick(float DeltaSeconds)
 	const AArenaGameState* GS = World->GetGameState<AArenaGameState>();
 	const bool bPlaying = !GS || GS->IsPlaying();
 	APlayerController* PC = Cast<APlayerController>(Controller);
+	const UArenaScriptEffects* Effects = bByScript ? UArenaScriptEffects::Get(World) : nullptr;
+	if (bByScript && !(Effects && Effects->ShowsTurret(*this)))
+	{
+		SetByScript(false); // (its code has failed)
+		Effects = nullptr;
+	}
+	if (Energy < Desc.ShieldEnergy && Now > LastEnergyUse + Desc.RechargeWait)
+	{
+		Energy = FMath::Min(Desc.ShieldEnergy, Energy + Desc.ShieldEnergy * DeltaSeconds / Desc.RechargeTime);
+	}
+	if ((DeployState == 1 || DeployState == 3) && (Effects ? Effects->IsTurretSettled(*this) : Now >= DeployEndTime))
+	{
+		SetDeployState(DeployState == 1 ? 2 : 0);
+	}
+	bool bPressed = false, bAltPressed = false;
+	AController* Shooter = Controller;
 	if (HasAuthority() && Gunner.IsValid() && (!Gunner->IsAlive() || !Controller))
 	{
 		Gunner.Reset();
 	}
-	if (HasAuthority() && PC && Gunner.IsValid())
+	if (bOrdered)
+	{
+		AimAt((OrderedAim - GetActorLocation()).Rotation(), DeltaSeconds);
+		bPressed = bOrderedFire && (!Desc.bDeploys || DeployState == 2);
+		bAltPressed = bOrderedAlt;
+		Shooter = AutoController;
+	}
+	else if (HasAuthority() && PC && Gunner.IsValid())
 	{
 		// the gunner: aim with the view, fire with fire, get out with use
 		const AArenaPlayerController* APC = Cast<AArenaPlayerController>(PC);
 		if (!(APC && APC->IsPauseMenuOpen()))
 		{
 			AimAt(PC->GetControlRotation(), DeltaSeconds * 4.f);
-			const bool bFire = PC->IsInputKeyDown(EKeys::LeftMouseButton) || PC->IsInputKeyDown(EKeys::Gamepad_RightTrigger);
-			if (bFire && bPlaying && Now >= NextFireTime)
-			{
-				NextFireTime = Now + Desc.FireInterval;
-				Fire(PC);
-			}
+			bPressed = bPlaying && (PC->IsInputKeyDown(EKeys::LeftMouseButton) || PC->IsInputKeyDown(EKeys::Gamepad_RightTrigger));
+			bAltPressed = bPlaying && (PC->IsInputKeyDown(EKeys::RightMouseButton) || PC->IsInputKeyDown(EKeys::Gamepad_LeftTrigger));
 			if ((PC->WasInputKeyJustPressed(EKeys::E) || PC->WasInputKeyJustPressed(EKeys::Gamepad_FaceButton_Left)) && Now - EnterTime > 0.5f)
 			{
 				LeaveTurret(false);
+				bPressed = bAltPressed = false;
 			}
 		}
 	}
@@ -899,22 +1360,15 @@ void AArenaAS_Turret::Tick(float DeltaSeconds)
 		}
 		if (Desc.bDeploys)
 		{
-			// UE2 ASVehicle_Sentinel: open when an enemy shows up, close a while after the last one
+			// UE2 ASVehicle_Sentinel: open when an enemy shows up, close a while after the last one (LookAbout)
 			if (Target.IsValid())
 			{
 				LastTargetTime = Now;
-				if (DeployState == 0 || DeployState == 3)
+				bLevels = false;
+				if (DeployState == 0)
 				{
 					SetDeployState(1);
 				}
-			}
-			else if (DeployState == 2 && Now - LastTargetTime > 5.f)
-			{
-				SetDeployState(3);
-			}
-			if ((DeployState == 1 || DeployState == 3) && Now >= DeployEndTime)
-			{
-				SetDeployState(DeployState == 1 ? 2 : 0);
 			}
 		}
 		const bool bCanFire = !Desc.bDeploys || DeployState == 2;
@@ -926,24 +1380,29 @@ void AArenaAS_Turret::Tick(float DeltaSeconds)
 			{
 				AimPoint += T->GetVelocity() * (FVector::Dist(GetMuzzle(), AimPoint) / Desc.ProjSpeed);
 			}
-			const FRotator Desired = (AimPoint - (GunRoot ? GunRoot->GetComponentLocation() : GetActorLocation())).Rotation();
+			const FRotator Desired = (AimPoint - GetActorLocation()).Rotation();
 			AimAt(Desired, DeltaSeconds);
 			const float Off = FMath::Abs(FRotator::NormalizeAxis(Desired.Yaw - AimRotation.Yaw)) + FMath::Abs(FRotator::NormalizeAxis(Desired.Pitch - AimRotation.Pitch));
-			if (Off < 6.f && Now >= NextFireTime)
+			// (once it fires it goes on while it follows its target)
+			bPressed = Off < (FlashCount > 0 || HeldSince >= 0.f || bHolding ? 25.f : 6.f);
+			Shooter = Gunner.IsValid() ? Controller.Get() : AutoController.Get();
+			if (bPressed && Gunner.IsValid() && !Desc.Held.Beam.IsEmpty() && FVector::Dist(T->GetActorLocation(), GetActorLocation()) <= Desc.Held.Range)
 			{
-				NextFireTime = Now + Desc.FireInterval;
-				Fire(Gunner.IsValid() ? Controller.Get() : AutoController.Get());
-				if (Desc.bDeploys)
-				{
-					PlayTurretAnim(TEXT("Fire"), false);
-				}
+				// (Weapon_LinkTurret.BestMode: a bot takes the beam as far as it reaches)
+				bPressed = false;
+				bAltPressed = true;
 			}
 		}
-		else
+		else if (!Gunner.IsValid() && DeployState != 1 && DeployState != 3)
 		{
-			// idle: slowly back to the rest direction
-			AimAt(FRotator(0.f, RestRotation.Yaw, 0.f), DeltaSeconds * 0.3f);
+			LookAbout(DeltaSeconds);
 		}
+	}
+	if (HasAuthority())
+	{
+		// (one mode at a time: the one that is on goes first)
+		TickTrigger(bPressed && !bHolding, Shooter);
+		TickHeld(bAltPressed && !(bPressed && !bHolding), Shooter);
 	}
 	if (SwivelRoot)
 	{

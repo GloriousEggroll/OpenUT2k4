@@ -163,6 +163,7 @@ struct FUSRotator
 	int32 Pitch = 0, Yaw = 0, Roll = 0;
 	FUSRotator() = default;
 	FUSRotator(int32 P, int32 Y, int32 R) : Pitch(P), Yaw(Y), Roll(R) {}
+	bool operator==(const FUSRotator&) const = default;
 };
 static_assert(sizeof(FUSRotator) == 12, "UE2 rotator layout");
 

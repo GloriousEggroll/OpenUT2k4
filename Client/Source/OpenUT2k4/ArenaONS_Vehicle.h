@@ -4,6 +4,8 @@
 #include "GameFramework/Pawn.h"
 #include "ArenaTypes.h"
 #include "ArenaArtVehicles.h"
+#include "ArenaOverlay.h"
+#include "ArenaScriptEffects.h"
 #include "ArenaONS_Vehicle.generated.h"
 
 class UBoxComponent;
@@ -73,6 +75,15 @@ struct FArenaONS_GunSpec
 	float AimCone = 30.f;
 	FLinearColor Color = FLinearColor(0.3f, 0.8f, 1.f);
 	FName Sound = NAME_None;
+	/**
+	 * The gun of UT2004 whose code shows its shots (UArenaScriptEffects::RunGun), and what this one has of its own: the bone its barrel
+	 * is on. bUE2Alt: they are those of its other mode.
+	 */
+	FString UE2Class;
+	TArray<TPair<FName, FString>> UE2Values;
+	bool bUE2Alt = false;
+	/** The kind of damage of a shot that is there at once ("Onslaught.DamTypeONSChainGun"). */
+	FString DamageType;
 	/** UE2 ONSWeapon.ShakeRotMag ... of the matching UT2004 gun (ONSWeapon.ShakeView on every shot of its gunner). */
 	FArenaViewShake Shake;
 };
@@ -191,6 +202,9 @@ public:
 	float GetHealth() const { return Health; }
 	float GetHealthFraction() const;
 	bool IsDestroyedVehicle() const { return bWrecked; }
+	/** The chassis of the art model, null with the procedural one. */
+	const UMeshComponent* GetBodyMesh() const;
+	struct FArenaVehicleState GetState() const;
 	/** Heat (0..1) of the seat's primary (0) / alt (1) gun; -1 if the seat has none. */
 	float GetGunHeat(int32 Seat, uint8 FireMode) const;
 	const FArenaONS_GunSpec* FindGun(int32 Seat, uint8 FireMode, int32* OutIndex = nullptr) const;
@@ -219,6 +233,8 @@ public:
 
 	/** Destroy with an explosion; occupants die with kill credit to Killer. */
 	void Explode(AController* Killer, const FString& WeaponName);
+	/** A hit by this kind of damage glows on it, if it is one of those that show it. */
+	void ShowHit(const FString& DamageType);
 
 	virtual float TakeDamage(float DamageAmount, struct FDamageEvent const& DamageEvent, AController* EventInstigator, AActor* DamageCauser) override;
 	virtual void FellOutOfWorld(const class UDamageType& DmgType) override;
@@ -230,6 +246,8 @@ public:
 	// ---- used by the seat pawn ----
 	/** Fire a gun if ready. AimPoint in world space. */
 	bool TryFireGun(int32 GunIndex, AController* Instigator, const FVector& AimPoint);
+	/** Its trigger is let go, or it is too hot. */
+	void CeaseFire(int32 GunIndex);
 	void UpdateTurretAim(const FRotator& AimRotation, float DeltaSeconds, bool bPassengerTurret);
 	FVector GetTurretPivot(bool bPassengerTurret) const;
 	/** Turret aim relative to the hull (pitch, yaw), the main or the rear / passenger turret (hosting: the guns' aim for UE2 clients). */
@@ -299,6 +317,11 @@ protected:
 	float NextFireTime[4] = { 0.f, 0.f, 0.f, 0.f };
 	int32 MuzzleIndex[4] = { 0, 0, 0, 0 };
 	bool bOverheated[4] = { false, false, false, false };
+	/** The guns' script actors (UArenaScriptEffects::RunGun), and which of them fire. */
+	int32 ScriptGuns[4] = { 0, 0, 0, 0 };
+	bool bGunFires[4] = { false, false, false, false };
+	/** What the code of its class shows of a gun. False: it cannot be run. */
+	bool ShowGun(int32 GunIndex, UArenaScriptEffects::EFires What, AController* Instigator = nullptr, const FVector& Direction = FVector::ForwardVector, const FHitResult* Shot = nullptr);
 	float TurretYaw = 0.f;     // relative to hull
 	float TurretPitch = 0.f;
 	float RearTurretYaw = 180.f;
@@ -314,6 +337,14 @@ protected:
 	TArray<float> WheelCompression;
 	bool bWrecked = false;
 	bool bModelBuilt = false;
+	/** What its fire has taken from its health and not yet been counted. */
+	float FireDamage = 0.f;
+	/** What glows on it (it is new, or was hit), and on each of its guns (its rider has double damage). */
+	UPROPERTY(Transient) FArenaOverlay Overlay;
+	UPROPERTY(Transient) FArenaOverlay GunOverlays[4];
+	void UpdateOverlays();
+	/** It smokes and burns, and dies of the fire. */
+	void UpdateFire(float DeltaSeconds);
 	TWeakObjectPtr<AController> LastDamager;
 	FString LastDamageWeapon;
 	float LastDamageTime = -100.f;
@@ -358,6 +389,8 @@ protected:
 	int32 BuiltTeam = -2;
 	/** Imported / replacement model (valid only when UsesArtModel()). */
 	UPROPERTY() FArenaVehicleArtRig ArtRig;
+	/** What shots meet of it. */
+	UPROPERTY() TArray<TObjectPtr<UBoxComponent>> HitBoxes;
 	/** -1 undecided, 0 procedural, 1 art model. */
 	mutable int8 ArtModelState = -1;
 	/** Turret aims (yaw, pitch, rear yaw, rear pitch) compressed for clients. */
@@ -410,8 +443,9 @@ protected:
 };
 
 /**
- * Burnt-out hull left by a destroyed vehicle when its model has an imported / replacement wreck mesh.
- * Tossed by the blast, settles under physics and is removed after a while.
+ * What is left of a destroyed vehicle when its model has a wreck mesh (ONSVehicle in its state VehicleDestroyed): it keeps its speed, is
+ * thrown up and spun by its explosion, burns for 9 seconds, explodes again whenever it hits something hard enough to be damaged, and
+ * when too little of it is left it goes to pieces.
  */
 UCLASS()
 class OPENUT2K4_API AArenaONS_VehicleWreck : public AActor
@@ -421,10 +455,14 @@ class OPENUT2K4_API AArenaONS_VehicleWreck : public AActor
 public:
 	AArenaONS_VehicleWreck();
 
-	/** Server: leave a wreck where the vehicle is (nullptr if its model has no wreck mesh). */
-	static AArenaONS_VehicleWreck* SpawnFor(AArenaONS_Vehicle* Vehicle);
+	/** Server: leave a wreck where the vehicle is and let it explode (nullptr if its model has no wreck mesh). Health: what the last hit left, 0 or less. */
+	static AArenaONS_VehicleWreck* SpawnFor(AArenaONS_Vehicle* Vehicle, float Health, AController* Killer, const FString& WeaponName);
 
+	virtual void Tick(float DeltaSeconds) override;
+	virtual float TakeDamage(float DamageAmount, struct FDamageEvent const& DamageEvent, AController* EventInstigator, AActor* DamageCauser) override;
 	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+
+	EArenaONS_VehicleType GetVehicleType() const { return VehicleType; }
 
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UBoxComponent> Box;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Mesh;
@@ -432,9 +470,26 @@ public:
 protected:
 	virtual void BeginPlay() override;
 	void BuildWreck();
+	/** ONSVehicle.VehicleExplosion: hurts what is near, shows it, and throws the wreck that Way with this share of its impulse. */
+	void Blast(const FVector& Way, float Share);
+	UFUNCTION()
+	void OnHit(UPrimitiveComponent* HitComponent, AActor* OtherActor, UPrimitiveComponent* OtherComp, FVector NormalImpulse, const FHitResult& Hit);
 
 	UPROPERTY(Replicated) EArenaONS_VehicleType VehicleType = EArenaONS_VehicleType::Dustrunner;
 	FVector LaunchVelocity = FVector::ZeroVector;
+	UArenaScriptEffects::FWreckRules Rules;
+	/** The damage counts as this one's, done with that. */
+	TWeakObjectPtr<AController> Killer;
+	FString KillName;
+	/** 0 and less, as UT2004 counts it. What its fire has taken and not yet been counted. */
+	int32 Health = 0;
+	float FireDamage = 0.f;
+	/** Its motion in the frame before, how many frames it is still damaged by what it has hit, and the way that lies from there. */
+	FVector LastVelocity = FVector::ZeroVector, LastSpin = FVector::ZeroVector;
+	int32 ImpactTicksLeft = 0;
+	FVector ImpactNormal = FVector::UpVector;
+	double LastBlast = -1000.0;
+	bool bGone = false;
 };
 
 /** Helpers shared by the ONS files. */
@@ -456,8 +511,8 @@ namespace ArenaONS
 	void RestoreRider(AArenaCharacter* Char, const FVector& Location, float Yaw, const TMap<TWeakObjectPtr<AActor>, bool>& Hidden);
 	/** Safe exit location next to a vehicle box (falls back to above it). */
 	FVector FindExitLocation(const AArenaONS_Vehicle* Vehicle, const AActor* IgnoreActor);
-	/** Gun firing from a muzzle location (projectile or hitscan). */
-	void FireGunShot(AArenaONS_Vehicle* Vehicle, const FArenaONS_GunSpec& Gun, AController* Instigator, const FVector& Muzzle, const FVector& Dir);
+	/** Gun firing from a muzzle location (projectile or hitscan). What a hitscan shot hits, or where it ends (TraceEnd) without. */
+	FHitResult FireGunShot(AArenaONS_Vehicle* Vehicle, const FArenaONS_GunSpec& Gun, AController* Instigator, const FVector& Muzzle, const FVector& Dir);
 	/** True if the -ONS<Flag> debug switch is on the command line. */
 	bool HasDebugFlag(const TCHAR* Flag);
 }

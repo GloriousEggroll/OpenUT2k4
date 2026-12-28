@@ -5,6 +5,30 @@
 #include "ArenaConvPackage.h"
 #include "Tasks/Task.h"
 
+/** The render data of a UE2 StaticMesh (staticmesh.py read_static_mesh). The pointers are into the package's buffer. */
+struct FConvStaticMeshData
+{
+	struct FSection { int32 FirstIndex = 0, NumFaces = 0; };
+	float BoundsMin[3] = { 0, 0, 0 }, BoundsMax[3] = { 0, 0, 0 };
+	TArray<FSection> Sections;
+	int32 NumVerts = 0;
+	/** Position and normal per vertex (6 floats). */
+	const float* Vertices = nullptr;
+	int32 NumColors = 0;
+	/** UV sets and their vertex counts. */
+	TArray<TPair<const float*, int32>> Uvs;
+	TArray<uint32> Indices;
+	/** Collision model reference in the mesh's package, 0 = none. */
+	int32 CollisionRef = 0;
+
+	bool Read(FConvObject* Obj, FString& OutError);
+	/**
+	 * The mesh vertices a section uses, ascending: the vertex order of its glTF primitive. A section without faces gives
+	 * an empty list and has no primitive. False when its indices are out of range.
+	 */
+	bool SectionVertices(int32 Section, TArray<uint32>& Out) const;
+};
+
 /**
  * Exports UT2004 objects into the content cache (C++ port of Tools/ut2k4/exporter.py, level.py, skeletal.py,
  * skelexport.py, staticmesh.py, sound.py, music.py and the material resolution of texture.py):
@@ -116,6 +140,8 @@ private:
 	FString ExportMaterial(FConvObject* Obj);
 	FString ExportStaticMesh(FConvObject* Obj);
 	FString ExportSound(FConvObject* Obj);
+	/** sounds/<Pkg>/<Name>.json without a file of samples: the sounds of a SoundGroup, of which UT2004 plays any one. */
+	FString ExportSoundGroup(FConvObject* Obj);
 	FString ExportSkeletalMesh(FConvObject* Obj);
 	FString ExportAnimation(FConvObject* Obj);
 	FString ExportVertMesh(FConvObject* Obj);

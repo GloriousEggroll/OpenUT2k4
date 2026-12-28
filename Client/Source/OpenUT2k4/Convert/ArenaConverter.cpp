@@ -19,6 +19,24 @@
 #include "Misc/Paths.h"
 #include "Misc/ScopeLock.h"
 
+int32 ArenaConvShared::GetVersion(const FString& CacheDir)
+{
+	FConvJson Index;
+	return FConvJson::LoadFile(CacheDir / TEXT("shared.json"), Index) ? int32(Index.GetNumber(TEXT("version"), 0)) : 0;
+}
+
+bool ArenaConvShared::NeedsUpdate(const FString& CacheDir)
+{
+	return GetVersion(CacheDir) < ArenaConverterVersions::SharedAssetsVersion;
+}
+
+void ArenaConvShared::SetUpdated(const FString& CacheDir)
+{
+	FConvJson Index = FConvJson::Object();
+	Index.Set(TEXT("version"), ArenaConverterVersions::SharedAssetsVersion);
+	Index.SaveToFile(CacheDir / TEXT("shared.json"), 1);
+}
+
 class FArenaConvertRunnable : public FRunnable
 {
 public:
@@ -349,6 +367,7 @@ bool FArenaConverter::Run(FOptions Options)
 	};
 
 	int64 SizeDone = 0;
+	const bool bOldShared = ArenaConvShared::NeedsUpdate(Out);
 	const TCHAR* LastStage = nullptr;
 	for (int32 i = 0; i < Units.Num(); ++i)
 	{
@@ -372,7 +391,8 @@ bool FArenaConverter::Run(FOptions Options)
 		}
 		const FConvJson& Done = State.Get(TEXT("units"));
 		const FConvJson* Prev = Done.Find(U.Key());
-		const bool bSkip = !bFreshForce && Prev && Prev->IsNumber() && int64(Prev->AsNumber()) == U.MTime && U.Kind != FUnit::EKind::Map;
+		const bool bSkip = !bFreshForce && Prev && Prev->IsNumber() && int64(Prev->AsNumber()) == U.MTime && U.Kind != FUnit::EKind::Map
+			&& !(U.Kind == FUnit::EKind::Package && bOldShared);
 		if (!bSkip)
 		{
 			switch (U.Kind)
@@ -501,6 +521,10 @@ bool FArenaConverter::Run(FOptions Options)
 	if (!Cache.SaveToFile(Out / TEXT("cache.json"), 1))
 	{
 		return Finish(false, TEXT("Cannot write cache.json."));
+	}
+	if (Options.Maps.Num() == 0)
+	{
+		ArenaConvShared::SetUpdated(Out);
 	}
 	TArray<ANSICHAR> CountsText;
 	Counts.Write(CountsText, -1);

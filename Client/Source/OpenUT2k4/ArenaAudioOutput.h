@@ -80,4 +80,7 @@ namespace ArenaAudioOutput
 
 	/** Channels of the system's default output device (0 = unknown, no fold). */
 	int32 GetDeviceChannels();
+
+	/** Whether the game is heard on two speakers: then ArenaAudioPanner gives the sounds of the world their direction. */
+	bool IsStereo();
 }

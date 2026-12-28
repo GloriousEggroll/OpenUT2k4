@@ -4,6 +4,7 @@
 #include "UScriptBridge.h"
 #if OPENUT2K4_USCRIPT_ENABLED
 #include "UScriptRuntime.h"
+#include "UScriptPresentation.h"
 #include "ArenaUScript.h"
 #include "../ArenaGameMode.h"
 #include "../ArenaCharacter.h"
@@ -15,9 +16,12 @@
 #include "../ArenaTypes.h"
 #include "../ArenaUE2World.h"
 #include "../ArenaWorldZones.h"
+#include "../ArenaZoneFog.h"
 #include "../ArenaPlayerController.h"
 #include "ArenaScriptActor.h"
 #include "../ArenaRuntimeContent.h"
+#include "../ArenaRuntimeSkeletal.h"
+#include "../ArenaSounds.h"
 #include "EngineUtils.h"
 #include "Engine/World.h"
 #include "GameFramework/WorldSettings.h"
@@ -56,6 +60,7 @@ namespace
 			{ TEXT("RocketLauncher"), [] { return TSubclassOf<AArenaWeapon>(AWeap_RocketLauncher::StaticClass()); } },
 			{ TEXT("SniperRifle"), [] { return TSubclassOf<AArenaWeapon>(AWeap_RailRifle::StaticClass()); } },
 			{ TEXT("SuperShockRifle"), [] { return TSubclassOf<AArenaWeapon>(AWeap_InstaRifle::StaticClass()); } },
+			{ TEXT("ZoomSuperShockRifle"), [] { return TSubclassOf<AArenaWeapon>(AWeap_ZoomInstaRifle::StaticClass()); } },
 			{ TEXT("Redeemer"), [] { return TSubclassOf<AArenaWeapon>(AWeap_WarheadLauncher::StaticClass()); } },
 			{ TEXT("Painter"), [] { return TSubclassOf<AArenaWeapon>(AWeap_OrbitalDesignator::StaticClass()); } },
 			{ TEXT("ClassicSniperRifle"), [] { return TSubclassOf<AArenaWeapon>(AWeap_MarksmanRifle::StaticClass()); } },
@@ -250,13 +255,316 @@ FRotator USUnits::FromUE2(const FUSRotator& R)
 }
 
 // =============================================================================================
+// Actors
+// =============================================================================================
+
+bool USActors::CallEvent(FUSObject* Obj, const TCHAR* Name)
+{
+	FUSFunction* F = Obj ? USVM::FindFunction(Obj, FName(Name)) : nullptr;
+	if (!F || F->Parms.Num() > 0)
+	{
+		return false;
+	}
+	FUSParms Parms(F);
+	Parms.Call(Obj);
+	return true;
+}
+
+void USActors::BeginPlay(FUSObject* Actor)
+{
+	static const TCHAR* const Events[] = { TEXT("PreBeginPlay"), TEXT("BeginPlay"), TEXT("PostBeginPlay"), TEXT("SetInitialState"), TEXT("PostNetBeginPlay") };
+	for (const TCHAR* Event : Events)
+	{
+		if (Actor->IsPendingKill())
+		{
+			break;
+		}
+		CallEvent(Actor, Event);
+	}
+}
+
+void USActors::TickTimer(FUSObject* Actor, float DeltaSeconds)
+{
+	const FUSEngineProps& P = USProps();
+	float* Rate = P.TimerRate.Ptr<float>(Actor);
+	float* Counter = P.TimerCounter.Ptr<float>(Actor);
+	if (!Rate || !Counter || *Rate <= 0.f)
+	{
+		return;
+	}
+	*Counter += DeltaSeconds;
+	if (*Counter >= *Rate)
+	{
+		*Counter -= *Rate * FMath::Max(1, int32(*Counter / *Rate));
+		if (!P.bTimerLoop.Get<uint32>(Actor))
+		{
+			*Rate = 0.f;
+		}
+		CallEvent(Actor, TEXT("Timer"));
+	}
+}
+
+void USActors::Tick(FUSObject* Actor, float DeltaSeconds)
+{
+	TickTimer(Actor, DeltaSeconds);
+	if (Actor->IsPendingKill())
+	{
+		return;
+	}
+	if (const FUSEngineProps& P = USProps(); P.OverlayMaterial.Get<FUSObject*>(Actor))
+	{
+		// what glows on it (SetOverlayMaterial) does so for that long
+		const float Left = P.OverlayTimer.Get<float>(Actor) - DeltaSeconds;
+		P.OverlayTimer.Set<float>(Actor, FMath::Max(Left, 0.f));
+		if (Left <= 0.f)
+		{
+			P.OverlayMaterial.Set<FUSObject*>(Actor, nullptr);
+		}
+	}
+	if (FUSFunction* F = Actor->Class->bHasTick ? USVM::FindFunction(Actor, TEXT("Tick")) : nullptr)
+	{
+		FUSParms Parms(F);
+		Parms.Float(DeltaSeconds);
+		Parms.Call(Actor);
+	}
+	USVM::ProcessState(Actor, DeltaSeconds);
+}
+
+void USActors::AnimEnd(FUSObject* Actor)
+{
+	// (only a pawn has one)
+	FUSObject* Controller = USValues::Read<FUSObject*>(Actor, TEXT("Controller"));
+	FUSObject* Told = Controller && !Controller->IsPendingKill() && USValues::Read<uint32>(Controller, TEXT("bControlAnimations")) != 0 ? Controller : Actor;
+	if (FUSFunction* F = USVM::FindFunction(Told, TEXT("AnimEnd")))
+	{
+		FUSParms Parms(F);
+		Parms.Int(0); // (the channel)
+		Parms.Call(Told);
+	}
+}
+
+void USActors::AnimEvent(FUSObject* Actor, const FArenaAnimNotify& Event)
+{
+	const FArenaUE2Props& Its = Event.Props;
+	FUSWorld* World = Actor->World;
+	if (!World || Actor->IsPendingKill())
+	{
+		return;
+	}
+	const FUSEngineProps& P = USProps();
+	if (Event.Class == TEXT("AnimNotify_Effect"))
+	{
+		// an effect on a bone, which it goes along with or not
+		FUSClass* Class = FUSRuntime::Get().FindClass(*Its.Str(TEXT("EffectClass")));
+		const FName Bone = Its.Name(TEXT("Bone"));
+		const FVector Offset = Its.Vec(TEXT("OffsetLocation"));
+		const FRotator Turn = Its.Rot(TEXT("OffsetRotation"));
+		FTransform Place;
+		if (!World->GetPresentationBone(Actor, Bone, Place))
+		{
+			Place = FTransform(USUnits::FromUE2(P.Rotation.Get<FUSRotator>(Actor)), USUnits::FromUE2(P.Location.Get<FUSVector>(Actor)));
+		}
+		Place = FTransform(Turn, Offset * ArenaUE2World::Scale) * Place;
+		const FUSVector Location = USUnits::ToUE2(Place.GetLocation());
+		const FUSRotator Rotation = USUnits::ToUE2(Place.Rotator());
+		FUSObject* Effect = Class ? World->SpawnActor(Class, Actor, Its.Name(TEXT("Tag")), &Location, &Rotation, Actor) : nullptr;
+		if (!Effect)
+		{
+			return;
+		}
+		const FVector Scale = Its.Has(TEXT("DrawScale3D")) ? Its.Vec(TEXT("DrawScale3D")) : FVector::OneVector;
+		P.DrawScale.Set<float>(Effect, float(Its.Num(TEXT("DrawScale"), 1.0)));
+		USValues::Put(Effect, TEXT("DrawScale3D"), FUSVector(Scale));
+		FUSFunction* Attach = Its.Bool(TEXT("Attach")) && !Bone.IsNone() ? USVM::FindFunction(Actor, TEXT("AttachToBone")) : nullptr;
+		if (Attach)
+		{
+			FUSParms(Attach).Object(Effect).Name(Bone).Call(Actor);
+			USValues::Put(Effect, TEXT("RelativeLocation"), FUSVector(Offset));
+			USValues::Put(Effect, TEXT("RelativeRotation"), USUnits::ToUE2(Turn));
+		}
+	}
+	else if (Event.Class == TEXT("AnimNotify_DestroyEffect"))
+	{
+		const FName Tag = Its.Name(TEXT("DestroyTag"));
+		const bool bParticlesGoOn = Its.Bool(TEXT("bExpireParticles"), true);
+		TArray<FUSObject*> Gone;
+		for (FUSObject* O : World->GetObjects())
+		{
+			if ((O->Flags & USF_Actor) && !O->IsPendingKill() && P.Tag.Get<FName>(O) == Tag && (P.Owner.Get<FUSObject*>(O) == Actor || P.Base.Get<FUSObject*>(O) == Actor))
+			{
+				Gone.Add(O);
+			}
+		}
+		for (FUSObject* O : Gone)
+		{
+			if (bParticlesGoOn && O->IsA(FName(TEXT("Emitter"))))
+			{
+				World->KillEmitter(O);
+			}
+			else
+			{
+				World->DestroyActor(O);
+			}
+		}
+	}
+	else if (Event.Class == TEXT("AnimNotify_Sound"))
+	{
+		FVector At = USUnits::FromUE2(P.Location.Get<FUSVector>(Actor));
+		World->GetPresentationLocation(Actor, At);
+		ArenaSounds::PlayOfAnimation(World->GetPresentationWorld(), ArenaRuntimeContent::LoadSoundByObjectPath(Its.Str(TEXT("Sound"))), At,
+			float(Its.Num(TEXT("Volume"), 1.0)), float(Its.Num(TEXT("Radius"))), World->HearsAllUpClose());
+	}
+	else if (Event.Class == TEXT("AnimNotify_Trigger"))
+	{
+		if (FUSFunction* F = USVM::FindFunction(Actor, TEXT("TriggerEvent")))
+		{
+			FUSParms(F).Name(Its.Name(TEXT("EventName"))).Object(Actor).Object(Actor->IsA(FName(TEXT("Pawn"))) ? Actor : nullptr).Call(Actor);
+		}
+	}
+	else if (Event.Class == TEXT("AnimNotify_Script"))
+	{
+		CallEvent(Actor, *Its.Name(TEXT("NotifyName")).ToString());
+	}
+}
+
+namespace
+{
+	/** An actor's array of objects, null if it has none of that name. */
+	const FUSScriptArray* GetObjects(const FUSObject* Actor, FName ArrayName, int32& OutStride)
+	{
+		const FUSProperty* P = Actor && Actor->Data ? Actor->FindProperty(ArrayName) : nullptr;
+		if (!P || P->Type != EUSType::Array || !P->Inner || P->Inner->Type != EUSType::Object)
+		{
+			return nullptr;
+		}
+		OutStride = P->Inner->ElementSize;
+		return reinterpret_cast<const FUSScriptArray*>(Actor->Data + P->Offset);
+	}
+
+	/** A class's inline object with the values its package saved, read once. */
+	FUSObject* ReadSaved(FUSObject* Shell)
+	{
+		static TMap<const FUSObject*, FUSObject*> Read;
+		if (!Shell || !Shell->Class || Shell->Data)
+		{
+			return Shell && Shell->Class ? Shell : nullptr;
+		}
+		if (FUSObject* const* Known = Read.Find(Shell))
+		{
+			return *Known;
+		}
+		FUSObject* Saved = FUSWorld::Transient().ConstructObject(Shell->Class, nullptr, NAME_None);
+		FString Package, Path;
+		Shell->GetPathName().Split(TEXT("."), &Package, &Path);
+		const FUSRuntime& RT = FUSRuntime::Get();
+		FUSLinker* const* Linker = RT.Linkers.Find(FName(*Package.ToLower()));
+		Linker = Linker ? Linker : RT.Linkers.Find(FName(*Package));
+		const int32 Export = Saved && Linker && *Linker ? (*Linker)->FindExport(Path, Shell->Class->GetName()) : INDEX_NONE;
+		if (Export != INDEX_NONE)
+		{
+			(*Linker)->LoadInstanceProperties(Export, Saved);
+		}
+		return Read.Add(Shell, Saved);
+	}
+}
+
+void USActors::InstanceSubobjects(FUSObject* Actor, FName ArrayName)
+{
+	int32 Stride = 0;
+	const FUSScriptArray* Items = GetObjects(Actor, ArrayName, Stride);
+	for (int32 i = 0; Items && Actor->World && Items->Data && i < Items->Num; ++i)
+	{
+		FUSObject*& Item = *reinterpret_cast<FUSObject**>(Items->Data + i * Stride);
+		const FUSObject* Saved = Item && Item->World != Actor->World ? ReadSaved(Item) : nullptr;
+		FUSObject* Copy = Saved ? Actor->World->ConstructObject(Saved->Class, Actor, NAME_None) : nullptr;
+		if (!Copy)
+		{
+			continue;
+		}
+		for (const FUSProperty* Value : Saved->Class->AllProps)
+		{
+			Value->CopyComplete(Copy->Data + Value->Offset, Saved->Data + Value->Offset);
+		}
+		Copy->InitIdentityFields(); // (its own name and Outer again)
+		Item = Copy;
+	}
+}
+
+uint64 USActors::GetVoice(const FUSObject& Actor)
+{
+	// (another one may come to lie where it was: the name tells them apart)
+	return ArenaSounds::ScriptActor | (uint64(UPTRINT(&Actor)) * 0x9E3779B97F4A7C15ull ^ GetTypeHash(Actor.Name));
+}
+
+FUSObject* USActors::GetSavedSubobject(const FUSObject* Actor, FName ArrayName, int32 Index)
+{
+	int32 Stride = 0;
+	const FUSScriptArray* Items = Actor && Actor->Class ? GetObjects(Actor->Class->GetDefaultObject(), ArrayName, Stride) : nullptr;
+	return Items && Items->Data && Index >= 0 && Index < Items->Num ? ReadSaved(*reinterpret_cast<FUSObject* const*>(Items->Data + Index * Stride)) : nullptr;
+}
+
+// =============================================================================================
 // Properties
 // =============================================================================================
+
+void USValues::PutText(FUSObject* O, FName Name, const FString& Text)
+{
+	FString Key = Name.ToString(), Index;
+	Key.Split(TEXT("["), &Key, &Index);
+	const FUSProperty* P = O && O->Data ? O->FindProperty(FName(*Key)) : nullptr;
+	const int32 i = FCString::Atoi(*Index);
+	const TCHAR* In = *Text;
+	if (P && P->Type != EUSType::Array && i >= 0 && i < P->ArrayDim)
+	{
+		P->ImportText(In, O->Data + P->Offset + i * P->ElementSize);
+	}
+}
+
+TArray<FUSObject*> USValues::ReadObjects(const FUSObject* O, FName Name)
+{
+	int32 Stride = 0;
+	const FUSScriptArray* Items = GetObjects(O, Name, Stride);
+	TArray<FUSObject*> Out;
+	for (int32 i = 0; Items && Items->Data && i < Items->Num; ++i)
+	{
+		Out.Add(*reinterpret_cast<FUSObject* const*>(Items->Data + i * Stride));
+	}
+	return Out;
+}
 
 FUSEngineProps& USProps()
 {
 	static FUSEngineProps P;
 	return P;
+}
+
+void FUSEngineProps::LinkController(FUSObject* LevelInfo, FUSObject* C, bool bAdd) const
+{
+	FUSObject** const Head = LevelInfo && C ? ControllerList.Ptr<FUSObject*>(LevelInfo) : nullptr;
+	if (!Head)
+	{
+		return;
+	}
+	// unlink first (also used by add to avoid duplicates)
+	FUSObject** Link = Head;
+	for (int32 Guard = 0; *Link && Guard < 1024; ++Guard)
+	{
+		if (*Link == C)
+		{
+			*Link = NextController.Get<FUSObject*>(C);
+			break;
+		}
+		Link = NextController.Ptr<FUSObject*>(*Link);
+		if (!Link)
+		{
+			break;
+		}
+	}
+	if (bAdd)
+	{
+		NextController.Set<FUSObject*>(C, *Head);
+		*Head = C;
+	}
 }
 
 void FUSEngineProps::NotifyOwner(FUSObject* Child, FName EventName) const
@@ -306,6 +614,25 @@ void FUSEngineProps::SetInitialVolume(FUSObject* Actor, FUSObject* Volume) const
 {
 	PhysicsVolume.Set<FUSObject*>(Actor, Volume);
 	if (Actor && Actor->IsA(TEXT("Pawn"))) HeadVolume.Set<FUSObject*>(Actor, Volume);
+	const FUSProperty* Region = Actor ? Actor->FindProperty(TEXT("Region")) : nullptr;
+	const FUSProperty* Zone = Region && Region->Struct ? Region->Struct->FindPropertyByName(TEXT("Zone")) : nullptr;
+	if (Zone && Actor->Data) *reinterpret_cast<FUSObject**>(Actor->Data + Region->Offset + Zone->Offset) = Level.Get<FUSObject*>(Actor);
+}
+
+void FUSEngineProps::SetFogAt(FUSObject* LevelInfo, const FVector& Eye) const
+{
+	UWorld* Scene = LevelInfo && LevelInfo->World ? LevelInfo->World->GetPresentationWorld() : nullptr;
+	const UArenaWorldZoneSubsystem* Zones = Scene ? Scene->GetSubsystem<UArenaWorldZoneSubsystem>() : nullptr;
+	const AArenaZoneInfo* Zone = Zones ? Zones->GetZoneAt(Eye) : nullptr;
+	const UArenaZoneFogSubsystem* OfLevel = Scene && !Zone ? Scene->GetSubsystem<UArenaZoneFogSubsystem>() : nullptr; // (zones without a ZoneInfo are the LevelInfo's)
+	if (const FUSProperty* Fog = LevelInfo ? LevelInfo->FindProperty(TEXT("bDistanceFog")) : nullptr)
+	{
+		*reinterpret_cast<uint32*>(LevelInfo->Data + Fog->Offset) = (Zone && Zone->bDistanceFog) || (OfLevel && OfLevel->HasLevelFog()) ? 1u : 0u;
+	}
+	if (const FUSProperty* End = LevelInfo ? LevelInfo->FindProperty(TEXT("DistanceFogEnd")) : nullptr)
+	{
+		*reinterpret_cast<float*>(LevelInfo->Data + End->Offset) = Zone ? float(Zone->DistanceFogEnd / ArenaUE2World::Scale) : OfLevel ? OfLevel->GetLevelFogEnd() / float(ArenaUE2World::Scale) : 8000.f;
+	}
 }
 
 FUSObject* FUSEngineProps::PhysicsVolumeAt(FUSObject* LevelInfo, const FVector& Point) const
@@ -362,6 +689,7 @@ void FUSEngineProps::Resolve()
 	Role.Resolve(Actor, TEXT("Role")); RemoteRole.Resolve(Actor, TEXT("RemoteRole")); CollisionRadius.Resolve(Actor, TEXT("CollisionRadius"));
 	CollisionHeight.Resolve(Actor, TEXT("CollisionHeight")); bHidden.Resolve(Actor, TEXT("bHidden")); bStatic.Resolve(Actor, TEXT("bStatic"));
 	bNoDelete.Resolve(Actor, TEXT("bNoDelete")); DrawScale.Resolve(Actor, TEXT("DrawScale")); PhysicsVolume.Resolve(Actor, TEXT("PhysicsVolume"));
+	OverlayMaterial.Resolve(Actor, TEXT("OverlayMaterial")); OverlayTimer.Resolve(Actor, TEXT("OverlayTimer"));
 	LifeSpan.Resolve(Actor, TEXT("LifeSpan")); bGameRelevant.Resolve(Actor, TEXT("bGameRelevant")); bScriptInitialized.Resolve(Actor, TEXT("bScriptInitialized"));
 
 	TimeSeconds.Resolve(LevelC, TEXT("TimeSeconds")); Game.Resolve(LevelC, TEXT("Game")); ControllerList.Resolve(LevelC, TEXT("ControllerList"));
@@ -828,32 +1156,7 @@ AActor* FUSGameWorld::GetLinkedActor(FUSObject* Obj) const
 
 void FUSGameWorld::LinkController(FUSObject* C, bool bAdd)
 {
-	FUSEngineProps& P = USProps();
-	FUSObject** Head = P.ControllerList.Ptr<FUSObject*>(Level);
-	if (!Head)
-	{
-		return;
-	}
-	// unlink first (also used by add to avoid duplicates)
-	FUSObject** Link = Head;
-	for (int32 Guard = 0; *Link && Guard < 1024; ++Guard)
-	{
-		if (*Link == C)
-		{
-			*Link = P.NextController.Get<FUSObject*>(C);
-			break;
-		}
-		Link = P.NextController.Ptr<FUSObject*>(*Link);
-		if (!Link)
-		{
-			break;
-		}
-	}
-	if (bAdd)
-	{
-		P.NextController.Set<FUSObject*>(C, *Head);
-		*Head = C;
-	}
+	USProps().LinkController(Level, C, bAdd);
 }
 
 void FUSGameWorld::LinkPawn(FUSObject* Pawn, bool bAdd)
@@ -2067,9 +2370,14 @@ namespace USBridgeOverrides
 		USP_GET_OBJECT(Other);
 		USP_GET_OBJECT(Instigator);
 		USP_FINISH;
-		FUSGameWorld* W = GWOf(Self);
-		if (!W || EventName == NAME_None)
+		if (!Self || !Self->World || EventName == NAME_None)
 		{
+			return;
+		}
+		FUSGameWorld* W = GWOf(Self);
+		if (!W)
+		{
+			Self->World->SendEvent(Self, EventName, Other, Instigator, bTrigger);
 			return;
 		}
 		UE_LOG(LogUScript, Log, TEXT("UScript: %s %s event '%s'"), *Self->GetName(), bTrigger ? TEXT("triggers") : TEXT("untriggers"), *EventName.ToString());

@@ -144,12 +144,6 @@ namespace ArenaArtFX
 		/** Visual sizes are authored for this FArenaProjectileParams::Size and scaled with it. */
 		float RefSize = 10.f;
 		TArray<FMeshDesc> Meshes;
-		/** Vertex-animated mesh (e.g. goo), "SkeletalMeshes/<Pkg>/<Name>" with its material and looping sequence. */
-		const TCHAR* SkelMesh = nullptr;
-		const TCHAR* SkelMaterial = nullptr;
-		const TCHAR* FlyAnim = nullptr;
-		const TCHAR* StuckAnim = nullptr;
-		float SkelSize = 0.f;
 		/** Persistent sprites (LifeTime 0) attached to the projectile: glows, coronas, trails. */
 		TArray<FSpriteDesc> Sprites;
 		/** Effect names: radial explosion, direct hit / fizzle. */
@@ -175,6 +169,8 @@ namespace ArenaArtFX
 	// ---- tables (ArenaArtFX.cpp) ----
 	OPENUT2K4_API const FEffectDesc* FindEffect(FName Name);
 	OPENUT2K4_API const FProjectileArt* FindProjectileArt(FName Style);
+	/** Plays one of an effect's sounds, which SpawnEffect does too. */
+	OPENUT2K4_API void PlayEffectSound(UWorld* World, FName Name, const FVector& Location);
 	/** Walks up the class hierarchy. nullptr if none. */
 	OPENUT2K4_API const FWeaponFX* FindWeaponFX(const UClass* WeaponClass, uint8 Mode);
 
@@ -192,6 +188,8 @@ namespace ArenaArtFX
 	// ---- building ----
 	/** Location of the local viewer (first local player's camera), or false. */
 	OPENUT2K4_API bool GetViewLocation(const UWorld* World, FVector& OutLocation);
+	/** Whether something is within the sides of the local viewer's picture, behind walls or not. (True without a picture.) */
+	OPENUT2K4_API bool IsInView(const UWorld* World, const FBox& Box);
 	/** Adds a static mesh layer under Parent, fitted to Desc.Size. nullptr if the mesh is missing. */
 	OPENUT2K4_API UStaticMeshComponent* AddMesh(AActor* Owner, USceneComponent* Parent, const FMeshDesc& Desc, float Scale = 1.f);
 	/** Fits a static mesh component's relative scale / location so the mesh's largest dimension is Size cm. */

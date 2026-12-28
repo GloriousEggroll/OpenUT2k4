@@ -10,7 +10,7 @@ class USphereComponent;
 class UStaticMeshComponent;
 class UPointLightComponent;
 class UAudioComponent;
-class UArenaSpriteComponent;
+class UArenaProjectileLook;
 class AArenaCharacter;
 class AArenaTransBeacon;
 class AArenaBotController;
@@ -54,12 +54,16 @@ namespace ArenaTranslocator
 
 	/** The beacon camera overlay (TransLauncher.RenderOverlays) when the local player looks through a beacon. */
 	OPENUT2K4_API void DrawCameraOverlay(const FArenaDraw& D, const APlayerController* PC);
+	/** What that player sees: PlayerController.PlayerCalcView from a projectile. */
+	void CalcDiscCamera(const AActor& Disc, struct FMinimalViewInfo& OutResult);
 
 	/** UE2 Controller.AdjustToss: the throw velocity (cm/s) from Start that lands on End (horizontal speed TSpeed). */
 	OPENUT2K4_API FVector AdjustToss(float TSpeedCm, const FVector& Start, const FVector& End, float GravityZ, bool bNormalize);
 
 	/** Gravity (cm/s^2, negative) of the physics volume at a point (UE2 PhysicsVolume.Gravity.Z on our scale). */
 	OPENUT2K4_API float GravityZAt(const UWorld* World, const FVector& Location);
+	/** What of it pulls the beacon, which bounces. */
+	OPENUT2K4_API float BeaconGravityZAt(const UWorld* World, const FVector& Location);
 
 	/** Counters for the -MoveTest checks and the bot match logs. */
 	struct FStats
@@ -119,6 +123,14 @@ public:
 	void ViewCamera();
 	void ViewPlayer();
 	bool IsViewingBeacon() const;
+	/** The disc out there: ours, in net play the server's as we show it. */
+	AActor* GetDisc() const;
+	/** Its Rotation: the way it was thrown, or the player last looked through it. */
+	FRotator GetDiscRotation() const;
+	void SetDiscRotation(const FRotator& Rotation);
+	/** Its SoundVolume (0 to 255), negative: that of its class. */
+	void SetDiscVolume(int32 Volume);
+	UArenaProjectileLook* GetDiscLook() const;
 	/** The weapon in use before the translocator (bPrevWeaponSwitch). */
 	AArenaWeapon* GetPreviousWeapon() const { return PrevWeapon.Get(); }
 
@@ -144,6 +156,8 @@ protected:
 	/** TransRecall.Translocate body: the destination, the pawns there and the move. */
 	bool DoTranslocate(AArenaTransBeacon* B);
 	void ApplyTeamSkin();
+	/** The disc in the launcher spins, and is missing while it is out there. */
+	void TurnDisc(float DeltaSeconds);
 	/** Net play: a press (SetNetFireHeld), played when the mode is ready like a UE2 client's TransFire / TransRecall. */
 	virtual void NetFireHeldChanged(uint8 Mode, bool bHeld) override;
 	/** Net play: the owner's effects of a throw, recall or translocation; the server does them. */
@@ -156,6 +170,8 @@ protected:
 	TWeakObjectPtr<AArenaTransBeacon> Beacon;
 	TWeakObjectPtr<AArenaWeapon> PrevWeapon;
 	bool bPendingFire[2] = { false, false };
+	bool bViewsDisc = false;
+	float DiscYaw = 0.f;
 	int32 AppliedSkinTeam = -100;
 	UPROPERTY() TObjectPtr<UMaterialInterface> BlueSkin;
 	UPROPERTY() TObjectPtr<UMaterialInterface> RedSkin;
@@ -201,12 +217,8 @@ public:
 	bool bNoAI = false;
 
 	UPROPERTY(VisibleAnywhere) TObjectPtr<USphereComponent> Collision;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UStaticMeshComponent> Mesh;
-	UPROPERTY(VisibleAnywhere) TObjectPtr<UPointLightComponent> Light;
-	UPROPERTY() TObjectPtr<UAudioComponent> Ambient;
-
-	/** Ambient volume while its owner looks through it (TransLauncher.ViewBeaconVolume 40 of 255). */
-	void SetCameraView(bool bViewing);
+	/** The disc, its trail and its sound. */
+	UPROPERTY() TObjectPtr<UArenaProjectileLook> Look;
 
 protected:
 	/** TransBeacon.HitWall. */
@@ -218,8 +230,8 @@ protected:
 	void MonitorHitWall(const FVector& HitNormal);
 	void EndMonitoring(bool bFailedMove, float FearCost);
 	void BotTranslocate();
-	void SpawnTrailPuff();
-	void UpdateFlare(float DeltaSeconds);
+	/** The code of its class shows and plays that (UArenaScriptEffects::EHappens). False: it can't be run. */
+	bool Happen(uint8 What);
 
 	TWeakObjectPtr<AWeap_Translocator> Launcher;
 	TWeakObjectPtr<AArenaCharacter> OwnerPawn;
@@ -243,16 +255,11 @@ protected:
 	bool bMonitorGameObject = false;
 	bool bMonitorPreparing = false;
 
-	// visuals
-	float NextPuffTime = 0.f;
-	UPROPERTY() TArray<TObjectPtr<UArenaSpriteComponent>> Puffs;
-	int32 NextPuff = 0;
-	UPROPERTY() TObjectPtr<UArenaSpriteComponent> Flare;
-	UPROPERTY() TObjectPtr<UArenaSpriteComponent> SparkGlow;
-	FLinearColor TeamColor = FLinearColor(0.31f, 0.59f, 1.f);
+	/** Its script actor in UArenaScriptEffects, once it has come to rest or was broken: that has the glow over it, or the sparks. */
+	int32 Script = 0;
 };
 
-/** Short translocation effects (xPawn TransEffects / TransOutEffect): a team coloured flash and ring. */
+/** A flash and a ring in the colour of the team, where UT2004's own effects can't be run (AArenaCharacter::ShowArrival). */
 UCLASS()
 class OPENUT2K4_API AArenaTransEffect : public AActor
 {

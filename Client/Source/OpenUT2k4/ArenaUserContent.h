@@ -95,6 +95,11 @@ namespace ArenaUserContent
 	/** Starts a background scan + incremental conversion; false if one runs, the full converter runs, or !CanScan(). */
 	OPENUT2K4_API bool StartScan(bool bForce = false);
 	OPENUT2K4_API void CancelScan();
+	/**
+	 * Right before a map is loaded: if the scan after an update of the game has not come to it yet, converts it here (about a
+	 * second); the scan goes on afterwards.
+	 */
+	OPENUT2K4_API void UpdateMapNow(const FString& MapName);
 	OPENUT2K4_API bool IsScanning();
 	OPENUT2K4_API FScanStatus GetStatus();
 	/** Cheap check whether the folder changed since the last scan (directory listing + sizes / dates). */

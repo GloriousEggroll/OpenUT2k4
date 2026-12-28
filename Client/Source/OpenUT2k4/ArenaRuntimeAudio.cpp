@@ -4,7 +4,9 @@
 #include "ArenaRuntimeContentPrivate.h"
 #include "ArenaContent.h"
 #include "ArenaRuntimeContent.h"
+#include "ArenaSounds.h"
 #include "OpenUT2k4.h"
+#include "ActiveSound.h"
 #include "AudioDecompress.h"
 #include "Interfaces/IAudioFormat.h"
 #include "Decoders/VorbisAudioInfo.h"
@@ -307,6 +309,11 @@ UArenaRuntimeSoundWave::UArenaRuntimeSoundWave(const FObjectInitializer& ObjectI
 	bProcedural = true;
 	// a procedural one-shot that is virtualized and realized again would start over: just stop it
 	VirtualizationMode = EVirtualizationMode::Disabled;
+	if (!HasAnyFlags(RF_ClassDefaultObject))
+	{
+		// (without it a sound that is played somewhere in the world is as loud everywhere, and has no direction)
+		AttenuationSettings = ArenaSounds::GetFalloff(ArenaSounds::DefaultRadius);
+	}
 }
 
 void UArenaRuntimeSoundWave::SetData(TSharedPtr<const FArenaRuntimeAudioData, ESPMode::ThreadSafe> InData, float InDuration, bool bInLooping)
@@ -338,25 +345,41 @@ ISoundGeneratorPtr UArenaRuntimeSoundWave::CreateSoundGenerator(const FSoundGene
 	}
 	if (bProceduralSound)
 	{
-		// UE2 UProceduralSound: modification +- a random share of the variance, in percent, per play.
-		const float PitchPct = PitchModification + FMath::FRandRange(-1.f, 1.f) * FMath::Abs(PitchVariance);
-		const float VolumePct = VolumeModification + FMath::FRandRange(-1.f, 1.f) * FMath::Abs(VolumeVariance);
-		return MakeShared<FPcmGenerator, ESPMode::ThreadSafe>(Data, bLooping != 0, GetName(), (100.f + PitchPct) / 100.f, (100.f + VolumePct) / 100.f);
+		return MakeShared<FPcmGenerator, ESPMode::ThreadSafe>(Data, bLooping != 0, GetName(), (100.f + PitchModification + FMath::FRand() * PitchVariance) / 100.f);
 	}
 	return MakeShared<FPcmGenerator, ESPMode::ThreadSafe>(Data, bLooping != 0, GetName());
 }
 
-void UArenaRuntimeSoundWave::SetProcedural(float InPitchModification, float InPitchVariance, float InVolumeModification, float InVolumeVariance)
+void UArenaRuntimeSoundWave::SetProcedural(float InPitchModification, float InPitchVariance)
 {
 	PitchModification = InPitchModification;
 	PitchVariance = InPitchVariance;
-	VolumeModification = InVolumeModification;
-	VolumeVariance = InVolumeVariance;
 	bProceduralSound = Data.IsValid() && Data->Ogg.Num() == 0;
 	// the lowest pitch plays the longest
-	const float MinRate = FMath::Max(0.25f, (100.f + PitchModification - FMath::Abs(PitchVariance)) / 100.f);
+	const float MinRate = FMath::Max(0.25f, (100.f + PitchModification + FMath::Min(0.f, PitchVariance)) / 100.f);
 	Duration = Duration / MinRate;
 	TotalSamples = Duration * SampleRate;
+}
+
+void UArenaRuntimeSoundGroup::SetSounds(const TArray<USoundBase*>& InSounds)
+{
+	Sounds = InSounds;
+	Salt = FMath::Rand32();
+	Duration = 0.f;
+	for (const USoundBase* Sound : InSounds)
+	{
+		Duration = FMath::Max(Duration, Sound->Duration);
+	}
+	AttenuationSettings = ArenaSounds::GetFalloff(ArenaSounds::DefaultRadius);
+}
+
+void UArenaRuntimeSoundGroup::Parse(FAudioDevice* AudioDevice, const UPTRINT NodeWaveInstanceHash, FActiveSound& ActiveSound, const FSoundParseParameters& ParseParams, TArray<FWaveInstance*>& WaveInstances)
+{
+	if (Sounds.Num())
+	{
+		// (called again and again while it plays: the number of the play decides, so that it stays with its choice)
+		Sounds[MurmurFinalize32(ActiveSound.GetPlayOrder() + Salt) % uint32(Sounds.Num())]->Parse(AudioDevice, NodeWaveInstanceHash, ActiveSound, ParseParams, WaveInstances);
+	}
 }
 
 USoundBase* ArenaRuntimePrivate::BuildSound(const FString& ObjectPath)
@@ -370,9 +393,31 @@ USoundBase* ArenaRuntimePrivate::BuildSound(const FString& ObjectPath)
 	{
 		return nullptr;
 	}
+	const TArray<TSharedPtr<FJsonValue>>* List = nullptr;
+	if (Meta->TryGetArrayField(TEXT("sounds"), List))
+	{
+		TArray<USoundBase*> Sounds;
+		for (const TSharedPtr<FJsonValue>& Value : *List)
+		{
+			const FString Path = Value->AsString();
+			// (a group in a group is no wave)
+			if (USoundBase* Sound = Path.Equals(ObjectPath, ESearchCase::IgnoreCase) ? nullptr : ArenaRuntimeContent::LoadSoundByObjectPath(Path); Cast<UArenaRuntimeSoundWave>(Sound))
+			{
+				Sounds.Add(Sound);
+			}
+		}
+		if (Sounds.Num() < 2)
+		{
+			return Sounds.Num() ? Sounds[0] : nullptr;
+		}
+		UObject* Outer = ArenaRuntimePrivate::AssetOuter();
+		UArenaRuntimeSoundGroup* Group = NewObject<UArenaRuntimeSoundGroup>(Outer, MakeUniqueObjectName(Outer, UArenaRuntimeSoundGroup::StaticClass(), FName(*AssetName(ObjectPath))), RF_Transient);
+		Group->SetSounds(Sounds);
+		return Group;
+	}
 	if (!Meta->TryGetStringField(TEXT("file"), File) || File.IsEmpty())
 	{
-		// ProceduralSound: the base sound with UT2004's pitch / volume modification and variance, applied per play.
+		// ProceduralSound: the base sound at another pitch
 		FString BaseSound;
 		if (!Meta->TryGetStringField(TEXT("base_sound"), BaseSound) || BaseSound.IsEmpty() || BaseSound.Equals(ObjectPath, ESearchCase::IgnoreCase))
 		{
@@ -383,19 +428,15 @@ USoundBase* ArenaRuntimePrivate::BuildSound(const FString& ObjectPath)
 		{
 			return nullptr;
 		}
-		double PitchMod = 0.0, PitchVar = 0.0, VolMod = 0.0, VolVar = 0.0;
+		double PitchMod = 0.0, PitchVar = 0.0;
 		const TSharedPtr<FJsonObject>* Props = nullptr;
 		if (Meta->TryGetObjectField(TEXT("properties"), Props) && Props->IsValid())
 		{
 			(*Props)->TryGetNumberField(TEXT("PitchModification"), PitchMod);
 			(*Props)->TryGetNumberField(TEXT("PitchVariance"), PitchVar);
-			(*Props)->TryGetNumberField(TEXT("VolumeModification"), VolMod);
-			(*Props)->TryGetNumberField(TEXT("VolumeVariance"), VolVar);
 		}
 		UArenaRuntimeSoundWave* Wave = MakeWave(ObjectPath, BaseWave->GetData(), BaseWave->Duration, BaseWave->bLooping != 0);
-		Wave->SetProcedural(float(PitchMod), float(PitchVar), float(VolMod), float(VolVar));
-		UE_LOG(LogOpenUT2k4, Log, TEXT("RuntimeContent: procedural sound %s = %s pitch %+.0f%% +-%.0f%%, volume %+.0f%% +-%.0f%%"),
-			*ObjectPath, *BaseSound, PitchMod, FMath::Abs(PitchVar), VolMod, FMath::Abs(VolVar));
+		Wave->SetProcedural(float(PitchMod), float(PitchVar));
 		return Wave;
 	}
 	const FString Path = FPaths::GetPath(Base) / File;
@@ -436,6 +477,12 @@ USoundBase* ArenaRuntimePrivate::BuildSound(const FString& ObjectPath)
 		Data->LoopEnd = End > Start ? End + 1 : 0;
 	}
 	return MakeWave(ObjectPath, Data, Duration, bLoop);
+}
+
+USoundBase* ArenaRuntimePrivate::BuildLoop(USoundBase* Sound)
+{
+	const UArenaRuntimeSoundWave* Wave = Cast<UArenaRuntimeSoundWave>(Sound);
+	return Wave && !Wave->bLooping && Wave->GetData().IsValid() ? ArenaRuntimeAudio::MakeWave(Wave->GetName(), Wave->GetData(), Wave->Duration, true) : nullptr;
 }
 
 USoundBase* ArenaRuntimePrivate::BuildMusic(const FString& Name)

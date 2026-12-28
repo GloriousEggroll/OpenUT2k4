@@ -374,7 +374,7 @@ bool UArenaMoveTestSubsystem::TickWeaponTest(const FString& T, float DeltaTime)
 			if (Case.bRelease) W->StopFire(Case.Mode);
 			NextSub();
 		}
-		else if (SubPhase == 3 && SubTime >= 0.04f)
+		else if (SubPhase == 3 && SubTime >= 0.13f) // (the first 0.1 s the gun goes over to the first frame: WeaponFire.TweenTime)
 		{
 			auto* Instance = Mesh ? Mesh->GetSingleNodeInstance() : nullptr;
 			auto* Asset = Instance ? Instance->GetCurrentAsset() : nullptr;
@@ -608,7 +608,7 @@ bool UArenaMoveTestSubsystem::TickWeaponTest(const FString& T, float DeltaTime)
 		struct FProjCase { const TCHAR* Name; UClass* (*Class)(); uint8 Mode; float Speed; float SpeedAfterHalfSecond; float LifeSpan; float GravityZ; };
 		static const FProjCase Cases[] = {
 			{ TEXT("bio_glob"), &Cls<AWeap_GooLauncher>, 0, 4000.f, -1.f, -1.f, -1900.f },
-			{ TEXT("grenade_min_hold"), &Cls<AWeap_Carbine>, 1, 1700.f, -1.f, -1.f, -1900.f },
+			{ TEXT("grenade_min_hold"), &Cls<AWeap_Carbine>, 1, 1700.f, -1.f, -1.f, -950.f },
 			{ TEXT("shock_core"), &Cls<AWeap_PulseRifle>, 1, 2300.f, 2300.f, 10.f, 0.f },
 			{ TEXT("link_plasma"), &Cls<AWeap_ArcLinker>, 0, 2000.f, 5000.f, 3.f, 0.f },
 			{ TEXT("flak_chunk"), &Cls<AWeap_ShardCannon>, 0, 5000.f, 5000.f, 2.7f, 0.f },
@@ -866,9 +866,10 @@ bool UArenaMoveTestSubsystem::TickWeaponTest(const FString& T, float DeltaTime)
 		}
 		if (SubPhase == 0)
 		{
-			Equip(AWeap_Carbine::StaticClass());
+			// (a better weapon comes up at once when it is given)
 			C->GiveWeapon(Targets[SubIndex]());
 			C->FindWeapon(Targets[SubIndex]())->AddAmmo(100);
+			Equip(AWeap_Carbine::StaticClass());
 			C->GetController()->SetControlRotation(FRotator(45.f, 0.f, 0.f));
 			NextSub();
 		}
@@ -1383,7 +1384,7 @@ bool UArenaMoveTestSubsystem::TickWeaponTest(const FString& T, float DeltaTime)
 			if (Counter == 0 && Cannon && Cannon->GetStrikes() > 0)
 			{
 				Counter = 1;
-				Result(TEXT("ion_strike_engaged_after"), 1.25, SubTime, TEXT("s"), 0.26);
+				Result(TEXT("ion_strike_engaged_after"), 1.5, SubTime, TEXT("s"), 0.1);
 				C->StopFire(0);
 				MarkF2 = SubTime;
 			}

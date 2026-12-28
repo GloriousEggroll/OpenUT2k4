@@ -1,19 +1,27 @@
 #include "ArenaArtFX.h"
+#include "ArenaBakedLight.h"
+#include "ArenaRuntimeContent.h"
 #include "Sound/SoundBase.h"
 #include "Kismet/GameplayStatics.h"
 #include "ArenaArt.h"
 #include "ArenaFX.h"
 #include "OpenUT2k4.h"
+#include "ArenaSounds.h"
+#include "ArenaUE2World.h"
 #include "Camera/PlayerCameraManager.h"
 #include "Components/PointLightComponent.h"
 #include "Components/SceneComponent.h"
+#include "ConvexVolume.h"
 #include "Engine/CollisionProfile.h"
+#include "Engine/GameViewportClient.h"
+#include "Engine/LocalPlayer.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/Texture.h"
 #include "Engine/World.h"
 #include "GameFramework/PlayerController.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialInterface.h"
+#include "SceneView.h"
 #include "UObject/StrongObjectPtr.h"
 
 // =================================================================================================
@@ -661,12 +669,7 @@ namespace ArenaArtFXPrivate
 			FProjectileArt P;
 			P.Style = TEXT("Goo");
 			P.RefSize = 10.f;
-			P.SkelMesh = TEXT("SkeletalMeshes/XWeapons_rc/GoopMesh");
-			P.SkelMaterial = TEXT("Materials/XEffectMat/goop_GoopShader");
-			P.FlyAnim = TEXT("Animations/XWeapons_rc/GoopMesh_Flying");
-			P.StuckAnim = TEXT("Animations/XWeapons_rc/GoopMesh_Drip");
-			P.SkelSize = 30.f;
-			FMeshDesc M; // static fallback when the vertex-animated blob is missing
+			FMeshDesc M;
 			M.Mesh = TEXT("StaticMeshes/AW-2004Particles/Weapons_AcidBlob");
 			M.Size = 26.f;
 			P.Meshes.Add(M);
@@ -783,6 +786,7 @@ namespace ArenaArtFXPrivate
 			W(TEXT("Weap_RocketLauncher"), 0, TEXT("Muzzle.Rocket"), nullptr, nullptr),
 			W(TEXT("Weap_RocketLauncher"), 1, TEXT("Muzzle.Rocket"), nullptr, nullptr),
 			W(TEXT("Weap_RailRifle"), 0, TEXT("Muzzle.Lightning"), TEXT("Beam.Lightning"), TEXT("Impact.Lightning")),
+			W(TEXT("Weap_MarksmanRifle"), 0, TEXT("Muzzle.Carbine"), TEXT("Tracer.Bullet"), TEXT("Impact.Bullet")),
 			W(TEXT("Weap_InstaRifle"), 0, TEXT("Muzzle.Insta"), TEXT("Beam.Insta"), TEXT("Impact.Insta")),
 			W(TEXT("Weap_InstaRifle"), 1, TEXT("Muzzle.Insta"), TEXT("Beam.Insta"), TEXT("Impact.Insta")),
 		};
@@ -927,7 +931,7 @@ UMaterialInstanceDynamic* ArenaArtFX::MakeMaterial(UObject* Outer, const TCHAR* 
 	UMaterialInstanceDynamic* MID = UMaterialInstanceDynamic::Create(Parent, Outer);
 	if (MID)
 	{
-		MID->SetTextureParameterValue(TEXT("Base"), Tex);
+		ArenaRuntimeContent::SetMaterialTexture(*MID, TEXT("Base"), Tex);
 		MID->SetVectorParameterValue(TEXT("Tint"), Tint);
 		MID->SetScalarParameterValue(TEXT("Intensity"), Intensity);
 	}
@@ -983,6 +987,28 @@ bool ArenaArtFX::GetViewLocation(const UWorld* World, FVector& OutLocation)
 	return false;
 }
 
+bool ArenaArtFX::IsInView(const UWorld* World, const FBox& Box)
+{
+	// one for all that ask in this frame
+	static TWeakObjectPtr<const UWorld> SidesWorld;
+	static uint64 SidesFrame = 0;
+	static FConvexVolume Sides;
+	if (SidesWorld != World || SidesFrame != GFrameCounter)
+	{
+		SidesWorld = World;
+		SidesFrame = GFrameCounter;
+		Sides = FConvexVolume();
+		const APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
+		const ULocalPlayer* Player = PC ? PC->GetLocalPlayer() : nullptr;
+		FSceneViewProjectionData Data;
+		if (Player && Player->ViewportClient && Player->GetProjectionData(Player->ViewportClient->Viewport, Data))
+		{
+			GetViewFrustumBounds(Sides, Data.ComputeViewProjectionMatrix(), false);
+		}
+	}
+	return Sides.Planes.Num() == 0 || Sides.IntersectBox(Box.GetCenter(), Box.GetExtent());
+}
+
 // =================================================================================================
 // Spawning
 // =================================================================================================
@@ -1021,6 +1047,15 @@ namespace ArenaArtFXPrivate
 		const float LightScale = FMath::Clamp(Scale, 0.3f, 3.f);
 		FX->InitFX(nullptr, E.LightColor * Tint, FMath::Max(0.05f, Life), FVector::OneVector, FVector::OneVector, 0.f,
 			E.LightIntensity * LightScale, E.LightRadius * LightScale, bOnlyOwnerSee);
+		// the light the UE2 effect has, on levels shown with their baked light
+		TArray<FArenaUE2Light, TInlineAllocator<2>> UE2Lights;
+		if (UArenaBakedLightSubsystem::IsActive(World) && ArenaUE2Looks::LightsOfEffect(E.Name, UE2Lights))
+		{
+			for (const FArenaUE2Light& Light : UE2Lights)
+			{
+				UArenaBakedLightSubsystem::Get(World)->AddLight(Light, AttachTo ? AttachTo->GetComponentLocation() : Location, AttachTo, AttachTo ? FName(TEXT("Muzzle")) : NAME_None);
+			}
+		}
 
 		int32 Built = 0;
 		for (const FSpriteDesc& S : E.Sprites)
@@ -1041,7 +1076,7 @@ namespace ArenaArtFXPrivate
 			C->SetOwnerNoSee(bOwnerNoSee);
 			if (bFirstPerson)
 			{
-				C->SetFirstPersonPrimitiveType(EFirstPersonPrimitiveType::FirstPerson);
+				ArenaUE2World::SetFirstPerson(*C);
 			}
 			if (BeamStart && BeamEnd)
 			{
@@ -1058,7 +1093,7 @@ namespace ArenaArtFXPrivate
 				C->SetOwnerNoSee(bOwnerNoSee);
 				if (bFirstPerson)
 				{
-					C->SetFirstPersonPrimitiveType(EFirstPersonPrimitiveType::FirstPerson);
+					ArenaUE2World::SetFirstPerson(*C);
 				}
 				++Built;
 			}
@@ -1072,7 +1107,7 @@ namespace ArenaArtFXPrivate
 	}
 }
 
-AArenaFXActor* ArenaArtFX::SpawnEffect(UWorld* World, FName Name, const FVector& Location, const FRotator& Rotation, float Scale, const FLinearColor& Tint)
+void ArenaArtFX::PlayEffectSound(UWorld* World, FName Name, const FVector& Location)
 {
 	const FEffectDesc* E = FindEffect(Name);
 	if (E && World && E->Sounds.Num() > 0 && ArenaArt::IsEnabled())
@@ -1080,16 +1115,22 @@ AArenaFXActor* ArenaArtFX::SpawnEffect(UWorld* World, FName Name, const FVector&
 		const FEffectSound& S = E->Sounds[FMath::RandRange(0, E->Sounds.Num() - 1)];
 		if (USoundBase* Sound = S.Sound ? ArenaArt::LoadOneShotSound(S.Sound) : nullptr)
 		{
-			UGameplayStatics::PlaySoundAtLocation(World, Sound, Location);
+			ArenaSounds::Play(World, Sound, Location, 1.f);
 		}
 		else if (USoundBase* Base = S.CookedBase ? ArenaArt::LoadOneShotSound(S.CookedBase) : nullptr)
 		{
 			// UE2 UProceduralSound: modification +- a random share of the variance, percent
 			const float Pitch = (100.f + S.PitchModification + FMath::FRandRange(-1.f, 1.f) * FMath::Abs(S.PitchVariance)) / 100.f;
 			const float Volume = (100.f + S.VolumeModification + FMath::FRandRange(-1.f, 1.f) * FMath::Abs(S.VolumeVariance)) / 100.f;
-			UGameplayStatics::PlaySoundAtLocation(World, Base, Location, Volume, Pitch);
+			ArenaSounds::Play(World, Base, Location, Volume, ArenaSounds::DefaultRadius, Pitch);
 		}
 	}
+}
+
+AArenaFXActor* ArenaArtFX::SpawnEffect(UWorld* World, FName Name, const FVector& Location, const FRotator& Rotation, float Scale, const FLinearColor& Tint)
+{
+	const FEffectDesc* E = FindEffect(Name);
+	PlayEffectSound(World, Name, Location);
 	return E ? ArenaArtFXPrivate::SpawnEffectActor(World, *E, Location, Rotation, Scale, Tint, nullptr, nullptr, nullptr, FVector::ZeroVector, false, false, false) : nullptr;
 }
 
@@ -1133,6 +1174,7 @@ UArenaSpriteComponent::UArenaSpriteComponent()
 	CastShadow = false;
 	bReceivesDecals = false;
 	bSelectable = false;
+	TranslucencySortPriority = ArenaUE2World::DrawParticles;
 	SetComponentTickEnabled(true);
 }
 

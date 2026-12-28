@@ -14,6 +14,7 @@ class UMaterialInstanceDynamic;
 class UCapsuleComponent;
 class UPointLightComponent;
 class UArenaRules_ONS;
+class AArenaMapPart;
 
 UENUM()
 enum class EArenaONS_NodeState : uint8
@@ -21,6 +22,19 @@ enum class EArenaONS_NodeState : uint8
 	Neutral,
 	Constructing,
 	Active
+};
+
+/** What is seen and heard of a node: ONSPowerCore.CoreStage, with the numbers that a UT2004 server sends. */
+enum class EArenaONS_Stage : uint8
+{
+	Active = 0,
+	Destroyed = 1,
+	Building = 2,
+	Neutral = 4,
+	/** The two seconds between the touch and Building. */
+	Starts = 5,
+	/** Nobody has said yet. */
+	None = 250
 };
 
 /**
@@ -67,12 +81,17 @@ public:
 	/** Point bots and turrets aim at. */
 	FVector GetAimPoint() const;
 	/** Radius of the touch pad / solid part. */
-	float GetPadRadius() const { return bIsCore ? 380.f : 230.f; }
-	float GetSolidRadius() const { return bIsCore ? 190.f : 85.f; }
+	float GetPadRadius() const { return bIsCore ? 380.f : bMapPlace ? 330.f : 230.f; }
+	float GetSolidRadius() const { return bIsCore ? (bMapPlace ? 390.f : 190.f) : bMapPlace ? 180.f : 85.f; }
+	/** Where the beams of its links end, and the place of its health meter. */
+	FVector GetLinkPoint() const;
+	FVector GetMeterPoint() const;
 
 	const TArray<TObjectPtr<AArenaONS_PowerNode>>& GetLinks() const { return Links; }
 	void AddLink(AArenaONS_PowerNode* Other);
 	void RemoveLink(AArenaONS_PowerNode* Other) { Links.Remove(Other); }
+	/** Where a shot or a projectile meets the energy sphere or the shield on its way (0 .. 1), as ArenaHitBoxes::Find. */
+	bool FindShot(const FVector& From, const FVector& To, const FVector& Extent, double& OutTime, FVector& OutNormal) const;
 	void ClearLinks() { Links.Reset(); }
 	bool IsLinkedTo(const AArenaONS_PowerNode* Other) const { return Links.Contains(Other); }
 
@@ -87,13 +106,28 @@ public:
 
 	/**
 	 * Watching a UT2004 server (Net/UE2NetWorld.h): the server's ONSPowerCore state. No local construction, touch or
-	 * damage from then on; construction finished / node destroyed effects play on the state changes. bDamaged: the
-	 * server's health went down (HUD flashing).
+	 * damage from then on. bDamaged: the server's health went down (HUD flashing). NewStage: what it shows and plays of it, as
+	 * ONSPowerCore.PostNetReceive does.
 	 */
-	void SetNetState(EArenaONS_NodeState NewState, int32 NewTeam, float NewHealth, float NewMaxHealth, bool bDamaged);
+	void SetNetState(EArenaONS_NodeState NewState, int32 NewTeam, float NewHealth, float NewMaxHealth, bool bDamaged, EArenaONS_Stage NewStage);
+	EArenaONS_Stage GetStage() const { return Stage; }
+	/** ONSPowerCore.bUnderAttack: for five seconds after the last damage. */
+	bool IsUnderAttack() const;
+	/** The server's word on it. */
+	void SetUnderAttack(bool bNow) { bNetUnderAttack = bNow; }
 	bool IsNetDriven() const { return bNetDriven; }
+	/** (for tests) */
+	void SetHealth(float NewHealth) { Health = FMath::Clamp(NewHealth, 1.f, MaxHealth); }
+	/** It looks as it does on a map of UT2004. */
+	bool ShowsMapModel() const { return bMapModel; }
 	/** The UT2004 map actor this node was made from ("ONSPowerNodeNeutral12"; empty for generated nodes). */
 	FString UE2SourceName;
+	/** Where a UT2004 map has the actor (its Location, which is above the floor), before the node is spawned: its model
+	 *  is then built like UT2004's classes do it, in the meshes' own size. */
+	void SetMapPlace(const FVector& Location, const FRotator& Rotation);
+	/** Actor.SoundVolume and SoundRadius that the map gives it; below zero: those of its class. */
+	void SetHum(float Volume, float Radius) { HumVolume = Volume; HumRadius = Radius; }
+	bool HasMapPlace() const { return bMapPlace; }
 
 	virtual float TakeDamage(float DamageAmount, struct FDamageEvent const& DamageEvent, AController* EventInstigator, AActor* DamageCauser) override;
 	virtual void Tick(float DeltaSeconds) override;
@@ -120,6 +154,32 @@ protected:
 	void UpdateCollision();
 	void SetState(EArenaONS_NodeState NewState, int32 NewTeam);
 	void TickTouch();
+
+	/** ONSPowerCore and ONSPowerNode: PowerCoreActive, PowerCoreDestroyed and so on, each when its CoreStage is new. */
+	void SetStage(EArenaONS_Stage New);
+	void TickStage();
+	void SyncHum();
+	/** Where UT2004 has the actor: a map's Location, or about the same above our floor. */
+	FVector GetPlace() const;
+	/** One of the sounds of its UE2 class, by the name of the property. False: there is none, the caller plays its own. */
+	bool PlayStageSound(const TCHAR* Property, float Volume, bool bCentred = false) const;
+	/** ONSPowerCoreShield is there: the other team can't hurt it now. */
+	bool IsShielded() const { return (Stage == EArenaONS_Stage::Active || Stage == EArenaONS_Stage::Building) && (Team == 0 || Team == 1) && !IsAttackableBy(1 - Team); }
+	/** ONSPowerCoreShield.TakeDamage: somebody shoots at what can't be hurt now. */
+	void HitShield(float Damage, const AController* By);
+	EArenaONS_Stage Stage = EArenaONS_Stage::None;
+	float StageStart = 0.f;
+	/** What is left of a core (ONSPowerCore.DeadStaticMesh) is seen now. */
+	bool bDead = false;
+	bool bResetting = false;
+	bool bNetUnderAttack = false;
+	float HumVolume = -1.f;
+	float HumRadius = -1.f;
+	/** Whose it is, or was last. */
+	int32 LookTeam = ArenaTeam::None;
+	float LastHealTime = -100.f;
+	float ShieldStart = -100.f;
+	float ShieldDamage = 0.f;
 
 	UFUNCTION() void OnRep_Look();
 
@@ -166,6 +226,38 @@ protected:
 	bool BuildArtModel();
 	void UpdateArtLook();
 	bool bArtModel = false;
+	/** The model of a node or core of a UT2004 map. False = its meshes are missing. */
+	bool BuildMapModel();
+	void UpdateMapLook();
+	void TickMapModel(float DeltaSeconds);
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+	bool bMapModel = false;
+	UPROPERTY(Replicated) bool bMapPlace = false;
+	UPROPERTY(Replicated) FVector MapPlace = FVector::ZeroVector;
+	UPROPERTY(Replicated) FRotator MapTurn = FRotator::ZeroRotator;
+	/** At GetPlace. */
+	UPROPERTY() TObjectPtr<USceneComponent> Middle;
+	/** What shots meet of the energy sphere (ONSPowerNodeEnergySphere) and of the shield, while these are there. */
+	UPROPERTY() TObjectPtr<UStaticMeshComponent> SphereHit;
+	UPROPERTY() TObjectPtr<UStaticMeshComponent> ShieldHit;
+	/** Actor.AmbientSound of it and of its ONSNodeHealEffect. */
+	TWeakObjectPtr<class AArenaAmbientSound> Hum;
+	TWeakObjectPtr<class AArenaAmbientSound> HealHum;
+	/** ONSNodeHealEffect while it is healed, ONSPowerCoreBreachEffect of a core that has been destroyed. */
+	TWeakObjectPtr<class AArenaEmitter> MapHeal;
+	TWeakObjectPtr<class AArenaEmitter> MapBreach;
+	/** The mesh of ONSPowerCore, or the base of ONSPowerNode, and its UE2 collision model. */
+	UPROPERTY() TObjectPtr<UStaticMeshComponent> MapBody;
+	UPROPERTY() TObjectPtr<UStaticMeshComponent> MapBodyModel;
+	UPROPERTY() TObjectPtr<AArenaMapPart> MapShield;
+	/** ONSPowerCoreEnergy or ONSPowerNodeEnergySphere. */
+	UPROPERTY() TObjectPtr<AArenaMapPart> MapEnergy;
+	/** ONSNodeBeamRed/BlueEffect of a node or core that can be attacked, and the team it was made for. */
+	UPROPERTY() TObjectPtr<class AArenaEmitter> MapBeams;
+	int32 MapBeamsTeam = -1;
+	/** ONSFreeRoamingEnergyEffect of a free node the viewer's team can build. */
+	UPROPERTY() TObjectPtr<class AArenaEmitter> MapRoaming;
+	float InducerYaw = 0.f;
 	UPROPERTY() TObjectPtr<class USkeletalMeshComponent> ArtFrame;
 	UPROPERTY() TObjectPtr<UStaticMeshComponent> ArtEnergy;
 	UPROPERTY() TArray<TObjectPtr<class UArenaSpriteComponent>> ArtFlares;

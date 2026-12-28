@@ -68,6 +68,9 @@ namespace ArenaArtItems
 		/** Team symbol drawn on the cloth (red, blue). UT2004 sets it at runtime (CTFFlag.UpdateForTeam: the flag
 		 *  shader's Combiner adds a TexScaler whose Material is the team symbol), so the flag material alone has none. */
 		const TCHAR* Symbol[2];
+		/** The skin of a UT2004 map's flags and that TexScaler (UE2 object path). */
+		const TCHAR* MapMaterial[2];
+		const TCHAR* MapSymbolNode[2];
 		/** Cloth UV -> symbol UV of that TexScaler: uv' = uv * SymbolScale + SymbolOffset (symbol texture clamped). */
 		float SymbolScale;
 		FVector2f SymbolOffset;

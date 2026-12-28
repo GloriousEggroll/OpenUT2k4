@@ -865,12 +865,9 @@ bool AArenaBotController::HasSafeFloorAt(const FVector& Location, float MaxDrop,
 	// UE2 zones may have their own, higher kill Z (BR-Skyline: the holes under the goals); it kills when the
 	// pawn's centre goes below it
 	float ZoneKillZ = -1.0e9f;
-	if (const UArenaWorldZoneSubsystem* Zones = UArenaWorldZoneSubsystem::Get(World))
+	if (const UArenaWorldZoneSubsystem* Zones = UArenaWorldZoneSubsystem::Get(World); Zones && Zones->HasBspTree())
 	{
-		if (const AArenaZoneInfo* Zone = Zones->GetZoneAt(Location))
-		{
-			ZoneKillZ = Zone->KillZ;
-		}
+		ZoneKillZ = Zones->GetKillZAt(Location);
 	}
 	const float HalfHeight = ArenaTuning::CapsuleHalfHeight;
 	const float BottomZ = FMath::Max<float>(Location.Z - HalfHeight - MaxDrop, FMath::Max(KillZ, ZoneKillZ - HalfHeight));
@@ -895,12 +892,9 @@ bool AArenaBotController::HasSafeFloorAt(const FVector& Location, float MaxDrop,
 		}
 		// the zone the pawn lands in decides too: a canyon whose zone has a KillZ (CTF-Citadel's ZoneInfo1, -5600) kills a
 		// pawn falling into it although the zone it jumps from has none
-		if (const AArenaZoneInfo* FloorZone = Zones->GetZoneAt(Hit.ImpactPoint + FVector(0.f, 0.f, HalfHeight)))
+		if (Zones->HasBspTree() && Hit.ImpactPoint.Z + HalfHeight <= Zones->GetKillZAt(Hit.ImpactPoint + FVector(0.f, 0.f, HalfHeight)) + 20.f)
 		{
-			if (Hit.ImpactPoint.Z + HalfHeight <= FloorZone->KillZ + 20.f)
-			{
-				return false;
-			}
+			return false;
 		}
 	}
 	if (OutFloorZ)
@@ -1791,8 +1785,11 @@ void AArenaBotController::ChooseWeapon()
 	}
 	if (Best && Best != Current)
 	{
-		StopFiring();
-		P->SwitchToWeapon(Best);
+		StopFiring(); // (the shield gun let go at a wall can be the end of its bearer)
+		if (GetArenaPawn() == P)
+		{
+			P->SwitchToWeapon(Best);
+		}
 	}
 }
 
@@ -1810,6 +1807,10 @@ void AArenaBotController::StartFiring(uint8 Mode)
 	if (bFiring)
 	{
 		StopFiring();
+		if (GetArenaPawn() != P)
+		{
+			return;
+		}
 	}
 	P->StartFire(Mode);
 	bFiring = true;
@@ -1886,7 +1887,7 @@ void AArenaBotController::UpdateAimAndFire(float DeltaSeconds)
 	ReactionTimer = FMath::Max(0.f, ReactionTimer - DeltaSeconds);
 
 	// UE2 Focus / FireWeaponAt on a non-pawn target (an incoming warhead) while no enemy is in sight
-	if (UpdateShootTarget(DeltaSeconds))
+	if (UpdateShootTarget(DeltaSeconds) || GetArenaPawn() != P)
 	{
 		return;
 	}
@@ -1894,6 +1895,10 @@ void AArenaBotController::UpdateAimAndFire(float DeltaSeconds)
 	if (!Enemy || !IsValid(Enemy) || Enemy->IsDead())
 	{
 		StopFiring();
+		if (GetArenaPawn() != P)
+		{
+			return;
+		}
 		AArenaWeapon* W = P->GetCurrentWeapon();
 		if (Now >= NextWeaponSwitchTime || !W || !W->HasAmmo())
 		{
@@ -1906,6 +1911,10 @@ void AArenaBotController::UpdateAimAndFire(float DeltaSeconds)
 	if (Now >= NextWeaponSwitchTime || !W || !W->HasAmmo())
 	{
 		ChooseWeapon();
+		if (GetArenaPawn() != P)
+		{
+			return;
+		}
 		W = P->GetCurrentWeapon();
 	}
 

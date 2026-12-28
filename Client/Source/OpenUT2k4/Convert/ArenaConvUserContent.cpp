@@ -213,7 +213,7 @@ namespace ArenaConvUserContentLocal
 	void RemoveAssetFolders(const FString& CacheDir, const FString& Name)
 	{
 		IFileManager& FM = IFileManager::Get();
-		const FString Want = Name.ToLower();
+		const FString Want = FConvExporter::Safe(Name).ToLower();
 		for (const TCHAR* Kind : KindFolders)
 		{
 			TArray<FString> Dirs;
@@ -231,7 +231,7 @@ namespace ArenaConvUserContentLocal
 	void RemoveMapOutputs(const FString& CacheDir, const FString& Map)
 	{
 		IFileManager& FM = IFileManager::Get();
-		FM.DeleteDirectory(*(CacheDir / TEXT("maps") / Map), false, true);
+		FM.DeleteDirectory(*(CacheDir / TEXT("maps") / FConvExporter::Safe(Map)), false, true);
 		FM.Delete(*(CacheDir / TEXT("data") / (Map + TEXT(".json"))), false, true, true);
 		RemoveAssetFolders(CacheDir, Map);
 	}
@@ -332,6 +332,35 @@ namespace ArenaConvUserContent
 		return CacheDir / StateDirName / TEXT("state.json");
 	}
 
+	bool IsOutdated(const FString& CacheDir, const FString& Map)
+	{
+		const FString Json = CacheDir / TEXT("maps") / FConvExporter::Safe(Map) / TEXT("map.json");
+		return IFileManager::Get().FileExists(*Json) && MapJsonSchema(Json) < ArenaConverterVersions::MapSchemaVersion;
+	}
+
+	bool HasOutdatedMaps(const FOptions& Options)
+	{
+		FConvJson State;
+		if (!FConvJson::LoadFile(StatePath(Options.CacheDir, Options.StateDirName), State))
+		{
+			return false;
+		}
+		TSet<FString> Names;
+		for (const FString& File : Options.Files)
+		{
+			Names.Add(FPaths::GetBaseFilename(File).ToLower());
+		}
+		for (const TPair<FString, FConvJson>& KV : State.Get(TEXT("maps")).O)
+		{
+			if (KV.Value.GetString(TEXT("status")) == TEXT("ok") && Names.Contains(KV.Key.ToLower())
+				&& MapJsonSchema(Options.CacheDir / TEXT("maps") / FConvExporter::Safe(KV.Key) / TEXT("map.json")) < ArenaConverterVersions::MapSchemaVersion)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
 	bool HasChanges(const FOptions& Options)
 	{
 		FConvJson State;
@@ -372,6 +401,37 @@ namespace ArenaConvUserContent
 	}
 
 #if ARENA_CONV_BUILD
+	bool UpdateMap(const FOptions& Options, const FString& Map)
+	{
+		const FString Out = FPaths::ConvertRelativePathToFull(Options.CacheDir);
+		FConvPackageManager Mgr(FPaths::ConvertRelativePathToFull(Options.InstallDir));
+		Mgr.AddPackageFiles(Options.ReferencePackages);
+		Mgr.AddPackageFiles(Options.Files);
+		if (Mgr.FindFile(Map).IsEmpty())
+		{
+			return false;
+		}
+		FConvExporter::FOptions ExOpt;
+		ExOpt.OutDir = Out;
+		ExOpt.bSkipExisting = true;
+		ExOpt.bBackgroundTasks = false;
+		FConvExporter Ex(Mgr, ExOpt);
+		const bool bOk = Ex.ExportMap(Map);
+		Mgr.CloseAll();
+		Ex.Flush();
+		ArenaConvData::FResult Result;
+		TMap<FString, FConvJson> Stats = Ex.TakeTextureStats();
+		const TSet<FString> Touched = { FConvExporter::Safe(Map).ToLower() };
+		ArenaConvData::BakeCombiners(Out, Stats, Result, &Touched);
+		if (Stats.Num())
+		{
+			ArenaConvData::MergeTextureStats(Out, Stats, {}, Result);
+		}
+		const TArray<FString> Maps = { Map };
+		ArenaConvData::WriteGameData(Out, Result, &Maps);
+		return bOk && !IsOutdated(Out, Map);
+	}
+
 	bool Run(const FOptions& Options, TFunctionRef<void(const FProgress&)> OnProgress, const TAtomic<bool>* Cancel, FStats& S)
 	{
 		const double T0 = FPlatformTime::Seconds();
@@ -1033,10 +1093,13 @@ namespace ArenaConvUserContent
 				RemovedPkgs.Add(K);
 			}
 		}
+		// only the exporter is newer, not the map: its files are written over, so it can be played until then
+		const auto IsUpdate = [&](const FString& Map) { return bReuse && PrevMaps.Find(Map) && !ChangedPkgs.Contains(Map.ToLower()); };
 		for (const TPair<FString, FConvJson>& KV : PrevMaps.O)
 		{
 			const FConvJson* Now = Maps.Find(KV.Key);
-			const bool bKeep = Now && Now->GetString(TEXT("status")) == TEXT("ok") && !Todo.ContainsByPredicate([&KV](const FTodo& T) { return T.Name == KV.Key; });
+			const bool bKeep = Now && Now->GetString(TEXT("status")) == TEXT("ok")
+				&& (IsUpdate(KV.Key) || !Todo.ContainsByPredicate([&KV](const FTodo& T) { return T.Name == KV.Key; }));
 			if (!bKeep && !StockNames.Contains(KV.Key.ToLower()))
 			{
 				RemoveMapOutputs(Out, KV.Key);
@@ -1049,8 +1112,11 @@ namespace ArenaConvUserContent
 		}
 		for (const FTodo& T : Todo)
 		{
-			RemoveMapOutputs(Out, T.Name);
-			RemovedPkgs.Add(T.Name.ToLower());
+			if (!IsUpdate(T.Name))
+			{
+				RemoveMapOutputs(Out, T.Name);
+				RemovedPkgs.Add(T.Name.ToLower());
+			}
 		}
 		// music: gone or changed custom songs
 		TSet<FString> StockMusic;
@@ -1131,6 +1197,10 @@ namespace ArenaConvUserContent
 			const FString Src = Mgr.FindFile(M);
 			const bool bOk = !Src.IsEmpty() && !Mgr.ExtraPackages.Contains(M.ToLower()) && Ex.ExportMap(M);
 			Mgr.CloseAll();
+			if (!bOk && Cancelled()) // (the next pass goes on with it)
+			{
+				break;
+			}
 			for (const FString& E : Ex.TakeNewErrors())
 			{
 				ErrTextPre += M + TEXT("\t") + E + TEXT("\n");
@@ -1150,6 +1220,51 @@ namespace ArenaConvUserContent
 		}
 		Ex.Flush();
 		S.UpdatedMaps = UpdatedMaps;
+		// textures, meshes and sounds the maps share, or only the game's code uses (weapons, vehicles, power cores), written
+		// by an older exporter (ArenaConverterVersions::SharedAssetsVersion): what is current is skipped
+		if (!Cancelled() && Options.bMaintenance && ArenaContent::IsUT2004Install(Options.InstallDir) && ArenaConvShared::NeedsUpdate(Out))
+		{
+			TArray<const TCHAR*> Kinds = { TEXT("sounds") }; // (2)
+			if (ArenaConvShared::GetVersion(Out) < 1)
+			{
+				Kinds.Append({ TEXT("textures"), TEXT("staticmeshes"), TEXT("skeletalmeshes"), TEXT("vertmeshes") });
+			}
+			TArray<FString> Shared;
+			for (const TPair<FString, FString>& KV : Mgr.PackageFiles())
+			{
+				const FString Name = FPaths::GetBaseFilename(KV.Value);
+				if (FPaths::GetExtension(KV.Value).ToLower() == TEXT("ut2") || Mgr.ExtraPackages.Contains(Name.ToLower()))
+				{
+					continue;
+				}
+				const FString Folder = FConvExporter::Safe(Name);
+				for (const TCHAR* Kind : Kinds)
+				{
+					if (FM.DirectoryExists(*(Out / Kind / Folder)))
+					{
+						Shared.Add(Name);
+						break;
+					}
+				}
+			}
+			for (int32 i = 0; i < Shared.Num() && !Cancelled(); ++i)
+			{
+				Report(TEXT("Updating textures, meshes and sounds"), Shared[i], 0.2f + 0.7f * float(i) / float(Shared.Num()));
+				Ex.ExportPackage(Shared[i]);
+				Mgr.CloseAll();
+				Ex.Flush();
+				for (const FString& E : Ex.TakeNewErrors())
+				{
+					ErrTextPre += Shared[i] + TEXT("\t") + E + TEXT("\n");
+				}
+				Ex.TakeNewNotes();
+			}
+			if (!Cancelled())
+			{
+				ArenaConvShared::SetUpdated(Out);
+				UE_LOG(LogOpenUT2k4, Log, TEXT("Custom content: updated the textures, meshes and sounds of %d UT2004 packages"), Shared.Num());
+			}
+		}
 		// HUD fonts missing from an older cache (ArenaConverterVersions::FontsVersion): export only those
 		if (!Cancelled() && Options.bMaintenance && ArenaConvFonts::NeedsUpdate(Out))
 		{
@@ -1373,11 +1488,18 @@ namespace ArenaConvUserContent
 			// what was converted stays; the next scan converts the rest (state not saved: those maps count as new)
 			for (const FString& M : OkMaps)
 			{
-				RemoveMapOutputs(Out, M);
+				if (IsUpdate(M))
+				{
+					UpdatedMaps.Add(M);
+				}
+				else
+				{
+					RemoveMapOutputs(Out, M);
+				}
 			}
 			if (UpdatedMaps.Num())
 			{
-				// updated stock maps are done (their schema is current): keep their marker files in step
+				// updated maps are done (their schema is current): keep their marker files in step
 				ArenaConvData::FResult DR;
 				ArenaConvData::WriteGameData(Out, DR, &UpdatedMaps);
 			}

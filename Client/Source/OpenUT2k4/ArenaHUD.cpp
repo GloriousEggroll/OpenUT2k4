@@ -2,6 +2,7 @@
 #include "ArenaTranslocator.h"
 #include "OpenUT2k4.h"
 #include "ArenaPlayerController.h"
+#include "ArenaCanvasBlend.h"
 #include "ArenaGameState.h"
 #include "ArenaPlayerState.h"
 #include "ArenaCharacter.h"
@@ -22,6 +23,7 @@
 #include "ArenaMidGameMenu.h"
 #include "Net/UE2NetModMenus.h"
 #include "Net/UE2NetJoin.h"
+#include "Net/UE2NetScriptHUD.h"
 
 #include "Engine/Canvas.h"
 #include "Engine/Engine.h"
@@ -566,54 +568,109 @@ float AArenaHUD::Now() const
 // DrawHUD
 // =============================================================================================
 
-// XWeapons.SniperRifle.RenderOverlays places the optics in a centered 640 x 480 frame.
-static void DrawLightningScope(const FArenaDraw& D, float Charge, float Time)
+// XWeapons.SniperRifle, Painter and ZoomSuperShockRifle.RenderOverlays place the optics in a centered 640 x 480 frame. The latter
+// two (bPainter) show all of the overlay's texture there (the lightning gun its middle half), smaller sights, and corners of their own.
+static void DrawZoomOptics(const FArenaDraw& D, bool bPainter, const FLinearColor& Arrows, float Charge, float Time)
 {
 	const float S = FMath::Min(D.W() / 640.f, D.H() / 480.f);
 	if (S <= 0.f) return;
 	const FVector2D Center(D.W() * 0.5f, D.H() * 0.5f);
 	const FVector2D Frame(640.f * S, 480.f * S);
 	const FVector2D Origin = Center - Frame * 0.5f;
-	const auto* Mask = ArenaArtHUD::GetTexture(TEXT("Textures/XGameShaders/ZoomFX_fulloverlay"));
-	const auto* Lines = ArenaArtHUD::GetTexture(TEXT("Textures/XGameShaders/ZoomFX_scanline"));
-	auto Modulate = [&](const UTexture2D* Tex, FVector2D Pos, FVector2D Size, FVector2D UV, FVector2D Extent, float Gain)
-	{
-		if (!Tex || !Tex->GetResource()) return;
-		FCanvasTileItem Item(Pos, Tex->GetResource(), Size, UV, UV + Extent, FLinearColor(Gain, Gain, Gain, 1.f));
-		Item.BlendMode = SE_BLEND_Modulate;
-		D.Canvas->DrawItem(Item);
-	};
+	UTexture2D* Mask = ArenaArtHUD::GetTexture(TEXT("Textures/XGameShaders/ZoomFX_fulloverlay"));
+	const UTexture2D* Lines = ArenaArtHUD::GetTexture(TEXT("Textures/XGameShaders/ZoomFX_scanline"));
+	// ZoomFB (FB_Modulate): the screen times twice the overlay, which brightens it behind the glass, times the scanline that runs
+	// across it: ZoomPan (5 along both axes at 45 degrees, modulo 8) over ZoomScale (five times across the overlay)
+	const float Shift = FMath::Fmod(Time * 5.f * 0.70710678f, 8.f);
 	auto DrawMask = [&](FVector2D Pos, FVector2D Size, FVector2D UV, FVector2D Extent)
 	{
-		Modulate(Mask, Pos, Size, UV, Extent, 2.f);
-		// ZoomPan over ZoomScale: the 64-texel scanline texture repeats five times per 64 source texels.
-		const float Pan = FMath::Frac(Time * 5.f * 0.70710678f);
-		Modulate(Lines, Pos, Size, UV * 40.f + FVector2D(Pan, Pan), Extent * 40.f, 1.f);
+		if (Lines && Lines->GetResource())
+		{
+			const FVector2D From = (UV + FVector2D(Shift, Shift)) * 5.0;
+			FCanvasTileItem Item(Pos, Lines->GetResource(), Size, From, From + Extent * 5.0, FLinearColor::White);
+			Item.BlendMode = SE_BLEND_Modulate;
+			D.Canvas->DrawItem(Item);
+		}
+		if (Mask && Mask->GetResource())
+		{
+			FCanvasTileItem Item(Pos, Mask->GetResource(), Size, UV, UV + Extent, FLinearColor::White);
+			ArenaCanvasBlend::Set(Item, ArenaCanvasBlend::EBlend::Modulate, Mask);
+			D.Canvas->DrawItem(Item);
+		}
 	};
-	DrawMask(Origin, Frame, FVector2D(0.25, 0.25), FVector2D(0.5, 0.5));
+	const float From = bPainter ? 0.f : 0.25f, Part = bPainter ? 1.f : 0.5f;
+	DrawMask(Origin, Frame, FVector2D(From, From), FVector2D(Part, Part));
 	for (float Edge = Origin.X; Edge > 0.f;)
 	{
-		const float W = FMath::Min(Edge, float(Frame.X * 0.5));
-		const float U = 0.5f * W / Frame.X;
+		const float W = FMath::Min(Edge, float(Frame.X * (bPainter ? 0.25 : 0.5)));
+		const float U = (bPainter ? 1.f : 0.5f) * W / Frame.X;
 		Edge -= W;
-		DrawMask(FVector2D(Edge, Origin.Y), FVector2D(W, Frame.Y), FVector2D(0.25f - U, 0.25), FVector2D(U, 0.5));
-		DrawMask(FVector2D(D.W() - Edge - W, Origin.Y), FVector2D(W, Frame.Y), FVector2D(0.75, 0.25), FVector2D(U, 0.5));
+		DrawMask(FVector2D(Edge, Origin.Y), FVector2D(W, Frame.Y), FVector2D(0.25f - U, From), FVector2D(U, Part));
+		DrawMask(FVector2D(D.W() - Edge - W, Origin.Y), FVector2D(W, Frame.Y), FVector2D(0.75, From), FVector2D(U, Part));
 	}
 	for (float Edge = Origin.Y; Edge > 0.f;)
 	{
-		const float H = FMath::Min(Edge, float(Frame.Y * 0.5));
-		const float V = 0.5f * H / Frame.Y;
+		const float H = FMath::Min(Edge, float(Frame.Y * (bPainter ? 0.25 : 0.5)));
+		const float V = (bPainter ? 1.f : 0.5f) * H / Frame.Y;
 		Edge -= H;
-		DrawMask(FVector2D(Origin.X, Edge), FVector2D(Frame.X, H), FVector2D(0.25, 0.25f - V), FVector2D(0.5, V));
-		DrawMask(FVector2D(Origin.X, D.H() - Edge - H), FVector2D(Frame.X, H), FVector2D(0.25, 0.75), FVector2D(0.5, V));
+		DrawMask(FVector2D(Origin.X, Edge), FVector2D(Frame.X, H), FVector2D(From, 0.25f - V), FVector2D(Part, V));
+		DrawMask(FVector2D(Origin.X, D.H() - Edge - H), FVector2D(Frame.X, H), FVector2D(From, 0.75), FVector2D(Part, V));
 	}
+	if (bPainter)
+	{
+		const float C = 60.f * S; // (borderX, borderY)
+		for (int32 i = 0; i < 4; ++i)
+		{
+			const bool bRight = (i & 1) != 0, bLow = (i & 2) != 0;
+			ArenaHudUT::DrawTilePath(D, TEXT("Textures/XWeapons_rc/Icons_SniperBorder"), 128, 128, bRight ? D.W() - C : 0.f, bLow ? D.H() - C : 0.f, C, C,
+				bRight ? 128 : 0, bLow ? 128 : 0, bRight ? -128 : 128, bLow ? -128 : 128, FLinearColor::White);
+		}
+	}
+	const float FocusX = (bPainter ? 135.f : 270.f) * S, FocusY = (bPainter ? 105.f : 210.f) * S;
 	ArenaHudUT::DrawTilePath(D, TEXT("Textures/XWeapons_rc/Icons_SniperFocus"), 512, 512,
-		Center.X - 270*S, Center.Y - 210*S, 540*S, 420*S, 0, 0, 512, 512, FLinearColor(FColor(71,90,126)));
+		Center.X - FocusX, Center.Y - FocusY, 2.f * FocusX, 2.f * FocusY, 0, 0, 512, 512, FLinearColor(FColor(71,90,126)));
 	ArenaHudUT::DrawTilePath(D, TEXT("Textures/XWeapons_rc/Icons_SniperArrows"), 128, 128,
-		Center.X - 42*S, Center.Y - 42*S, 84*S, 84*S, 0, 0, 128, 128, FLinearColor::Red);
+		Center.X - 42*S, Center.Y - 42*S, 84*S, 84*S, 0, 0, 128, 128, Arrows);
 	const float H = 180.f * S * Charge;
 	D.Rect(Center.X + 280*S, Center.Y + 90*S - H, 10*S, H,
 		Charge >= 1.f ? FLinearColor::Green : FLinearColor(FColor(uint8(255 * Charge), 0, 255)));
+}
+
+// UTClassic.ClassicSniperRifle.RenderOverlays: the parts of one texture in black, sized by the screen's width.
+static void DrawClassicSniperScope(const FArenaDraw& D)
+{
+	const float S = D.W() / 1024.f, W = D.W(), H = D.H(), CX = W * 0.5f, CY = H * 0.5f;
+	auto Tile = [&](float X, float Y, float SizeX, float SizeY, float U, float V, float UL, float VL)
+	{
+		ArenaHudUT::DrawTilePath(D, TEXT("Textures/newsniperrifle/1stPerson_CogAssaultZoomedCrosshair"), 512, 512, X, Y, SizeX, SizeY, U, V, UL, VL, FLinearColor::Black);
+	};
+	// the crosshair
+	Tile(CX - 169*S, CY - 155*S, 169*S, 310*S, 164, 35, 169, 310);
+	Tile(CX, CY - 155*S, 169*S, 310*S, 332, 345, -169, -310);
+	// the bars around it
+	Tile(160*S, 160*S, 111*S, 111*S, 0, 0, 111, 111);
+	Tile(W - 271*S, 160*S, 111*S, 111*S, 111, 0, -111, 111);
+	Tile(160*S, H - 271*S, 111*S, 111*S, 0, 111, 111, -111);
+	Tile(W - 271*S, H - 271*S, 111*S, 111*S, 111, 111, -111, -111);
+	// the four corners
+	Tile(0, 0, 160*S, 160*S, 0, 274, 159, -158);
+	Tile(W - 160*S, 0, 160*S, 160*S, 159, 274, -159, -158);
+	Tile(0, H - 160*S, 160*S, 160*S, 0, 116, 159, 158);
+	Tile(W - 160*S, H - 160*S, 160*S, 160*S, 159, 116, -159, 158);
+	// the borders between them
+	Tile(160*S, 0, W - 320*S, 160*S, 284, 512, 32, -160);
+	Tile(160*S, H - 160*S, W - 320*S, 160*S, 284, 352, 32, 160);
+	Tile(0, 160*S, 160*S, H - 320*S, 0, 308, 160, 32);
+	Tile(W - 160*S, 160*S, 160*S, H - 320*S, 160, 308, -160, 32);
+}
+
+void AArenaHUD::DrawZoomFade()
+{
+	const AArenaPlayerController* PC = GetArenaPC();
+	if (const float Fade = PC ? PC->GetZoomFade() : 0.f; Fade > 0.f)
+	{
+		D.Rect(0.f, 0.f, D.W(), D.H(), FLinearColor(0.f, 0.f, 0.f, Fade));
+	}
 }
 
 void AArenaHUD::DrawHUD()
@@ -664,9 +721,35 @@ void AArenaHUD::DrawHUD()
 
 	// Looking through a translocator beacon: its camera overlay (TransLauncher.RenderOverlays) under the HUD
 	ArenaTranslocator::DrawCameraOverlay(D, PC);
-	const auto* Rifle = bAlive && !bEnded && Char->IsViewedInFirstPerson() ? Cast<AWeap_RailRifle>(Char->GetCurrentWeapon()) : nullptr;
-	bLightningScope = Rifle && Rifle->IsLightningScopeActive();
-	if (bLightningScope) DrawLightningScope(D, Rifle->GetScopeCharge(), Now());
+	// What the weapon draws over the view (Weapon.RenderOverlays). A mod's own class does it by its script; UT2004's zoom like this:
+	AArenaWeapon* const CurWeapon = (bAlive && !bEnded && Char->IsViewedInFirstPerson() && Char->GetCurrentWeapon() && !Char->GetCurrentWeapon()->IsHidden())
+		? Char->GetCurrentWeapon() : nullptr;
+	if (CurWeapon)
+	{
+		FUE2NetScriptHUD* ScriptHud = CurWeapon->GetNetStandIn().UE2Class.IsEmpty() ? nullptr : FUE2NetScriptHUD::Get();
+		CurWeapon->SetOptics(ScriptHud ? ScriptHud->DrawWeaponOverlay(this, Canvas) : EArenaOptics::Own);
+	}
+	bLightningScope = CurWeapon && CurWeapon->IsHiddenByZoom();
+	if (bLightningScope && CurWeapon->GetOptics() == EArenaOptics::Own)
+	{
+		const FLinearColor Grey = FLinearColor(FColor(200, 200, 200));
+		if (const AWeap_RailRifle* Rifle = Cast<AWeap_RailRifle>(CurWeapon); Rifle && Rifle->IsLightningScopeActive())
+		{
+			DrawZoomOptics(D, false, FLinearColor::Red, Rifle->GetScopeCharge(), Now());
+		}
+		else if (Rifle)
+		{
+			DrawClassicSniperScope(D);
+		}
+		else if (const auto* Painter = Cast<AWeap_OrbitalDesignator>(CurWeapon))
+		{
+			DrawZoomOptics(D, true, Grey, Painter->GetScopeCharge(), Now());
+		}
+		else if (const auto* Instagib = Cast<AWeap_ZoomInstaRifle>(CurWeapon))
+		{
+			DrawZoomOptics(D, true, FLinearColor::Red, Instagib->GetScopeCharge(), Now());
+		}
+	}
 
 	// UT2004's HUD (ArenaHUDUT.cpp) when its art is in the content; the procedural HUD below otherwise
 	bUTHud = ArenaHudUT::HasArt();
@@ -688,6 +771,7 @@ void AArenaHUD::DrawHUD()
 		return;
 	}
 
+	DrawZoomFade();
 	if (bAlive && !bEnded)
 	{
 		DrawDamageIndicators(Char);

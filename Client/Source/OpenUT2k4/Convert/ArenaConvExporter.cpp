@@ -14,8 +14,10 @@
 namespace ArenaConvExporterLocal
 {
 	constexpr int32 ToolVersion = 1;
-	/** Static mesh cache version 3 also reads unpadded collision nodes in pre-126 packages. */
-	constexpr int32 StaticMeshToolVersion = 3;
+	/** Static meshes, 3: also reads unpadded collision nodes in pre-126 packages; 4: the second UV set (TEXCOORD_1). */
+	constexpr int32 StaticMeshToolVersion = 4;
+	/** 2: the smaller versions stored with a texture (.mips). */
+	constexpr int32 TextureToolVersion = 2;
 
 	/**
 	 * Triangles of a static mesh's collision model (a UModel: a BSP of convex hulls whose nodes carry the boundary
@@ -373,7 +375,46 @@ namespace ArenaConvExporterLocal
 		int32 MipUsed = 0;
 		/** Set when no mip has pixel data at all. */
 		bool bNoPixels = false;
+		/** The stored mips after MipUsed, each half the size of the one before. */
+		struct FMip { int64 Off = 0, Len = 0; int32 W = 0, H = 0; };
+		TArray<FMip> Lower;
 	};
+
+	/** Writes the smaller versions of a texture to <texture>.mips; false when it has none. */
+	bool WriteLowerMips(const FTexSpec& Spec, const FString& Path)
+	{
+		using ArenaConvImage::ETexFormat;
+		const ETexFormat F = (ETexFormat)Spec.Format;
+		if (Spec.Lower.Num() == 0 || Spec.bFlat || F == ETexFormat::G16)
+		{
+			return false;
+		}
+		const bool bBlocks = F == ETexFormat::DXT1 || F == ETexFormat::DXT3 || F == ETexFormat::DXT5;
+		TArray<ArenaConvImage::FMip> Mips;
+		for (const FTexSpec::FMip& L : Spec.Lower)
+		{
+			ArenaConvImage::FMip& M = Mips.AddDefaulted_GetRef();
+			M.W = L.W;
+			M.H = L.H;
+			if (bBlocks || F == ETexFormat::RGBA8)
+			{
+				M.Data.Append(Spec.Data->Data + L.Off, ArenaConvImage::RequiredBytes(Spec.Format, L.W, L.H));
+				continue;
+			}
+			FConvImage Img;
+			FString Error;
+			if (!ArenaConvImage::Decode(Spec.Format, Spec.Data->Data + L.Off, L.Len, L.W, L.H, Spec.Palette.Num() ? Spec.Palette.GetData() : nullptr, Img, Error) || Img.Channels != 4)
+			{
+				return false;
+			}
+			for (int64 i = 0; i < Img.Pixels.Num(); i += 4)
+			{
+				Swap(Img.Pixels[i], Img.Pixels[i + 2]);
+			}
+			M.Data = MoveTemp(Img.Pixels);
+		}
+		return ArenaConvImage::WriteMips(Path, bBlocks ? Spec.Format : int32(ETexFormat::RGBA8), Mips);
+	}
 
 	enum class ETexErr : uint8 { None, Texture, Other };
 
@@ -434,6 +475,7 @@ namespace ArenaConvExporterLocal
 		const bool bSkip = Obj->Pkg->Version > 61;
 		int64 MipOff = 0, MipLen = 0;
 		int32 MipW = 0, MipH = 0;
+		int32 NextW = 0, NextH = 0;
 		Spec.MipUsed = -1;
 		for (int32 i = 0; i < N; ++i)
 		{
@@ -473,6 +515,22 @@ namespace ArenaConvExporterLocal
 				{
 					Spec.MipUsed = 0;
 				}
+			}
+			// the smaller versions of the mip that is used, as far as they are complete
+			if (Spec.MipUsed == i)
+			{
+				NextW = FMath::Max(1, Us / 2);
+				NextH = FMath::Max(1, Vs / 2);
+			}
+			else if (Spec.MipUsed >= 0 && Us == NextW && Vs == NextH && Len >= ArenaConvImage::RequiredBytes(Spec.Format, Us, Vs))
+			{
+				Spec.Lower.Add({ Off, Len, Us, Vs });
+				NextW = Us > 1 || Vs > 1 ? FMath::Max(1, Us / 2) : 0;
+				NextH = FMath::Max(1, Vs / 2);
+			}
+			else
+			{
+				NextW = NextH = 0;
 			}
 		}
 		if (Spec.MipUsed > 0)
@@ -1064,22 +1122,7 @@ FString FConvExporter::ExportKind(FConvObject* Obj, const FString& Kind)
 	else if (Kind == TEXT("animations")) Result = ExportAnimation(Obj);
 	else if (Kind == TEXT("vertmeshes")) Result = ExportVertMesh(Obj);
 	else if (Kind == TEXT("fonts")) Result = ExportFont(Obj);
-	else if (Kind == TEXT("soundgroup"))
-	{
-		if (const FConvProp* S = ConvFindProp(Obj->Props(), TEXT("Sounds")))
-		{
-			if (S->IsArray())
-			{
-				for (const FConvProp& E : S->A)
-				{
-					if (E.IsRef())
-					{
-						ExportRef(E.Ref);
-					}
-				}
-			}
-		}
-	}
+	else if (Kind == TEXT("soundgroup")) Result = ExportSoundGroup(Obj);
 	(void)NErr;
 	return Result;
 }
@@ -1326,7 +1369,8 @@ FString FConvExporter::ExportTexture(FConvObject* Obj)
 			}
 		}
 	};
-	if (Fresh(Obj, PngPath))
+	const FString MipsPath = FPaths::ChangeExtension(PngPath, TEXT(".mips"));
+	if (Fresh(Obj, PngPath, FString(), TextureToolVersion))
 	{
 		ExportFollow();
 		return Rel(PngPath);
@@ -1334,6 +1378,27 @@ FString FConvExporter::ExportTexture(FConvObject* Obj)
 	FTexSpec Spec;
 	ETexErr Err = ETexErr::None;
 	FString Msg;
+	if (Fresh(Obj, PngPath))
+	{
+		// written before the .mips files: the image itself is still right
+		const bool bPixels = PrepareTexture(Obj, Spec, Err, Msg);
+		Launch(bPixels ? Spec.Len : 0, [Spec = MoveTemp(Spec), bPixels, PngPath, MipsPath]()
+		{
+			const FString MetaPath = FPaths::ChangeExtension(PngPath, TEXT(".json"));
+			FConvJson Meta;
+			if (FConvJson::LoadFile(MetaPath, Meta))
+			{
+				if (bPixels && WriteLowerMips(Spec, MipsPath))
+				{
+					Meta.Set(TEXT("mips"), FPaths::GetCleanFilename(MipsPath));
+				}
+				Meta.Set(TEXT("tool_version"), TextureToolVersion);
+				Meta.SaveToFile(MetaPath, 1);
+			}
+		});
+		ExportFollow();
+		return Rel(PngPath);
+	}
 	FConvJson Procedural;
 	FString FormatName;
 	int32 W = 0, H = 0, MipCount = 0;
@@ -1367,6 +1432,7 @@ FString FConvExporter::ExportTexture(FConvObject* Obj)
 				if (PrepareTexture(Src, SrcSpec, SrcErr, SrcMsg))
 				{
 					Spec = MoveTemp(SrcSpec);
+					Spec.Lower.Reset();
 					FormatName = ArenaConvImage::FormatName(Spec.Format);
 					W = Spec.W; H = Spec.H; MipCount = Spec.MipCount;
 					bMasked = Spec.bMasked; bAlphaTex = Spec.bAlphaTexture; bTwoSided = Spec.bTwoSided;
@@ -1490,7 +1556,7 @@ FString FConvExporter::ExportTexture(FConvObject* Obj)
 	const FString ObjPath = Obj->Path();
 	const int64 Bytes = int64(W) * H * 4 * 2;
 	const int32 Level = Opt.PngLevel;
-	Launch(Bytes, [this, Spec = MoveTemp(Spec), Meta = MoveTemp(Meta), PngPath, ObjPath, Level]() mutable
+	Launch(Bytes, [this, Spec = MoveTemp(Spec), Meta = MoveTemp(Meta), PngPath, MipsPath, ObjPath, Level]() mutable
 	{
 		FConvImage Img;
 		FString DecodeError;
@@ -1515,6 +1581,11 @@ FString FConvExporter::ExportTexture(FConvObject* Obj)
 			TaskErrors.Add(FString::Printf(TEXT("%s: %s"), *ObjPath, *DecodeError));
 			return;
 		}
+		if (WriteLowerMips(Spec, MipsPath))
+		{
+			Meta.Set(TEXT("mips"), FPaths::GetCleanFilename(MipsPath));
+		}
+		Meta.Set(TEXT("tool_version"), TextureToolVersion);
 		Spec.Data.Reset();
 		const bool bAlpha = Img.HasAlpha();
 		if (!Img.Is16() && !bAlpha)
@@ -1600,6 +1671,103 @@ FString FConvExporter::ExportMaterial(FConvObject* Obj)
 // ---------------------------------------------------------------------------------------------
 // static meshes (staticmesh.py)
 
+bool FConvStaticMeshData::Read(FConvObject* Obj, FString& OutError)
+{
+	if (Obj->Pkg->Version < 112)
+	{
+		OutError = FString::Printf(TEXT("StaticMesh version %d not supported"), Obj->Pkg->Version);
+		return false;
+	}
+	FConvReader R = Obj->NativeReader();
+	R.Vector(BoundsMin);
+	R.Vector(BoundsMax);
+	R.U8();
+	R.Skip(16);
+	const int32 NSec = R.Index();
+	if (R.bError || !(NSec >= 0 && NSec < 4096))
+	{
+		OutError = R.bError ? R.Error : FString::Printf(TEXT("bad section count %d"), NSec);
+		return false;
+	}
+	for (int32 i = 0; i < NSec; ++i)
+	{
+		R.I32();
+		const int32 FirstIndex = R.U16();
+		R.U16();
+		R.U16();
+		R.U16();
+		const int32 NumFaces = R.U16();
+		Sections.Add({ FirstIndex, NumFaces });
+	}
+	R.Skip(25);
+	NumVerts = R.Index();
+	if (R.bError || NumVerts < 0 || int64(NumVerts) * 24 > R.Remaining())
+	{
+		OutError = R.bError ? R.Error : FString::Printf(TEXT("bad vertex count %d"), NumVerts);
+		return false;
+	}
+	Vertices = (const float*)R.Bytes(int64(NumVerts) * 24);
+	R.I32();
+	NumColors = R.Index();
+	R.Skip(int64(NumColors) * 4);
+	R.I32();
+	const int32 NumAlpha = R.Index();
+	R.Skip(int64(NumAlpha) * 4);
+	R.I32();
+	const int32 NumUvs = R.Index();
+	for (int32 i = 0; i < NumUvs && !R.bError; ++i)
+	{
+		const int32 C = R.Index();
+		const float* Uv = (const float*)R.Bytes(int64(C) * 8);
+		R.I32();
+		R.I32();
+		Uvs.Emplace(Uv, C);
+	}
+	const int32 Ni = R.Index();
+	const uint8* IData = R.Bytes(int64(Ni) * 2);
+	R.I32();
+	const int32 Ni2 = R.Index();
+	R.Skip(int64(Ni2) * 2);
+	R.I32();
+	if (R.bError || !Vertices || (Ni > 0 && !IData))
+	{
+		OutError = R.Error;
+		return false;
+	}
+	CollisionRef = R.Index();
+	if (R.bError)
+	{
+		CollisionRef = 0;
+	}
+	Indices.SetNumUninitialized(FMath::Max(Ni, 0));
+	for (int32 i = 0; i < Ni; ++i)
+	{
+		Indices[i] = IData[i * 2] | (IData[i * 2 + 1] << 8);
+	}
+	return true;
+}
+
+bool FConvStaticMeshData::SectionVertices(int32 Section, TArray<uint32>& Out) const
+{
+	Out.Reset();
+	const int32 A = Sections[Section].FirstIndex, B = A + 3 * Sections[Section].NumFaces;
+	if (B > Indices.Num())
+	{
+		return false;
+	}
+	for (int32 k = A; k < B; ++k)
+	{
+		if (Indices[k] >= uint32(NumVerts))
+		{
+			return false;
+		}
+		Out.Add(Indices[k]);
+	}
+	Out.Sort();
+	Out.SetNum(Algo::Unique(Out));
+	return true;
+}
+
 FString FConvExporter::ExportStaticMesh(FConvObject* Obj)
 {
 	const FString GPath = OutPath(TEXT("staticmeshes"), Obj, TEXT(".gltf"));
@@ -1623,7 +1791,13 @@ FString FConvExporter::ExportStaticMesh(FConvObject* Obj)
 		}
 		return false;
 	};
-	if (Fresh(Obj, GPath, FString(), StaticMeshToolVersion))
+	// (a version 3 mesh with a single UV set would come out the same)
+	const auto HasOneUvSet = [&GPath]
+	{
+		FConvJson Meta;
+		return FConvJson::LoadFile(FPaths::ChangeExtension(GPath, TEXT(".json")), Meta) && Meta.GetNumber(TEXT("uv_channels"), 2) < 2;
+	};
+	if (Fresh(Obj, GPath, FString(), StaticMeshToolVersion) || (Fresh(Obj, GPath, FString(), 3) && HasOneUvSet()))
 	{
 		if (Mats && Mats->IsArray())
 		{
@@ -1639,84 +1813,21 @@ FString FConvExporter::ExportStaticMesh(FConvObject* Obj)
 		return Rel(GPath);
 	}
 	const FString What = FString::Printf(TEXT("%s (%s)"), *Obj->Path(), *Obj->ClassName());
-	if (Obj->Pkg->Version < 112)
+	FConvStaticMeshData Data;
+	FString ReadError;
+	if (!Data.Read(Obj, ReadError))
 	{
-		Error(What, FString::Printf(TEXT("StaticMesh version %d not supported"), Obj->Pkg->Version));
+		Error(What, ReadError);
 		return FString();
 	}
-	FConvReader R = Obj->NativeReader();
-	float BMin[3], BMax[3];
-	R.Vector(BMin);
-	R.Vector(BMax);
-	R.U8();
-	R.Skip(16);
-	const int32 NSec = R.Index();
-	if (R.bError || !(NSec >= 0 && NSec < 4096))
-	{
-		Error(What, R.bError ? R.Error : FString::Printf(TEXT("bad section count %d"), NSec));
-		return FString();
-	}
-	struct FSec { int32 FirstIndex, NumFaces; };
-	TArray<FSec> Sections;
-	for (int32 i = 0; i < NSec; ++i)
-	{
-		R.I32();
-		const int32 FirstIndex = R.U16();
-		R.U16();
-		R.U16();
-		R.U16();
-		const int32 NumFaces = R.U16();
-		Sections.Add({ FirstIndex, NumFaces });
-	}
-	R.Skip(25);
-	const int32 Nv = R.Index();
-	if (R.bError || Nv < 0 || int64(Nv) * 24 > R.Remaining())
-	{
-		Error(What, R.bError ? R.Error : FString::Printf(TEXT("bad vertex count %d"), Nv));
-		return FString();
-	}
-	const float* VData = (const float*)R.Bytes(int64(Nv) * 24);
-	R.I32();
-	const int32 Nc = R.Index();
-	R.Skip(int64(Nc) * 4);
-	R.I32();
-	const int32 Na = R.Index();
-	R.Skip(int64(Na) * 4);
-	R.I32();
-	const int32 NUvs = R.Index();
-	TArray<TPair<const float*, int32>> Uvs;
-	for (int32 i = 0; i < NUvs && !R.bError; ++i)
-	{
-		const int32 C = R.Index();
-		const float* Uv = (const float*)R.Bytes(int64(C) * 8);
-		R.I32();
-		R.I32();
-		Uvs.Emplace(Uv, C);
-	}
-	const int32 Ni = R.Index();
-	const uint8* IData = R.Bytes(int64(Ni) * 2);
-	R.I32();
-	const int32 Ni2 = R.Index();
-	R.Skip(int64(Ni2) * 2);
-	R.I32();
-	if (R.bError || !VData || (Ni > 0 && !IData))
-	{
-		Error(What, R.Error);
-		return FString();
-	}
-	FConvReader R2 = R;
-	int32 CollisionRef = R2.Index();
-	const bool bHasCollisionRef = !R2.bError;
-	if (!bHasCollisionRef)
-	{
-		CollisionRef = 0;
-	}
-	TArray<uint32> Indices;
-	Indices.SetNumUninitialized(FMath::Max(Ni, 0));
-	for (int32 i = 0; i < Ni; ++i)
-	{
-		Indices[i] = IData[i * 2] | (IData[i * 2 + 1] << 8);
-	}
+	const int32 NSec = Data.Sections.Num(), Nv = Data.NumVerts, Ni = Data.Indices.Num(), Nc = Data.NumColors;
+	const float (&BMin)[3] = Data.BoundsMin;
+	const float (&BMax)[3] = Data.BoundsMax;
+	const float* VData = Data.Vertices;
+	const int32 CollisionRef = Data.CollisionRef;
+	const TArray<uint32>& Indices = Data.Indices;
+	const TArray<FConvStaticMeshData::FSection>& Sections = Data.Sections;
+	const TArray<TPair<const float*, int32>>& Uvs = Data.Uvs;
 
 	// section materials
 	TArray<FString> MatPaths;
@@ -1750,17 +1861,11 @@ FString FConvExporter::ExportStaticMesh(FConvObject* Obj)
 			continue;
 		}
 		TArray<uint32> Used;
-		for (int32 k = A; k < B; ++k)
+		if (!Data.SectionVertices(Si, Used))
 		{
-			if (Indices[k] >= uint32(Nv))
-			{
-				Error(What, FString::Printf(TEXT("section %d vertex index out of range"), Si));
-				return FString();
-			}
-			Used.Add(Indices[k]);
+			Error(What, FString::Printf(TEXT("section %d vertex index out of range"), Si));
+			return FString();
 		}
-		Used.Sort();
-		Used.SetNum(Algo::Unique(Used));
 		TMap<uint32, uint32> Remap;
 		Remap.Reserve(Used.Num());
 		for (int32 k = 0; k < Used.Num(); ++k)
@@ -1769,6 +1874,7 @@ FString FConvExporter::ExportStaticMesh(FConvObject* Obj)
 		}
 		FConvPrim Prim;
 		const bool bUv = Uvs.Num() && Uvs[0].Value == Nv && Uvs[0].Key;
+		const bool bUv1 = bUv && Uvs.Num() > 1 && Uvs[1].Value == Nv && Uvs[1].Key;
 		for (uint32 U : Used)
 		{
 			const float* V = VData + int64(U) * 6;
@@ -1782,6 +1888,12 @@ FString FConvExporter::ExportStaticMesh(FConvObject* Obj)
 			{
 				Prim.UVs.Add(Uvs[0].Key[U * 2]);
 				Prim.UVs.Add(Uvs[0].Key[U * 2 + 1]);
+			}
+			if (bUv1)
+			{
+				// (materials with TexCoordSource TCS_Stream1)
+				Prim.LightUVs.Add(Uvs[1].Key[U * 2]);
+				Prim.LightUVs.Add(Uvs[1].Key[U * 2 + 1]);
 			}
 		}
 		for (int32 k = A; k < B; ++k)
@@ -1980,6 +2092,43 @@ FString FConvExporter::ExportSound(FConvObject* Obj)
 	});
 	Counts[TEXT("sounds")]++;
 	return Rel(Path);
+}
+
+FString FConvExporter::ExportSoundGroup(FConvObject* Obj)
+{
+	// its sounds are no property: they lie behind the properties, as an array of references
+	FConvReader R = Obj->NativeReader();
+	const int32 Num = R.Index();
+	FConvJson Sounds = FConvJson::Array();
+	for (int32 i = 0; i < Num && !R.bError; ++i)
+	{
+		const FConvRef Ref = Obj->Pkg->MakeRef(R.Index());
+		if (!R.bError && Ref.IsSet())
+		{
+			ExportRef(Ref);
+			Sounds.Add(Canon(Ref));
+		}
+	}
+	if (R.bError || Num < 0)
+	{
+		Error(FString::Printf(TEXT("%s (%s)"), *Obj->Path(), *Obj->ClassName()), R.bError ? R.Error : FString(TEXT("no list of sounds")));
+		return FString();
+	}
+	const FString MetaPath = OutPath(TEXT("sounds"), Obj, TEXT(".json"));
+	if (!Opt.bSkipExisting || !Fresh(Obj, MetaPath, MetaPath))
+	{
+		FConvJson Meta = FConvJson::Object();
+		Meta.Set(TEXT("type"), TEXT("SoundGroup"));
+		Meta.Set(TEXT("class"), Obj->ClassName());
+		Meta.Set(TEXT("path"), Obj->Path());
+		Meta.Set(TEXT("scale"), Opt.Scale);
+		Meta.Set(TEXT("properties"), JsonifyProps(Obj->Props()));
+		Meta.Set(TEXT("file"), FConvJson());
+		Meta.Set(TEXT("sounds"), MoveTemp(Sounds));
+		WriteJson(MetaPath, Meta);
+		Counts[TEXT("sounds")]++;
+	}
+	return Rel(MetaPath);
 }
 
 // ---------------------------------------------------------------------------------------------

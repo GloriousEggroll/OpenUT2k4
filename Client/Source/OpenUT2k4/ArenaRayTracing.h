@@ -29,6 +29,11 @@ namespace ArenaRayTracing
 	 * Non-shipping: -ArenaRayTracing=0|1|2 overrides the saved setting (measurement runs).
 	 */
 	void Apply();
+	/**
+	 * The level is shown with the light UT2004 baked into it (UArenaBakedLightSubsystem): nothing in it is ray traced,
+	 * so the ray tracing scene and MegaLights rest until the next level, whatever the setting.
+	 */
+	void SetBakedLevel(bool bBaked);
 	/** Display text for a setting value ("Auto (On)", "On", "Off", "Off (unsupported)"). */
 	FString GetChoiceText(int32 Choice);
 	/** Number of setting values (Auto, On, Off). */
@@ -50,7 +55,7 @@ namespace ArenaRayTracing
 	 * Non-shipping test hooks: -ArenaFrameStats=<from>-<to> records frame times between those world seconds of the
 	 * first game world and logs average / median / 99th percentile frame and GPU times once;
 	 * -ArenaToggleFullRT=<sec>,<sec>,... flips the Full Ray Tracing setting at those world seconds (live, saved).
-	 * -ArenaExecAt=<sec>:<command>;... runs console commands at those world seconds.
+	 * -ArenaExecAt=<sec>:<command>;... (or @<file> with that) runs console commands at those world seconds.
 	 */
 	void StartTestHooks();
 }

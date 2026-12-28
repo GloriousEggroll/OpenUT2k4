@@ -227,6 +227,11 @@ public:
 	/** Export by path relative to this package ('Group.Name'), preferring ClassName. -1 if missing. */
 	int32 FindExport(const FString& RelPath, const FString& ClassName = FString());
 	TArray<int32> ExportsOfClass(std::initializer_list<const TCHAR*> ClassNames) const;
+	/**
+	 * A map's actors (export index + 1, 0: a gap) in the order in which the engine goes through them, which its Level object
+	 * begins with after its properties. OutRest stands behind them. False (OutRest.Error): there is no such list.
+	 */
+	bool ReadActors(TArray<int32>& OutActors, FConvReader& OutRest);
 	/** The only export with this name and class anywhere in the package (any group), or -1. */
 	int32 FindUniqueExport(const FString& ObjectName, const FString& ClassName) const;
 	/** (package, export index) of the object a reference points at. */

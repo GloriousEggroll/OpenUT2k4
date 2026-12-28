@@ -7,15 +7,21 @@ import time
 import numpy as np
 
 from .archive import ReadError
+from .objects import class_defaults
 from .package import ObjRef
 from .properties import Vector, Rotator
 from . import bsp
+from . import lighting
+from . import staticmesh
 from . import texture as tex
 from .gltf import GltfBuilder
 from .exporter import rot_to_deg, hsv_color, _NO_WALK
 
-DT_STATIC_MESH = 8
-SCHEMA_VERSION = 3
+DT_MESH, DT_STATIC_MESH = 2, 8
+# 4: baked light (lighting.py); 5: class PrePivot / Skins, pickup base scale, terrain layer matrix; 6: stored BSP texture coordinates;
+# 7: the items of the pickup bases; 9: the sky surfaces of levels without a sky zone; 11: cull distances; 12: "nodes" of
+# see-through BSP surfaces
+SCHEMA_VERSION = 12
 
 # Properties omitted from the per-actor "properties" dump (engine bookkeeping).
 SKIP_PROPS = {'Level', 'Region', 'PhysicsVolume', 'PathList', 'StaticMeshInstance',
@@ -45,6 +51,22 @@ def _rot_matrix(rot):
         [sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp],
         [-(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp],
     ])
+
+
+def _array_index(key):
+    """'Layers[12]' -> 12, 'Layers' -> 0."""
+    return int(key[key.index('[') + 1:-1]) if key.endswith(']') and '[' in key else 0
+
+
+def _terrain_matrix(m):
+    """World position (UE2 units) -> texture coordinates of a terrain layer: two rows of x, y, z, 1 factors, or None when
+    UnrealEd never calculated it."""
+    if not isinstance(m, dict):
+        return None
+    out = [float((m.get(p) or {}).get(a, 0.0)) for a in ('X', 'Y') for p in ('XPlane', 'YPlane', 'ZPlane', 'WPlane')]
+    if not all(math.isfinite(x) for x in out) or not any(out[i] for i in (0, 1, 2, 4, 5, 6)):
+        return None
+    return [round(x, 9) for x in out]
 
 
 # Marker kinds added in schema 2 (see MapExporter._extra_marker / _post_markers).
@@ -120,6 +142,9 @@ class MapExporter:
         self.deps = {}
         self._actor_cache = {}
         self._size_cache = {}
+        self._mesh_order = {}
+        self.light_bin = lighting.LightBin()
+        self.light_atlases = []
 
     # -- helpers ------------------------------------------------------------------
     def sv(self, v):
@@ -185,6 +210,57 @@ class MapExporter:
         chain = self.mgr.class_chain(ref.pkg, ref.index)
         return {'class': ref.name, 'path': self.ex.canon(ref), 'class_chain': chain}
 
+    def item(self, get):
+        """What a pickup shows: mesh and look by its properties (get), "spin" in degrees per second (PHYS_Rotating; nothing
+        else moves an item in UT2004), "collision": radius and half the height of its cylinder in cm. "stand_up" (turns) and
+        "locker_offset" (cm) place a weapon in a WeaponLocker."""
+        def vector(k, default, scale):
+            v = get(k)
+            v = v if isinstance(v, (tuple, list)) and len(v) == 3 else (default,) * 3
+            return [round(float(x) * scale, 6) for x in v]
+        mesh = get('StaticMesh')
+        mesh = mesh if isinstance(mesh, ObjRef) and mesh else None
+        skins = [x if isinstance(x, ObjRef) and x else None for x in get('Skins') or []]
+        for ref in [mesh] + skins:
+            if ref:
+                self.dep(ref)
+        rate = get('RotationRate')
+        spins = int(get('Physics') or 0) == 5 and rate  # PHYS_Rotating
+        out = {'static_mesh': self.ex.canon(mesh) if mesh else None,
+               'draw_scale': round(float(1.0 if get('DrawScale') is None else get('DrawScale')), 6),
+               'draw_scale3d': vector('DrawScale3D', 1.0, 1.0), 'pre_pivot': vector('PrePivot', 0.0, self.s),
+               'skins': [self.ex.canon(x) if x else None for x in skins],
+               'ambient_glow': int(get('AmbientGlow') or 0), 'unlit': bool(get('bUnlit')),
+               'cull_distance': round(float(get('CullDistance') or 0.0) * self.s, 4),
+               'spin': round(rate[1] * 360.0 / 65536.0 if spins else 0.0, 4),
+               'collision': [round(float(get(k) or 0.0) * self.s, 4) for k in ('CollisionRadius', 'CollisionHeight')]}
+        if get('LockerOffset') is not None:
+            out['stand_up'] = vector('StandUp', 0.0, 1.0)
+            out['locker_offset'] = round(float(get('LockerOffset')) * self.s, 4)
+        return out
+
+    def item_of(self, ref, weapon=False):
+        """The item of a class<Pickup>, or of the pickup class of a class<Weapon>."""
+        if ref is None or not ref:
+            return None
+        defaults = class_defaults(self.mgr, ref.pkg, ref.index)
+        if weapon:
+            return self.item_of(defaults.get('PickupClass'))
+        out = self.item(defaults.get)
+        out['class'] = ref.name
+        return out
+
+    def spiral(self, o):
+        """The effect around the item of a pickup base (an Emitter class; none when the base is hidden)."""
+        e = None if o.get('bHidden', False) else o.get('SpiralEmitter')
+        return self.ex.canon(e) if isinstance(e, ObjRef) and e else None
+
+    def is_delayed(self, o, weapon=None):
+        """The item of a pickup base only appears some time after the match has started (xPickUpBase / xWeaponBase.PostBeginPlay)."""
+        if weapon is not None and weapon and not class_defaults(self.mgr, weapon.pkg, weapon.index).get('InventoryGroup', 0):
+            return True  # (Redeemer, ion painter)
+        return bool(o.get('bDelayedSpawn', False))
+
     def tex_size(self, mpath):
         hit = self._size_cache.get(mpath)
         if hit is None:
@@ -200,6 +276,29 @@ class MapExporter:
                     pass
             self._size_cache[mpath] = hit
         return hit
+
+    def surface_tex_size(self, mpath):
+        """Size of the texture a material shows with the coordinates of the surface; None if there is more than one (Combiner)."""
+        try:
+            o = self.mgr.resolve_path(mpath) if mpath and mpath != 'None' else None
+            for _ in range(8):
+                if o is None:
+                    return None
+                if o.is_a('BitmapMaterial'):
+                    return tuple(tex.texture_size(o))
+                ref = o.get('Diffuse') if o.is_a('Shader') else o.get('Material') if o.is_a('Modifier') else None
+                o = self.mgr.resolve_path(ref.path) if ref else None
+        except Exception:
+            pass
+        return None
+
+    def may_blend(self, mpath):
+        """Whether a surface may show what is behind it: all but textures without blending."""
+        try:
+            o = self.mgr.resolve_path(mpath) if mpath and mpath != 'None' else None
+        except Exception:
+            o = None
+        return o is not None and (not o.is_a('BitmapMaterial') or bool(o.get('bAlphaTexture')))
 
     # -- level structure ----------------------------------------------------------
     def read_level(self, pkg):
@@ -294,6 +393,11 @@ class MapExporter:
         actor_idx, model_idx = self.read_level(pkg)
         actors = []
         objs = []
+        self.brightness = 1.0
+        for ai in actor_idx:
+            if ai > 0 and pkg.get_object(ai - 1).is_a('LevelInfo'):
+                self.brightness = float(pkg.get_object(ai - 1).get('Brightness', 1.0))
+                break
         for ai in actor_idx:
             try:
                 o = pkg.get_object(ai - 1)
@@ -321,7 +425,7 @@ class MapExporter:
         bsp_info = None
         if model_idx:
             try:
-                bsp_info = self.export_bsp(pkg, model_idx, out_dir)
+                bsp_info = self.export_bsp(pkg, model_idx, out_dir, any(o.is_a('SkyZoneInfo') for o in objs))
             except Exception as e:
                 ex.error('%s BSP' % map_name, e)
         timings['bsp'] = round(time.time() - t, 3)
@@ -351,11 +455,15 @@ class MapExporter:
             'level_info': info['level_info'],
             'kill_z': info['kill_z'],
             'bsp': bsp_info,
+            'lighting': {'file': 'lighting.bin', 'size': len(self.light_bin.data),
+                         'atlases': self.light_atlases},
             'markers': markers,
             'dependencies': self.deps,
             'actor_count': len(actors),
             'actors': actors,
         }
+        with open(os.path.join(out_dir, 'lighting.bin'), 'wb') as f:
+            f.write(self.light_bin.data)
         timings['total'] = round(time.time() - t0, 3)
         doc['export_stats'] = {'timings_s': timings, 'errors': len(ex.errors) - n_err0}
         ex.write_json(os.path.join(out_dir, 'map.json'), ex.jsonify(doc))
@@ -367,6 +475,12 @@ class MapExporter:
         return doc
 
     # -- actors -------------------------------------------------------------------------
+    def draw_scale(self, o):
+        if o.is_a('xPickUpBase') and not o.get('bHidden', False):
+            # (xPickUpBase.PostBeginPlay sets it back to that of the class)
+            return class_defaults(o.pkg.manager, o.pkg, o.export.class_index).get('DrawScale', 1.0)
+        return o.get('DrawScale', 1.0)
+
     def actor_record(self, o, idx):
         p = o.props
         loc = p.get('Location', Vector((0.0, 0.0, 0.0)))
@@ -382,9 +496,9 @@ class MapExporter:
             'location': self.sv(loc),
             'rotation': rot_to_deg(rot),
             'rotation_raw': list(rot),
-            'draw_scale': o.get('DrawScale', 1.0),
+            'draw_scale': self.draw_scale(o),
             'draw_scale3d': list(ds3) if not isinstance(ds3, dict) else [1.0, 1.0, 1.0],
-            'pre_pivot': self.sv(p.get('PrePivot', (0.0, 0.0, 0.0))),
+            'pre_pivot': self.sv(o.get('PrePivot', (0.0, 0.0, 0.0))),
             'draw_type': draw_type,
             'static_mesh': None,
             'tag': o.get('Tag', o.class_name),
@@ -398,11 +512,31 @@ class MapExporter:
             sm = o.get('StaticMesh')
             if sm:
                 rec['static_mesh'] = self.ex.canon(sm)
-        skins = p.get('Skins')
+        if draw_type == DT_MESH and o.get('Mesh'):
+            rec['mesh'] = self.ex.canon(o.get('Mesh'))
+        skins = o.get('Skins')  # (an empty list of its own: none, whatever the class has)
         if isinstance(skins, list) and skins:
             rec['skins'] = [self.ex.canon(s) if isinstance(s, ObjRef) and s else None for s in skins]
+        if rec['static_mesh']:
+            rec['baked_light'] = lighting.mesh_light(o, self.mesh_vertex_order, self.light_bin, self.brightness)
+            rec['ambient'] = lighting.zone_ambient(o)
+            rec['ambient_glow'] = int(o.get('AmbientGlow', 0) or 0)
+            rec['unlit'] = bool(o.get('bUnlit', False))
+            if (o.get('CullDistance', 0.0) or 0.0) > 0.0:
+                rec['cull_distance'] = round(o.get('CullDistance') * self.s, 4)
         rec['properties'] = {k: v for k, v in p.items() if k.split('[')[0] not in SKIP_PROPS}
         return rec
+
+    def mesh_vertex_order(self, mesh_obj):
+        """Vertex indices in the order of the exported mesh's primitives, and the mesh's vertex count."""
+        hit = self._mesh_order.get(mesh_obj.path)
+        if hit is None:
+            m = staticmesh.read_static_mesh(mesh_obj)
+            used = [np.unique(m['indices'][s['first_index']:s['first_index'] + 3 * s['num_faces']])
+                    for s in m['sections'] if s['num_faces']]
+            order = np.concatenate(used) if used else np.zeros(0, np.int64)
+            hit = self._mesh_order[mesh_obj.path] = (order, len(m['positions']))
+        return hit
 
     # -- markers -------------------------------------------------------------------------
     def markers(self, objs, actors):
@@ -447,30 +581,39 @@ class MapExporter:
             wt = p.get('WeaponType')
             m['weapon_bases'].append(self._base(
                 rec, weapon_class=self.class_ref_info(wt) if wt else None,
-                weapon_class_property='WeaponType'))
+                weapon_class_property='WeaponType', item=self.item_of(wt, True),
+                spawn_height=round(float(o.get('SpawnHeight', 50.0)) * self.s, 4), spiral=self.spiral(o),
+                delayed=self.is_delayed(o, wt)))
         elif is_a('WeaponLocker'):
             ws = []
             for w in p.get('Weapons', []) or []:
                 if isinstance(w, dict):
                     ws.append({'weapon_class': self.class_ref_info(w.get('WeaponClass')),
-                               'extra_ammo': w.get('ExtraAmmo', 0)})
+                               'extra_ammo': w.get('ExtraAmmo', 0),
+                               'item': self.item_of(w.get('WeaponClass'), True)})
             m['weapon_lockers'].append(self._base(rec, weapons=ws, weapon_class_property='Weapons[].WeaponClass'))
         elif is_a('WildCardBase'):
-            cls = [self.class_ref_info(v) for k, v in sorted(p.items())
-                   if k.split('[')[0] == 'PickupClasses' and isinstance(v, ObjRef) and v]
+            refs = [v for k, v in sorted(p.items())
+                    if k.split('[')[0] == 'PickupClasses' and isinstance(v, ObjRef) and v]
+            cls = [self.class_ref_info(v) for v in refs]
             m['pickup_bases'].append(self._base(
                 rec, powerup=None, kind='wildcard', pickup_classes=cls,
-                powerup_property='PickupClasses[]'))
+                powerup_property='PickupClasses[]', items=[self.item_of(v) for v in refs],
+                spawn_height=round(float(o.get('SpawnHeight', 50.0)) * self.s, 4), spiral=self.spiral(o),
+                delayed=self.is_delayed(o)))
         elif is_a('xPickUpBase'):
             pu = o.get('PowerUp')
             info = self.class_ref_info(pu) if pu else None
             m['pickup_bases'].append(self._base(
                 rec, powerup=info, kind=pickup_kind(info['class_chain']) if info else 'none',
-                powerup_property='PowerUp'))
+                powerup_property='PowerUp', item=self.item_of(pu),
+                spawn_height=round(float(o.get('SpawnHeight', 50.0)) * self.s, 4), spiral=self.spiral(o),
+                delayed=self.is_delayed(o)))
         elif is_a('Pickup'):
             m['pickups'].append(self._base(
                 rec, kind=pickup_kind(o.class_chain),
-                inventory_type=self.ex.canon(o.get('InventoryType')) if o.get('InventoryType') else None))
+                inventory_type=self.ex.canon(o.get('InventoryType')) if o.get('InventoryType') else None,
+                item=self.item(o.get)))
         elif is_a('JumpPad'):
             tgt = p.get('JumpTarget')
             jv = o.get('JumpVelocity', (0.0, 0.0, 0.0))
@@ -485,7 +628,9 @@ class MapExporter:
         elif is_a('CTFBase'):
             cn = o.class_name.lower()
             team = 0 if 'red' in cn else 1 if 'blue' in cn else o.get('DefenderTeamIndex', 0)
-            m['flag_bases'].append(self._base(rec, team=team))
+            m['flag_bases'].append(self._base(
+                rec, team=team, draw_scale=o.get('DrawScale', 1.2), ambient_glow=o.get('AmbientGlow', 0),
+                unlit=bool(o.get('bUnlit', False))))
         elif is_a('xBombSpawn'):
             m['bomb_spawns'].append(self._base(rec))
         elif is_a('xBombDelivery'):
@@ -852,12 +997,16 @@ class MapExporter:
         p = o.props
         hm = p.get('TerrainMap')
         layers = []
-        for k, v in sorted(p.items()):
+        for k, v in sorted(p.items(), key=lambda kv: _array_index(kv[0])):
             if k.split('[')[0] == 'Layers' and isinstance(v, dict) and v.get('Texture'):
-                layers.append({
-                    'texture': self.ex.canon(v['Texture']),
+                layer = {
+                    'index': _array_index(k), 'texture': self.ex.canon(v['Texture']),
                     'alpha_map': self.ex.canon(v['AlphaMap']) if v.get('AlphaMap') else None,
-                    'u_scale': v.get('UScale', 1.0), 'v_scale': v.get('VScale', 1.0)})
+                    'u_scale': v.get('UScale', 1.0), 'v_scale': v.get('VScale', 1.0)}
+                m = _terrain_matrix(v.get('TerrainMatrix'))
+                if m:
+                    layer['matrix'] = m
+                layers.append(layer)
         if hm:
             self.dep(hm)
         sc = o.get('TerrainScale', (64.0, 64.0, 64.0))
@@ -865,6 +1014,7 @@ class MapExporter:
             rec, heightmap=self.ex.canon(hm) if hm else None,
             heightmap_file=self.ex.file_for(self.ex.canon(hm), 'textures') if hm else None,
             terrain_scale=self.sv(sc), terrain_scale_raw=list(sc), layers=layers,
+            baked_light=lighting.terrain_light(o, self.light_bin), ambient=lighting.zone_ambient(o),
             note='UE2 terrain: vertex(x,y) = location + ((x - W/2) * sx, (y - H/2) * sy, '
                  '(h - 32768) * sz / 256); heightmap is a 16-bit PNG')
 
@@ -908,9 +1058,10 @@ class MapExporter:
         return {'summary': summary, 'level_info': level, 'kill_z': kill_z}
 
     # -- BSP ---------------------------------------------------------------------------------
-    def export_bsp(self, pkg, model_idx, out_dir):
+    def export_bsp(self, pkg, model_idx, out_dir, has_sky=True):
         mo = pkg.get_object(model_idx - 1)
-        model = bsp.read_model(mo)
+        model = bsp.read_model(mo, self.light_bin)
+        self.light_atlases = model['atlases']
 
         def surf_mat(idx):
             if idx == 0:
@@ -919,7 +1070,7 @@ class MapExporter:
             self.dep(ref)
             return self.ex.canon(ref)
 
-        prims, skipped = bsp.triangulate(model, surf_mat, self.tex_size, self.s)
+        prims, skipped = bsp.triangulate(model, surf_mat, self.tex_size, self.s, has_sky, self.surface_tex_size, self.may_blend)
         gb = GltfBuilder(self.s)
         gb.add_primitive_list('BSP_' + pkg.name, prims)
         path = os.path.join(out_dir, 'bsp.gltf')
@@ -931,8 +1082,8 @@ class MapExporter:
             'primitives': len(prims), 'nodes': int(len(model['node_vpool'])),
             'surfaces': len(model['surfs']), 'skipped_nodes': skipped,
             'materials': sorted({p['material'] for p in prims}),
-            'uv_note': 'u = dot(P - pBase, TextureU) / USize, v = dot(P - pBase, TextureV) / VSize '
-                       '(UE2 surfaces carry no PanU/PanV; panning is baked into pBase)',
+            'uv_note': 'as stored in the render sections; without them u = dot(P - pBase, TextureU) / USize, '
+                       'v = dot(P - pBase, TextureV) / VSize',
         }
 
 

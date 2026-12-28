@@ -3,10 +3,14 @@
 #include "ArenaArt.h"
 #include "ArenaArtFX.h"
 #include "ArenaArtHUD.h"
+#include "ArenaCanvasBlend.h"
+#include "ArenaWeaponAnimInstance.h"
+#include "ArenaProjectileLook.h"
 #include "ArenaAssets.h"
 #include "ArenaBotController.h"
 #include "ArenaCarryable.h"
 #include "ArenaCharacter.h"
+#include "ArenaEmitters.h"
 #include "ArenaFlag.h"
 #include "ArenaGameMode.h"
 #include "ArenaGameRules.h"
@@ -14,6 +18,8 @@
 #include "ArenaMover.h"
 #include "ArenaONS_Vehicle.h"
 #include "ArenaPlayerState.h"
+#include "ArenaScriptEffects.h"
+#include "ArenaSounds.h"
 #include "ArenaTypes.h"
 #include "ArenaWorldZones.h"
 #include "CanvasItem.h"
@@ -49,20 +55,18 @@ namespace ArenaTranslocatorLocal
 	using namespace ArenaTranslocator;
 	constexpr float UU = 2.f;
 
-	// stock sounds (TransFire.TransFireSound / RecallFireSound, TransRecall.TransFailedSound, TransLauncher.SelectSound,
-	// TransBeacon.ImpactSound / AmbientSound)
-	const TCHAR* const FireSound = TEXT("Sounds/WeaponSounds/BaseFiringSounds_BTranslocatorFire");
-	const TCHAR* const RecallSound = TEXT("Sounds/WeaponSounds/BaseGunTech_BTranslocatorModuleRegeneration");
+	// stock sounds (TransFire.TransFireSound / RecallFireSound, TransRecall.TransFailedSound, TransBeacon.ImpactSound /
+	// AmbientSound)
+	const TCHAR* const FireSound = TEXT("Sounds/WeaponSounds/Translocator_TranslocatorFire");
+	const TCHAR* const RecallSound = TEXT("Sounds/WeaponSounds/Translocator_TranslocatorModuleRegeneration");
 	const TCHAR* const FailedSound = TEXT("Sounds/WeaponSounds/BaseGunTech_BSeekLost1");
-	const TCHAR* const SelectSound = TEXT("Sounds/WeaponSounds/Misc_translocator_change");
 	const TCHAR* const ImpactSound = TEXT("Sounds/WeaponSounds/PGrenFloor1_P1GrenFloor1");
-	const TCHAR* const AmbientSoundPath = TEXT("Sounds/WeaponSounds/Misc_redeemer_flight");
 
-	void PlaySound2D(const AActor* At, const TCHAR* Path, float Volume = 1.f)
+	void PlayArtSound(const AActor* At, const TCHAR* Path, const ArenaSounds::FVoice& Voice, float Volume = ArenaSounds::DefaultVolume)
 	{
 		if (USoundBase* S = At ? ArenaArt::LoadOneShotSound(Path) : nullptr)
 		{
-			UGameplayStatics::PlaySoundAtLocation(At, S, At->GetActorLocation(), Volume);
+			ArenaSounds::Play(At->GetWorld(), S, At->GetActorLocation(), Volume, ArenaSounds::DefaultRadius, 1.f, false, Voice);
 		}
 	}
 
@@ -105,16 +109,10 @@ namespace ArenaTranslocatorLocal
 		return GM && GM->IsTeamGame() && GM->AreOnSameTeam(A, B);
 	}
 
-	FLinearColor TeamTrailColor(int32 Team)
+	/** TransFire.SpawnProjectile. */
+	FString ClassOfDisc(int32 Team)
 	{
-		// TransTrail (blue) / TransTrailRed mColorRange
-		return Team == 0 ? FLinearColor(FColor(180, 10, 10)) : FLinearColor(FColor(80, 150, 255));
-	}
-
-	FLinearColor TeamFlareColor(int32 Team)
-	{
-		// TransFlareRed / TransFlareBlue mColorRange
-		return Team == 0 ? FLinearColor(FColor(200, 50, 50)) : FLinearColor(FColor(50, 50, 200));
+		return Team == 0 ? TEXT("XWeapons.RedBeacon") : Team == 1 ? TEXT("XWeapons.BlueBeacon") : TEXT("XWeapons.TransBeacon");
 	}
 
 	/** Pawns in the world that block translocation / can be telefragged. */
@@ -209,49 +207,14 @@ namespace ArenaTranslocatorLocal
 		return false;
 	}
 
-	/**
-	 * TransRecall.TransMaterials: Instigator.SetOverlayMaterial(PlayerTransRed / PlayerTrans, 1 s): the panning cell
-	 * texture (TexScaler 0.5 -> 2 tiles, TexPanner 0.2 at 45 degrees) drawn additively over the player model.
-	 */
+	/** TransRecall.TransMaterials: Instigator.SetOverlayMaterial(TransMaterials[Team], 1.0, false). */
 	void ApplyTransOverlay(AArenaCharacter* C, int32 Team)
 	{
-		USkeletalMeshComponent* Mesh = C ? C->GetMesh() : nullptr;
-		if (!Mesh || !Mesh->GetSkeletalMeshAsset() || !Mesh->IsVisible())
+		if (C)
 		{
-			return;
+			C->SetOverlay(Team == 1 ? TEXT("XGameShaders.PlayerShaders.PlayerTrans") : TEXT("XGameShaders.PlayerShaders.PlayerTransRed"), 1.f);
+			ArenaTranslocator::Stats().Overlays++;
 		}
-		const TCHAR* Tex = Team == 1 ? TEXT("Textures/XGameShaders/PlayerShaders_TransPlayerCell") : TEXT("Textures/XGameShaders/PlayerShaders_TransPlayerCellRed");
-		UMaterialInstanceDynamic* MID = ArenaArtFX::MakeMaterial(Mesh, Tex, ArenaArtFX::EBlend::Additive, FLinearColor::White, 1.5f);
-		if (!MID)
-		{
-			return;
-		}
-		MID->SetScalarParameterValue(TEXT("TileU"), 2.f);
-		MID->SetScalarParameterValue(TEXT("TileV"), 2.f);
-		MID->SetScalarParameterValue(TEXT("PanU"), 0.2f * 0.7071f);
-		MID->SetScalarParameterValue(TEXT("PanV"), 0.2f * 0.7071f);
-		UMaterialInterface* Previous = Mesh->GetOverlayMaterial();
-		if (Cast<UMaterialInstanceDynamic>(Previous) && Previous->GetName().StartsWith(TEXT("TransOverlay")))
-		{
-			Previous = nullptr;
-		}
-		MID->Rename(*MakeUniqueObjectName(Mesh, UMaterialInstanceDynamic::StaticClass(), TEXT("TransOverlay")).ToString());
-		Mesh->SetOverlayMaterial(MID);
-		TWeakObjectPtr<USkeletalMeshComponent> WeakMesh = Mesh;
-		TWeakObjectPtr<UMaterialInterface> WeakPrev = Previous;
-		TWeakObjectPtr<UMaterialInstanceDynamic> WeakMID = MID;
-		FTimerHandle H;
-		C->GetWorldTimerManager().SetTimer(H, FTimerDelegate::CreateLambda([WeakMesh, WeakPrev, WeakMID]()
-		{
-			if (USkeletalMeshComponent* M = WeakMesh.Get())
-			{
-				if (M->GetOverlayMaterial() == WeakMID.Get())
-				{
-					M->SetOverlayMaterial(WeakPrev.Get());
-				}
-			}
-		}), 1.f, false);
-		ArenaTranslocator::Stats().Overlays++;
 	}
 
 	/** Pawn.SetLocation for the translocating pawn (FarMoveActor with FindSpot): moves it when it fits. */
@@ -304,6 +267,11 @@ float ArenaTranslocator::GravityZAt(const UWorld* World, const FVector& Location
 	return World->GetGravityZ() * ArenaTuning::GravityScale;
 }
 
+float ArenaTranslocator::BeaconGravityZAt(const UWorld* World, const FVector& Location)
+{
+	return GravityZAt(World, Location) * (ArenaTuning::BounceGravityScale / ArenaTuning::GravityScale);
+}
+
 FVector ArenaTranslocator::AdjustToss(float TSpeed, const FVector& Start, const FVector& End, float GravityZ, bool bNormalize)
 {
 	// UE2 native Controller.AdjustToss: horizontal speed TSpeed, the vertical part that arrives at End's height
@@ -324,11 +292,27 @@ FVector ArenaTranslocator::AdjustToss(float TSpeed, const FVector& Start, const 
 	return Vel;
 }
 
+void ArenaTranslocator::CalcDiscCamera(const AActor& Disc, FMinimalViewInfo& OutResult)
+{
+	// its place, its CollisionHeight higher, and the rotation of the player's controller
+	const APlayerController* PC = Disc.GetWorld()->GetFirstPlayerController();
+	const AArenaCharacter* Char = PC ? Cast<AArenaCharacter>(PC->GetPawn()) : nullptr;
+	OutResult.Location = Disc.GetActorLocation() + FVector(0.0, 0.0, BeaconRadiusUU * UU);
+	OutResult.Rotation = PC ? PC->GetControlRotation() : Disc.GetActorRotation();
+	if (Char && Char->Camera)
+	{
+		OutResult.FOV = Char->Camera->FieldOfView;
+		OutResult.AspectRatio = Char->Camera->AspectRatio;
+		OutResult.bConstrainAspectRatio = false;
+	}
+}
+
 void ArenaTranslocator::DrawCameraOverlay(const FArenaDraw& D, const APlayerController* PC)
 {
-	const AArenaTransBeacon* B = PC ? Cast<AArenaTransBeacon>(PC->GetViewTarget()) : nullptr;
+	const AArenaCharacter* Owner = PC ? Cast<AArenaCharacter>(PC->GetPawn()) : nullptr;
+	const AWeap_Translocator* Launcher = Owner ? Cast<AWeap_Translocator>(Owner->GetCurrentWeapon()) : nullptr;
 	UCanvas* Canvas = D.Canvas;
-	if (!B || !Canvas)
+	if (!Launcher || !Launcher->IsViewingBeacon() || !Canvas)
 	{
 		return;
 	}
@@ -336,37 +320,24 @@ void ArenaTranslocator::DrawCameraOverlay(const FArenaDraw& D, const APlayerCont
 	const float H = Canvas->ClipY;
 	// TransLauncher.RenderOverlays: XGameShaders.ZoomFX.TransCamFB (FinalBlend modulate) over the whole screen, then
 	// ScreenNoiseFB (darken) brighter the further the beacon is from its owner (DrawColor 20..255 over MaxCamDist)
-	auto Tile = [Canvas, W, H](const TCHAR* Path, ESimpleElementBlendMode Blend, const FLinearColor& Color, float UV)
+	auto Tile = [Canvas, W, H](const TCHAR* Path, ArenaCanvasBlend::EBlend Blend, uint8 Color, const FVector2D& UV, double Extent)
 	{
-		UTexture2D* Tex = ArenaArtHUD::GetTexture(Path);
-		if (!Tex || !Tex->GetResource())
+		if (UTexture2D* Tex = ArenaArtHUD::GetTexture(Path); Tex && Tex->GetResource())
 		{
-			return false;
+			FCanvasTileItem Item(FVector2D::ZeroVector, Tex->GetResource(), FVector2D(W, H), UV, UV + FVector2D(Extent, Extent),
+				FLinearColor::White);
+			ArenaCanvasBlend::Set(Item, Blend, Tex, FColor(Color, Color, Color));
+			Canvas->DrawItem(Item);
 		}
-		FCanvasTileItem Item(FVector2D::ZeroVector, Tex->GetResource(), FVector2D(W, H), FVector2D::ZeroVector, FVector2D(UV, UV), Color);
-		Item.BlendMode = Blend;
-		Canvas->DrawItem(Item);
-		return true;
 	};
-	Tile(TEXT("Textures/XGameShaders/ZoomFX_transcamera"), SE_BLEND_Modulate, FLinearColor::White, 1.f);
-	const AArenaCharacter* Owner = B->GetBeaconOwner();
-	const float Dist = Owner ? FVector::Dist(B->GetActorLocation(), Owner->GetActorLocation()) : 0.f;
+	Tile(TEXT("Textures/XGameShaders/ZoomFX_transcamera"), ArenaCanvasBlend::EBlend::Modulate, 255, FVector2D::ZeroVector, 1.0);
+	const float Dist = FVector::Dist(Launcher->GetDisc()->GetActorLocation(), Owner->GetActorLocation());
 	float Clr = Dist > MaxCamDistUU * UU ? 255.f : Dist / (MaxCamDistUU * UU) * 255.f;
 	Clr = float(FMath::Clamp(int32(Clr), 20, 255));
-	// FB_Darken (dest * (1 - src)): the noise drawn translucent black with its strength as alpha
-	const float Noise = Clr / 255.f;
-	const float Pan = FMath::Fmod(float(B->GetWorld()->GetTimeSeconds()) * 7.3f, 1.f);
-	UTexture2D* NoiseTex = ArenaArtHUD::GetTexture(TEXT("Textures/XGameShaders/ZoomFX_ScreenNoise"));
-	if (NoiseTex && NoiseTex->GetResource())
-	{
-		FCanvasTileItem Item(FVector2D::ZeroVector, NoiseTex->GetResource(), FVector2D(W, H), FVector2D(Pan, 1.f - Pan),
-			FVector2D(Pan + W / 128.f * 0.25f, 1.f - Pan + H / 128.f * 0.25f), FLinearColor(Noise, Noise, Noise, 1.f));
-		Item.BlendMode = SE_BLEND_Additive;
-		Canvas->DrawItem(Item);
-		FCanvasTileItem Dark(FVector2D::ZeroVector, GWhiteTexture, FVector2D(W, H), FLinearColor(0.f, 0.f, 0.f, Noise * 0.35f));
-		Dark.BlendMode = SE_BLEND_Translucent;
-		Canvas->DrawItem(Dark);
-	}
+	// ScreenNoisePan: 10 a second in the direction yaw 8000, modulo 8; the 128 texels lie on the screen four times each way
+	const double Way = FMath::DegreesToRadians(8000.0 * 360.0 / 65536.0), Run = 10.0 * PC->GetWorld()->GetTimeSeconds();
+	Tile(TEXT("Textures/XGameShaders/ZoomFX_ScreenNoise"), ArenaCanvasBlend::EBlend::Darken, uint8(Clr),
+		FVector2D(FMath::Fmod(Run * FMath::Cos(Way), 8.0), FMath::Fmod(Run * FMath::Sin(Way), 8.0)), 4.0);
 }
 
 // =================================================================================================
@@ -423,10 +394,6 @@ void AWeap_Translocator::BuildViewModel()
 void AWeap_Translocator::Equip()
 {
 	Super::Equip();
-	if (ArenaOwner && ArenaOwner->IsPlayerControlled())
-	{
-		PlayOwnerSound(ArenaOwner, SelectSound);
-	}
 	AppliedSkinTeam = -100;
 	ApplyTeamSkin();
 }
@@ -482,7 +449,14 @@ void AWeap_Translocator::StopFire(uint8 Mode)
 
 void AWeap_Translocator::Tick(float DeltaSeconds)
 {
+	// (a press throws once, below: what is held down is no shot of the base class's)
+	const bool bHeld[2] = { bFireHeld[0], bFireHeld[1] };
+	bFireHeld[0] = bFireHeld[1] = false;
 	Super::Tick(DeltaSeconds);
+	for (int32 M = 0; M < 2; ++M)
+	{
+		bFireHeld[M] = bHeld[M] && bEquipped;
+	}
 	if (!ArenaOwner)
 	{
 		return;
@@ -570,10 +544,37 @@ void AWeap_Translocator::Tick(float DeltaSeconds)
 		ApplyTeamSkin();
 	}
 	// the beacon camera ends with the beacon
-	if (IsViewingBeacon() && !Beacon.IsValid())
+	if (bViewsDisc && !IsViewingBeacon())
 	{
 		ViewPlayer();
 	}
+	TurnDisc(DeltaSeconds);
+}
+
+void AWeap_Translocator::TurnDisc(float DeltaSeconds)
+{
+	// TransLauncher.RenderOverlays: TranslocRot.Yaw += 120000 a second, SetBoneRotation('Beacon'), SetBoneScale(0, 0 or 1, 'Beacon')
+	auto* Player = ViewMesh ? Cast<UArenaWeaponAnimInstance>(ViewMesh->GetSingleNodeInstance()) : nullptr;
+	const FName Bone = Player ? ViewMesh->GetSocketBoneName(TEXT("Beacon")) : NAME_None;
+	if (Bone.IsNone())
+	{
+		return;
+	}
+	const bool bOut = NetState.bValid ? NetState.bBeaconOut : Beacon.IsValid();
+	if (bOut != ViewMesh->IsBoneHiddenByName(Bone))
+	{
+		if (bOut)
+		{
+			ViewMesh->HideBoneByName(Bone, PBO_None);
+		}
+		else
+		{
+			ViewMesh->UnHideBoneByName(Bone);
+		}
+	}
+	DiscYaw = FMath::Fmod(DiscYaw + 120000.f * 360.f / 65536.f * DeltaSeconds, 360.f);
+	Player->Turns.Reset();
+	Player->Turns.Emplace(Bone, FRotator(0.0, DiscYaw, 0.0).Quaternion().Inverse());
 }
 
 void AWeap_Translocator::NetFireHeldChanged(uint8 Mode, bool bHeld)
@@ -601,14 +602,14 @@ void AWeap_Translocator::PlayNetTransFire(uint8 Mode)
 		}
 		if (NetState.bBeaconOut)
 		{
-			PlaySound2D(ArenaOwner, RecallSound); // TransFire.SpawnProjectile with a beacon out: recall
+			PlayArtSound(ArenaOwner, RecallSound, GetVoice(ArenaSounds::ESlot::Interact)); // TransFire.SpawnProjectile with a beacon out: recall
 		}
 		else
 		{
-			PlaySound2D(ArenaOwner, FireSound);
+			PlayArtSound(ArenaOwner, FireSound, GetVoice(ArenaSounds::ESlot::Interact));
 			if (ViewMesh && Art && bViewShown && Art->FireAnim[0])
 			{
-				PlayViewAnim(Art->FireAnim[0], false, 0.f, 0.f);
+				PlayViewAnim(Art->FireAnim[0], false, 0.f, 0.f, Art->ShotRate[0], Art->ShotTween[0]);
 			}
 		}
 	}
@@ -713,7 +714,7 @@ bool AWeap_Translocator::ThrowOrRecall()
 		}
 		B->Destroy();
 		Beacon.Reset();
-		PlaySound2D(ArenaOwner, RecallSound);
+		PlayArtSound(ArenaOwner, RecallSound, GetVoice(ArenaSounds::ESlot::Interact));
 		return true;
 	}
 	// ProjectileFire.DoFireEffect: start at ProjSpawnOffset from the eye (pulled back from walls), TransFire.AdjustAim:
@@ -738,12 +739,12 @@ bool AWeap_Translocator::ThrowOrRecall()
 	NewBeacon->Launch(this, ArenaOwner, AimDir);
 	Beacon = NewBeacon;
 	UE_LOG(LogOpenUT2k4, Log, TEXT("Translocator: %s threw the beacon (charge %.2f)"), *ArenaOwner->GetName(), AmmoChargeF);
-	PlaySound2D(ArenaOwner, FireSound);
+	PlayArtSound(ArenaOwner, FireSound, GetVoice(ArenaSounds::ESlot::Interact));
 	ArenaTranslocator::Stats().Throws++;
 	// TransFire.PlayFiring: the fire animation only for the throw
 	if (ViewMesh && Art && bViewShown && Art->FireAnim[0])
 	{
-		PlayViewAnim(Art->FireAnim[0], false, 0.f, 0.f);
+		PlayViewAnim(Art->FireAnim[0], false, 0.f, 0.f, Art->ShotRate[0], Art->ShotTween[0]);
 	}
 	ArenaOwner->NotifyWeaponFired(0);
 	return true;
@@ -956,11 +957,9 @@ bool AWeap_Translocator::DoTranslocate(AArenaTransBeacon* B)
 		ReduceAmmo();
 		NumTranslocations++;
 		ArenaTranslocator::Stats().Translocations++;
-		const int32 Team = TeamOf(Me);
-		// xPawn.DoTranslocateOut at the old spot, PlayTeleportEffect at the new one
-		AArenaTransEffect::Spawn(World, PrevLocation, Team, true);
-		AArenaTransEffect::Spawn(World, Me->GetActorLocation() + FVector(0.f, 0.f, 0.75f * MyHeight), Team, false);
-		ApplyTransOverlay(Me, Team);
+		Me->ShowDeparture(PrevLocation);
+		ApplyTransOverlay(Me, TeamOf(Me));
+		Me->ShowArrival(false);
 		// the horizontal velocity is kept up to GroundSpeed; bots fall straight down at 150 UU/s
 		UCharacterMovementComponent* CMC = Me->GetCharacterMovement();
 		FVector Vel = MyVel;
@@ -1012,40 +1011,79 @@ bool AWeap_Translocator::DoTranslocate(AArenaTransBeacon* B)
 	return bMoved;
 }
 
+FRotator AWeap_Translocator::GetDiscRotation() const
+{
+	const AActor* Disc = GetDisc();
+	const UArenaProjectileLook* Look = GetDiscLook();
+	return Look ? Look->GetTurn() : Disc ? Disc->GetActorRotation() : FRotator::ZeroRotator;
+}
+
+void AWeap_Translocator::SetDiscRotation(const FRotator& Rotation)
+{
+	if (UArenaProjectileLook* Look = GetDiscLook())
+	{
+		Look->SetTurn(Rotation);
+	}
+	else if (AActor* Disc = GetDisc())
+	{
+		Disc->SetActorRotation(Rotation);
+	}
+}
+
+void AWeap_Translocator::SetDiscVolume(int32 Volume)
+{
+	if (UArenaProjectileLook* Look = GetDiscLook())
+	{
+		Look->SetSoundVolume(Volume);
+	}
+}
+
+UArenaProjectileLook* AWeap_Translocator::GetDiscLook() const
+{
+	const AActor* Disc = GetDisc();
+	return Disc ? Disc->FindComponentByClass<UArenaProjectileLook>() : nullptr;
+}
+
+AActor* AWeap_Translocator::GetDisc() const
+{
+	return NetState.bValid ? NetState.Beacon.Get() : Beacon.Get();
+}
+
 bool AWeap_Translocator::IsViewingBeacon() const
 {
 	const APlayerController* PC = ArenaOwner ? Cast<APlayerController>(ArenaOwner->GetController()) : nullptr;
-	return PC && Beacon.IsValid() && PC->GetViewTarget() == Beacon.Get();
+	const AActor* Disc = GetDisc();
+	return PC && Disc && PC->GetViewTarget() == Disc;
 }
 
 void AWeap_Translocator::ViewCamera()
 {
 	APlayerController* PC = ArenaOwner ? Cast<APlayerController>(ArenaOwner->GetController()) : nullptr;
-	AArenaTransBeacon* B = Beacon.Get();
-	if (PC && B)
+	if (AActor* Disc = GetDisc(); PC && Disc)
 	{
-		PC->SetViewTarget(B);
-		B->SetCameraView(true);
+		bViewsDisc = true;
+		PC->SetViewTarget(Disc);
+		PC->SetControlRotation(GetDiscRotation());
+		SetDiscVolume(40); // (ViewBeaconVolume)
 	}
 }
 
 void AWeap_Translocator::ViewPlayer()
 {
 	APlayerController* PC = ArenaOwner ? Cast<APlayerController>(ArenaOwner->GetController()) : nullptr;
-	if (PC && Cast<AArenaTransBeacon>(PC->GetViewTarget()))
+	if (PC && bViewsDisc)
 	{
-		if (AArenaTransBeacon* B = Cast<AArenaTransBeacon>(PC->GetViewTarget()))
-		{
-			B->SetCameraView(false);
-		}
+		SetDiscRotation(PC->GetControlRotation());
+		SetDiscVolume(-1);
 		PC->SetViewTarget(ArenaOwner);
 	}
+	bViewsDisc = false;
 }
 
 void AWeap_Translocator::Reselect()
 {
 	// TransLauncher.Reselect: no beacon or already looking through it -> the player's view, else the beacon's
-	if (!Beacon.IsValid() || IsViewingBeacon())
+	if (!GetDisc() || IsViewingBeacon())
 	{
 		ViewPlayer();
 	}
@@ -1082,11 +1120,11 @@ AArenaTransBeacon* AWeap_Translocator::BotThrow(const FVector& TargetLoc, AActor
 	{
 		return nullptr;
 	}
-	const FVector Vel = ArenaTranslocator::AdjustToss(ArenaTranslocator::BeaconSpeedUU * UU, Start, TargetLoc, ArenaTranslocator::GravityZAt(World, Start), false);
+	const FVector Vel = ArenaTranslocator::AdjustToss(ArenaTranslocator::BeaconSpeedUU * UU, Start, TargetLoc, ArenaTranslocator::BeaconGravityZAt(World, Start), false);
 	NewBeacon->Launch(this, ArenaOwner, Vel.GetSafeNormal(), Vel);
 	Beacon = NewBeacon;
 	NewBeacon->SetTranslocationTarget(MonitorTarget, InMonitorLoc, InMonitorRadius, InMonitorHeight, bGameObjectTarget, bBotPreparing);
-	PlaySound2D(ArenaOwner, FireSound);
+	PlayArtSound(ArenaOwner, FireSound, GetVoice(ArenaSounds::ESlot::Interact));
 	ArenaOwner->NotifyWeaponFired(0);
 	ArenaTranslocator::Stats().BotThrows++;
 	ArenaTranslocator::Stats().Throws++;
@@ -1124,11 +1162,6 @@ AArenaTransBeacon::AArenaTransBeacon()
 	Collision->SetCanEverAffectNavigation(false);
 	Collision->SetShouldUpdatePhysicsVolume(false);
 	RootComponent = Collision;
-	Light = CreateDefaultSubobject<UPointLightComponent>(TEXT("Light"));
-	Light->SetupAttachment(Collision);
-	Light->SetIntensity(300.f);
-	Light->SetAttenuationRadius(140.f);
-	Light->SetCastShadows(false);
 	SetCanBeDamaged(true);
 	// weapon traces only hit actors carrying the shootable tag (ArenaWeaponActors)
 	Tags.Add(FName(TEXT("ArenaShootable")));
@@ -1141,7 +1174,6 @@ void AArenaTransBeacon::Launch(AWeap_Translocator* InLauncher, AArenaCharacter* 
 	OwnerPawn = InOwner;
 	OwnerController = InOwner ? InOwner->GetController() : nullptr;
 	Team = TeamOf(InOwner);
-	TeamColor = TeamTrailColor(Team);
 	// TransBeacon.PostBeginPlay: Velocity = Speed x Vector(Rotation) (bHighBeaconTrajectory off), rotation yaw only
 	Velocity = InVelocity.IsNearlyZero() ? Dir.GetSafeNormal() * ArenaTranslocator::BeaconSpeedUU * UU : InVelocity;
 	SetActorRotation(FRotator(0.f, Dir.Rotation().Yaw, 0.f));
@@ -1154,47 +1186,42 @@ void AArenaTransBeacon::Launch(AWeap_Translocator* InLauncher, AArenaCharacter* 
 		// Projectile.Instigator: no touch with the owner until the first bounce
 		Collision->IgnoreActorWhenMoving(InOwner, true);
 	}
-	// the puck: WeaponStaticMesh.NEWTranslocatorPUCK, DrawScale 0.35, PrePivot (0, 0, 25) UU
-	if (UStaticMesh* M = ArenaArt::Load<UStaticMesh>(TEXT("StaticMeshes/WeaponStaticMesh/NEWTranslocatorPUCK")))
+	UArenaProjectileLook::FShot Shot;
+	Shot.From = InOwner;
+	Shot.Team = Team;
+	Shot.bOwn = InOwner && InOwner->IsPlayerControlled() && InOwner->IsLocallyControlled();
+	Look = UArenaProjectileLook::Create(*this, ClassOfDisc(Team), Shot);
+	if (!Look)
 	{
-		Mesh = NewObject<UStaticMeshComponent>(this, TEXT("Puck"));
-		Mesh->SetStaticMesh(M);
-		Mesh->SetupAttachment(Collision);
-		Mesh->SetRelativeScale3D(FVector(0.35f));
-		Mesh->SetRelativeLocation(FVector(0.f, 0.f, -25.f * UU * 0.35f));
-		Mesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-		Mesh->SetCastShadow(true);
-		Mesh->RegisterComponent();
-	}
-	else
-	{
-		Mesh = NewObject<UStaticMeshComponent>(this, TEXT("Puck"));
-		Mesh->SetStaticMesh(ArenaAssets::Cylinder());
-		Mesh->SetupAttachment(Collision);
-		Mesh->SetRelativeScale3D(FVector(0.4f, 0.4f, 0.1f));
-		Mesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-		if (UMaterialInstanceDynamic* MID = ArenaAssets::MakeGlow(this, TeamColor, 3.f, 1.f))
+		UStaticMeshComponent* Puck = NewObject<UStaticMeshComponent>(this, TEXT("Puck"));
+		Puck->SetStaticMesh(ArenaAssets::Cylinder());
+		Puck->SetupAttachment(Collision);
+		Puck->SetRelativeScale3D(FVector(0.4f, 0.4f, 0.1f));
+		Puck->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		if (UMaterialInstanceDynamic* MID = ArenaAssets::MakeGlow(this, Team == 0 ? FLinearColor(1.f, 0.1f, 0.1f) : FLinearColor(0.3f, 0.6f, 1.f), 3.f, 1.f))
 		{
-			Mesh->SetMaterial(0, MID);
+			Puck->SetMaterial(0, MID);
 		}
-		Mesh->RegisterComponent();
-	}
-	Light->SetLightColor(TeamColor);
-	// AmbientSound redeemer_flight, SoundVolume 250, SoundRadius 7 (heard close by; ViewBeaconVolume 40 in the camera)
-	if (USoundBase* S = ArenaArt::LoadOneShotSound(AmbientSoundPath))
-	{
-		Ambient = UGameplayStatics::SpawnSoundAttached(S, Collision, NAME_None, FVector::ZeroVector, EAttachLocation::KeepRelativeOffset, true,
-			250.f / 255.f * 0.5f, 1.f, 0.f, nullptr, nullptr, true);
+		Puck->RegisterComponent();
 	}
 	UE_LOG(LogOpenUT2k4, Verbose, TEXT("Translocator: beacon thrown at %s, %.0f cm/s"), *Velocity.ToCompactString(), Velocity.Size());
 }
 
-void AArenaTransBeacon::SetCameraView(bool bViewing)
+bool AArenaTransBeacon::Happen(uint8 What)
 {
-	if (Ambient)
+	using EHappens = UArenaScriptEffects::EHappens;
+	UArenaScriptEffects* Effects = UArenaScriptEffects::Get(this);
+	UArenaScriptEffects::FActor Now;
+	Now.Class = ClassOfDisc(Team);
+	Now.Location = GetActorLocation();
+	Now.Rotation = GetActorRotation();
+	Now.Instigator = OwnerPawn.Get();
+	Now.Values = { { TEXT("Disruption"), FString::FromInt(FMath::FloorToInt32(Disruption)) } };
+	if (Effects)
 	{
-		Ambient->SetVolumeMultiplier(bViewing ? 40.f / 255.f : 250.f / 255.f * 0.5f);
+		Effects->SetValue(Script, Now.Values[0].Key, Now.Values[0].Value);
 	}
+	return Effects && Effects->RunProjectile(Now, EHappens(What), FVector::UpVector, nullptr, true, Script);
 }
 
 void AArenaTransBeacon::SetTranslocationTarget(AActor* Target, const FVector& TargetLoc, float Radius, float HalfHeight, bool bGameObject, bool bPreparingMove)
@@ -1221,26 +1248,7 @@ void AArenaTransBeacon::Tick(float DeltaSeconds)
 		if (Disrupted() && !bSparks)
 		{
 			bSparks = true;
-			ArenaArtFX::FSpriteDesc S;
-			S.Texture = TEXT("Textures/XEffects/Skins_pcl_ball");
-			S.Tint = FLinearColor(1.f, 0.8f, 0.4f);
-			S.Intensity = 3.f;
-			S.Size = FVector2D(40.f, 40.f);
-			S.LifeTime = 0.3f;
-			S.bLoop = true;
-			SparkGlow = NewObject<UArenaSpriteComponent>(this);
-			SparkGlow->SetupAttachment(Collision);
-			SparkGlow->SetRelativeLocation(FVector(0.f, 0.f, 10.f));
-			if (SparkGlow->SetupSprite(S))
-			{
-				SparkGlow->RegisterComponent();
-			}
-			if (Flare)
-			{
-				Flare->DestroyComponent();
-				Flare = nullptr;
-			}
-			PlaySound2D(this, TEXT("Sounds/WeaponSounds/BaseImpactAndExplosions_BElectric1"), 0.5f);
+			Happen(uint8(UArenaScriptEffects::EHappens::Timer));
 		}
 	}
 
@@ -1264,7 +1272,7 @@ void AArenaTransBeacon::Tick(float DeltaSeconds)
 			Remaining -= Dt;
 			// UE2 physFalling: the move uses the average of the old and new velocity
 			const FVector OldVelocity = Velocity;
-			Velocity.Z += ArenaTranslocator::GravityZAt(World, GetActorLocation()) * Dt;
+			Velocity.Z += ArenaTranslocator::BeaconGravityZAt(World, GetActorLocation()) * Dt;
 			Velocity.Z = FMath::Max(Velocity.Z, -ArenaWorldZones::GetTerminalVelocityAt(World, GetActorLocation())); // PhysicsVolume.TerminalVelocity
 			FHitResult Hit;
 			const FVector From = GetActorLocation();
@@ -1284,11 +1292,6 @@ void AArenaTransBeacon::Tick(float DeltaSeconds)
 					return;
 				}
 			}
-		}
-		if (!bResting && Now >= NextPuffTime)
-		{
-			NextPuffTime = Now + 0.05f; // TransTrail mRegenRange 20 per second
-			SpawnTrailPuff();
 		}
 	}
 	else
@@ -1316,7 +1319,10 @@ void AArenaTransBeacon::Tick(float DeltaSeconds)
 			bResting = false;
 		}
 	}
-	UpdateFlare(DeltaSeconds);
+	if (UArenaScriptEffects* Effects = Script != 0 ? UArenaScriptEffects::Get(this) : nullptr)
+	{
+		Effects->Carry(Script, GetActorLocation());
+	}
 
 	// Projectile.Touch -> ProcessTouch with pawns
 	{
@@ -1385,28 +1391,16 @@ void AArenaTransBeacon::HitWall(const FVector& HitNormal, AActor* Wall, bool bWo
 	}
 	if (Speed < 20.f * UU && bWorld && HitNormal.Z >= 0.7f)
 	{
-		PlaySound2D(this, ImpactSound, 0.8f);
 		bResting = true;
 		Velocity = FVector::ZeroVector;
-		if (!Flare && !Disrupted())
+		if (!Happen(uint8(UArenaScriptEffects::EHappens::Wall))) // (it knows by its speed that it stays)
 		{
-			ArenaArtFX::FSpriteDesc S;
-			S.Texture = TEXT("Textures/XEffects/Skins_pcl_ball");
-			S.Tint = TeamFlareColor(Team);
-			S.Intensity = 2.5f;
-			S.Size = FVector2D(6.f * UU * 2.f, 6.f * UU * 2.f);
-			Flare = NewObject<UArenaSpriteComponent>(this);
-			Flare->SetupAttachment(Collision);
-			Flare->SetRelativeLocation(FVector(0.f, 0.f, 10.f * UU * 0.5f));
-			if (Flare->SetupSprite(S))
-			{
-				Flare->RegisterComponent();
-			}
-			else
-			{
-				Flare = nullptr;
-			}
+			PlayArtSound(this, ImpactSound, { this, ArenaSounds::ESlot::Misc });
 		}
+	}
+	if (Look)
+	{
+		Look->HitWall(bResting, HitNormal);
 	}
 	if (bMonitoring)
 	{
@@ -1598,58 +1592,7 @@ float AArenaTransBeacon::TakeDamage(float DamageAmount, FDamageEvent const& Dama
 
 void AArenaTransBeacon::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
 {
-	// PlayerController.PlayerCalcView with the beacon as ViewTarget: its location, the controller's rotation
-	OutResult.Location = GetActorLocation();
-	const AController* C = OwnerController.Get();
-	OutResult.Rotation = C ? C->GetControlRotation() : GetActorRotation();
-	const AArenaCharacter* O = OwnerPawn.Get();
-	OutResult.FOV = O && O->Camera ? O->Camera->FieldOfView : 90.f;
-	if (O && O->Camera)
-	{
-		OutResult.AspectRatio = O->Camera->AspectRatio;
-		OutResult.bConstrainAspectRatio = false;
-	}
-}
-
-void AArenaTransBeacon::SpawnTrailPuff()
-{
-	// TransTrail (xEmitter, TransTrailT, additive): puffs of 9 UU growing 6 UU/s over 1.5 s in the team colour
-	if (Puffs.Num() < 30)
-	{
-		UArenaSpriteComponent* P = NewObject<UArenaSpriteComponent>(this);
-		ArenaArtFX::FSpriteDesc S;
-		S.Texture = TEXT("Textures/XEffects/Skins_TransTrailT");
-		S.Tint = TeamColor;
-		S.Intensity = 1.2f;
-		S.Size = FVector2D(18.f * UU, 18.f * UU);
-		S.EndScale = (9.f + 6.f * 1.5f) / 9.f;
-		S.LifeTime = 1.5f;
-		S.FadePower = 1.f;
-		if (!P->SetupSprite(S))
-		{
-			return;
-		}
-		P->SetUsingAbsoluteLocation(true);
-		P->SetUsingAbsoluteRotation(true);
-		P->SetupAttachment(Collision);
-		P->RegisterComponent();
-		Puffs.Add(P);
-	}
-	UArenaSpriteComponent* P = Puffs[NextPuff % Puffs.Num()];
-	NextPuff++;
-	if (P)
-	{
-		P->SetWorldLocation(GetActorLocation());
-		P->Restart();
-	}
-}
-
-void AArenaTransBeacon::UpdateFlare(float DeltaSeconds)
-{
-	if (Light)
-	{
-		Light->SetIntensity(Disrupted() ? 0.f : 300.f);
-	}
+	ArenaTranslocator::CalcDiscCamera(*this, OutResult);
 }
 
 void AArenaTransBeacon::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -1663,6 +1606,14 @@ void AArenaTransBeacon::EndPlay(const EEndPlayReason::Type EndPlayReason)
 		{
 			Bot->OnBeaconMonitorEnd(this, false, 0.f, false);
 		}
+	}
+	if (UArenaScriptEffects* Effects = Script != 0 ? UArenaScriptEffects::Get(this) : nullptr)
+	{
+		if (EndPlayReason == EEndPlayReason::Destroyed)
+		{
+			Happen(uint8(UArenaScriptEffects::EHappens::Gone));
+		}
+		Effects->Drop(Script);
 	}
 	// the camera falls back to the owner
 	if (UWorld* World = GetWorld())

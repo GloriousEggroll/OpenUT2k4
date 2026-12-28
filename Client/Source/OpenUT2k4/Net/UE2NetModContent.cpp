@@ -65,7 +65,8 @@ bool UE2NetModContent::EnsureConverted(const FString& ObjectPath, const FString&
 	const bool bAnyMaterial = ClassName.IsEmpty();
 	const TCHAR* Kind = bAnyMaterial ? TEXT("textures") : KindFolder(ClassName);
 	if (!ArenaRuntimeContent::FindCacheFileByObjectPath(Kind, ObjectPath, TEXT(".json")).IsEmpty()
-		|| (bAnyMaterial && !ArenaRuntimeContent::FindCacheFileByObjectPath(TEXT("materials"), ObjectPath, TEXT(".json")).IsEmpty()))
+		|| (bAnyMaterial && !ArenaRuntimeContent::FindCacheFileByObjectPath(TEXT("materials"), ObjectPath, TEXT(".json")).IsEmpty())
+		|| (ClassName == TEXT("SkeletalMesh") && !ArenaRuntimeContent::FindCacheFileByObjectPath(TEXT("vertmeshes"), ObjectPath, TEXT(".json")).IsEmpty())) // (a VertMesh)
 	{
 		return true;
 	}

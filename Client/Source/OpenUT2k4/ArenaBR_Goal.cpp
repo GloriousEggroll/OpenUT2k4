@@ -8,8 +8,11 @@
 #include "Components/StaticMeshComponent.h"
 #include "Components/PointLightComponent.h"
 #include "Materials/MaterialInstanceDynamic.h"
+#include "ArenaRuntimeMap.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/StaticMeshActor.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 
 namespace ArenaBR
 {
@@ -102,6 +105,16 @@ void AArenaBR_Goal::BuildVisuals()
 	RingMaterial = ArenaAssets::MakeGlow(this, Col, 5.f, 0.9f);
 	UMaterialInterface* Fill = ArenaAssets::MakeGlow(this, Col, 1.2f, 0.12f);
 
+	bMapGoal = false;
+	for (TActorIterator<AStaticMeshActor> It(GetWorld()); It && !bMapGoal; ++It)
+	{
+		bMapGoal = It->ActorHasTag(ArenaRuntimeMap::GoalTag) && FVector::Dist2D(It->GetActorLocation(), HoopCenter) < 100.0;
+	}
+	if (bMapGoal)
+	{
+		Light->SetLightColor(Col);
+		return;
+	}
 	// Imported delivery hoop (team pulse texture); it floats like the original, without posts.
 	{
 		const ArenaArtItems::FBombingRunArt& Art = ArenaArtItems::GetBombingRunArt();

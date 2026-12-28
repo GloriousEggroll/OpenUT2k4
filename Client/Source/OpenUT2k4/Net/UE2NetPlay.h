@@ -14,6 +14,7 @@ struct FUE2NetActor;
 struct FUE2NetValue;
 struct FUSFunction;
 struct FUSClass;
+namespace ArenaWeaponEffects { struct FRules; }
 enum class EArenaNavLinkType : uint8;
 
 /**
@@ -30,6 +31,25 @@ public:
 	virtual void UpdateBodySetup() override;
 	virtual FCollisionShape GetCollisionShape(float Inflation = 0.0f) const override;
 	static bool UseBox();
+};
+
+/**
+ * A camera at a place without a body of ours. For a player who was killed in a vehicle: that from behind and above as long as it is there,
+ * then the place from where he saw it last. At the end of a match: what of the map the server shows (the winners' flag base, a power core).
+ */
+UCLASS(NotPlaceable, Transient)
+class AUE2NetLostSeat : public AActor
+{
+	GENERATED_BODY()
+
+public:
+	AUE2NetLostSeat();
+	int32 Channel = 0;
+	/** So far behind where this actor is; 0: just there. */
+	double Distance = 0.0;
+	/** It looks where this actor does (PlayerController.bFixedCamera), not where the player does. */
+	bool bFixed = false;
+	virtual void CalcCamera(float DeltaTime, struct FMinimalViewInfo& OutResult) override;
 };
 
 /**
@@ -60,6 +80,8 @@ public:
 	/** Adds a weapon of our inventory (view model and HUD) without the local default inventory or auto switching: our
 	 *  WeaponClass standing in for the server's UE2Class (a mod weapon gets the mod's own assets, Net/UE2NetModWeapons.h). */
 	class AArenaWeapon* EnsureNetWeapon(UClass* WeaponClass, const FString& UE2Class);
+	/** That weapon if we have it, else null. */
+	AArenaWeapon* FindNetWeapon(const UClass* WeaponClass, const FString& UE2Class) const;
 
 	/**
 	 * The server's walking xPawn rests NetWalkExtraHeight UU higher above a floor than a pawn of its own collision
@@ -101,6 +123,10 @@ public:
 	static FUE2NetPlay* Get();
 	/** The server we play on (host:port, as joined). */
 	FString GetServerAddress() const;
+#if !UE_BUILD_SHIPPING
+	/** A step of -UE2NetPlayScript now (test hook). */
+	void RunScriptStep(const FString& Command) { Script.Insert({ 0.0, Command }, 0); }
+#endif
 
 	void ActorOpened(const FUE2NetActor& Actor);
 	void ActorUpdated(const FUE2NetActor& Actor, const TArray<FString>& Changed);
@@ -111,8 +137,12 @@ public:
 	void Tick(float DeltaSeconds);
 
 	/** Our own xPawn's channel: the world layer leaves it to us. */
-	bool IsOwnPawnChannel(int32 Channel) const { return Channel != 0 && Channel == OwnPawnChannel && !DrivingChannel; }
+	bool IsOwnPawnChannel(int32 Channel) const { return Channel != 0 && ((Channel == OwnPawnChannel && !DrivingChannel) || Channel == CorpseChannel); }
 	int32 GetAcknowledgedPawnChannel() const { return DrivingChannel ? DrivingChannel : AckedPawnChannel; }
+	/** The vehicle (or gunner's seat) we sit in, 0: none. */
+	int32 GetVehicleChannel() const { return DrivingChannel; }
+	/** That is our own body, on foot or in a vehicle. */
+	bool IsOwnBody(int32 Channel) const { return Channel != 0 && Channel == OwnPawnChannel; }
 	/** True while we play (a pawn, dead or waiting to respawn) rather than spectate. */
 	bool IsPlaying() const;
 	/** A pawn was given to us at least once on this map. */
@@ -134,6 +164,14 @@ public:
 	bool IsHeldAsSpectator() const;
 
 	enum class EInput : uint8 { Fire, AltFire, FireRelease, AltFireRelease, NextWeapon, PrevWeapon, Slot, Use, Suicide };
+	/** PlayerController.FindGoodView: he looks down at what is left of him, or at the winner. Dead he cannot turn (nor start again) for the first second. */
+	void LookDown(float HoldSeconds);
+	/** PlayerController.bFrozen */
+	bool IsViewHeld() const;
+	/** Our pawn, or after we died on foot its body. */
+	AArenaCharacter* GetOwnBody() const;
+	/** He is dead and still looks at what is left of him, or of his vehicle. */
+	bool IsLookingAtRemains() const { return !LocalPawn.IsValid() && Remains.IsValid(); }
 	/** Input of the local player while on the server; true when handled (the local game must not act on it). */
 	bool HandleInput(APlayerController* PC, EInput Input, int32 Value = 0);
 
@@ -145,17 +183,25 @@ public:
 	void NotReady();
 	/** A mod's warmup line for the HUD ("Warmup: 2 of 4 ready ..."), else empty. */
 	FString GetModStatusText() const;
-	/** Actor channel of the weapon we hold (0: none), for the script HUD's Pawn.Weapon (UE2NetScriptHUD). */
+	/** Actor channel of the weapon we have chosen (0: none): Pawn.PendingWeapon as long as the one before it goes down. */
 	int32 GetCurrentWeaponChannel() const { return CurrentWeaponChannel; }
+	/** That of Pawn.Weapon. */
+	int32 GetWeaponInHands() const { return PutDown.bOn ? PutDown.Channel : CurrentWeaponChannel; }
 	void Suicide();
 	void Use();
 	void RequestRestart();
 	/** xPlayer.ServerDoCombo(ComboClass). */
 	void DoCombo(FUSClass* ComboClass);
+	/** The server shows us a vehicle while we man one of its guns: it is destroyed, and we die with it (ONSWeaponPawn.Died). */
+	bool LoseSeat(int32 VehicleChannel);
+	/** The match (or only the round) is over: PlayerController's states GameEnded and RoundEnded. */
+	void EndMatch(bool bRound);
+	bool IsMatchOver() const { return bMatchOver; }
+	/** The server shows a place of the map: from so far behind it, and turned as it says or as we want. */
+	void ShowPlace(const FVector& Place, const FRotator& Look, double Distance, bool bFixed);
 	/** Our predicted pawn (null while dead, waiting or spectating). */
 	AUE2NetLocalPawn* GetLocalPawn() const { return LocalPawn.Get(); }
-	/** The first-person view model of our weapon of that channel when the mod's script runs it (its client-side effects
-	 *  attach there), else null. */
+	/** The first-person view model of our weapon of that channel (what client code of mods attaches to the gun goes there), else null. */
 	class USceneComponent* GetScriptWeaponComponent(int32 WeaponChannel) const;
 
 	/** "Health 100, ...": state line for logs and the spectator bar. */
@@ -199,9 +245,15 @@ private:
 		FString ClassPath;
 		UClass* Native = nullptr;
 		int32 Group = 0;
+		/** GroupOffset: its place within the group for the mouse wheel. */
+		int32 Offset = 0;
 		float Priority = 0.f;
 		int32 Ammo = 0;
+		/** AmmoCharge[1]: only a gun whose modes use two kinds has some (the assault rifle's grenades). */
+		int32 AltAmmo = 0;
 		int32 AmmoChannel = 0;
+		/** NextFireTime of its modes when it was put down. */
+		float NextFire[2] = { 0.f, 0.f };
 	};
 
 	void PreActorTick(UWorld* InWorld, ELevelTick TickType, float DeltaSeconds);
@@ -214,6 +266,10 @@ private:
 	void EnterVehicle(int32 Channel);
 	void ExitVehicle(bool bToFoot);
 	void SendDrive();
+	/** Level.TimeDilation of the server: how fast its game runs (GameInfo.SetGameSpeed: 1.1 x GameSpeed). */
+	void SetTimeDilation(float Dilation) const;
+	/** The gun we fire in a vehicle turns towards what we look at: the server tells its driver nothing of that. */
+	void AimOwnGun() const;
 	void TickFireEffects();
 public:
 	/** PlayerController.Mutate's server call (ServerMutate). */
@@ -226,7 +282,9 @@ private:
 	void EndWarhead();
 	void SendRocketMove();
 	/** NewNet weapons: the deferred start fire (sent when the weapon is ready, as UE2's ClientStartFire retries). */
-	void TickNewNetFire();
+	void TickStartFire();
+	/** The button of that mode zooms with the weapon in the hand: the server hears nothing of it. */
+	bool IsZoomButton(uint8 Mode) const;
 	/** Channel of the server pawn / vehicle we show first along a ray (UU-scaled cm), before the world; 0 for none. */
 	int32 TraceShownPawn(const FVector& Start, const FVector& Dir, float Range) const;
 	void CallServerMove(const FMove* Pending, const FMove& Move, const FMove* Old);
@@ -238,10 +296,24 @@ private:
 	void SetOwnPawnChannel(int32 Channel, const TCHAR* Why);
 	void ApplyOwnName(const FUE2NetActor& PRI);
 	void TrySpawnLocalPawn();
+	/** What PlayerController.ClientRestart answers for the pawn that the server has given us. */
+	void AcknowledgePawn(int32 Channel, bool bFirstPerson);
 	void DestroyLocalPawn(bool bDied);
 	void ApplyOwnPawn(const FUE2NetActor& A, const TArray<FString>* Changed);
 	void ApplyWeapons();
 	void SwitchToWeapon(int32 WeaponChannel);
+	/** Controller.SwitchToBestWeapon: the best one that has ammo. */
+	void SwitchToBestWeapon();
+	/** What UT2004's class says about the gun in the hands; null for a mod's whose own code does it (Net/UE2NetScriptHUD). */
+	const ArenaWeaponEffects::FRules* GetWeaponRules() const;
+	/** Weapon.HasAmmo. */
+	bool HasAmmo(const FWeaponInfo& Weapon) const;
+	/** Its button is held in a mode that shoots when it is let go. */
+	bool IsHeldForRelease() const;
+	/** Weapon.PutDown: not as long as it is held for a release, nor in the first half of the reload after a shot. */
+	bool CanPutDown() const;
+	/** Takes the weapon that waits, and another one if this one has run dry. */
+	void TickWeaponChange();
 	void CycleWeapon(int32 Dir);
 	void SelectGroup(int32 Group);
 
@@ -285,6 +357,10 @@ private:
 	int32 AckedPawnChannel = 0;
 	/** The pawn channel whose bTearOff we saw (dead until the next pawn). */
 	int32 DeadPawnChannel = 0;
+	/** That one, if we show its body (Remains): we died on foot. */
+	int32 CorpseChannel = 0;
+	float ViewHeldUntil = -1.f;
+	TWeakObjectPtr<AActor> Remains;
 	FName ServerState;
 	bool bReadySent = false;
 	/** PlayerController.ServerShortTimeout sent (3369's PlayerTick: once the client has precached), and when our controller arrived. */
@@ -325,7 +401,38 @@ private:
 	// weapons (owner-only actors)
 	TMap<int32, FWeaponInfo> Weapons;
 	int32 CurrentWeaponChannel = 0;
+	/** Pawn.PendingWeapon: the one that comes as soon as the gun in the hands can be put down. */
+	int32 PendingWeaponChannel = 0;
+	/** The gun that goes down (WS_PutDown). Until it is down another one can still be chosen to come after it; only then the server is told. */
+	struct FPutDown
+	{
+		/** 0: the hands were empty. */
+		int32 Channel = 0;
+		float Until = 0.f;
+		bool bOn = false;
+		/** One of a mod that runs its own code: that finds out when it is down, and tells the server. */
+		bool bByScript = false;
+	};
+	FPutDown PutDown;
+	/** Killed in a vehicle: the world layer has our body (it was seated), but we go on looking at the vehicle (state Dead). */
+	void DieInVehicle(int32 VehicleChannel);
+	/** Our pawn stays, but we are not in it any more (Freon freezes it, the match is over): it is shown as those of the others are. */
+	void LetGoOfPawn();
+	/** The one in the hands goes down for so long, then this one comes. */
+	void ShowWeaponChange(int32 WeaponChannel, float Seconds, bool bByScript);
+	/** Pawn.ChangedWeapon: the old gun is down, ServerChangedWeapon. */
+	void TellWeaponChange();
+	/** What the code of mods' weapons does about the weapon in the hands: the end of a change that it carries out, its own choice. */
+	void FollowScriptWeapons();
+	/** The channels of our weapons as they follow one another in the pawn's inventory. */
+	TArray<int32> GetInventoryOrder() const;
+	/** The one in the hands has just run out of ammo (Weapon.CheckOutOfAmmo). */
+	bool bRanDry = false;
+	/** From when on the new weapon can shoot: the old one's PutDownTime and its own BringUpTime are over. */
+	float WeaponReadyAt = 0.f;
 	double LastSpawnRealTime = 0.0;
+	bool bMatchOver = false;
+	TWeakObjectPtr<AUE2NetLostSeat> MapCamera;
 	/** Since when our pawn looks unpossessed (Tick: let go of it after a moment). */
 	double UnpossessedSince = 0.0;
 	double NextIgnoreRefresh = 0.0;
@@ -337,8 +444,8 @@ private:
 	/** A charge released by itself (the shield gun hit someone): no new charge until the button comes up. */
 	bool bNetWaitRelease[2] = { false, false };
 	float NextMeleeTest = 0.f;
-	/** NewNet (Net/UE2NetNewNet.h): a held fire whose NewNet start fire is not sent yet (the weapon is not ready). */
-	bool bNewNetFirePending[2] = { false, false };
+	/** A held fire the server has not been told of yet: the weapon is not ready (UE2 retries ClientStartFire every frame). */
+	bool bStartPending[2] = { false, false };
 	TUniquePtr<class FUE2NetNewNet> NewNet;
 	/** Client-side parts of server mods (Net/UE2NetModClient.h): hit sounds, ready-up, warmup. */
 	TUniquePtr<class FUE2NetModClient> ModClient;

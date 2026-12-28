@@ -38,8 +38,8 @@ namespace ArenaConvUserContent
 	 *  a map with embedded classes; 1: every texture, material, mesh, animation and sound inside a .u, for mod weapons:
 	 *  Net/UE2NetModWeapons.h; 2: also those it takes from other custom packages, and a map's embedded classes' assets,
 	 *  for mod vehicles; 3: skeletal meshes whose LODs mix packed soft-skinned and rigid sections, Ballistic Weapons'
-	 *  first-person meshes). */
-	constexpr int32 ScriptAssetsVersion = 3;
+	 *  first-person meshes; 4: as ArenaConverterVersions::SharedAssetsVersion 1). */
+	constexpr int32 ScriptAssetsVersion = 4;
 
 	struct FOptions
 	{
@@ -104,4 +104,15 @@ namespace ArenaConvUserContent
 	 * nothing was converted before and every map is current.
 	 */
 	bool HasChanges(const FOptions& Options);
+
+	/** The content cache holds this map in an older map schema. */
+	bool IsOutdated(const FString& CacheDir, const FString& Map);
+	/**
+	 * Converts one such map again (about a second, blocking; no other conversion may run). The states do not notice: a pass
+	 * that is still to come converts it once more. False if its file is missing or it failed.
+	 */
+	bool UpdateMap(const FOptions& Options, const FString& Map);
+
+	/** A map converted from one of Options.Files (its state in StateDirName) has an older map schema. Reads only the start of each. */
+	bool HasOutdatedMaps(const FOptions& Options);
 }

@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
+#include "ArenaScriptEffects.h"
 #include "ArenaTypes.h"
 #include "Engine/TimerHandle.h"
 #include "ArenaProjectile.generated.h"
@@ -14,6 +15,7 @@ class UPrimitiveComponent;
 class APawn;
 class AController;
 class USkeletalMeshComponent;
+class UArenaProjectileLook;
 namespace ArenaArtFX { struct FProjectileArt; }
 
 /**
@@ -31,14 +33,23 @@ public:
 
 	/** Must be called before FinishSpawning. Instigator/Owner should be set via spawn params. */
 	void Init(const FArenaProjectileParams& InParams, AController* InInstigatorController, float InDamageScale);
+	/** How a projectile class of UT2004 flies, how long, and what it does to what it hits, by its defaults. False: there is no such class. */
+	static bool ReadClass(const FString& UE2Class, FArenaProjectileParams& Out);
+	/** What makes one faster on its way, up to its MaxSpeed (UE2 units/s^2): its script sets its Acceleration, no default tells.
+	 *  IsA: whether it is one of that class (lower case); Num: a value of it. */
+	static float GetThrust(TFunctionRef<bool(const TCHAR* Class)> IsA, TFunctionRef<float(const TCHAR* Property)> Num);
+	/** One that starts there and flies where it looks. */
+	static AArenaProjectile* Launch(const FArenaProjectileParams& Params, const FTransform& From, APawn* Shooter, AController* InstigatorController, UWorld* World);
 
-	/** Explode at the current location (radial or direct damage as configured). */
-	virtual void Explode(const FVector& HitLocation, const FVector& HitNormal, AActor* DirectHitActor);
+	/** Explode there (radial or direct damage as configured). bWall: at a part of the level, which UT2004 leaves a mark on. */
+	virtual void Explode(const FVector& HitLocation, const FVector& HitNormal, AActor* DirectHitActor, bool bWall = false);
 
 	/** Pulse rifle combo: detonate with ComboDamage / ComboRadius. Returns true if this is a combo core. */
 	virtual bool TriggerCombo(AController* ComboInstigator);
 
 	const FArenaProjectileParams& GetParams() const { return Params; }
+	/** Its UT2004 class, empty: there is none like it. */
+	FString GetUE2Class() const;
 	/** Rocket flocking (RocketMultiFire tight spread): the other rockets of the volley and the curl direction. */
 	void SetFlock(const TArray<AArenaProjectile*>& Mates, bool bInCurl);
 	/** BioGlob: merge another glob's goop into this one (on the ground). */
@@ -91,10 +102,16 @@ protected:
 	void BioSplashGlobs(int32 NumGloblings);
 	void BioBlowUp();
 	void BioDrip();
-	void FlakShellExplode(const FVector& HitLocation, const FVector& HitNormal);
-	/** Radius damage, effects and sound at Loc (no destroy). */
-	void HurtRadiusAt(const FVector& Loc, const FVector& Normal, float Damage, float Radius, float Momentum, const FString& Name);
+	void FlakShellExplode(const FVector& HitLocation, const FVector& HitNormal, const AActor* Other);
+	/** Radius damage at Loc; bShow: effects and sound of ours too (no destroy). */
+	void HurtRadiusAt(const FVector& Loc, const FVector& Normal, float Damage, float Radius, float Momentum, const FString& Name, bool bShow);
+	/** What it shows and plays there by its class's own code (UArenaScriptEffects::RunProjectile). False: nothing did, it is for our effects. */
+	bool Show(UArenaScriptEffects::EHappens What, const FVector& Place, const FVector& Normal, const AActor* Other = nullptr, bool bGoesOn = false);
+	/** Its script actor, once something happened to it that it survived. */
+	int32 Script = 0;
 	int32 BouncesLeft = 0;
+	/** A flak chunk that has bounced for the last time (FlakChunk.bBounce False). */
+	bool bSlides = false;
 	bool bFuseSet = false;
 	FTimerHandle KindTimer;
 	FVector SurfaceNormal = FVector::UpVector;
@@ -106,7 +123,6 @@ protected:
 	bool bCurl = false;
 	float SpawnTime = 0.f;
 	FVector SteerAccel = FVector::ZeroVector;
-	float ArtBaseScale = 1.f;
 public:
 	/** Flak shell: the chunks it throws when it explodes (set by the weapon). */
 	FArenaProjectileParams ChunkParams;
@@ -132,7 +148,8 @@ protected:
 	void BuildArt();
 	FName GetArtEffect(bool bExplosion) const;
 	const ArenaArtFX::FProjectileArt* ArtDesc = nullptr;
-	UPROPERTY() TObjectPtr<USkeletalMeshComponent> ArtSkel;
+	/** What it looks like in UT2004, null if that is not known: then it has the art of our table. */
+	UPROPERTY() TObjectPtr<UArenaProjectileLook> Look;
 	UPROPERTY() TArray<TObjectPtr<UStaticMeshComponent>> ArtMeshes;
 	TArray<float> ArtMeshSpin;
 	float FlightTime = 0.f;

@@ -1,11 +1,14 @@
 #include "ArenaLevelBuilder.h"
 #include "ArenaUE2World.h"
+#include "ArenaWorldZones.h"
 #include "OpenUT2k4.h"
 #include "ArenaContent.h"
 #include "ArenaUserContent.h"
 #include "ArenaRuntimeMap.h"
 #include "ArenaLocalMessages.h"
 #include "ArenaPickup.h"
+#include "ArenaEmitters.h"
+#include "ArenaUE2Effects.h"
 #include "ArenaJumpPad.h"
 #include "ArenaFlag.h"
 #include "ArenaGameMode.h"
@@ -647,6 +650,11 @@ bool AArenaLevelBuilder::BuildImported(const FString& MapName, bool bTeamGame)
 	}
 	double JsonKillZ = 0.0;
 	KillZ = Root->TryGetNumberField(TEXT("kill_z"), JsonKillZ) ? float(JsonKillZ) : float(ArenaBounds.Min.Z - 500.f);
+	// each zone has its own, which UArenaWorldZoneSubsystem looks after: the world's must not kill above one of them
+	if (const UArenaWorldZoneSubsystem* Zones = UArenaWorldZoneSubsystem::Get(this); Zones && Zones->HasBspTree())
+	{
+		KillZ = Zones->GetLowestKillZ();
+	}
 
 	// ---- player starts ----
 	for (const TSharedPtr<FJsonValue>& V : ArrayField(Root, TEXT("player_starts")))
@@ -673,6 +681,14 @@ bool AArenaLevelBuilder::BuildImported(const FString& MapName, bool bTeamGame)
 	int32 Unknown = 0;
 	const TArray<FRawWeaponSpot> RawSpots = RawWeaponSpots(Root);
 	TMap<FString, int32> ExtraPickups;
+	TMap<FName, AActor*> MapBases;
+	for (TActorIterator<AStaticMeshActor> It(GetWorld()); It; ++It)
+	{
+		if (const int32 Tag = It->Tags.Find(ArenaRuntimeMap::PickupBaseTag); Tag != INDEX_NONE && It->Tags.IsValidIndex(Tag + 1))
+		{
+			MapBases.Add(It->Tags[Tag + 1], *It);
+		}
+	}
 	for (const TSharedPtr<FJsonValue>& V : ArrayField(Root, TEXT("pickups")))
 	{
 		const TSharedPtr<FJsonObject> O = V->AsObject();
@@ -703,12 +719,35 @@ bool AArenaLevelBuilder::BuildImported(const FString& MapName, bool bTeamGame)
 		}
 		if (AArenaPickup* Pickup = AddPickup(FindFloorBelow(Loc, 40.f), int32(Type), WeaponClass))
 		{
-			// xWeaponBase / *Charger sources stood on a pickup base in the original map.
-			FString Source;
+			// xWeaponBase / *Charger sources stood on a pickup base in the original map (which a runtime map draws itself).
+			FString Source, Base;
 			O->TryGetStringField(TEXT("source"), Source);
-			Pickup->SetOnBase(Source.Contains(TEXT("Charger")) || Source.Contains(TEXT("WeaponBase")));
+			O->TryGetStringField(TEXT("base"), Base);
+			Pickup->SetOnBase((Source.Contains(TEXT("Charger")) || Source.Contains(TEXT("WeaponBase"))) && !MapBases.Contains(FName(*Base)));
+			FArenaPickupItem Item = FArenaPickupItem::Read(O);
+			if (Source == TEXT("BioAmmoPickup") && Item.HalfHeight > 0.f)
+			{
+				// (the only one that comes out of the floor by itself, BioAmmoPickup.PostBeginPlay)
+				const FVector Half(0.0, 0.0, Item.HalfHeight);
+				FHitResult Floor;
+				FCollisionQueryParams Query(SCENE_QUERY_STAT(ArenaImportFloor), true, this);
+				for (const TObjectPtr<AActor>& Actor : SpawnedActors)
+				{
+					Query.AddIgnoredActor(Actor.Get());
+				}
+				if (GetWorld()->LineTraceSingleByChannel(Floor, Item.Place + Half, Item.Place - Half, ECC_WorldStatic, Query))
+				{
+					Item.Place = Floor.ImpactPoint + Half;
+				}
+			}
+			Pickup->SetItem(Item);
+			if (bool bDelayed = false; O->TryGetBoolField(TEXT("delayed"), bDelayed) && bDelayed)
+			{
+				Pickup->DelaySpawn();
+			}
 		}
 	}
+	BuildPickupBases(Root, MapBases);
 
 	for (const TPair<FString, int32>& E : ExtraPickups)
 	{
@@ -1245,6 +1284,62 @@ APlayerStart* AArenaLevelBuilder::AddPlayerStart(const FVector& Location, float 
 	PlayerStarts.Add(Start);
 	SpawnedActors.Add(Start);
 	return Start;
+}
+
+void AArenaLevelBuilder::BuildPickupBases(const TSharedPtr<FJsonObject>& Root, const TMap<FName, AActor*>& MapBases)
+{
+	// UT2004's InstaGib hides every pickup base with its sparks and switches the weapon lockers off
+	const AArenaGameMode* GM = GetWorld()->GetAuthGameMode<AArenaGameMode>();
+	const UArenaGameRules* Rules = GM ? GM->GetRules() : nullptr;
+	const bool bNone = !ArenaUE2World::IsUE2NetWorld(GetWorld()) && (Rules ? !Rules->AllowPickups() : GM && GM->IsInstagib());
+	const TSharedPtr<FJsonObject>* Raw = nullptr;
+	if (MapBases.Num() == 0 || !Root->TryGetObjectField(TEXT("raw_markers"), Raw))
+	{
+		return;
+	}
+	for (const TCHAR* List : { TEXT("weapon_bases"), TEXT("pickup_bases"), TEXT("weapon_lockers") })
+	{
+		const bool bLockers = FCString::Strcmp(List, TEXT("weapon_lockers")) == 0;
+		for (const TSharedPtr<FJsonValue>& V : ArenaImported::ArrayField(*Raw, List))
+		{
+			const TSharedPtr<FJsonObject> O = V->AsObject();
+			FString Name, Effect;
+			FVector Location;
+			FRotator Rotation = FRotator::ZeroRotator;
+			AActor* const* Base = O.IsValid() && O->TryGetStringField(TEXT("actor"), Name) ? MapBases.Find(FName(*Name)) : nullptr;
+			if (!Base || !ArenaImported::ReadVector(O, TEXT("location"), Location))
+			{
+				continue;
+			}
+			if (bNone && !bLockers)
+			{
+				(*Base)->SetActorHiddenInGame(true);
+			}
+			if (bNone)
+			{
+				continue;
+			}
+			// xPickUpBase.PostBeginPlay: its SpiralEmitter 40 UU above it; WeaponLocker.PostNetBeginPlay: FX_WeaponLocker
+			ReadJsonRotator(O, TEXT("rotation"), Rotation);
+			if (bLockers)
+			{
+				Effect = TEXT("XWeapons.FX_WeaponLocker");
+			}
+			else
+			{
+				O->TryGetStringField(TEXT("spiral"), Effect);
+				Location.Z += 40.0 * ArenaUE2World::Scale;
+			}
+			if (AArenaEmitter* Emitter = Effect.IsEmpty() ? nullptr : ArenaUE2Effects::SpawnEmitter(GetWorld(), Effect, Location, Rotation, 0.f))
+			{
+				if (!bLockers)
+				{
+					Emitter->Tags.Append({ ArenaRuntimeMap::PickupSparksTag, FName(*Name) });
+				}
+				SpawnedActors.Add(Emitter);
+			}
+		}
+	}
 }
 
 bool AArenaLevelBuilder::IsPickupAllowed(int32 PickupType, TSubclassOf<AArenaWeapon> WeaponClass) const

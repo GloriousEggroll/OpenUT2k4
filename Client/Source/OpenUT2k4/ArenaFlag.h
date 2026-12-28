@@ -8,6 +8,8 @@ class USphereComponent;
 class UStaticMeshComponent;
 class UPointLightComponent;
 class AArenaCharacter;
+class AArenaMapPart;
+struct FArenaActorLook;
 
 UENUM(BlueprintType)
 enum class EArenaFlagState : uint8
@@ -31,6 +33,16 @@ public:
 	AArenaFlag();
 
 	void SetTeam(int32 InTeam);
+	/**
+	 * Its base in a UT2004 map, an actor that is drawn as the flag as long as that is home: Place with its DrawScale (cm),
+	 * its AmbientGlow and bUnlit. Everything looks as in UT2004 then. Before the actor begins to play.
+	 */
+	void SetMapBase(const FTransform& Place, int32 Glow, bool bUnlit);
+	/** What is seen is the flag on such a base, lit like that actor. */
+	bool IsBaseShown() const { return MapBase.IsSet() && State == EArenaFlagState::Home; }
+	FArenaActorLook GetBaseLook() const;
+	/** Where the light of the flag is. */
+	FVector GetLightLocation() const;
 	int32 GetTeam() const { return Team; }
 	EArenaFlagState GetState() const { return State; }
 	AArenaCharacter* GetHolder() const { return Holder; }
@@ -47,7 +59,7 @@ public:
 	void RefreshTeamSymbol();
 	/**
 	 * Watching a UT2004 server (Net/UE2NetWorld.h): show the server's state (home, carried by NewHolder, dropped at
-	 * Location). From then on the flag runs no rules of its own (no touches, drops or auto returns).
+	 * the Location of the server's flag, cm). From then on the flag runs no rules of its own (no touches, drops or auto returns).
 	 */
 	void SetNetState(EArenaFlagState NewState, AArenaCharacter* NewHolder, const FVector& Location);
 
@@ -82,10 +94,20 @@ protected:
 	/** Team symbol layer on the cloth: same mesh following FlagSkel's pose, translucent symbol material. */
 	UPROPERTY() TObjectPtr<class USkeletalMeshComponent> FlagSymbol;
 	void AddFlagSymbol(class USkeletalMesh* Mesh, int32 TeamIndex);
+	bool BuildMapModel();
+	/** The skin of a map flag with the match's symbol on it. */
+	void SetMapSkin();
+	/** Puts the mesh of a map flag where the state says. */
+	void PlaceMapModel();
 	/** Match symbol path the symbol layer was built with. */
 	FString AppliedSymbol;
 	UPROPERTY() TObjectPtr<UPointLightComponent> FlagLight;
 	UPROPERTY() TObjectPtr<UPointLightComponent> BaseLight;
+	TOptional<FTransform> MapBase;
+	int32 MapGlow = 0;
+	bool bMapUnlit = false;
+	/** xCTFBase, the pad. */
+	UPROPERTY() TObjectPtr<AArenaMapPart> MapPad;
 	bool bModelBuilt = false;
 	bool bCheckOverlaps = false;
 	/** Driven by a UT2004 server (SetNetState). */

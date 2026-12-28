@@ -42,6 +42,19 @@ namespace ArenaConvImage
 
 	/** PNG bytes (zlib level Level, filter none like the Python writer). */
 	bool EncodePng(const FConvImage& Image, TArray64<uint8>& Out, int32 Level = 6);
+	/**
+	 * <texture>.mips: the smaller versions UT2004 stores with a texture. They are not always averages of the largest one: detail
+	 * textures fade to grey in them. "AMIP", then int32 version, format (ETexFormat: DXT1, DXT3, DXT5 as in the package, all
+	 * others as RGBA8 with the bytes B, G, R, A) and count, per mip int32 width, height and size, then the data.
+	 */
+	struct FMip
+	{
+		int32 W = 0, H = 0;
+		TArray64<uint8> Data;
+	};
+	bool WriteMips(const FString& Path, int32 Format, const TArray<FMip>& Mips);
+	bool LoadMips(const FString& Path, int32& OutFormat, TArray<FMip>& OutMips);
+
 	/** Reads a PNG (any format) into RGBA8 / 16-bit gray via the engine's image wrapper. */
 	bool LoadPng(const FString& Path, FConvImage& Out, bool& bOutHasAlphaChannel);
 

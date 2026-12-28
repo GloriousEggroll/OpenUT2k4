@@ -1,12 +1,15 @@
 #include "ArenaWorldZones.h"
+#include "ArenaBakedLight.h"
 #include "OpenUT2k4.h"
 #include "ArenaCharacter.h"
 #include "ArenaCharacterMovement.h"
 #include "ArenaArtVehicles.h"
 #include "ArenaDamage.h"
+#include "ArenaFluid.h"
 #include "ArenaMover.h"
 #include "ArenaProjectile.h"
 #include "ArenaRuntimeContent.h"
+#include "ArenaSounds.h"
 #include "Camera/CameraActor.h"
 #include "Camera/PlayerCameraManager.h"
 #include "Misc/CommandLine.h"
@@ -100,8 +103,8 @@ namespace ArenaWorldZonesLocal
 		{
 			Playing->Stop();
 		}
-		Last.Audio = UGameplayStatics::SpawnSoundAtLocation(Other, Sound, Other->GetActorLocation(), FRotator::ZeroRotator, 0.3f, 1.f, 0.f,
-			ArenaArtVehicles::GetAttenuation());
+		Last.Audio = UGameplayStatics::SpawnSoundAtLocation(Other, Sound, Other->GetActorLocation(), FRotator::ZeroRotator, ArenaSounds::DefaultVolume, 1.f, 0.f,
+			ArenaSounds::GetFalloff(ArenaSounds::DefaultRadius));
 	}
 }
 
@@ -226,6 +229,40 @@ bool FArenaBrushShape::Encompasses(const FVector& Point, float Radius) const
 	return false;
 }
 
+namespace
+{
+	/** Goes down a brush's tree with a piece of a line. True if any of it is inside: Time and Side are of the first that is. */
+	bool EnterBrush(const FArenaBrushShape& Brush, int32 Node, const FVector& From, const FVector& To, double Start, double End, const FVector& Normal, int32 Depth, double& Time, FVector& Side)
+	{
+		const FPlane& Plane = Brush.Planes[Node];
+		const double A = Plane.PlaneDot(From), B = Plane.PlaneDot(To);
+		const bool bFront = A + (B - A) * Start > 0.0, bEndsInFront = A + (B - A) * End > 0.0;
+		const auto Go = [&](bool bInFront, double S, double E, const FVector& N)
+		{
+			const int32 Next = bInFront ? Brush.Front[Node] : Brush.Back[Node];
+			if (Brush.Planes.IsValidIndex(Next) && Depth < 256)
+			{
+				return EnterBrush(Brush, Next, From, To, S, E, N, Depth + 1, Time, Side);
+			}
+			Time = bInFront ? Time : S;
+			Side = bInFront ? Side : N;
+			return !bInFront;
+		};
+		if (bFront == bEndsInFront)
+		{
+			return Go(bFront, Start, End, Normal);
+		}
+		const double Cross = FMath::Clamp(A / (A - B), Start, End);
+		return Go(bFront, Start, Cross, Normal) || Go(bEndsInFront, Cross, End, FVector(Plane) * (bFront ? 1.0 : -1.0));
+	}
+}
+
+bool FArenaBrushShape::LineCheck(const FVector& From, const FVector& To, double& OutTime, FVector& OutNormal) const
+{
+	return IsValid() && !Planes.IsEmpty() && (Bounds.IsInsideOrOn(From) || FMath::LineBoxIntersection(Bounds, From, To, To - From))
+		&& EnterBrush(*this, 0, From, To, 0.0, 1.0, (From - To).GetSafeNormal(), 0, OutTime, OutNormal);
+}
+
 UStaticMesh* FArenaBrushShape::BuildMesh(const FString& Name) const
 {
 	TArray<ArenaRuntimeContent::FMeshSection> Sections;
@@ -277,10 +314,7 @@ void AArenaZoneInfo::InitFromUE2(const FArenaUE2ActorDesc& Desc)
 	Tag = Desc.Tag;
 	Event = Desc.Event;
 	ZoneTag = P.Name(TEXT("ZoneTag"));
-	if (P.Has(TEXT("KillZ")))
-	{
-		KillZ = float(P.Num(TEXT("KillZ"), -10000.0) * ArenaUE2World::Scale);
-	}
+	KillZ = float(P.Num(TEXT("KillZ"), -10000.0) * ArenaUE2World::Scale);
 	bSoftKillZ = P.Bool(TEXT("bSoftKillZ"));
 	bTerrainZone = P.Bool(TEXT("bTerrainZone"));
 	bDistanceFog = P.Bool(TEXT("bDistanceFog"));
@@ -296,6 +330,32 @@ void AArenaZoneInfo::InitFromUE2(const FArenaUE2ActorDesc& Desc)
 	{
 		Zones->RegisterZone(this);
 	}
+}
+
+AArenaSkyZoneInfo::AArenaSkyZoneInfo()
+{
+	RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
+	RootComponent->SetMobility(EComponentMobility::Movable);
+}
+
+void AArenaSkyZoneInfo::InitFromUE2(const FArenaUE2ActorDesc& Desc)
+{
+	Super::InitFromUE2(Desc);
+	constexpr int32 Rotating = 5; // EPhysics PHYS_Rotating
+	if (int32(Desc.Props.Num(TEXT("Physics"), 0.0)) == Rotating && Desc.Props.Bool(TEXT("bFixedRotationDir")))
+	{
+		StartRotation = Desc.Rotation;
+		RotationRate = Desc.Props.Rot(TEXT("RotationRate"));
+	}
+}
+
+FTransform AArenaSkyZoneInfo::GetSkyEye() const
+{
+	if (RotationRate.IsZero())
+	{
+		return FTransform(GetActorQuat(), GetActorLocation());
+	}
+	return FTransform(StartRotation + RotationRate * GetWorld()->GetTimeSeconds(), GetActorLocation());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -337,6 +397,7 @@ void AArenaPhysicsVolume::InitFromUE2(const FArenaUE2ActorDesc& Desc)
 	bBounceVelocity = P.Bool(TEXT("bBounceVelocity"), bBounceVelocity);
 	bNeutralZone = P.Bool(TEXT("bNeutralZone"), bNeutralZone);
 	bDamagesVehicles = P.Bool(TEXT("bDamagesVehicles"), bDamagesVehicles);
+	bNoDecals = P.Bool(TEXT("bNoDecals"), bNoDecals);
 	LocationName = P.Str(TEXT("LocationName"), LocationName);
 	if (LocationName == TEXT("unspecified"))
 	{
@@ -708,25 +769,190 @@ TStatId UArenaWorldZoneSubsystem::GetStatId() const
 	RETURN_QUICK_DECLARE_CYCLE_STAT(UArenaWorldZoneSubsystem, STATGROUP_Tickables);
 }
 
-bool UArenaWorldZoneSubsystem::LoadBspTree(const FString& File, const TSharedPtr<FJsonObject>& TreeJson)
+bool UArenaWorldZoneSubsystem::IsInSolid(const FBox& Box) const
 {
-	Nodes.Reset();
-	ZoneActorNames.Reset();
-	ZoneIsSky.Reset();
-	TArray<uint8> Data;
-	if (!FFileHelper::LoadFileToArray(Data, *File) || Data.Num() < 12 || FMemory::Memcmp(Data.GetData(), "AZT1", 4) != 0)
+	if (Nodes.Num() == 0 || !Box.IsValid || GetZoneNumberAt(Box.GetCenter()) != 0)
 	{
 		return false;
 	}
-	int32 Counts[2];
-	FMemory::Memcpy(Counts, Data.GetData() + 4, 8);
-	if (Counts[0] <= 0 || int64(Counts[0]) * 28 + 12 > Data.Num())
+	TArray<int32, TInlineAllocator<16>> Touched;
+	GetZonesIn(Box, Touched);
+	return Touched.Num() == 1 && Touched[0] == 0;
+}
+
+void UArenaWorldZoneSubsystem::VisitLeavesIn(const FBox& Box, TFunctionRef<void(const FNode&, int32 Side)> Visit) const
+{
+	if (Nodes.Num() == 0 || !Box.IsValid)
+	{
+		return;
+	}
+	const FVector Center = Box.GetCenter(), Extent = Box.GetExtent();
+	const double Radius = Extent.GetMax() < 2.0 * Extent.GetMin() ? Extent.Size() : 0.0;
+	TArray<int32, TInlineAllocator<128>> Open = { 0 };
+	for (int32 Visited = 0; Open.Num() > 0 && Visited < Nodes.Num(); ++Visited)
+	{
+		const FNode& N = Nodes[Open.Pop(EAllowShrinking::No)];
+		const double Dist = N.Plane.PlaneDot(Center);
+		const double Reach = Radius > 0.0 ? Radius : FMath::Abs(N.Plane.X) * Extent.X + FMath::Abs(N.Plane.Y) * Extent.Y + FMath::Abs(N.Plane.Z) * Extent.Z;
+		for (int32 Side = 0; Side < 2; ++Side)
+		{
+			if (Side == 1 ? Dist < -Reach : Dist >= Reach)
+			{
+				continue;
+			}
+			const int32 Next = Side == 1 ? N.Front : N.Back;
+			if (Nodes.IsValidIndex(Next))
+			{
+				Open.Add(Next);
+			}
+			else
+			{
+				Visit(N, Side);
+			}
+		}
+	}
+}
+
+void UArenaWorldZoneSubsystem::GetZonesIn(const FBox& Box, TArray<int32, TInlineAllocator<16>>& OutZones) const
+{
+	TBitArray<> Seen(false, 256);
+	VisitLeavesIn(Box, [&](const FNode& N, int32 Side)
+	{
+		if (!Seen[N.Zone[Side]])
+		{
+			Seen[N.Zone[Side]] = true;
+			OutZones.Add(N.Zone[Side]);
+		}
+	});
+}
+
+bool UArenaWorldZoneSubsystem::GetLightsIn(const FBox& Box, TSet<int32>& OutLights) const
+{
+	VisitLeavesIn(Box, [&](const FNode& N, int32 Side)
+	{
+		for (int32 i = Leaves.IsValidIndex(N.Leaf[Side]) ? Leaves[N.Leaf[Side]] : -1; LeafLights.IsValidIndex(i) && LeafLights[i] != -1; ++i)
+		{
+			OutLights.Add(LeafLights[i]);
+		}
+	});
+	return Leaves.Num() > 0;
+}
+
+bool UArenaWorldZoneSubsystem::EntersSolid(const FVector& From, const FVector& To, bool& bOutSky, FVector& OutAt) const
+{
+	bOutSky = false;
+	if (Nodes.Num() == 0)
+	{
+		return false;
+	}
+	/** A part of the line below a node, or in a leaf (Node -1). Via: the node whose plane it starts at. */
+	struct FPart
+	{
+		int32 Node, Via;
+		double Start, End;
+		bool bOpen;
+	};
+	constexpr double Touch = 0.002; // (a lamp on a wall is not in it)
+	const FVector Along = To - From;
+	TArray<FPart, TInlineAllocator<64>> Open = { { 0, INDEX_NONE, 0.0, 1.0, false } };
+	for (int32 Visited = 0; Open.Num() > 0 && Visited < 2 * Nodes.Num(); ++Visited)
+	{
+		const FPart Part = Open.Pop(EAllowShrinking::No); // the nearest one
+		if (!Nodes.IsValidIndex(Part.Node))
+		{
+			if (!Part.bOpen) // (not zone 0: a brush that was added to a level later is solid, but in the zone around it)
+			{
+				bOutSky = Part.Via != INDEX_NONE && Nodes[Part.Via].bSky;
+				OutAt = From + Along * Part.Start;
+				return true;
+			}
+			continue;
+		}
+		const FNode& N = Nodes[Part.Node];
+		const double A = N.Plane.PlaneDot(From + Along * Part.Start), B = N.Plane.PlaneDot(From + Along * Part.End);
+		const auto Below = [&N, &Part](bool bFront, int32 Via, double Start, double End)
+		{
+			return FPart{ bFront ? N.Front : N.Back, Via, Start, End, bFront ? Part.bOpen || N.bParts : Part.bOpen && !N.bParts };
+		};
+		if (A > -Touch && B > -Touch)
+		{
+			Open.Add(Below(true, Part.Via, Part.Start, Part.End));
+		}
+		else if (A < Touch && B < Touch)
+		{
+			Open.Add(Below(false, Part.Via, Part.Start, Part.End));
+		}
+		else
+		{
+			const double Middle = Part.Start + (Part.End - Part.Start) * A / (A - B);
+			Open.Add(Below(B >= 0.0, Part.Node, Middle, Part.End));
+			Open.Add(Below(A >= 0.0, Part.Via, Part.Start, Middle));
+		}
+	}
+	return false;
+}
+
+void UArenaWorldZoneSubsystem::AddTerrain(UPrimitiveComponent& Part)
+{
+	Terrain.Add(&Part);
+}
+
+bool UArenaWorldZoneSubsystem::IsBetween(const FVector& From, const FVector& To) const
+{
+	bool bSky = false;
+	FVector At;
+	// (what is on a surface is not behind it)
+	const FVector Until = To + (From - To).GetClampedToMaxSize(ArenaUE2World::Scale);
+	if (EntersSolid(From, Until, bSky, At))
+	{
+		return true;
+	}
+	for (const TWeakObjectPtr<UPrimitiveComponent>& Part : Terrain)
+	{
+		FHitResult Hit;
+		UPrimitiveComponent* Comp = Part.Get();
+		if (Comp && FMath::LineBoxIntersection(Comp->Bounds.GetBox(), From, Until, Until - From)
+			&& Comp->LineTraceComponent(Hit, From, Until, FCollisionQueryParams(SCENE_QUERY_STAT(ArenaTerrainBetween), true)))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+bool UArenaWorldZoneSubsystem::LoadBspTree(const FString& File, const TSharedPtr<FJsonObject>& TreeJson)
+{
+	if (Nodes.Num() > 0 && File == TreeFile)
+	{
+		return true;
+	}
+	TreeFile = File;
+	Nodes.Reset();
+	Leaves.Reset();
+	LeafLights.Reset();
+	ZoneActorNames.Reset();
+	ZoneIsSky.Reset();
+	TArray<uint8> Data;
+	if (!FFileHelper::LoadFileToArray(Data, *File) || Data.Num() < 20)
+	{
+		return false;
+	}
+	// (before map schema 20: no lights)
+	const bool bLights = FMemory::Memcmp(Data.GetData(), "AZT2", 4) == 0;
+	if (!bLights && FMemory::Memcmp(Data.GetData(), "AZT1", 4) != 0)
+	{
+		return false;
+	}
+	int32 Counts[4] = { 0, 0, 0, 0 };
+	const int32 Head = bLights ? 20 : 12, Stride = bLights ? 36 : 28;
+	FMemory::Memcpy(Counts, Data.GetData() + 4, Head - 4);
+	if (Counts[0] <= 0 || Counts[2] < 0 || Counts[3] < 0 || int64(Counts[0]) * Stride + (int64(Counts[2]) + Counts[3]) * 4 + Head > Data.Num())
 	{
 		return false;
 	}
 	Nodes.SetNum(Counts[0]);
-	const uint8* P = Data.GetData() + 12;
-	for (int32 i = 0; i < Counts[0]; ++i, P += 28)
+	const uint8* P = Data.GetData() + Head;
+	for (int32 i = 0; i < Counts[0]; ++i, P += Stride)
 	{
 		float Pl[4];
 		int32 Ch[2];
@@ -738,7 +964,17 @@ bool UArenaWorldZoneSubsystem::LoadBspTree(const FString& File, const TSharedPtr
 		N.Front = Ch[1];
 		N.Zone[0] = P[24];
 		N.Zone[1] = P[25];
+		N.bSky = (P[26] & 1) != 0;
+		N.bParts = (P[26] & 2) != 0;
+		if (bLights)
+		{
+			FMemory::Memcpy(N.Leaf, P + 28, 8);
+		}
 	}
+	Leaves.SetNumUninitialized(Counts[2]);
+	FMemory::Memcpy(Leaves.GetData(), P, Leaves.NumBytes());
+	LeafLights.SetNumUninitialized(Counts[3]);
+	FMemory::Memcpy(LeafLights.GetData(), P + Leaves.NumBytes(), LeafLights.NumBytes());
 	const TArray<TSharedPtr<FJsonValue>>* Zs = nullptr;
 	if (TreeJson.IsValid() && TreeJson->TryGetArrayField(TEXT("zones"), Zs))
 	{
@@ -792,10 +1028,26 @@ AArenaZoneInfo* UArenaWorldZoneSubsystem::GetZoneAt(const FVector& Point) const
 	return GetZone(GetZoneNumberAt(Point));
 }
 
-bool UArenaWorldZoneSubsystem::IsInSkyZone(const FVector& Point) const
+float UArenaWorldZoneSubsystem::GetKillZAt(const FVector& Point) const
 {
-	const int32 Z = GetZoneNumberAt(Point);
-	return ZoneIsSky.IsValidIndex(Z) && ZoneIsSky[Z];
+	const AArenaZoneInfo* Zone = GetZoneAt(Point);
+	return Zone ? Zone->KillZ : LevelKillZ;
+}
+
+float UArenaWorldZoneSubsystem::GetLowestKillZ() const
+{
+	float Lowest = LevelKillZ;
+	for (const TWeakObjectPtr<AArenaZoneInfo>& Zone : ZoneActors)
+	{
+		Lowest = Zone.IsValid() ? FMath::Min(Lowest, Zone->KillZ) : Lowest;
+	}
+	return Lowest;
+}
+
+void UArenaWorldZoneSubsystem::SetLevelKillZ(float Z, bool bSoft)
+{
+	LevelKillZ = Z;
+	bLevelSoftKillZ = bSoft;
 }
 
 void UArenaWorldZoneSubsystem::RegisterZone(AArenaZoneInfo* Zone)
@@ -836,6 +1088,39 @@ AArenaPhysicsVolume* UArenaWorldZoneSubsystem::GetPhysicsVolumeAt(const FVector&
 		}
 	}
 	return Best;
+}
+
+const AActor* UArenaWorldZoneSubsystem::TraceWater(const FVector& From, const FVector& To, FVector& OutPlace, FVector& OutNormal) const
+{
+	const AActor* First = nullptr;
+	double Least = 1.0;
+	for (const TWeakObjectPtr<AArenaPhysicsVolume>& W : Volumes)
+	{
+		const AArenaPhysicsVolume* V = W.Get();
+		double Time = 1.0;
+		FVector Normal;
+		if (V && V->bWaterVolume && V->LineCheckUE2(From, To, Time, Normal) && (Time < Least || !First))
+		{
+			First = V;
+			Least = Time;
+			OutNormal = Normal;
+		}
+	}
+	for (TActorIterator<AArenaFluid> It(GetWorld()); It; ++It)
+	{
+		// (as if it were at rest)
+		const FTransform& Place = It->Surface->GetComponentTransform();
+		const FVector A = Place.InverseTransformPosition(From), B = Place.InverseTransformPosition(To);
+		const double Time = A.Z != B.Z ? A.Z / (A.Z - B.Z) : -1.0;
+		if (Time >= 0.0 && Time <= Least && It->Surface->CalcBounds(FTransform::Identity).GetBox().ExpandBy(FVector(0.0, 0.0, 1.0)).IsInsideOrOnXY(A + (B - A) * Time))
+		{
+			First = *It;
+			Least = Time;
+			OutNormal = Place.TransformVectorNoScale(FVector(0.0, 0.0, A.Z > 0.0 ? 1.0 : -1.0));
+		}
+	}
+	OutPlace = From + (To - From) * Least;
+	return First;
 }
 
 float UArenaWorldZoneSubsystem::GetGravityZAt(const FVector& Point) const
@@ -1007,10 +1292,10 @@ void UArenaWorldZoneSubsystem::UpdateActor(AActor* A, FTracked& T, float DeltaTi
 			}
 			T.Zone = Zone;
 		}
-		if (Zone && Loc.Z < Zone->KillZ && !(Char && Char->IsDead()))
+		if (Loc.Z < (Zone ? Zone->KillZ : LevelKillZ) && !(Char && Char->IsDead()))
 		{
 			const UCharacterMovementComponent* CM = Char ? Char->GetCharacterMovement() : nullptr;
-			if (!Zone->bSoftKillZ || !CM || CM->IsFalling())
+			if (!(Zone ? Zone->bSoftKillZ : bLevelSoftKillZ) || !CM || CM->IsFalling())
 			{
 				A->FellOutOfWorld(*GetDefault<UDamageType>());
 				return;
@@ -1110,7 +1395,7 @@ void UArenaWorldZoneSubsystem::UpdateView(float DeltaTime)
 {
 	UWorld* World = GetWorld();
 	APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
-	if (!PC || !PC->PlayerCameraManager)
+	if (!PC || !PC->PlayerCameraManager || UArenaBakedLightSubsystem::IsActive(World)) // (UArenaZoneFogSubsystem has UE2's fog there)
 	{
 		return;
 	}

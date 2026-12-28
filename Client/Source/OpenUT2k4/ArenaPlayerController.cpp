@@ -13,6 +13,8 @@
 #include "ArenaChat.h"
 #include "ArenaDisplay.h"
 #include "ArenaSinglePlayer.h"
+#include "ArenaSounds.h"
+#include "ArenaUE2World.h"
 
 #include "EnhancedInputComponent.h"
 #include "EnhancedInputSubsystems.h"
@@ -396,7 +398,7 @@ void AArenaPlayerController::EndPlay(const EEndPlayReason::Type EndPlayReason)
 void AArenaPlayerController::OnPossess(APawn* InPawn)
 {
 	Super::OnPossess(InPawn);
-	CurrentFOV = 0.f; // snap to the desired FOV on the next tick
+	bSnapView = true;
 	if (IsLocalController() && !bPauseMenuOpen)
 	{
 		SetInputMode(FInputModeGameOnly());
@@ -456,29 +458,125 @@ bool AArenaPlayerController::IsScoreboardVisible() const
 	return false;
 }
 
-float AArenaPlayerController::GetDesiredFOV() const
+float AArenaPlayerController::GetCameraFOV() const
 {
-	return ArenaDisplay::GetCameraFOV(GetDesiredFOV43(), 16.f / 9.f);
+	return ArenaDisplay::GetCameraFOV(Zoom.FOVAngle, 16.f / 9.f);
 }
 
-float AArenaPlayerController::GetDesiredFOV43() const
+// ---------------------------------------------------------------------------------------------
+// Zoom (ArenaZoom.h)
+// ---------------------------------------------------------------------------------------------
+
+void AArenaPlayerController::PressZoom(float Most)
 {
-	float Desired = FMath::Clamp(UArenaUserSettings::Get()->FOV, 60.f, 140.f);
-	if (const AArenaCharacter* Char = GetArenaCharacter())
+	const bool bBefore = Zoom.bGrows || Zoom.IsZoomed();
+	FUE2NetScriptHUD* Script = FUE2NetScriptHUD::Get();
+	if (!Script || !Script->RunZoom(FUE2NetScriptHUD::EZoom::Press, Most, Zoom))
 	{
-		if (Char->IsAlive())
+		Zoom.Press(Most);
+	}
+	if (bBefore != (Zoom.bGrows || Zoom.IsZoomed()))
+	{
+		FadeZoom();
+	}
+}
+
+void AArenaPlayerController::ReleaseZoom()
+{
+	FUE2NetScriptHUD* Script = FUE2NetScriptHUD::Get();
+	if (!Script || !Script->RunZoom(FUE2NetScriptHUD::EZoom::Release, 0.f, Zoom))
+	{
+		Zoom.Release();
+	}
+}
+
+void AArenaPlayerController::EndZoom()
+{
+	if (Zoom.IsZoomed())
+	{
+		FadeZoom();
+	}
+	FUE2NetScriptHUD* Script = FUE2NetScriptHUD::Get();
+	if (!Script || !Script->RunZoom(FUE2NetScriptHUD::EZoom::End, 0.f, Zoom))
+	{
+		Zoom.End();
+	}
+}
+
+void AArenaPlayerController::SetZoomFOV(float FOV)
+{
+	Zoom.DesiredFOV = FOV > 0.f ? FOV : Zoom.DefaultFOV;
+	if (FUE2NetScriptHUD* Script = FUE2NetScriptHUD::Get())
+	{
+		Script->RunZoom(FUE2NetScriptHUD::EZoom::Set, 0.f, Zoom);
+	}
+}
+
+void AArenaPlayerController::FadeZoom()
+{
+	const AArenaCharacter* Char = GetArenaCharacter();
+	const AArenaWeapon* Weapon = Char && Char->IsAlive() ? Char->GetCurrentWeapon() : nullptr;
+	if (Weapon && Weapon->WantsZoomFade())
+	{
+		ZoomFadeStart = GetWorld()->GetTimeSeconds();
+	}
+}
+
+float AArenaPlayerController::GetZoomFade() const
+{
+	constexpr double FadeTime = 0.3;
+	return float(FMath::Clamp(1.0 - (GetWorld()->GetTimeSeconds() - ZoomFadeStart) / FadeTime, 0.0, 1.0));
+}
+
+void AArenaPlayerController::TickZoom(float DeltaTime)
+{
+	using EZoom = FUE2NetScriptHUD::EZoom;
+	FUE2NetScriptHUD* Script = FUE2NetScriptHUD::Get();
+	if (const float Own = FMath::Clamp(UArenaUserSettings::Get()->FOV, 60.f, 140.f); Own != OwnFOV)
+	{
+		// (the console's FOV)
+		OwnFOV = Zoom.DefaultFOV = Zoom.DesiredFOV = Own;
+		if (Script)
 		{
-			if (const AArenaWeapon* Weapon = Char->GetCurrentWeapon())
+			Script->RunZoom(EZoom::Set, 0.f, Zoom);
+		}
+	}
+	// a pawn's view alone is adjusted; who has none (the states Dead, Spectating ...) sees with his own angle
+	const AArenaCharacter* Char = GetArenaCharacter();
+	const bool bHasView = Char && Char->IsAlive();
+	if (bSnapView || !bHasView)
+	{
+		bSnapView = !bHasView;
+		if (Zoom.bGrows || Zoom.IsZoomed())
+		{
+			EndZoom();
+		}
+		if (Zoom.FOVAngle != Zoom.DesiredFOV)
+		{
+			Zoom.Snap();
+			if (Script)
 			{
-				const float Zoom = Weapon->GetZoomFOV();
-				if (Zoom > 0.f)
-				{
-					Desired = Zoom;
-				}
+				Script->RunZoom(EZoom::Set, 0.f, Zoom);
 			}
 		}
 	}
-	return Desired;
+	else if (!Script || !Script->RunZoom(EZoom::Frame, DeltaTime, Zoom))
+	{
+		Zoom.Tick(DeltaTime);
+	}
+}
+
+bool AArenaPlayerController::InputKey(const FInputKeyEventArgs& Params)
+{
+	// A server's interactions have the wheel before it changes the weapon: some zoom with it (IK_STORM_V4b.ZoomInteraction)
+	if (Params.Event == IE_Pressed && (Params.Key == EKeys::MouseScrollUp || Params.Key == EKeys::MouseScrollDown) && Zoom.IsZoomed())
+	{
+		if (FUE2NetScriptHUD* Script = FUE2NetScriptHUD::Get(); Script && Script->TurnWheel(Params.Key == EKeys::MouseScrollUp))
+		{
+			return true;
+		}
+	}
+	return Super::InputKey(Params);
 }
 
 void AArenaPlayerController::ExpireMessages()
@@ -501,33 +599,17 @@ void AArenaPlayerController::PlayerTick(float DeltaTime)
 	TickTestMessages();
 #endif
 
-	// FOV: settings or weapon zoom, smoothly blended (in UT2004's 4:3 terms; converted per camera below)
-	const float Desired = GetDesiredFOV43();
-	if (CurrentFOV <= 0.f)
+	TickZoom(DeltaTime);
+	if (AArenaPlayerCameraManager* Manager = Cast<AArenaPlayerCameraManager>(PlayerCameraManager))
 	{
-		CurrentFOV = Desired;
+		Manager->ViewFOV43 = Zoom.FOVAngle; // (whatever is looked through)
+		Manager->DefaultFOV = ArenaDisplay::GetCameraFOV(Zoom.FOVAngle, Manager->DefaultAspectRatio);
 	}
-	else
-	{
-		CurrentFOV = FMath::FInterpTo(CurrentFOV, Desired, DeltaTime, 18.f);
-		if (FMath::Abs(CurrentFOV - Desired) < 0.05f)
-		{
-			CurrentFOV = Desired;
-		}
-	}
-	if (PlayerCameraManager)
-	{
-		// Views without a camera component (spectating) use the camera manager's DefaultFOV at its DefaultAspectRatio
-		const float ManagerFOV = ArenaDisplay::GetCameraFOV(CurrentFOV, PlayerCameraManager->DefaultAspectRatio);
-		PlayerCameraManager->DefaultFOV = ManagerFOV;
-		PlayerCameraManager->SetFOV(ManagerFOV);
-	}
-	// The camera component's FOV wins over the camera manager's locked FOV, so set it too.
 	if (AArenaCharacter* Char = GetArenaCharacter())
 	{
 		if (Char->Camera)
 		{
-			Char->Camera->SetFieldOfView(ArenaDisplay::GetCameraFOV(CurrentFOV, Char->Camera->AspectRatio));
+			Char->Camera->SetFieldOfView(ArenaDisplay::GetCameraFOV(Zoom.FOVAngle, Char->Camera->AspectRatio));
 		}
 	}
 }
@@ -730,12 +812,39 @@ void AArenaPlayerController::TickTestMessages()
 	++TestMessageStep;
 }
 
+void AArenaPlayerController::ReceiveStartupMessage(int32 Stage)
+{
+	// UnrealGame.StartupMessage.ClientReceive
+	AddLocalMessage(EArenaLocalMessage::Startup, Stage);
+	const auto Hear = [this](const TCHAR* Name, float Volume)
+	{
+		ArenaSounds::Play(GetWorld(), ArenaArt::LoadOneShotSound(Name), FVector::ZeroVector, Volume, ArenaSounds::DefaultRadius, 1.f, true);
+	};
+	if (Stage > 1 && Stage < 5)
+	{
+		// xPlayer.PlayBeepSound
+		Hear(TEXT("Sounds/MenuSounds/selectJ"), ArenaSounds::DefaultVolume);
+	}
+	else if (Stage == 5 && !ArenaUE2World::IsUE2NetWorld(GetWorld()))
+	{
+		// PlayStatusAnnouncement('Play') with the stock status announcer (UnrealGame.FemaleAnnouncer), but not for a
+		// server's players: they have no Level.Game, which it asks first
+		Hear(TEXT("Sounds/AnnouncerFemale2K4/Generic_Play"), 1.f);
+	}
+	else if (Stage == 7)
+	{
+		// (ClientPlaySound)
+		Hear(TEXT("Sounds/GameSounds/Fanfares_UT2K3Fanfare11"), 1.f);
+	}
+}
+
 void AArenaPlayerController::UpdateStartupMessages()
 {
 	// UT2004 DeathMatch.PendingMatch: StartupMessage stage 5 - CountDown each second (beep), stage 5 when the match
 	// starts ("Play" announcement). Driven by the replicated game state, so it shows on every client.
+	// (a UT2004 server tells its players itself: PlayStartupMessage)
 	const AArenaGameState* GS = GetWorld() ? GetWorld()->GetGameState<AArenaGameState>() : nullptr;
-	if (!GS || !IsLocalController())
+	if (!GS || !IsLocalController() || ArenaUE2World::IsUE2NetWorld(GetWorld()))
 	{
 		return;
 	}
@@ -751,31 +860,13 @@ void AArenaPlayerController::UpdateStartupMessages()
 		const int32 N = GS->CountdownRemaining;
 		if (N != LastCountdownSeen && N >= 1 && N <= 3)
 		{
-			AddLocalMessage(EArenaLocalMessage::Startup, 5 - N);
-			// xPlayer.PlayBeepSound
-			if (USoundBase* Beep = ArenaArt::LoadOneShotSound(TEXT("Sounds/MenuSounds/selectJ")))
-			{
-				UGameplayStatics::PlaySound2D(this, Beep);
-			}
-			else
-			{
-				ArenaAssets::PlaySound2D(this, TEXT("S_Countdown"));
-			}
+			ReceiveStartupMessage(5 - N);
 		}
 		LastCountdownSeen = N;
 	}
 	else if (GS->Phase == EArenaMatchPhase::Playing && LastPhaseSeen == EArenaMatchPhase::Countdown)
 	{
-		AddLocalMessage(EArenaLocalMessage::Startup, 5);
-		// PlayStatusAnnouncement('Play') with the stock status announcer (UnrealGame.FemaleAnnouncer: AnnouncerFemale2K4)
-		if (USoundBase* Play = ArenaArt::LoadOneShotSound(TEXT("Sounds/AnnouncerFemale2K4/Generic_Play")))
-		{
-			UGameplayStatics::PlaySound2D(this, Play);
-		}
-		else
-		{
-			ArenaAssets::PlaySound2D(this, TEXT("S_Spree"));
-		}
+		ReceiveStartupMessage(5);
 		LastCountdownSeen = -1;
 	}
 	LastPhaseSeen = GS->Phase;
@@ -882,6 +973,12 @@ void AArenaPlayerController::OnMove(const FInputActionValue& Value)
 	{
 		P->AddMovementInput(RotMatrix.GetUnitAxis(EAxis::Y), Axis.X);
 	}
+}
+
+bool AArenaPlayerController::IsLookInputIgnored() const
+{
+	const FUE2NetPlay* Net = FUE2NetPlay::Get();
+	return Super::IsLookInputIgnored() || (Net && Net->IsViewHeld());
 }
 
 void AArenaPlayerController::OnLook(const FInputActionValue& Value)
@@ -1246,6 +1343,10 @@ void AArenaPlayerController::OnSlot(int32 Slot)
 		{
 			Char->SwitchToSlot(10);
 		}
+		if (AWeap_Translocator* Launcher = Cast<AWeap_Translocator>(Char->GetCurrentWeapon()); Launcher && Launcher == Before)
+		{
+			Launcher->Reselect();
+		}
 		return;
 	}
 	Char->SwitchToSlot(Slot);
@@ -1256,6 +1357,10 @@ void AArenaPlayerController::OnTranslocatorKey()
 	if (IsPawnInputBlocked())
 	{
 		return;
+	}
+	if (ArenaNet::HandleNetPlayInput(this, int32(FUE2NetPlay::EInput::Slot), 10))
+	{
+		return; // playing on a UT2004 server (Net/UE2NetPlay.h)
 	}
 	AArenaCharacter* Char = GetArenaCharacter();
 	if (!Char || !Char->IsAlive())

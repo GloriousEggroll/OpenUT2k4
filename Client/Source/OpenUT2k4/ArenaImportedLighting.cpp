@@ -1,6 +1,7 @@
 #include "ArenaImportedLighting.h"
 #include "ArenaGraphicsQuality.h"
 #include "OpenUT2k4.h"
+#include "ArenaBakedLight.h"
 #include "EngineUtils.h"
 #include "Engine/World.h"
 #include "Engine/PostProcessVolume.h"
@@ -181,9 +182,10 @@ void ArenaImportedLighting::Apply(UWorld* World, const TSharedPtr<FJsonObject>& 
 		return;
 	}
 #endif
-	if (!World || !Root.IsValid())
+	AppliedLevel = FAppliedLevel();
+	if (!World || !Root.IsValid() || UArenaBakedLightSubsystem::IsActive(World))
 	{
-		return;
+		return; // (a level with its baked light is complete)
 	}
 
 	// ---- zone ambient (non sky zones), averaged ----

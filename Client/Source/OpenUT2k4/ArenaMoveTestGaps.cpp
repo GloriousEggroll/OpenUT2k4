@@ -165,9 +165,11 @@ bool UArenaMoveTestSubsystem::TickGapsTest(const FString& T, float DeltaTime)
 			break;
 		case 6:
 			Mark.X = FMath::Min(Mark.X, SOff.X);
+			Mark.Y = FMath::Max(Mark.Y, FVector::Dist(C->WeaponRoot->GetRelativeLocation(), SOff));
 			if (SubTime > 0.3f)
 			{
 				Result(TEXT("rocket_fire_kick_offset_x"), -20.f * UU, Mark.X, TEXT("cm"), 0.5);
+				Result(TEXT("gun_goes_along_with_the_kick"), 0.0, Mark.Y, TEXT("cm"), 0.5);
 				// "Weapons Shake View" off: no weapon shake
 				UArenaUserSettings::Get()->bWeaponViewShake = false;
 				PCM->StopViewShaking();
@@ -342,9 +344,9 @@ bool UArenaMoveTestSubsystem::TickGapsTest(const FString& T, float DeltaTime)
 				const FVector L = TrackedActor->GetActorLocation();
 				const float Vz = DeltaTime > 0.f ? float(L.Z - TrackedLoc.Z) / DeltaTime : 0.f;
 				TrackedLoc = L;
-				if (SubTime > 5.f)
+				if (SubTime > 9.f)
 				{
-					// thrown up at ~2400 cm/s: unlimited it would fall at 2400 - 1900 x 5 = -7100 cm/s
+					// thrown up at ~2400 cm/s: unlimited it would fall at 2400 - 950 x 9 = -6150 cm/s
 					Result(TEXT("ons_grenade_terminal_velocity"), -2500.f * UU, Vz, TEXT("cm/s"), 40.0);
 					TrackedActor->Destroy();
 					TrackedActor.Reset();

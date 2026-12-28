@@ -5,6 +5,7 @@
 #include "UE2NetScriptWeapon.h"
 #include "UE2NetScriptHUD.h"
 #include "../ArenaUE2Effects.h"
+#include "../ArenaWeaponEffects.h"
 #include "../ArenaHitchLog.h"
 
 #include "../ArenaCharacterMovement.h"
@@ -16,6 +17,8 @@
 #include "../ArenaPickup.h"
 #include "../ArenaPlayerController.h"
 #include "../ArenaPlayerState.h"
+#include "../ArenaScriptEffects.h"
+#include "../ArenaSPData.h"
 #include "../ArenaTranslocator.h"
 #include "../ArenaTypes.h"
 #include "../ArenaUE2World.h"
@@ -24,6 +27,7 @@
 #include "../ArenaWeaponActors.h"
 #include "../UScript/UScriptCore.h"
 #include "../UScript/UScriptRuntime.h"
+#include "Algo/AnyOf.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Components/CapsuleComponent.h"
@@ -119,6 +123,12 @@ namespace UE2NetPlayLocal
 		}
 		const FString D = DefaultText(A.Class, Key);
 		return D.IsEmpty() ? Default : FCString::Atof(*D);
+	}
+
+	FString GetText(const FUE2NetActor& A, const TCHAR* Key)
+	{
+		const FUE2NetValue* V = Prop(A, Key);
+		return V ? V->S : DefaultText(A.Class, Key).TrimQuotes();
 	}
 
 	int32 GetInt(const FUE2NetActor& A, const TCHAR* Key, int32 Default)
@@ -255,6 +265,38 @@ AUE2NetLocalPawn::AUE2NetLocalPawn(const FObjectInitializer& ObjectInitializer)
 	bUseControllerRotationYaw = !UUE2NetBoxCollision::UseBox();
 }
 
+AUE2NetLostSeat::AUE2NetLostSeat()
+{
+	RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
+}
+
+void AUE2NetLostSeat::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
+{
+	APlayerController* PC = GetWorld()->GetFirstPlayerController();
+	if (bFixed && PC)
+	{
+		PC->SetControlRotation(GetActorRotation()); // (GameEnded.PlayerMove)
+	}
+	const FRotator View = PC ? PC->GetControlRotation() : GetActorRotation();
+	FUE2NetScriptHUD* Scripts = FUE2NetScriptHUD::Get();
+	FVector At = GetActorLocation();
+	if (Channel && Scripts && Scripts->GetWatchedView(Channel, View, At))
+	{
+		SetActorLocation(At);
+	}
+	else
+	{
+		Channel = 0;
+	}
+	if (Distance > 0.0)
+	{
+		At -= View.Vector() * AUE2NetPawn::GetRoomBehind(*GetWorld(), At, View, Distance, this);
+	}
+	OutResult.Location = At;
+	OutResult.Rotation = View;
+	OutResult.bUseFirstPersonParameters = false;
+}
+
 void AUE2NetLocalPawn::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
 {
 	AActor* Vehicle = DrivenVehicle.Get();
@@ -263,8 +305,44 @@ void AUE2NetLocalPawn::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
 		Super::CalcCamera(DeltaTime, OutResult);
 		return;
 	}
-	// UE2 Vehicle.SpecialCalcBehindView: behind and above the vehicle, along our own view rotation
-	const FRotator View = Controller ? Controller->GetControlRotation() : GetActorRotation();
+	FRotator View = Controller ? Controller->GetControlRotation() : GetActorRotation();
+	OutResult.bUseFirstPersonParameters = false;
+	// what the vehicle's (or the gunner's seat's) own code makes of it: Vehicle.SpecialCalcView, LimitPitch
+	const FUE2NetPlay* Play = FUE2NetPlay::Get();
+	FUE2NetScriptHUD* Scripts = FUE2NetScriptHUD::Get();
+	const APlayerController* PC = Cast<APlayerController>(Controller);
+	AUE2NetVehicle* Seen = Cast<AUE2NetVehicle>(Vehicle);
+	FUE2NetScriptHUD::FSeatView Seat;
+	if (Play && Scripts && Scripts->GetSeatView(Play->GetVehicleChannel(), View, PC && PC->PlayerCameraManager ? PC->PlayerCameraManager->GetRootComponent() : nullptr, Seat))
+	{
+		if (Controller && !View.Equals(Controller->GetControlRotation()))
+		{
+			Controller->SetControlRotation(View);
+		}
+		OutResult.Location = Seat.Location;
+		OutResult.Rotation = Seat.Rotation;
+		if (Seen)
+		{
+			Seen->SetSeenFromInside(Play->GetVehicleChannel(), Seat.bHidesBody, Seat.bHidesDriver);
+		}
+		if (Seat.CabinFOV > 0.f)
+		{
+			// (an angle across a picture of 4:3, and drawn over everything else, as the weapon in the hand: AArenaWeapon::ApplyViewFOV,
+			// ApplyViewDepth. But these guns are up to 400 units long, and their shots begin 60 units before the eye: they have to be
+			// shrunk towards it much more. With a nearer near plane still only what is nearer than 8 units is cut away.)
+			constexpr float Shrunk = 0.02f;
+			OutResult.bUseFirstPersonParameters = true;
+			OutResult.FirstPersonScale = Shrunk;
+			OutResult.PerspectiveNearClipPlane = Shrunk * 8.f * float(ArenaUE2World::Scale);
+			OutResult.FirstPersonFOV = FMath::RadiansToDegrees(2.f * FMath::Atan(FMath::Tan(FMath::DegreesToRadians(Seat.CabinFOV * 0.5f)) * 0.75f * OutResult.AspectRatio));
+		}
+		return;
+	}
+	if (Seen)
+	{
+		Seen->SetSeenFromInside(0, false, false);
+	}
+	// without it, UE2 Vehicle.SpecialCalcBehindView with the values of its class: behind and above it, along our own view rotation
 	const FBoxSphereBounds B = Vehicle->GetRootComponent() ? Vehicle->GetRootComponent()->Bounds : FBoxSphereBounds(Vehicle->GetActorLocation(), FVector(200.f), 200.f);
 	FVector Pivot = Vehicle->GetActorLocation() + FVector(0.f, 0.f, 120.f);
 	FVector Desired = Pivot - View.Vector() * FMath::Max(600.f, float(B.SphereRadius) * 2.2f);
@@ -286,7 +364,7 @@ void AUE2NetLocalPawn::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
 	TArray<AActor*> Riders;
 	Vehicle->GetAttachedActors(Riders, true, true);
 	Q.AddIgnoredActors(Riders);
-	if (GetWorld()->SweepSingleByChannel(Hit, Pivot, Desired, FQuat::Identity, ECC_Camera, FCollisionShape::MakeSphere(12.f), Q))
+	if (GetWorld()->SweepSingleByChannel(Hit, Pivot, Desired, FQuat::Identity, ECC_Camera, FCollisionShape::MakeBox(FVector(40.0 * ArenaUE2World::Scale)), Q))
 	{
 		Desired = Hit.Location;
 	}
@@ -379,15 +457,10 @@ void AUE2NetLocalPawn::OnMovementModeChanged(EMovementMode PrevMovementMode, uin
 	ApplyNetCollision();
 }
 
-AArenaWeapon* AUE2NetLocalPawn::EnsureNetWeapon(UClass* WeaponClass, const FString& UE2Class)
+AArenaWeapon* AUE2NetLocalPawn::FindNetWeapon(const UClass* WeaponClass, const FString& UE2Class) const
 {
-	if (!WeaponClass || !WeaponClass->IsChildOf(AArenaWeapon::StaticClass()))
-	{
-		return nullptr;
-	}
 	// one weapon per server class: a mod weapon and the stock one it stands in for are two
-	const UE2NetModWeapons::FModWeapon* Mod = UE2NetModWeapons::FindWeapon(UE2Class);
-	const FString Key = Mod ? UE2Class : FString();
+	const FString Key = UE2NetModWeapons::FindWeapon(UE2Class) ? UE2Class : FString();
 	for (AArenaWeapon* Have : Weapons)
 	{
 		if (Have && Have->GetClass() == WeaponClass && Have->GetNetStandIn().UE2Class.Equals(Key, ESearchCase::IgnoreCase))
@@ -395,6 +468,20 @@ AArenaWeapon* AUE2NetLocalPawn::EnsureNetWeapon(UClass* WeaponClass, const FStri
 			return Have;
 		}
 	}
+	return nullptr;
+}
+
+AArenaWeapon* AUE2NetLocalPawn::EnsureNetWeapon(UClass* WeaponClass, const FString& UE2Class)
+{
+	if (!WeaponClass || !WeaponClass->IsChildOf(AArenaWeapon::StaticClass()))
+	{
+		return nullptr;
+	}
+	if (AArenaWeapon* Have = FindNetWeapon(WeaponClass, UE2Class))
+	{
+		return Have;
+	}
+	const UE2NetModWeapons::FModWeapon* Mod = UE2NetModWeapons::FindWeapon(UE2Class);
 	FActorSpawnParameters P;
 	P.Owner = this;
 	P.Instigator = this;
@@ -415,16 +502,6 @@ AArenaWeapon* AUE2NetLocalPawn::EnsureNetWeapon(UClass* WeaponClass, const FStri
 			In.bIcon = Mod->bIcon;
 			In.IconCoords = Mod->IconCoords;
 			In.IconTexture = Mod->IconTexture;
-			In.FlashEmitterClass[0] = Mod->FlashEmitterClass[0];
-			In.FlashEmitterClass[1] = Mod->FlashEmitterClass[1];
-			for (const FString& Flash : In.FlashEmitterClass)
-			{
-				FString Pkg;
-				if (Flash.Split(TEXT("."), &Pkg, nullptr) && !UE2NetModWeapons::IsStockClass(Flash))
-				{
-					ArenaUE2Effects::AddPackageFile(UE2NetModContent::PackageFile(Pkg)); // its emitters are read from the mod's package
-				}
-			}
 			In.SelectSound = Mod->SelectSound.IsEmpty() ? nullptr : UE2NetModContent::LoadSound(Mod->SelectSound);
 			W->SetNetStandIn(In);
 		}
@@ -441,18 +518,9 @@ AArenaWeapon* AUE2NetLocalPawn::EnsureNetWeapon(UClass* WeaponClass, const FStri
 USceneComponent* FUE2NetPlay::GetScriptWeaponComponent(int32 WeaponChannel) const
 {
 	const AUE2NetLocalPawn* P = LocalPawn.Get();
-	if (!P)
-	{
-		return nullptr;
-	}
-	for (AArenaWeapon* W : P->GetWeapons())
-	{
-		if (const AWeap_UE2Script* SW = Cast<AWeap_UE2Script>(W); SW && SW->GetScriptChannel() == WeaponChannel)
-		{
-			return SW->GetViewMesh();
-		}
-	}
-	return nullptr;
+	const FWeaponInfo* Info = P ? Weapons.Find(WeaponChannel) : nullptr;
+	const AArenaWeapon* Its = Info && Info->Native ? P->FindNetWeapon(Info->Native, Info->ClassPath) : nullptr;
+	return Its ? Its->GetViewMesh() : nullptr;
 }
 
 FString FUE2NetPlay::GetServerAddress() const
@@ -475,15 +543,7 @@ FUE2NetPlay::FUE2NetPlay(FUE2NetConnection& InConnection, UWorld* InWorld)
 	NextSummary = StartTime + 30.0;
 	PostTickHandle = FWorldDelegates::OnWorldPostActorTick.AddRaw(this, &FUE2NetPlay::PostActorTick);
 	PreTickHandle = FWorldDelegates::OnWorldPreActorTick.AddRaw(this, &FUE2NetPlay::PreActorTick);
-	// UT2004 runs at Level.TimeDilation 1.1 (GameInfo.SetGameSpeed): our world seconds are the server's game seconds,
-	// so moves, timestamps and the replicated velocities line up
-	if (InWorld && InWorld->GetWorldSettings())
-	{
-		InWorld->GetWorldSettings()->SetTimeDilation(1.1f);
-		// UE2 ReplicateMove: a move is at most MaxResponseTime (0.125 game seconds), and the server simulates no more:
-		// a longer frame (a hitch) would put us ahead of the server, so the world's frames are capped the same way
-		InWorld->GetWorldSettings()->MaxUndilatedFrameTime = 0.125f / 1.1f;
-	}
+	SetTimeDilation(1.1f);
 	FString ScriptText;
 	if (FParse::Value(FCommandLine::Get(), TEXT("UE2NetPlayScript="), ScriptText, false))
 	{
@@ -524,6 +584,20 @@ FUE2NetPlay::~FUE2NetPlay()
 	if (UE2NetPlayLocal::GInstance == this)
 	{
 		UE2NetPlayLocal::GInstance = nullptr;
+	}
+}
+
+void FUE2NetPlay::SetTimeDilation(float Dilation) const
+{
+	// our world seconds are the server's game seconds, so moves, timestamps and the replicated velocities line up
+	AWorldSettings* Settings = World.IsValid() ? World->GetWorldSettings() : nullptr;
+	if (Settings && Dilation > 0.f && Settings->TimeDilation != Dilation)
+	{
+		Settings->SetTimeDilation(Dilation);
+		// UE2 ReplicateMove: a move is at most MaxResponseTime (0.125 game seconds), and the server simulates no more:
+		// a longer frame (a hitch) would put us ahead of the server, so the world's frames are capped the same way
+		Settings->MaxUndilatedFrameTime = 0.125f / Dilation;
+		UE_LOG(LogUE2Net, Log, TEXT("UE2NetPlay: the server's game runs %.3g times as fast as time"), Dilation);
 	}
 }
 
@@ -600,6 +674,11 @@ void FUE2NetPlay::ActorUpdated(const FUE2NetActor& A, const TArray<FString>& Cha
 	{
 		return;
 	}
+	if (ChainHas(A, TEXT("LevelInfo")))
+	{
+		SetTimeDilation(GetFloat(A, TEXT("TimeDilation"), 1.1f));
+		return;
+	}
 	NewNet->ActorUpdated(A, Changed, World.IsValid() ? World->GetTimeSeconds() : 0.0);
 	ModClient->ActorUpdated(A, Changed, bInActorOpen, OwnPRIChannel);
 	if (A.Channel == PCChannel() && Changed.Contains(TEXT("PlayerReplicationInfo")))
@@ -649,6 +728,12 @@ void FUE2NetPlay::ActorUpdated(const FUE2NetActor& A, const TArray<FString>& Cha
 		{
 			return;
 		}
+		// nor is that of the turret or fighter we sit in (Vehicle.DefaultWeaponClassName): it is the vehicle's, whose script fires it
+		if (IsVehicleChannel(GetRef(A, TEXT("Owner"))))
+		{
+			Weapons.Remove(A.Channel);
+			return;
+		}
 		// weapons are replicated to their owner only: this is our inventory
 		FWeaponInfo& W = Weapons.FindOrAdd(A.Channel);
 		if (W.Channel == 0)
@@ -657,6 +742,7 @@ void FUE2NetPlay::ActorUpdated(const FUE2NetActor& A, const TArray<FString>& Cha
 			W.ClassPath = A.ClassPath;
 			W.Native = UE2NetActors::WeaponClassFor(A.ClassPath);
 			W.Group = GetInt(A, TEXT("InventoryGroup"), 0);
+			W.Offset = GetInt(A, TEXT("GroupOffset"), 0);
 			W.Priority = GetFloat(A, TEXT("Priority"), 0.f);
 			if (W.Native && W.Native->IsChildOf(AWeap_Translocator::StaticClass()) && !Prop(A, TEXT("RepAmmo")))
 			{
@@ -680,6 +766,11 @@ void FUE2NetPlay::ActorUpdated(const FUE2NetActor& A, const TArray<FString>& Cha
 				W.Ammo = GetInt(A, Key, W.Ammo);
 			}
 		}
+		W.AltAmmo = GetInt(A, TEXT("AmmoCharge[1]"), W.AltAmmo);
+		if (A.Channel == CurrentWeaponChannel)
+		{
+			bRanDry = !HasAmmo(W); // (Weapon.PostNetReceive)
+		}
 		ApplyWeapons();
 		return;
 	}
@@ -690,6 +781,10 @@ void FUE2NetPlay::ActorUpdated(const FUE2NetActor& A, const TArray<FString>& Cha
 			if (W.Value.AmmoChannel == A.Channel)
 			{
 				W.Value.Ammo = GetInt(A, TEXT("AmmoAmount"), W.Value.Ammo);
+				if (W.Key == CurrentWeaponChannel)
+				{
+					bRanDry = !HasAmmo(W.Value);
+				}
 			}
 		}
 		ApplyWeapons();
@@ -725,7 +820,7 @@ void FUE2NetPlay::ActorClosed(const FUE2NetActor& A)
 	}
 	if (A.Channel == DeadPawnChannel)
 	{
-		DeadPawnChannel = 0; // the index may be reused for our next pawn
+		DeadPawnChannel = CorpseChannel = 0; // the index may be reused for our next pawn
 	}
 	if (A.Channel != 0 && A.Channel == WarheadChannel)
 	{
@@ -740,6 +835,10 @@ void FUE2NetPlay::ActorClosed(const FUE2NetActor& A)
 	}
 	if (Weapons.Remove(A.Channel))
 	{
+		if (PendingWeaponChannel == A.Channel)
+		{
+			PendingWeaponChannel = 0;
+		}
 		if (CurrentWeaponChannel == A.Channel)
 		{
 			CurrentWeaponChannel = 0;
@@ -762,7 +861,7 @@ void FUE2NetPlay::ApplyOwnName(const FUE2NetActor& PRI)
 
 void FUE2NetPlay::SetOwnPawnChannel(int32 Channel, const TCHAR* Why)
 {
-	if (Channel == OwnPawnChannel || Channel == DeadPawnChannel)
+	if (Channel == OwnPawnChannel || Channel == DeadPawnChannel || bMatchOver)
 	{
 		return;
 	}
@@ -849,19 +948,38 @@ void FUE2NetPlay::TrySpawnLocalPawn()
 	PC->Possess(Pawn);
 	PC->SetControlRotation(Rot);
 	PC->SetViewTarget(Pawn);
+	if (AUE2NetLostSeat* Camera = MapCamera.Get())
+	{
+		Camera->Destroy();
+	}
+	if (FUE2NetWorld* Shown = FUE2NetWorld::Get())
+	{
+		Shown->KeepOwnView();
+	}
 	AUE2NetPawn::bBehindView = false;
 	SavedMoves.Reset();
 	LastAdjustTimeStamp = -1.f;
 	++Spawns;
 	LastSpawnRealTime = FPlatformTime::Seconds();
-	// UE2 PlayerController.AcknowledgePossession: the server ignores our moves until it has this
-	// Handedness: the settings' weapon hand (0 left .. 3 hidden) minus one, like UT2004's PlayerController.Handedness
-	const float Handedness = float(FMath::Clamp(UArenaUserSettings::Get()->WeaponHand, 0, 3) - 1);
-	Send(PCChannel(), TEXT("ServerAcknowledgePossession"), { VActor(OwnPawnChannel), VFloat(Handedness), VBool(false) });
+	AcknowledgePawn(OwnPawnChannel, true);
 	AckedPawnChannel = OwnPawnChannel;
 	ApplyOwnPawn(*A, nullptr);
 	ApplyWeapons();
 	UE_LOG(LogUE2Net, Log, TEXT("UE2NetPlay: spawned at %s (UU %s), yaw %d; ServerAcknowledgePossession sent"), *(Loc * S).ToCompactString(), *Loc.ToCompactString(), Yaw);
+}
+
+void FUE2NetPlay::AcknowledgePawn(int32 Channel, bool bFirstPerson)
+{
+	using namespace UE2NetPlayLocal;
+	// PlayerController.AcknowledgePossession: the server ignores our moves until it has this.
+	// Handedness: the settings' weapon hand (0 left .. 3 hidden) minus one, like UT2004's PlayerController.Handedness
+	const float Handedness = float(FMath::Clamp(UArenaUserSettings::Get()->WeaponHand, 0, 3) - 1);
+	Send(PCChannel(), TEXT("ServerAcknowledgePossession"), { VActor(Channel), VFloat(Handedness), VBool(false) });
+	if (bFirstPerson)
+	{
+		// ClientRestart: from where we look (Pawn.PointOfView; for a vehicle its own code tells it: UE2NetScriptHUD)
+		Send(PCChannel(), TEXT("BehindView"), { VBool(false) });
+	}
 }
 
 void FUE2NetPlay::DestroyLocalPawn(bool bDied)
@@ -871,6 +989,7 @@ void FUE2NetPlay::DestroyLocalPawn(bool bDied)
 	AUE2NetLocalPawn* Pawn = LocalPawn.Get();
 	LocalPawn.Reset();
 	SavedMoves.Reset();
+	PutDown = FPutDown();
 	for (bool& B : bFireHeld)
 	{
 		B = false;
@@ -900,23 +1019,30 @@ void FUE2NetPlay::DestroyLocalPawn(bool bDied)
 			}
 			const FVector LocUU = Pawn->GetActorLocation() / S;
 			Corpse->SetNetPosition(LocUU, Pawn->GetVelocity() / S, ToUU(Pawn->GetActorRotation().Yaw), true);
-			const FVector Momentum = A && Prop(*A, TEXT("TearOffMomentum")) ? FVector(Prop(*A, TEXT("TearOffMomentum"))->V) : FVector::ZeroVector;
-			const FVector HitLoc = A && Prop(*A, TEXT("TakeHitLocation")) ? FVector(Prop(*A, TEXT("TakeHitLocation"))->V) : LocUU;
-			// xPawn.PlayDying with the server's values: its TearOffMomentum, hit location, and gibs for a big overkill or a
-			// damage type with bAlwaysGibs (HitDamageType)
-			bool bGib = A && GetInt(*A, TEXT("Health"), 0) <= -60;
-			if (const FUE2NetValue* Dam = A ? Prop(*A, TEXT("HitDamageType")) : nullptr; Dam && Dam->Obj.IsStatic())
+			if (NW && A)
 			{
-				FUSClass* DamClass = Connection->GetPackageMap().GetClass(Dam->Obj);
-				bGib |= DefaultText(DamClass, TEXT("bAlwaysGibs")).Equals(TEXT("True"), ESearchCase::IgnoreCase);
+				NW->ShowHits(*A, *Pawn);
 			}
-			Corpse->NetDie(Momentum, HitLoc, bGib);
+			if (UArenaScriptEffects* Effects = UArenaScriptEffects::Get(W))
+			{
+				Effects->HandOver(*Pawn, *Corpse);
+			}
+			if (A)
+			{
+				FUE2NetWorld::LetDie(*Corpse, *A);
+			}
+			else
+			{
+				Corpse->NetDie(FVector::ZeroVector, LocUU, false);
+			}
 			Corpse->SetLifeSpan(10.f);
 			if (PC)
 			{
 				PC->UnPossess();
+				PC->ChangeState(NAME_Inactive); // (the engine would do that at its next tick, and look at the controller then)
 				AUE2NetPawn::bBehindView = true;
 				PC->SetViewTarget(Corpse);
+				Remains = Corpse;
 			}
 		}
 	}
@@ -925,6 +1051,144 @@ void FUE2NetPlay::DestroyLocalPawn(bool bDied)
 		PC->UnPossess();
 	}
 	Pawn->Destroy();
+}
+
+void FUE2NetPlay::LookDown(float HoldSeconds)
+{
+	// (FindGoodView tries sixteen directions and takes the one with the most room. But within a frame PlayerCalcView gives the same answer again, so
+	// that is always the first: he goes on looking the same way. Measured: 56000, his yaw.)
+	if (AArenaPlayerController* PC = GetPC())
+	{
+		PC->SetControlRotation(FRotator(FRotator::NormalizeAxis(56000.0 * 360.0 / 65536.0), PC->GetControlRotation().Yaw, 0.0));
+	}
+	ViewHeldUntil = World.IsValid() ? float(World->GetTimeSeconds()) + HoldSeconds : -1.f;
+}
+
+void FUE2NetPlay::LetGoOfPawn()
+{
+	const FUE2NetActor* A = Connection->GetActors().Find(OwnPawnChannel);
+	UE_LOG(LogUE2Net, Log, TEXT("UE2NetPlay: our pawn (channel %d) stays without us: shown as the others"), OwnPawnChannel);
+	UnpossessedSince = 0.0;
+	const AUE2NetLocalPawn* Pawn = LocalPawn.Get();
+	const FVector Place = Pawn ? Pawn->GetActorLocation() / UE2NetPlayLocal::S : FVector::ZeroVector;
+	const int32 Yaw = Pawn ? UE2NetPlayLocal::ToUU(Pawn->GetMovementYaw()) : 0;
+	const bool bWasShown = Pawn != nullptr;
+	DestroyLocalPawn(false);
+	OwnPawnChannel = 0;
+	AckedPawnChannel = 0;
+	FUE2NetWorld* NW = A ? FUE2NetWorld::Get() : nullptr;
+	if (!NW)
+	{
+		return;
+	}
+	NW->ActorOpened(*A);
+	AUE2NetPawn* Body = Cast<AUE2NetPawn>(NW->GetNativeActor(A->Channel));
+	if (Body && bWasShown && !UE2NetPlayLocal::Prop(*A, TEXT("PawnPosition")))
+	{
+		// the server has not told where its owner is and how he is turned: he knows that himself
+		Body->SetNetPosition(Place, FVector::ZeroVector, Yaw, true);
+	}
+}
+
+void FUE2NetPlay::EndMatch(bool bRound)
+{
+	AArenaPlayerController* PC = GetPC();
+	if (!PC || !World.IsValid())
+	{
+		return;
+	}
+	bMatchOver = true;
+	ServerState = bRound ? TEXT("RoundEnded") : TEXT("GameEnded");
+	// he looks from behind at what the server shows (ClientSetViewTarget): the winner, who can be himself, or a place of the map
+	if (OwnPawnChannel && !DrivingChannel && LocalPawn.IsValid())
+	{
+		AActor* Seen = PC->GetViewTarget() != LocalPawn.Get() ? PC->GetViewTarget() : nullptr;
+		LetGoOfPawn();
+		Seen = Seen ? Seen : PC->GetViewTarget();
+		PC->ChangeState(NAME_Inactive); // (the engine would do that at its next tick, and look at the controller then)
+		PC->SetViewTarget(Seen);
+	}
+	AUE2NetPawn::bBehindView = true;
+	LookDown(0.f);
+}
+
+void FUE2NetPlay::ShowPlace(const FVector& Place, const FRotator& Look, double Distance, bool bFixed)
+{
+	AArenaPlayerController* PC = GetPC();
+	if (!MapCamera.IsValid() && World.IsValid())
+	{
+		FActorSpawnParameters Params;
+		Params.ObjectFlags |= RF_Transient;
+		MapCamera = World->SpawnActor<AUE2NetLostSeat>(Place, Look, Params);
+	}
+	AUE2NetLostSeat* Camera = MapCamera.Get();
+	if (!PC || !Camera)
+	{
+		return;
+	}
+	Camera->SetActorLocationAndRotation(Place, Look);
+	Camera->Distance = Distance;
+	Camera->bFixed = bFixed;
+	PC->SetViewTarget(Camera);
+	UE_LOG(LogUE2Net, Log, TEXT("UE2NetPlay: the server shows a place of the map: %s"), *(Place / UE2NetPlayLocal::S).ToCompactString());
+}
+
+AArenaCharacter* FUE2NetPlay::GetOwnBody() const
+{
+	return LocalPawn.IsValid() ? static_cast<AArenaCharacter*>(LocalPawn.Get()) : Cast<AUE2NetPawn>(Remains.Get());
+}
+
+bool FUE2NetPlay::IsViewHeld() const
+{
+	return !LocalPawn.IsValid() && World.IsValid() && float(World->GetTimeSeconds()) < ViewHeldUntil;
+}
+
+void FUE2NetPlay::DieInVehicle(int32 VehicleChannel)
+{
+	DrivingChannel = 0;
+	AUE2NetLocalPawn* P = LocalPawn.Get();
+	AArenaPlayerController* PC = GetPC();
+	UWorld* W = World.Get();
+	if (P && PC && W)
+	{
+		FVector Eye;
+		FRotator Look;
+		PC->GetPlayerViewPoint(Eye, Look);
+		PC->UnPossess();
+		PC->ChangeState(NAME_Inactive);
+		P->Destroy();
+		LocalPawn.Reset();
+		if (FUE2NetScriptHUD* Scripts = FUE2NetScriptHUD::Get())
+		{
+			Scripts->LeaveSeat();
+		}
+		FActorSpawnParameters Params;
+		Params.ObjectFlags |= RF_Transient;
+		if (AUE2NetLostSeat* Seat = W->SpawnActor<AUE2NetLostSeat>(Eye, Look, Params))
+		{
+			Seat->Channel = VehicleChannel;
+			Seat->SetLifeSpan(60.f);
+			PC->SetViewTarget(Seat);
+			Remains = Seat;
+		}
+		AUE2NetPawn::bBehindView = true;
+	}
+	LookDown(1.f);
+	UE_LOG(LogUE2Net, Log, TEXT("UE2NetPlay: we died in a vehicle (looking at channel %d)"), VehicleChannel);
+	DeadPawnChannel = OwnPawnChannel;
+	OwnPawnChannel = 0;
+	AckedPawnChannel = 0;
+}
+
+bool FUE2NetPlay::LoseSeat(int32 VehicleChannel)
+{
+	if (!DrivingChannel || DrivingChannel == VehicleChannel || !IsVehicleChannel(VehicleChannel))
+	{
+		return false;
+	}
+	++Deaths;
+	DieInVehicle(VehicleChannel);
+	return true;
 }
 
 void FUE2NetPlay::ApplyOwnPawn(const FUE2NetActor& A, const TArray<FString>* Changed)
@@ -947,31 +1211,13 @@ void FUE2NetPlay::ApplyOwnPawn(const FUE2NetActor& A, const TArray<FString>* Cha
 		++Deaths;
 		if (DrivingChannel)
 		{
-			// killed in a vehicle: the world layer has our body (it was seated); watch it
-			DrivingChannel = 0;
-			AUE2NetLocalPawn* P = LocalPawn.Get();
-			AArenaPlayerController* PC = GetPC();
-			if (P && PC)
-			{
-				PC->UnPossess();
-				P->Destroy();
-				LocalPawn.Reset();
-				if (FUE2NetWorld* NW = FUE2NetWorld::Get())
-				{
-					if (AActor* Body = NW->GetNativeActor(A.Channel))
-					{
-						AUE2NetPawn::bBehindView = true;
-						PC->SetViewTarget(Body);
-					}
-				}
-			}
-			UE_LOG(LogUE2Net, Log, TEXT("UE2NetPlay: we died in a vehicle"));
-			OwnPawnChannel = 0;
-			AckedPawnChannel = 0;
+			DieInVehicle(DrivingChannel);
 			return;
 		}
 		UE_LOG(LogUE2Net, Log, TEXT("UE2NetPlay: we died (health %d)"), GetInt(A, TEXT("Health"), 0));
 		DestroyLocalPawn(true);
+		CorpseChannel = Remains.IsValid() ? A.Channel : 0;
+		LookDown(1.f);
 		OwnPawnChannel = 0;
 		AckedPawnChannel = 0;
 		return;
@@ -1059,16 +1305,36 @@ void FUE2NetPlay::ApplyWeapons()
 				SW->SetScriptChannel(W.Key);
 				SW->Slot = W.Value.Group;
 			}
+			if (ScriptHud)
+			{
+				ScriptHud->GetScriptWeaponTimes(W.Key, Native->BringUpTime, Native->PutDownTime);
+			}
 			Native->Ammo = W.Value.Ammo;
 			// what the weapon shows of the server's weapon: the AVRiL's lock, the translocator's beacon
 			AArenaWeapon::FNetWeaponState& NS = Native->NetState;
 			NS.bValid = true;
+			NS.Group = W.Value.Group;
+			NS.bSoundsItself = ScriptHud && ScriptHud->IsScriptWeapon(W.Key);
+			NS.Voice = NS.bSoundsItself ? ScriptHud->GetVoice(W.Key) : 0;
 			if (const FUE2NetActor* WA = Connection->GetActors().Find(W.Key))
 			{
+				if (NS.ItemName.IsEmpty())
+				{
+					NS.ItemName = UE2NetPlayLocal::GetText(*WA, TEXT("ItemName"));
+					NS.ItemName = NS.ItemName.IsEmpty() && WA->Class ? WA->Class->Name.ToString() : NS.ItemName;
+					NS.HudColor = ArenaSP::ToColor(UE2NetPlayLocal::GetText(*WA, TEXT("HudColor")));
+				}
 				NS.bLockedOn = UE2NetPlayLocal::GetInt(*WA, TEXT("bLockedOn"), 0) != 0;
 				const int32 Target = UE2NetPlayLocal::GetRef(*WA, TEXT("HomingTarget"));
 				NS.HomingTarget = NW && Target ? NW->GetNativeActor(Target) : nullptr;
-				NS.bBeaconOut = UE2NetPlayLocal::GetRef(*WA, TEXT("TransBeacon")) != 0;
+				const FUE2NetActor* TargetActor = Target ? Connection->GetActors().Find(Target) : nullptr;
+				const int32 Camera = TargetActor ? UE2NetPlayLocal::GetRef(*TargetActor, TEXT("MortarCamera")) : 0;
+				NS.AlternateTarget = NW && Camera ? NW->GetNativeActor(Camera) : nullptr;
+				const int32 Beacon = UE2NetPlayLocal::GetRef(*WA, TEXT("TransBeacon"));
+				NS.bBeaconOut = Beacon != 0;
+				NS.Beacon = NW && Beacon ? NW->GetNativeActor(Beacon) : nullptr;
+				NS.Links = UE2NetPlayLocal::GetInt(*WA, TEXT("Links"), 0);
+				NS.bLinking = UE2NetPlayLocal::GetInt(*WA, TEXT("Linking"), 0) != 0;
 			}
 		}
 	}
@@ -1084,70 +1350,320 @@ void FUE2NetPlay::ApplyWeapons()
 
 void FUE2NetPlay::SwitchToWeapon(int32 WeaponChannel)
 {
-	const int32 PawnCh = OwnPawnChannel;
-	if (!PawnCh || !LocalPawn.IsValid() || !Weapons.Contains(WeaponChannel) || WeaponChannel == CurrentWeaponChannel)
+	FollowScriptWeapons();
+	if (!OwnPawnChannel || !LocalPawn.IsValid() || !Weapons.Contains(WeaponChannel))
 	{
 		return;
 	}
-	// UE2 Pawn.ChangedWeapon on a client: ServerChangedWeapon(Weapon, PendingWeapon), then the new weapon comes up. A mod
-	// weapon running its own code switches as UE2's does (Pawn.PendingWeapon, the old one's PutDown, Pawn.ChangedWeapon):
-	// its script sends ServerChangedWeapon when the old weapon is down
-	FUE2NetScriptHUD* SH = FUE2NetScriptHUD::Get();
-	const bool bScript = SH && SH->ScriptSwitchWeapon(PawnCh, WeaponChannel);
-	if (!bScript)
+	PendingWeaponChannel = 0;
+	if (WeaponChannel == CurrentWeaponChannel)
 	{
-		Send(PawnCh, TEXT("ServerChangedWeapon"), { CurrentWeaponChannel ? UE2NetPlayLocal::VActor(CurrentWeaponChannel) : UE2NetPlayLocal::VNone(),
-			UE2NetPlayLocal::VActor(WeaponChannel) });
+		return;
 	}
+	if (!PutDown.bOn && !CanPutDown())
+	{
+		PendingWeaponChannel = WeaponChannel; // (TickWeaponChange)
+		return;
+	}
+	// UE2 Weapon.PutDown: the old weapon goes down, and meanwhile the one that is to come can still become another. Then
+	// Pawn.ChangedWeapon: ServerChangedWeapon(Weapon, PendingWeapon), and that one comes up. If the one in the hands is a mod's that
+	// runs its own code, that does it
+	using EPutDown = FUE2NetScriptHUD::EPutDown;
+	const AArenaWeapon* Before = LocalPawn->GetCurrentWeapon();
+	float Seconds = Before ? Before->GetTimeToPutDown() : 0.f;
+	FUE2NetScriptHUD* SH = FUE2NetScriptHUD::Get();
+	const EPutDown Who = SH && (!PutDown.bOn || PutDown.bByScript) ? SH->ScriptPutDown(OwnPawnChannel, WeaponChannel, Seconds) : EPutDown::Ours;
+	if (Who != EPutDown::Refused)
+	{
+		ShowWeaponChange(WeaponChannel, Seconds, Who == EPutDown::Its);
+	}
+}
+
+void FUE2NetPlay::ShowWeaponChange(int32 WeaponChannel, float Seconds, bool bByScript)
+{
+	const float Time = float(World->GetTimeSeconds());
+	if (!PutDown.bOn)
+	{
+		const bool bStopsItself = Cast<AWeap_UE2Script>(LocalPawn->GetCurrentWeapon()) != nullptr;
+		for (uint8 Mode = 0; Mode < 2; ++Mode)
+		{
+			// (PutDown stops what fires; a button that is still held starts the next one when that is ready)
+			if (bFireHeld[Mode] && CurrentWeaponChannel && !bStartPending[Mode] && !IsZoomButton(Mode) && !bStopsItself)
+			{
+				Send(CurrentWeaponChannel, TEXT("ServerStopFire"), { UE2NetPlayLocal::VByte(Mode) });
+			}
+			bStartPending[Mode] = bFireHeld[Mode];
+		}
+		PutDown.Channel = CurrentWeaponChannel;
+		PutDown.Until = Time + Seconds;
+		PutDown.bOn = true;
+	}
+	PutDown.bByScript = bByScript;
 	UE_LOG(LogUE2Net, Log, TEXT("UE2NetPlay: weapon %s -> %s (%s)"), Weapons.Contains(CurrentWeaponChannel) ? *Weapons[CurrentWeaponChannel].ClassPath : TEXT("none"),
-		*Weapons[WeaponChannel].ClassPath, bScript ? TEXT("the weapons' script: PutDown, Pawn.ChangedWeapon") : TEXT("ServerChangedWeapon"));
+		*Weapons[WeaponChannel].ClassPath, bByScript ? TEXT("the script of the weapon in the hands: PutDown, Pawn.ChangedWeapon") : TEXT("ServerChangedWeapon"));
+	if (FWeaponInfo* Old = Weapons.Find(CurrentWeaponChannel))
+	{
+		FMemory::Memcpy(Old->NextFire, NextFireEffect);
+	}
+	FMemory::Memcpy(NextFireEffect, Weapons[WeaponChannel].NextFire);
+	bRanDry = false;
 	CurrentWeaponChannel = WeaponChannel;
 	++WeaponSwitches;
 	ApplyWeapons();
+	const AArenaWeapon* Now = LocalPawn.IsValid() ? LocalPawn->GetCurrentWeapon() : nullptr;
+	WeaponReadyAt = PutDown.Until + (Now ? Now->BringUpTime : 0.f);
+	if (!bByScript && Time >= PutDown.Until)
+	{
+		TellWeaponChange();
+	}
+}
+
+void FUE2NetPlay::TellWeaponChange()
+{
+	using namespace UE2NetPlayLocal;
+	PutDown.bOn = false;
+	FUE2NetScriptHUD* SH = FUE2NetScriptHUD::Get();
+	if (OwnPawnChannel && Weapons.Contains(CurrentWeaponChannel) && !(SH && SH->ScriptChangedWeapon(OwnPawnChannel, PutDown.Channel, CurrentWeaponChannel)))
+	{
+		Send(OwnPawnChannel, TEXT("ServerChangedWeapon"), { Weapons.Contains(PutDown.Channel) ? VActor(PutDown.Channel) : VNone(), VActor(CurrentWeaponChannel) });
+	}
+}
+
+void FUE2NetPlay::FollowScriptWeapons()
+{
+	FUE2NetScriptHUD* SH = LocalPawn.IsValid() && World.IsValid() ? FUE2NetScriptHUD::Get() : nullptr;
+	if (!SH)
+	{
+		return;
+	}
+	bool bWanted = false;
+	int32 Its = SH->GetScriptsChoice(OwnPawnChannel, bWanted);
+	Its = Weapons.Contains(Its) ? Its : 0;
+	float Seconds = 0.f;
+	const bool bGoesDown = SH->IsScriptPuttingDown(OwnPawnChannel, &Seconds);
+	if (PutDown.bOn && PutDown.bByScript && !bGoesDown)
+	{
+		if (Its && !bWanted)
+		{
+			PutDown.bOn = false; // (its Timer has called Pawn.ChangedWeapon)
+		}
+		else
+		{
+			TellWeaponChange(); // (it is gone)
+		}
+	}
+	if (!Its)
+	{
+		return;
+	}
+	SH->ForgetScriptsChoice();
+	if (Its != CurrentWeaponChannel && bWanted)
+	{
+		SwitchToWeapon(Its);
+	}
+	else if (Its != CurrentWeaponChannel)
+	{
+		ShowWeaponChange(Its, Seconds, true);
+		PutDown.bOn = bGoesDown;
+	}
+}
+
+const ArenaWeaponEffects::FRules* FUE2NetPlay::GetWeaponRules() const
+{
+	const FWeaponInfo* Info = Weapons.Find(CurrentWeaponChannel);
+	const FUE2NetScriptHUD* SH = FUE2NetScriptHUD::Get();
+	return Info && !(SH && SH->IsScriptWeapon(CurrentWeaponChannel)) ? ArenaWeaponEffects::FindRules(Info->ClassPath) : nullptr;
+}
+
+bool FUE2NetPlay::HasAmmo(const FWeaponInfo& Weapon) const
+{
+	const AArenaWeapon* Def = Weapon.Native ? Weapon.Native->GetDefaultObject<AArenaWeapon>() : nullptr;
+	const FUE2NetActor* A = Connection->GetActors().Find(Weapon.Channel);
+	if ((Def && Def->bInfiniteAmmo) || (A && UE2NetPlayLocal::GetInt(*A, TEXT("CurrentMines"), 0) > 0))
+	{
+		return true; // (ONSMineLayer: its mines can still be told where to go)
+	}
+	const ArenaWeaponEffects::FRules* Rules = ArenaWeaponEffects::FindRules(Weapon.ClassPath);
+	return Weapon.Ammo >= FMath::Max(1, Rules ? Rules->Modes[0].AmmoPerFire : 1) || Weapon.AltAmmo >= FMath::Max(1, Rules ? Rules->Modes[1].AmmoPerFire : 1);
+}
+
+bool FUE2NetPlay::IsHeldForRelease() const
+{
+	const AArenaWeapon* W = LocalPawn.IsValid() ? LocalPawn->GetCurrentWeapon() : nullptr;
+	const ArenaWeaponEffects::FRules* Rules = W ? GetWeaponRules() : nullptr;
+	return Rules && ((Rules->Modes[0].bOnRelease && W->IsNetFireHeld(0)) || (Rules->Modes[1].bOnRelease && W->IsNetFireHeld(1)));
+}
+
+bool FUE2NetPlay::CanPutDown() const
+{
+	if (const FUE2NetScriptHUD* SH = FUE2NetScriptHUD::Get(); SH && SH->IsScriptWeapon(CurrentWeaponChannel))
+	{
+		return SH->CanScriptPutDown(CurrentWeaponChannel);
+	}
+	if (IsHeldForRelease())
+	{
+		return false;
+	}
+	const AArenaWeapon* W = LocalPawn.IsValid() ? LocalPawn->GetCurrentWeapon() : nullptr;
+	const ArenaWeaponEffects::FRules* Rules = W ? GetWeaponRules() : nullptr;
+	const float Now = World.IsValid() ? float(World->GetTimeSeconds()) : 0.f;
+	for (uint8 Mode = 0; Rules && Mode < 2; ++Mode)
+	{
+		if (NextFireEffect[Mode] > Now + W->FireModes[Mode].RefireTime * (1.f - Rules->MinReload))
+		{
+			for (const TPair<int32, FUE2NetActor>& A : Connection->GetActors())
+			{
+				if (UE2NetPlayLocal::GetInt(A.Value, TEXT("bFastWeaponSwitching"), 0) != 0)
+				{
+					return true; // (GameReplicationInfo: the mutator of that name)
+				}
+			}
+			return false;
+		}
+	}
+	return true;
+}
+
+void FUE2NetPlay::SwitchToBestWeapon()
+{
+	// Controller.SwitchToBestWeapon, Weapon.RecommendWeapon: the one in the hand is among them (the server asks for this after every
+	// spawn, too), and one that is on its way already comes first. In a vehicle it is the vehicle that would change its weapon.
+	if (PendingWeaponChannel || PutDown.bOn || DrivingChannel)
+	{
+		return;
+	}
+	const FWeaponInfo* Best = Weapons.Find(CurrentWeaponChannel);
+	Best = Best && HasAmmo(*Best) ? Best : nullptr;
+	for (const TPair<int32, FWeaponInfo>& W : Weapons)
+	{
+		if ((!Best || W.Value.Priority > Best->Priority) && HasAmmo(W.Value))
+		{
+			Best = &W.Value;
+		}
+	}
+	if (Best && Best->Channel != CurrentWeaponChannel)
+	{
+		SwitchToWeapon(Best->Channel);
+	}
+}
+
+void FUE2NetPlay::TickWeaponChange()
+{
+	if (bRanDry && !PendingWeaponChannel && !IsHeldForRelease())
+	{
+		bRanDry = false;
+		if (const ArenaWeaponEffects::FRules* Rules = GetWeaponRules(); Rules && Rules->bChangesWhenEmpty)
+		{
+			SwitchToBestWeapon();
+		}
+	}
+	if (PendingWeaponChannel && CanPutDown())
+	{
+		SwitchToWeapon(PendingWeaponChannel);
+	}
+}
+
+TArray<int32> FUE2NetPlay::GetInventoryOrder() const
+{
+	TArray<int32> Order;
+	TSet<int32> Seen;
+	const TMap<int32, FUE2NetActor>& Actors = Connection->GetActors();
+	for (const FUE2NetActor* A = Actors.Find(OwnPawnChannel); A;)
+	{
+		const int32 Next = UE2NetPlayLocal::GetRef(*A, TEXT("Inventory"));
+		bool bAgain = false;
+		Seen.Add(Next, &bAgain);
+		if (Weapons.Contains(Next) && !bAgain)
+		{
+			Order.Add(Next);
+		}
+		A = Next && !bAgain ? Actors.Find(Next) : nullptr;
+	}
+	for (const TPair<int32, FWeaponInfo>& W : Weapons)
+	{
+		Order.AddUnique(W.Key); // (the server has not linked it yet)
+	}
+	return Order;
 }
 
 void FUE2NetPlay::CycleWeapon(int32 Dir)
 {
-	// UE2 Inventory.NextWeapon / PrevWeapon: by InventoryGroup, then priority
+	// Weapon.NextWeapon, PrevWeapon: by InventoryGroup and GroupOffset, and only those that have ammo
+	const int32 From = PendingWeaponChannel ? PendingWeaponChannel : CurrentWeaponChannel;
 	TArray<const FWeaponInfo*> List;
 	for (const TPair<int32, FWeaponInfo>& W : Weapons)
 	{
-		List.Add(&W.Value);
+		if (W.Key == From || HasAmmo(W.Value))
+		{
+			List.Add(&W.Value);
+		}
 	}
 	if (List.Num() == 0)
 	{
 		return;
 	}
-	List.Sort([](const FWeaponInfo& L, const FWeaponInfo& R) { return L.Group != R.Group ? L.Group < R.Group : L.Priority < R.Priority; });
-	int32 Index = List.IndexOfByPredicate([this](const FWeaponInfo* W) { return W->Channel == CurrentWeaponChannel; });
+	List.Sort([](const FWeaponInfo& L, const FWeaponInfo& R)
+	{
+		return L.Group != R.Group ? L.Group < R.Group : L.Offset != R.Offset ? L.Offset < R.Offset : L.Channel < R.Channel;
+	});
+	int32 Index = List.IndexOfByPredicate([From](const FWeaponInfo* W) { return W->Channel == From; });
 	Index = Index == INDEX_NONE ? 0 : (Index + Dir + List.Num()) % List.Num();
 	SwitchToWeapon(List[Index]->Channel);
 }
 
 void FUE2NetPlay::SelectGroup(int32 Group)
 {
-	const FWeaponInfo* Best = nullptr;
-	const FWeaponInfo* Current = Weapons.Find(CurrentWeaponChannel);
-	TArray<const FWeaponInfo*> InGroup;
-	for (const TPair<int32, FWeaponInfo>& W : Weapons)
+	// Pawn.SwitchWeapon, Weapon.WeaponChange: the first one of that group with ammo that comes after the one in the hands in the
+	// inventory, else the first one from the start on
+	const TArray<int32> Order = GetInventoryOrder();
+	const int32 InHands = GetWeaponInHands();
+	const auto Find = [&](int32 First, bool bSilent) -> const FWeaponInfo*
 	{
-		if (W.Value.Group == Group)
+		TArray<int32, TInlineAllocator<2>> Empty;
+		for (int32 i = First; i < Order.Num(); ++i)
 		{
-			InGroup.Add(&W.Value);
+			const FWeaponInfo& W = Weapons[Order[i]];
+			if (W.Group == Group && HasAmmo(W))
+			{
+				return &W;
+			}
+			if (W.Group == Group)
+			{
+				Empty.Insert(W.Channel, 0);
+			}
 		}
-	}
-	if (InGroup.Num() == 0)
+		AArenaPlayerController* PC = bSilent ? nullptr : GetPC();
+		for (const int32 Channel : Empty)
+		{
+			const FUE2NetActor* A = Connection->GetActors().Find(Channel);
+			if (PC && A)
+			{
+				PC->AddConsoleLine(UE2NetPlayLocal::GetText(*A, TEXT("ItemName")) + UE2NetPlayLocal::GetText(*A, TEXT("MessageNoAmmo")), FColor::White);
+			}
+		}
+		return nullptr;
+	};
+	const int32 At = Order.IndexOfByKey(InHands);
+	const FWeaponInfo* Next = At != INDEX_NONE ? Find(At + 1, false) : nullptr;
+	Next = Next ? Next : Find(0, true);
+	if (!Next)
 	{
+		if (Group == 10 && OwnPawnChannel)
+		{
+			Send(OwnPawnChannel, TEXT("ServerNoTranslocator"), {});
+		}
 		return;
 	}
-	InGroup.Sort([](const FWeaponInfo& L, const FWeaponInfo& R) { return L.Priority > R.Priority; });
-	Best = InGroup[0];
-	if (Current && Current->Group == Group && InGroup.Num() > 1)
+	if (Next->Channel == InHands && !PutDown.bOn && !PendingWeaponChannel)
 	{
-		const int32 I = InGroup.IndexOfByKey(Current);
-		Best = InGroup[(I + 1) % InGroup.Num()];
+		// Weapon.Reselect
+		if (AWeap_Translocator* Launcher = LocalPawn.IsValid() ? Cast<AWeap_Translocator>(LocalPawn->GetCurrentWeapon()) : nullptr)
+		{
+			Launcher->Reselect();
+		}
+		return;
 	}
-	SwitchToWeapon(Best->Channel);
+	SwitchToWeapon(Next->Channel);
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1191,8 +1707,15 @@ bool FUE2NetPlay::FunctionCall(const FUE2NetActor& A, FUSFunction* Function, con
 			ClientAdjust(Params, false, true);
 			return true;
 		}
+		if (Name == TEXT("ClientReset"))
+		{
+			bMatchOver = false;
+			ServerState = TEXT("PlayerWaiting");
+			return false;
+		}
 		if (Name == TEXT("ClientRestart") || Name == TEXT("ClientReStart") || Name == TEXT("GivePawn"))
 		{
+			bMatchOver = false;
 			const FUE2NetValue* P = Param(Params, TEXT("NewPawn"));
 			if (P && P->Obj.IsDynamic())
 			{
@@ -1215,21 +1738,8 @@ bool FUE2NetPlay::FunctionCall(const FUE2NetActor& A, FUSFunction* Function, con
 		}
 		if (Name == TEXT("ClientSwitchToBestWeapon"))
 		{
-			// Controller.ClientSwitchToBestWeapon (the painter after its strike, its last charge going): the best other
-			// weapon that has ammo
-			const FWeaponInfo* Best = nullptr;
-			for (const TPair<int32, FWeaponInfo>& W : Weapons)
-			{
-				const AArenaWeapon* Def = W.Value.Native ? W.Value.Native->GetDefaultObject<AArenaWeapon>() : nullptr;
-				if (W.Key != CurrentWeaponChannel && (W.Value.Ammo > 0 || (Def && Def->bInfiniteAmmo)) && (!Best || W.Value.Priority > Best->Priority))
-				{
-					Best = &W.Value;
-				}
-			}
-			if (Best)
-			{
-				SwitchToWeapon(Best->Channel);
-			}
+			// (after a spawn, a weapon thrown away, the last strike of a painter)
+			SwitchToBestWeapon();
 			return true;
 		}
 		if (Name == TEXT("ClientGotoState"))
@@ -1270,13 +1780,36 @@ bool FUE2NetPlay::FunctionCall(const FUE2NetActor& A, FUSFunction* Function, con
 			UE_LOG(LogUE2Net, Log, TEXT("UE2NetPlay: chat from the server (%s): %s"), Type ? *Type->N.ToString() : TEXT("?"), Text ? *Text->S : TEXT(""));
 			return false;
 		}
+		if (Name == TEXT("ClientSetRotation"))
+		{
+			// Controller.ClientSetRotation: where he looks after a teleporter, from node to node in Onslaught, or as a mod wants it
+			AArenaPlayerController* PC = GetPC();
+			const FUE2NetValue* R = Param(Params, TEXT("NewRotation"));
+			if (PC && R)
+			{
+				PC->SetControlRotation(FRotator(R->R.X, R->R.Y, R->R.Z) * (360.0 / 65536.0));
+			}
+			return true;
+		}
 		if (Name == TEXT("ClientSetLocation"))
 		{
-			// ServerViewSelf: the spectator was moved to the view target
-			if (const FUE2NetValue* L = Param(Params, TEXT("NewLocation")))
+			// PlayerController.ClientSetLocation: the spectator is moved, to its view target (ServerViewSelf) or wherever a mod wants it
+			AArenaPlayerController* PC = GetPC();
+			const FUE2NetValue* L = Param(Params, TEXT("NewLocation"));
+			const FUE2NetValue* R = Param(Params, TEXT("NewRotation"));
+			if (L)
 			{
 				ServerSpecLoc = FVector(L->V);
 				bServerSpecKnown = true;
+			}
+			APawn* Camera = PC && !LocalPawn.IsValid() ? PC->GetSpectatorPawn() : nullptr;
+			if (Camera && L && PC->GetViewTarget() == Camera)
+			{
+				Camera->SetActorLocation(FVector(L->V) * S);
+				if (R)
+				{
+					PC->SetControlRotation(FRotator(R->R.X, R->R.Y, R->R.Z) * (360.0 / 65536.0));
+				}
 			}
 			return false;
 		}
@@ -1301,12 +1834,25 @@ bool FUE2NetPlay::FunctionCall(const FUE2NetActor& A, FUSFunction* Function, con
 			}
 			return true;
 		}
+		if (Name == TEXT("ClientTakeHit"))
+		{
+			// ShieldGun.ClientTakeHit: a shot hit our shield
+			const AUE2NetLocalPawn* Own = GetLocalPawn();
+			if (UArenaViewEffects* Effects = Own && Own->GetCurrentWeapon() ? Own->GetCurrentWeapon()->GetViewEffects() : nullptr)
+			{
+				Effects->HitShield();
+			}
+			return true;
+		}
 		if (Name == TEXT("ClientForceAmmoUpdate"))
 		{
 			const FUE2NetValue* Amount = Param(Params, TEXT("NewAmount"));
 			if (Amount)
 			{
-				Weapons[A.Channel].Ammo = Amount->I;
+				// (Weapon.AmmoCharge[Mode]: only the first one is what a gun with one kind of ammo has)
+				const FUE2NetValue* Mode = Param(Params, TEXT("Mode"));
+				FWeaponInfo& Info = Weapons[A.Channel];
+				(Mode && Mode->I == 1 ? Info.AltAmmo : Info.Ammo) = Amount->I;
 				ApplyWeapons();
 			}
 			return true;
@@ -1666,6 +2212,11 @@ void FUE2NetPlay::PostActorTick(UWorld* InWorld, ELevelTick TickType, float Delt
 		return;
 	}
 	NewNet->Tick(InWorld->GetTimeSeconds(), DeltaSeconds, OwnPRIChannel);
+	FollowScriptWeapons();
+	if (PutDown.bOn && !PutDown.bByScript && LocalPawn.IsValid() && InWorld->GetTimeSeconds() >= PutDown.Until)
+	{
+		TellWeaponChange();
+	}
 	if (DrivingChannel && LocalPawn.IsValid())
 	{
 		DrivingTime += DeltaSeconds;
@@ -1679,8 +2230,9 @@ void FUE2NetPlay::PostActorTick(UWorld* InWorld, ELevelTick TickType, float Delt
 	{
 		RecordMove(DeltaSeconds);
 		SendMoves(false);
-		TickNewNetFire();
+		TickStartFire();
 		TickFireEffects();
+		TickWeaponChange();
 	}
 	else if (!IsPlaying() || (!LocalPawn.IsValid() && ServerState != TEXT("Dead") && ServerState != TEXT("GameEnded") && ServerState != TEXT("RoundEnded")))
 	{
@@ -1739,7 +2291,15 @@ void FUE2NetPlay::EnterVehicle(int32 Channel)
 	{
 		return;
 	}
+	if (AArenaPlayerController* PC = GetPC())
+	{
+		PC->EndZoom();
+	}
 	DrivingChannel = Channel;
+	if (FUE2NetWorld* Shown = FUE2NetWorld::Get())
+	{
+		Shown->KeepOwnView();
+	}
 	++VehicleEntries;
 	LastDriveSend = -1.f;
 	const FUE2NetActor* A = Connection->GetActors().Find(Channel);
@@ -1749,11 +2309,13 @@ void FUE2NetPlay::EnterVehicle(int32 Channel)
 	{
 		B = false;
 	}
-	// UE2 PlayerController.AcknowledgePossession for the vehicle (else the server keeps calling GivePawn)
-	const float Handedness = float(FMath::Clamp(UArenaUserSettings::Get()->WeaponHand, 0, 3) - 1);
-	Send(PCChannel(), TEXT("ServerAcknowledgePossession"), { UE2NetPlayLocal::VActor(Channel), UE2NetPlayLocal::VFloat(Handedness), UE2NetPlayLocal::VBool(false) });
+	AcknowledgePawn(Channel, false); // (else the server keeps calling GivePawn)
 	if (AUE2NetLocalPawn* Pawn = LocalPawn.Get())
 	{
+		if (AUE2NetVehicle* Before = Cast<AUE2NetVehicle>(Pawn->DrivenVehicle.Get()))
+		{
+			Before->SetSeenFromInside(0, false, false); // (from one seat to another)
+		}
 		// UE2: the driver is attached to the vehicle (hidden or in its seat); input goes to ServerDrive
 		Pawn->SetActorHiddenInGame(true);
 		Pawn->SetActorEnableCollision(false);
@@ -1763,7 +2325,7 @@ void FUE2NetPlay::EnterVehicle(int32 Channel)
 		}
 		Pawn->GetCharacterMovement()->DisableMovement();
 		FUE2NetWorld* NW = FUE2NetWorld::Get();
-		Pawn->DrivenVehicle = NW ? NW->GetNativeActor(Channel) : nullptr;
+		Pawn->DrivenVehicle = NW ? NW->GetVehicleActor(Channel) : nullptr;
 		// the world layer shows our xPawn in its seat while we drive
 		if (const FUE2NetActor* Own = NW ? Connection->GetActors().Find(OwnPawnChannel) : nullptr)
 		{
@@ -1785,6 +2347,14 @@ void FUE2NetPlay::ExitVehicle(bool bToFoot)
 	{
 		NW->ActorClosed(*Own);
 	}
+	if (AArenaPlayerController* PC = GetPC())
+	{
+		PC->EndZoom(); // (ClientKDriverLeave)
+	}
+	if (FUE2NetScriptHUD* Scripts = FUE2NetScriptHUD::Get())
+	{
+		Scripts->LeaveSeat();
+	}
 	DrivingChannel = 0;
 	for (bool& B : bFireHeld)
 	{
@@ -1792,8 +2362,7 @@ void FUE2NetPlay::ExitVehicle(bool bToFoot)
 	}
 	if (OwnPawnChannel)
 	{
-		const float Handedness = float(FMath::Clamp(UArenaUserSettings::Get()->WeaponHand, 0, 3) - 1);
-		Send(PCChannel(), TEXT("ServerAcknowledgePossession"), { UE2NetPlayLocal::VActor(OwnPawnChannel), UE2NetPlayLocal::VFloat(Handedness), UE2NetPlayLocal::VBool(false) });
+		AcknowledgePawn(OwnPawnChannel, true);
 	}
 	AUE2NetLocalPawn* Pawn = LocalPawn.Get();
 	if (!Pawn)
@@ -1802,6 +2371,10 @@ void FUE2NetPlay::ExitVehicle(bool bToFoot)
 	}
 	AActor* Vehicle = Pawn->DrivenVehicle.Get();
 	Pawn->DrivenVehicle.Reset();
+	if (AUE2NetVehicle* Seen = Cast<AUE2NetVehicle>(Vehicle))
+	{
+		Seen->SetSeenFromInside(0, false, false);
+	}
 	Pawn->SetActorHiddenInGame(false);
 	Pawn->SetActorEnableCollision(true);
 	if (AArenaWeapon* W = Pawn->GetCurrentWeapon())
@@ -1820,6 +2393,29 @@ void FUE2NetPlay::ExitVehicle(bool bToFoot)
 	LastTimeStamp = float(World->GetTimeSeconds());
 }
 
+void FUE2NetPlay::AimOwnGun() const
+{
+	const FUE2NetScriptHUD* Scripts = FUE2NetScriptHUD::Get();
+	FUE2NetWorld* NW = FUE2NetWorld::Get();
+	const int32 Gun = Scripts && NW ? Scripts->GetVehicleGun(DrivingChannel) : 0;
+	const USceneComponent* Body = Gun ? NW->GetChannelComponent(Gun) : nullptr;
+	AUE2NetVehicle* Vehicle = Body ? Cast<AUE2NetVehicle>(Body->GetOwner()) : nullptr;
+	const AArenaPlayerController* PC = GetPC();
+	if (!Vehicle || !PC)
+	{
+		return;
+	}
+	FVector Eye;
+	FRotator View;
+	PC->GetPlayerViewPoint(Eye, View);
+	const FVector End = Eye + View.Vector() * 10000.0 * ArenaUE2World::Scale; // (ONSWeapon.AimTraceRange)
+	FCollisionQueryParams Query(SCENE_QUERY_STAT(UE2NetAimOwnGun), true, Vehicle);
+	Query.AddIgnoredActor(LocalPawn.Get());
+	FHitResult Hit;
+	const bool bHit = World->LineTraceSingleByChannel(Hit, Eye, End, ECC_Visibility, Query);
+	Vehicle->SetWeaponAim(Gun, (bHit ? Hit.ImpactPoint : End) / ArenaUE2World::Scale);
+}
+
 void FUE2NetPlay::SendDrive()
 {
 	using namespace UE2NetPlayLocal;
@@ -1833,13 +2429,28 @@ void FUE2NetPlay::SendDrive()
 	{
 		if (FUE2NetWorld* NW = FUE2NetWorld::Get())
 		{
-			Pawn->DrivenVehicle = NW->GetNativeActor(DrivingChannel);
+			Pawn->DrivenVehicle = NW->GetVehicleActor(DrivingChannel);
 		}
 	}
 	if (AActor* V = Pawn->DrivenVehicle.Get())
 	{
 		// our hidden body rides along (sounds at our place)
 		Pawn->SetActorLocation(V->GetActorLocation(), false, nullptr, ETeleportType::TeleportPhysics);
+	}
+	AimOwnGun();
+	if (const FUE2NetScriptHUD* Scripts = FUE2NetScriptHUD::Get(); Scripts && Scripts->DoesSeatTurnItself(DrivingChannel))
+	{
+		// state PlayerTurreting: TurretServerMove(TimeStamp, Location, bDuck, Roll, View), how the turret has turned here (that is our view)
+		const float TimeStamp = float(World->GetTimeSeconds());
+		if (TimeStamp - LastDriveSend >= 0.0222f)
+		{
+			const FRotator Turned = PC->GetControlRotation();
+			LastDriveSend = LastTimeStamp = TimeStamp;
+			Send(PCChannel(), TEXT("TurretServerMove"), { VFloat(TimeStamp), VVec(Pawn->DrivenVehicle.IsValid() ? Pawn->DrivenVehicle->GetActorLocation() / S : FVector::ZeroVector),
+				VBool(Pawn->IsDuckHeld()), VByte((ToUU(Turned.Roll) >> 8) & 255), VInt(ViewInt(Turned)) });
+			++DriveUpdates;
+		}
+		return;
 	}
 	// UE2 PlayerDriving.PlayerMove: ServerDrive(aForward, aStrafe, aUp, bPressedJump, View); Throttle = aForward / 5000,
 	// Steering = -aStrafe / 5000, Rise = aUp / 5000 (keyboard input goes past the limits)
@@ -1941,9 +2552,7 @@ void FUE2NetPlay::StartWarhead(const FUE2NetActor& A)
 	WarheadAdjustments = 0;
 	LastAdjustTimeStamp = -1.f;
 	LastSendTime = 0.f;
-	// PlayerController.ClientRestart -> AcknowledgePossession, as for any pawn
-	const float Handedness = float(FMath::Clamp(UArenaUserSettings::Get()->WeaponHand, 0, 3) - 1);
-	Send(PCChannel(), TEXT("ServerAcknowledgePossession"), { VActor(A.Channel), VFloat(Handedness), VBool(false) });
+	AcknowledgePawn(A.Channel, true);
 	AckedPawnChannel = A.Channel;
 	UE_LOG(LogUE2Net, Log, TEXT("UE2NetPlay: flying the guided warhead (channel %d) from %s"), A.Channel, *Loc.ToCompactString());
 }
@@ -2022,6 +2631,7 @@ void FUE2NetPlay::TickFireEffects()
 	{
 		return;
 	}
+	const ArenaWeaponEffects::FRules* Rules = GetWeaponRules();
 	const float Now = float(World->GetTimeSeconds());
 	if (W->IsA<AWeap_UE2Script>())
 	{
@@ -2044,6 +2654,7 @@ void FUE2NetPlay::TickFireEffects()
 	for (uint8 Mode = 0; Mode < 2; ++Mode)
 	{
 		const float Refire = FMath::Max(0.05f, W->FireModes[Mode].RefireTime);
+		const bool bReady = Now >= FMath::Max(NextFireEffect[Mode], WeaponReadyAt);
 		if (!bFireHeld[Mode])
 		{
 			bNetWaitRelease[Mode] = false;
@@ -2052,22 +2663,26 @@ void FUE2NetPlay::TickFireEffects()
 				NextMeleeTest = Now + 0.15f; // ShieldFire.ModeHoldFire: SetTimer(AutoFireTestFreq, true)
 			}
 		}
-		// a charge keeps going when it took the last ammo (bio alt), the release fires it
-		const bool bHold = bFireHeld[Mode] && !bNetWaitRelease[Mode] && (bAmmo || (W->IsNetFireHeld(Mode) && W->IsChargeMode(Mode)));
-		bool bShot = W->SetNetFireHeld(Mode, bHold, Now >= NextFireEffect[Mode]);
+		// a charge keeps going when it took the last ammo (bio alt), the release fires it. A zoom fires nothing,
+		// so it is never gated by ammo: the alt press/release must always reach the weapon, or an out-of-ammo
+		// sniper could zoom in and never zoom back out (the toggle-off press would be dropped here).
+		const bool bZoomMode = W->FireModes[Mode].FireType == EArenaFireType::Zoom;
+		const bool bGoesOn = W->IsNetFireHeld(Mode) && (W->IsChargeMode(Mode) || (Rules && Rules->Modes[Mode].bOnRelease));
+		const bool bHold = bFireHeld[Mode] && !bNetWaitRelease[Mode] && (bAmmo || bZoomMode || bGoesOn) && (bGoesOn || Now >= WeaponReadyAt);
+		bool bShot = W->SetNetFireHeld(Mode, bHold, bReady);
 		if (!bShot && bHold && W->FireModes[Mode].FireType == EArenaFireType::Melee && Now >= NextMeleeTest)
 		{
 			// ShieldFire.Timer (AutoFireTestFreq 0.15 s, also on the owning client): a pawn in front within ShieldRange of
 			// the pawn's location releases the charge
 			NextMeleeTest = Now + 0.15f;
 			const FVector Dir = GetPC() ? GetPC()->GetControlRotation().Vector() : Pawn->GetActorForwardVector();
-			if (Now >= NextFireEffect[Mode] && TraceShownPawn(Pawn->GetActorLocation(), Dir, W->FireModes[Mode].Range) != 0)
+			if (bReady && TraceShownPawn(Pawn->GetActorLocation(), Dir, W->FireModes[Mode].Range) != 0)
 			{
 				bShot = W->SetNetFireHeld(Mode, false, true);
 				bNetWaitRelease[Mode] = true;
 			}
 		}
-		if (!bShot && bFireHeld[Mode] && bAmmo && W->IsNetAutoFire(Mode) && Now >= NextFireEffect[Mode])
+		if (!bShot && bFireHeld[Mode] && bAmmo && W->IsNetAutoFire(Mode) && bReady)
 		{
 			W->PlayNetFireEffects(Mode);
 			bShot = true;
@@ -2087,31 +2702,54 @@ void FUE2NetPlay::TickFireEffects()
 	}
 }
 
-void FUE2NetPlay::TickNewNetFire()
+bool FUE2NetPlay::IsZoomButton(uint8 Mode) const
+{
+	const AArenaWeapon* W = LocalPawn.IsValid() ? LocalPawn->GetCurrentWeapon() : nullptr;
+	return W && W->ZoomsWith(Mode);
+}
+
+void FUE2NetPlay::TickStartFire()
 {
 	using namespace UE2NetPlayLocal;
 	AUE2NetLocalPawn* Pawn = LocalPawn.Get();
 	AArenaPlayerController* PC = GetPC();
 	UWorld* W = World.Get();
-	if (!Pawn || !PC || !W || (!bNewNetFirePending[0] && !bNewNetFirePending[1]))
+	if (!Pawn || !PC || !W || (!bStartPending[0] && !bStartPending[1]))
 	{
 		return;
 	}
 	const float Now = float(W->GetTimeSeconds());
 	for (uint8 Mode = 0; Mode < 2; ++Mode)
 	{
-		if (!bNewNetFirePending[Mode] || !bFireHeld[Mode] || !CurrentWeaponChannel)
+		if (!bStartPending[Mode] || !bFireHeld[Mode] || !CurrentWeaponChannel || IsZoomButton(Mode))
 		{
-			bNewNetFirePending[Mode] = false;
+			bStartPending[Mode] = false;
+			continue;
+		}
+		if (FUE2NetScriptHUD* SH = FUE2NetScriptHUD::Get(); SH && Pawn->GetCurrentWeapon() && Pawn->GetCurrentWeapon()->IsA<AWeap_UE2Script>())
+		{
+			// (a mod's weapon that runs as script, chosen while the button was held)
+			if (Now >= WeaponReadyAt)
+			{
+				bStartPending[Mode] = false;
+				SH->ScriptWeaponCommand(CurrentWeaponChannel, FUE2NetScriptHUD::EWeaponCommand::StartFire, Mode);
+				++FireCommands;
+			}
 			continue;
 		}
 		// Weapon.ReadyToFire: the fire mode's NextFireTime has passed (UE2 retries ClientStartFire every frame while
 		// the button is held); started while the other (exclusive) mode is still busy: OldServerStartFire
-		if (Now < NextFireEffect[Mode])
+		if (Now < FMath::Max(NextFireEffect[Mode], WeaponReadyAt))
 		{
 			continue;
 		}
-		bNewNetFirePending[Mode] = false;
+		bStartPending[Mode] = false;
+		if (bNoNewNet || !NewNet->IsNewNetWeapon(CurrentWeaponChannel))
+		{
+			Send(CurrentWeaponChannel, TEXT("ServerStartFire"), { VByte(Mode) });
+			++FireCommands;
+			continue;
+		}
 		FUE2NetNewNet::FFire F;
 		F.Mode = Mode;
 		const FRotator View = PC->GetControlRotation();
@@ -2514,6 +3152,10 @@ bool FUE2NetPlay::HandleInput(APlayerController* InPC, EInput Input, int32 Value
 			}
 			return true;
 		}
+		if (!Pawn && bMatchOver)
+		{
+			return true; // (GameEnded.Fire: only who runs the game himself starts the next one)
+		}
 		if (!Pawn && (IsWaitingForRound() || IsHeldAsSpectator()))
 		{
 			// the server only spawns us at the next round: its Spectating controls (Fire: next player, Alt-Fire: free camera)
@@ -2525,7 +3167,7 @@ bool FUE2NetPlay::HandleInput(APlayerController* InPC, EInput Input, int32 Value
 			// dead or waiting: fire restarts (UE2 Dead.Fire / PlayerWaiting.Fire -> ServerReStartPlayer). The server can
 			// leave us a pawn without weapons while its controller waits (a player agreement answered after the match
 			// began): PlayerWaiting.Fire restarts then too, and RestartPlayer gives the inventory
-			if (Mode == 0 || ServerState == TEXT("Dead"))
+			if ((Mode == 0 || ServerState == TEXT("Dead")) && !IsViewHeld())
 			{
 				RequestRestart();
 			}
@@ -2535,8 +3177,14 @@ bool FUE2NetPlay::HandleInput(APlayerController* InPC, EInput Input, int32 Value
 		{
 			// UE2 Vehicle.Fire / AltFire -> VehicleFire(bWasAltFire) on the vehicle (or gunner seat) we drive
 			bFireHeld[Mode] = true;
+			FUE2NetScriptHUD* SH = FUE2NetScriptHUD::Get();
+			if (Mode == 1 && SH && SH->HasZoom(DrivingChannel))
+			{
+				PC->PressZoom();
+				return true;
+			}
 			Send(DrivingChannel, TEXT("VehicleFire"), { VBool(Mode == 1) });
-			if (FUE2NetScriptHUD* SH = FUE2NetScriptHUD::Get())
+			if (SH)
 			{
 				SH->VehicleFire(DrivingChannel, true, Mode == 1); // its mod weapons' ClientStartFire (OwnerEffects)
 			}
@@ -2552,12 +3200,17 @@ bool FUE2NetPlay::HandleInput(APlayerController* InPC, EInput Input, int32 Value
 			++FireCommands;
 			return true;
 		}
-		NextFireEffect[Mode] = World.IsValid() ? FMath::Max(NextFireEffect[Mode], float(World->GetTimeSeconds())) : 0.f;
-		if (CurrentWeaponChannel && !bNoNewNet && NewNet->IsNewNetWeapon(CurrentWeaponChannel))
+		if (IsZoomButton(Mode))
 		{
-			// NewNet_ClientStartFire: sent once the weapon is ready (TickNewNetFire, this frame when it is)
-			bNewNetFirePending[Mode] = true;
-			TickNewNetFire();
+			return true; // (the weapon gets it: TickFireEffects)
+		}
+		NextFireEffect[Mode] = World.IsValid() ? FMath::Max(NextFireEffect[Mode], float(World->GetTimeSeconds())) : 0.f;
+		if (CurrentWeaponChannel && ((World.IsValid() && World->GetTimeSeconds() < WeaponReadyAt) || (!bNoNewNet && NewNet->IsNewNetWeapon(CurrentWeaponChannel))))
+		{
+			// NewNet_ClientStartFire: sent once the weapon is ready (TickStartFire, this frame when it is), like any fire
+			// of a weapon that is still coming up
+			bStartPending[Mode] = true;
+			TickStartFire();
 		}
 		else if (CurrentWeaponChannel)
 		{
@@ -2586,14 +3239,21 @@ bool FUE2NetPlay::HandleInput(APlayerController* InPC, EInput Input, int32 Value
 		if (bFireHeld[Mode] && DrivingChannel)
 		{
 			bFireHeld[Mode] = false;
+			FUE2NetScriptHUD* SH = FUE2NetScriptHUD::Get();
+			if (Mode == 1 && SH && SH->HasZoom(DrivingChannel))
+			{
+				PC->ReleaseZoom();
+				return true;
+			}
 			Send(DrivingChannel, TEXT("VehicleCeaseFire"), { VBool(Mode == 1) });
-			if (FUE2NetScriptHUD* SH = FUE2NetScriptHUD::Get())
+			if (SH)
 			{
 				SH->VehicleFire(DrivingChannel, false, Mode == 1);
 			}
 			return true;
 		}
-		bNewNetFirePending[Mode] = false;
+		const bool bNeverStarted = bStartPending[Mode] && (bNoNewNet || !NewNet->IsNewNetWeapon(CurrentWeaponChannel));
+		bStartPending[Mode] = false;
 		if (FUE2NetScriptHUD* SH = FUE2NetScriptHUD::Get(); bFireHeld[Mode] && SH && CurrentWeaponChannel && SH->IsScriptWeapon(CurrentWeaponChannel)
 			&& LocalPawn.IsValid() && Cast<AWeap_UE2Script>(LocalPawn->GetCurrentWeapon()))
 		{
@@ -2604,16 +3264,39 @@ bool FUE2NetPlay::HandleInput(APlayerController* InPC, EInput Input, int32 Value
 		if (bFireHeld[Mode])
 		{
 			bFireHeld[Mode] = false;
-			if (CurrentWeaponChannel)
+			if (CurrentWeaponChannel && !bNeverStarted && !IsZoomButton(Mode))
 			{
 				Send(CurrentWeaponChannel, TEXT("ServerStopFire"), { VByte(Mode) });
 			}
 		}
 		return true;
 	}
-	case EInput::NextWeapon: CycleWeapon(+1); return true;
-	case EInput::PrevWeapon: CycleWeapon(-1); return true;
-	case EInput::Slot: SelectGroup(Value == 0 ? 10 : Value); return true;
+	case EInput::NextWeapon:
+	case EInput::PrevWeapon:
+	case EInput::Slot:
+		if (DrivingChannel)
+		{
+			// how far behind the camera is, another seat (Vehicle.NextWeapon, PrevWeapon, SwitchWeapon)
+			using ESeatKey = FUE2NetScriptHUD::ESeatKey;
+			const int32 Slot = Value == 0 ? 10 : Value;
+			FUE2NetScriptHUD* SH = FUE2NetScriptHUD::Get();
+			const ESeatKey Key = Input == EInput::Slot ? ESeatKey::Slot : (Input == EInput::NextWeapon ? ESeatKey::Next : ESeatKey::Prev);
+			if (!(SH && SH->PressSeatKey(DrivingChannel, Key, Slot)) && Input == EInput::Slot)
+			{
+				Send(DrivingChannel, TEXT("ServerChangeDriverPosition"), { VByte(uint8(Slot)) });
+			}
+		}
+		else if (Input == EInput::Slot)
+		{
+			// (key 0 is group 0, the super weapons; without one it is the translocator's group, which has a key of its own)
+			const bool bAny = Value != 0 || Algo::AnyOf(Weapons, [](const TPair<int32, FWeaponInfo>& W) { return W.Value.Group == 0; });
+			SelectGroup(bAny ? Value : 10);
+		}
+		else
+		{
+			CycleWeapon(Input == EInput::NextWeapon ? +1 : -1);
+		}
+		return true;
 	case EInput::Use: Use(); return true;
 	case EInput::Suicide: Suicide(); return true;
 	default: return false;
@@ -2791,29 +3474,7 @@ void FUE2NetPlay::Tick(float DeltaSeconds)
 		UnpossessedSince = bLetGo ? (UnpossessedSince > 0.0 ? UnpossessedSince : Now) : 0.0;
 		if (bLetGo && Now - UnpossessedSince > 0.25)
 		{
-			const int32 Channel = OwnPawnChannel;
-			UE_LOG(LogUE2Net, Log, TEXT("UE2NetPlay: our pawn (channel %d) was unpossessed and stays: shown as the others"), Channel);
-			UnpossessedSince = 0.0;
-			DestroyLocalPawn(false);
-			OwnPawnChannel = 0;
-			AckedPawnChannel = 0;
-			if (FUE2NetWorld* NW = FUE2NetWorld::Get())
-			{
-				NW->ActorOpened(*PA);
-			}
-		}
-	}
-	// mod weapons running their own code: the one our pawn's script holds or brings up (its ClientWeaponSet, its
-	// PutDown -> Pawn.ChangedWeapon chain) is ours too
-	if (FUE2NetScriptHUD* SH = LocalPawn.IsValid() ? FUE2NetScriptHUD::Get() : nullptr)
-	{
-		const int32 SW = SH->ScriptPawnWeapon(OwnPawnChannel);
-		if (SW && SW != CurrentWeaponChannel && Weapons.Contains(SW))
-		{
-			UE_LOG(LogUE2Net, Log, TEXT("UE2NetPlay: weapon %s -> %s (the weapons' script)"), Weapons.Contains(CurrentWeaponChannel) ? *Weapons[CurrentWeaponChannel].ClassPath : TEXT("none"),
-				*Weapons[SW].ClassPath);
-			CurrentWeaponChannel = SW;
-			ApplyWeapons();
+			LetGoOfPawn();
 		}
 	}
 	// no weapon brought up yet (ClientWeaponSet missed): the best one, like UE2 Pawn.SwitchToBestWeapon
@@ -3049,7 +3710,7 @@ void FUE2NetPlay::PreActorTick(UWorld* InWorld, ELevelTick TickType, float Delta
 				HandleInput(PC, EInput::Fire);
 				ScriptTapRelease = T + 0.05;
 			}
-			else if (bFireHeld[0] && !bNewNetFirePending[0] && T >= ScriptTapRelease)
+			else if (bFireHeld[0] && !bStartPending[0] && T >= ScriptTapRelease)
 			{
 				HandleInput(PC, EInput::FireRelease);
 			}
@@ -3130,6 +3791,13 @@ void FUE2NetPlay::TickScript(double Now)
 			FRotator V = PC->GetControlRotation();
 			V.Pitch = FCString::Atof(*Value);
 			PC->SetControlRotation(V);
+		}
+		else if (Key == TEXT("look") && PC)
+		{
+			// look=<pitch>,<yaw>,<roll> in UE2's units, as a script does it (SetRotation)
+			TArray<FString> Angles;
+			Value.ParseIntoArray(Angles, TEXT(","));
+			PC->SetControlRotation(FRotator(Angles.Num() > 0 ? FCString::Atof(*Angles[0]) : 0.f, Angles.Num() > 1 ? FCString::Atof(*Angles[1]) : 0.f, 0.f) * (360.f / 65536.f));
 		}
 		else if (Key == TEXT("dj") && Pawn)
 		{
@@ -3542,6 +4210,17 @@ void FUE2NetPlay::TickScript(double Now)
 namespace UE2NetPlayLocal
 {
 	// Say / TeamSay: AArenaPlayerController execs (ArenaChat::Send routes them to FUE2NetPlay::Say while playing here)
+#if !UE_BUILD_SHIPPING
+	FAutoConsoleCommand CmdScript(TEXT("arena.NetScript"), TEXT("arena.NetScript <command>: a step of -UE2NetPlayScript now (test hook)."),
+		FConsoleCommandWithArgsDelegate::CreateLambda([](const TArray<FString>& Args)
+		{
+			if (FUE2NetPlay* Play = FUE2NetPlay::Get(); Play && Args.Num() > 0)
+			{
+				Play->RunScriptStep(FString::Join(Args, TEXT(" ")));
+			}
+		}));
+#endif
+
 	FAutoConsoleCommand CmdSwitchTeam(TEXT("SwitchTeam"), TEXT("SwitchTeam [0|1]: change team on the UT2004 server (UE2 ServerChangeTeam)."),
 		FConsoleCommandWithArgsDelegate::CreateLambda([](const TArray<FString>& Args)
 		{

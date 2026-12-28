@@ -75,6 +75,7 @@ def build_primitives(obj, mesh, scale):
     pos = mesh['positions']
     nrm = mesh['normals']
     uv0 = mesh['uvs'][0] if mesh['uvs'] else None
+    uv1 = mesh['uvs'][1] if uv0 is not None and len(mesh['uvs']) > 1 else None
     idx = mesh['indices']
     nverts = len(pos)
     prims = []
@@ -93,6 +94,7 @@ def build_primitives(obj, mesh, scale):
             'positions': pos[used] * scale,
             'normals': nrm[used],
             'uvs': uv0[used] if uv0 is not None and len(uv0) == nverts else None,
+            'light_uvs': uv1[used] if uv1 is not None and len(uv0) == nverts == len(uv1) else None,  # TCS_Stream1
             'indices': remap.astype(np.uint32),
             'material': 'None',
             'extras': {'section': si, 'enable_collision': _section_collision(obj, si)},

@@ -135,6 +135,16 @@ def _read_tag(r, pkg):
     return name, ptype, struct_name, size, array_index, bool_value
 
 
+def _tag_follows(buf, pos, limit, pkg):
+    """Whether a property list goes on (or ends) at pos."""
+    r = Reader(buf, pos, limit)
+    try:
+        tag = _read_tag(r, pkg)
+    except (ReadError, IndexError):
+        return False
+    return tag is None or tag[1] in (PT_ARRAY, PT_STRUCT) or 0 <= tag[3] <= limit - r.pos
+
+
 def read_properties(r, pkg, limit=None, types=None, hints=None):
     """Read a tagged property list from reader r up to the 'None' terminator.
 
@@ -150,30 +160,37 @@ def read_properties(r, pkg, limit=None, types=None, hints=None):
             break
         name, ptype, sname, size, aidx, bval = tag
         start = r.pos
-        if size < 0 or start + size > end_limit:
+        composed = ptype in (PT_ARRAY, PT_STRUCT)
+        if size < 0 or start + (0 if composed else size) > end_limit:
             raise PropertyError('property %s size %d overruns object' % (name, size))
         if ptype == PT_BOOL:
             value = bval
         else:
             end = start + size
-            sub = Reader(r.buf, start, end)
+            sub = Reader(r.buf, start, min(end, end_limit))
             try:
                 value = _read_value(sub, pkg, ptype, sname, size, name, hints, False)
             except (ReadError, IndexError, UnicodeDecodeError, struct.error):
                 value = None
-            if value is None or (isinstance(value, dict) and '_raw' in value):
+            if isinstance(value, dict) and '_raw' in value:
                 value = None
-                if ptype in (PT_ARRAY, PT_STRUCT):
-                    # UE2 quirk: the stored size of struct/array data is sometimes a
-                    # little smaller than the data actually written.
-                    sub = Reader(r.buf, start, min(end_limit, end + 64))
-                    try:
-                        value = _read_value(sub, pkg, ptype, sname, size, name, hints, True)
-                        end = max(end, sub.pos)
-                    except (ReadError, IndexError, UnicodeDecodeError, struct.error):
-                        value = None
-                if value is None:
-                    value = {'_raw': size, '_type': TYPE_NAMES.get(ptype, ptype)}
+            if composed and (value is None or sub.pos != end):
+                # UE2 quirk: the stored size of what is itself made of tags or indices is only an estimate (some
+                # indices were shorter or longer when it was taken). The engine never uses it: it reads on where the
+                # data really ends.
+                sub = Reader(r.buf, start, end_limit if ptype == PT_ARRAY else min(end_limit, end + 64))
+                # (only a few bytes off: a struct of raw numbers, like the Matrix of a TexModifier, reads as an empty list)
+                try:
+                    real = _read_value(sub, pkg, ptype, sname, size, name, hints, True)
+                    near = ptype == PT_ARRAY or 2 * abs(sub.pos - end) <= max(size, 16)
+                    if near and _tag_follows(r.buf, sub.pos, end_limit, pkg):
+                        value, end = real, sub.pos
+                except (ReadError, IndexError, UnicodeDecodeError, struct.error):
+                    pass
+            if end > end_limit:
+                raise PropertyError('property %s size %d overruns object' % (name, size))
+            if value is None:
+                value = {'_raw': size, '_type': TYPE_NAMES.get(ptype, ptype)}
             r.pos = end
         key = name if aidx == 0 else '%s[%d]' % (name, aidx)
         props[key] = value
@@ -258,9 +275,6 @@ def read_array(r, pkg, pname, size, hints=None, relaxed=False):
             return out
         raise PropertyError('struct array size mismatch')
 
-    if relaxed:
-        return try_structs()
-
     def try_indices(kind):
         r.pos = data_start
         out = []
@@ -274,6 +288,18 @@ def read_array(r, pkg, pname, size, hints=None, relaxed=False):
         for i in out:
             if not (-nimp <= i <= nexp):
                 raise PropertyError('object index out of range')
+        return [ObjRef(pkg, i) for i in out]
+
+    if relaxed:
+        if hint not in ('object', 'name'):
+            return try_structs()
+        # (its indices as they come)
+        r.pos = data_start
+        out = [r.index() for _ in range(count)]
+        if hint == 'name':
+            return [pkg.name_at(i) for i in out]
+        if any(not (-len(pkg.imports) <= i <= len(pkg.exports)) for i in out):
+            raise PropertyError('object index out of range')
         return [ObjRef(pkg, i) for i in out]
 
     def try_strings():

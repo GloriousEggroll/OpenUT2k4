@@ -61,6 +61,19 @@ public:
 	/** Removes what we show for an actor without its end effects (our own guided warhead: Net/UE2NetPlay flies it). */
 	void DropNativeActor(int32 Channel);
 	AActor* GetNativeActor(int32 Channel) const { const FEntity* E = Channel ? Entities.Find(Channel) : nullptr; return E ? E->Native.Get() : nullptr; }
+	/** The vehicle that a channel stands for: one of its own, or the one a gunner's seat (ONSWeaponPawn) is on. */
+	AActor* GetVehicleActor(int32 Channel) const;
+	/** xPawn.ProcessHitFX: one of the hits that killed it has torn off its spine; then there is no body left. Being killed by what bAlwaysGibs does not
+	 *  do that by itself on a client (measured). */
+	static bool IsTornApart(const FUE2NetActor& Pawn);
+	/** Shows the hits that came for a pawn of the server right now. (Those that killed us came with our death, and tell what is left of the body.) */
+	void ShowHits(const FUE2NetActor& Pawn, class AArenaCharacter& Body);
+	/** It dies as the server says (Pawn.TornOff, xPawn.PlayDying): what glows on it, the push, the place of the last hit. */
+	static void LetDie(AUE2NetPawn& Body, const FUE2NetActor& Pawn);
+	/** The server has given us a pawn or a vehicle: we look from there, whatever it wanted us to look at before. */
+	void KeepOwnView() { PendingViewChannel = FollowPRI = FollowPawn = 0; }
+	/** Assault: how the round ended (the name of ASGameReplicationInfo's text), null while it goes on. */
+	const TCHAR* GetRoundWinner() const;
 	/** The component that shows an actor channel (a pawn's mesh, a vehicle's body or one of its guns, a decoration's mesh):
 	 *  what the server's client-side script attaches its actors to (Net/UE2NetScriptVisuals.h). Null when not drawn. */
 	class USceneComponent* GetChannelComponent(int32 Channel) const;
@@ -79,8 +92,12 @@ public:
 	enum class EKind : uint8
 	{
 		Unknown, Ignored, Controller, PRI, GRI, Team, Pawn, Vehicle, Attachment, Projectile, Pickup, Mover, Flag, DomPoint,
-		Objective, Beam, GameObject, WeaponPawn, VehicleWeapon, HeldBeam, Num
+		Objective, Beam, GameObject, WeaponPawn, VehicleWeapon, HeldBeam, Shield, Effect, MapEmitter, LastingEffect, Num
 	};
+	/** An effect, or nothing we know: no actor of ours stands for one of that class. */
+	static bool ShowsNothingOf(FUSClass* Class);
+	/** An effect that stays until the server ends it (the trail of a player with the speed combo, a turret's aiming beam): its script shows it (FUE2NetScriptHUD). */
+	static bool IsLastingEffect(FUSClass* Class);
 
 private:
 	struct FEntity
@@ -102,33 +119,41 @@ private:
 		int32 PawnChannel = 0;
 		/** Vehicle weapons / weapon pawns: the vehicle (or turret) channel they belong to. */
 		int32 BaseChannel = 0;
-		int32 LastExplosionCount = INDEX_NONE;
+		int32 LastExplosionCount = 0;
 		int32 LastHealth = INDEX_NONE;
 		bool bTornOff = false;
+		/** A pickup that somebody let drop: its own script moves and shows it. */
+		bool bDropped = false;
 		/** ENetRole as seen by us (the server's Role and RemoteRole swapped). */
 		uint8 Role = 0;
 		uint8 RemoteRole = 0;
 	};
 
-	bool Has(const FEntity& E, const TCHAR* ShortClass) const { return E.Chain.Contains(FString(ShortClass)); }
+	static bool Has(const FEntity& E, const TCHAR* ShortClass) { return E.Chain.Contains(FString(ShortClass)); }
 	/** Has, or a mod's copy of the stock class under its own name that extends the stock class's parent instead
 	 *  (ProSniperRifle's ProSniperWallHitEffect extends Effects): a class of the chain ends with ShortClassEnd. */
-	bool HasLike(const FEntity& E, const TCHAR* ShortClassEnd) const
+	static bool HasLike(const FEntity& E, const TCHAR* ShortClassEnd)
 	{
 		return E.Chain.ContainsByPredicate([ShortClassEnd](const FString& C) { return C.EndsWith(ShortClassEnd); });
 	}
-	EKind Classify(const FEntity& E) const;
+	/** Names it by its class, and says what kind that is. */
+	static void SetClass(FEntity& E, FUSClass* Class);
+	static EKind Classify(const FEntity& E);
 	void Apply(FEntity& E, const FUE2NetActor& A, const TArray<FString>& Changed, bool bInitial);
 	void ApplyPRI(FEntity& E, const FUE2NetActor& A, const TArray<FString>& Changed, bool bInitial);
 	void ApplyGRI(FEntity& E, const FUE2NetActor& A, const TArray<FString>& Changed, bool bInitial);
 	void ApplyTeam(FEntity& E, const FUE2NetActor& A, const TArray<FString>& Changed, bool bInitial);
 	void ApplyPawn(FEntity& E, const FUE2NetActor& A, const TArray<FString>& Changed, bool bInitial);
+	/** What glows on a body, and what its last hits show (xPawn.OverlayMaterial, HitFX); on the own pawn's, too. */
+	void ApplyBodyEffects(FEntity& E, const FUE2NetActor& A, const TArray<FString>& Changed, bool bInitial, class AArenaCharacter& Pawn);
 	void ApplyAttachment(FEntity& E, const FUE2NetActor& A, const TArray<FString>& Changed, bool bInitial);
 	void ApplyProjectile(FEntity& E, const FUE2NetActor& A, const TArray<FString>& Changed, bool bInitial);
 	void ApplyPickup(FEntity& E, const FUE2NetActor& A, const TArray<FString>& Changed, bool bInitial);
 	/** An actor of a class we do not know that draws a static mesh (a mutator's decoration: a mask on a player's head). */
 	void ApplyDecoration(FEntity& E, const FUE2NetActor& A, const TArray<FString>& Changed, bool bInitial);
 	void ApplyMover(FEntity& E, const FUE2NetActor& A, const TArray<FString>& Changed, bool bInitial);
+	/** NetworkEmitter. */
+	void ApplyMapEmitter(FEntity& E, const FUE2NetActor& A);
 	void ApplyFlag(FEntity& E, const FUE2NetActor& A, const TArray<FString>& Changed, bool bInitial);
 	void ApplyDomPoint(FEntity& E, const FUE2NetActor& A, const TArray<FString>& Changed, bool bInitial);
 	void ApplyPlaceholder(FEntity& E, const FUE2NetActor& A, const TArray<FString>& Changed, bool bInitial);
@@ -174,8 +199,21 @@ private:
 	 */
 	bool ShowScriptedMessage(const FString& ClassPath, FUSClass* Class, int32 Switch, int32 PRI1, int32 PRI2, const struct FUE2NetValue* Optional);
 	void SpawnBeam(FEntity& E, const FUE2NetActor& A);
+	/**
+	 * An effect the server sends once (Effects, xEmitter, Emitter, Projector ... with bNetTemporary): it runs here as its own code,
+	 * a mod's in the mirror (UE2NetScriptHUD), UT2004's in UArenaScriptEffects.
+	 */
+	void ShowEffect(FEntity& E, const FUE2NetActor& A);
+	void ShowEffectByRecipe(const FEntity& E, const FVector& Place, const FRotator& Turn);
+	/** What a bullet of the gun of an attachment leaves where it hit. False: we have no rules for that gun. */
+	bool ShowBullet(const FEntity& E, const FUE2NetActor& A, const AActor* Shooter, bool bOwn);
+	/** What the server sent of an actor's properties, as text (UArenaScriptEffects::FActor::Values). */
+	TArray<TPair<FName, FString>> ValuesOf(const FUE2NetActor& A) const;
+	/** Who shoots: our own pawn, another player's, or a vehicle. */
+	const AActor* ShooterOf(int32 InstigatorChannel);
 	/** LinkBeamEffect / PainterBeamEffect of other players: a beam kept while they hold fire. */
 	void ApplyHeldBeam(FEntity& E, const FUE2NetActor& A, const TArray<FString>& Changed, bool bInitial);
+	void ApplyShield(FEntity& E, const FUE2NetActor& A);
 
 	// controller calls
 	void ReceiveLocalizedMessage(const TArray<TPair<FName, FUE2NetValue>>& Params);
@@ -187,7 +225,7 @@ private:
 
 	// values: the received property, else the class default
 	const FUE2NetValue* Find(const FUE2NetActor& A, const TCHAR* Key) const;
-	FString DefaultText(FUSClass* Class, const TCHAR* Key) const;
+	static FString DefaultText(FUSClass* Class, const TCHAR* Key);
 	int32 GetInt(const FUE2NetActor& A, const TCHAR* Key, int32 Default = 0) const;
 	float GetFloat(const FUE2NetActor& A, const TCHAR* Key, float Default = 0.f) const;
 	bool GetBool(const FUE2NetActor& A, const TCHAR* Key, bool bDefault = false) const;
@@ -216,10 +254,6 @@ private:
 	TMap<int32, FEntity> Entities;
 	/** Torn-off pawns kept a few seconds after their channel closed (ragdolls). */
 	TArray<TPair<TWeakObjectPtr<AActor>, double>> Corpses;
-	/** Shock cores whose channel closed: their explosion waits a moment, a shock combo there takes its place. */
-	TArray<TPair<TWeakObjectPtr<class AUE2NetProjectile>, double>> PendingShockCores;
-	/** Recent shock combos (location, real time): a core closing there just goes. */
-	TArray<TPair<FVector, double>> RecentCombos;
 
 	int32 OwnPRIChannel = 0;
 	int32 GRIChannel = 0;
@@ -230,25 +264,39 @@ private:
 	bool bMatchHasBegun = false;
 	bool bGameEnded = false;
 	double NextSecond = 0.0;
-	// Assault (ASGameReplicationInfo): the round time pod counts RoundTimeLimit down from RoundStartTime against the
-	// GRI's ElapsedTime (counted locally between updates like UE2's GRI.Timer)
+	// Assault (ASGameReplicationInfo): the clock shows what is left of the round. RoundStartTime is what was left of the match
+	// (RemainingTime) when it began; RoundWinner (ERoundWinner) says how it ended, and RoundOverTime where the clock stands then
 	bool bAssault = false;
-	int32 ElapsedTime = 0;
 	int32 RoundTimeLimit = 0;
 	int32 RoundStartTime = 0;
+	int32 RoundOverTime = 0;
+	int32 RoundWinner = 0;
+	/** HUD_Assault.UpdateTeamHud. */
+	int32 GetShownTime() const;
 
 	// spectating
 	int32 FollowPRI = 0;
 	int32 FollowPawn = 0;
 	/** ClientSetViewTarget named a pawn whose channel is not open yet. */
 	int32 PendingViewChannel = 0;
+	/** What of the map the server shows, seen from behind, from so far away (0: nothing), and whether we cannot turn the view. */
+	struct FMapView
+	{
+		FVector Place = FVector::ZeroVector;
+		FRotator Look = FRotator::ZeroRotator;
+		double Distance = 0.0;
+		bool bFixed = false;
+	};
+	FMapView MapView;
+	/** At the end of a match or a round. */
+	void ShowMapView();
+	/** ClientGameEnded, ClientRoundEnded: everybody stands still, and one looks from behind at what the server shows. */
+	void EndMatch(bool bRound);
+	void StopPawns(bool bStop);
 	bool bFreeCamera = true;
 	bool bWantFreeCamera = false;
 	double LastViewRequest = 0.0;
 	double LastVerifyTime = 0.0;
-
-	// sounds: UE2 sends some ClientHearSound twice (Id)
-	TMap<int32, double> RecentSoundIds;
 
 	// statistics for the summary log
 	int32 KindOpened[int32(EKind::Num)] = {};

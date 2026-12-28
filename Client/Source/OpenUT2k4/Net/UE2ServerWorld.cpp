@@ -31,6 +31,7 @@
 #include "../ArenaPlayerController.h"
 #include "../ArenaPlayerState.h"
 #include "../ArenaProjectile.h"
+#include "../ArenaSounds.h"
 #include "../ArenaSPData.h"
 #include "../ArenaUE2World.h"
 #include "../ArenaWeapon.h"
@@ -1467,11 +1468,7 @@ void FUE2ServerWorld::RefreshObjectives()
 		A->UpdateInterval = 0.25f;
 		const int32 Team = Node->GetTeam();
 		// ONSPowerCore.CoreStage: 0 active, 1 destroyed, 2 constructing, 4 neutral; DefenderTeamIndex 2 = nobody
-		uint8 Stage = Node->IsActive() ? 0 : (Node->IsConstructing() ? 2 : 4);
-		if (Node->IsCore() && Node->GetHealth() <= 0.f)
-		{
-			Stage = 1;
-		}
+		const uint8 Stage = Node->GetStage() == EArenaONS_Stage::None ? 4 : uint8(Node->GetStage());
 		A->Set(TEXT("CoreStage"), UE2Codec::Byte(Stage));
 		A->Set(TEXT("DefenderTeamIndex"), UE2Codec::Byte((Team == 0 || Team == 1) && !Node->IsNeutral() ? Team : 2));
 		// the stock HUD shows Health / DamageCapacity: our health as that fraction of the class's capacity
@@ -1584,14 +1581,16 @@ void FUE2ServerWorld::SpawnShotEffect(const FUE2SvActor& Pawn, FUE2SvActor& Atta
 		return;
 	}
 	const FVector Start = Weapon->NetShotStart;
-	const FRotator Dir = (Weapon->NetShotEnd - Start).Rotation();
+	// (a bolt turns like what it hits, SniperFire.DoTrace)
+	const bool bBolt = BeamClass == TEXT("XWeapons.NewLightningBolt");
+	const FRotator Dir = (bBolt ? Weapon->NetShotNormal : Weapon->NetShotEnd - Start).Rotation();
 	Beam->Location = UU(Start);
 	Beam->Rotation = FIntVector(RotUU(Dir.Pitch), RotUU(Dir.Yaw), RotUU(Dir.Roll));
 	Beam->UpdateInterval = 0.f;
 	Beam->bUseLineOfSight = true;
 	Beam->NetPriority = 3.f;
 	Beam->Set(TEXT("mSpawnVecA"), UE2Codec::Vec(End));
-	if (!Weapon->NetShotNormal.IsZero())
+	if (!bBolt && !Weapon->NetShotNormal.IsZero())
 	{
 		Beam->Set(TEXT("HitNormal"), UE2Codec::Vec(FVector3f(Weapon->NetShotNormal)));
 	}
@@ -1894,7 +1893,7 @@ void FUE2ServerWorld::PlayFireSound(const FUE2SvActor& Pawn, const FString& Weap
 		return;
 	}
 	// PlayOwnedSound: everyone in hearing range but the owner (whose own client plays it)
-	HearSound(Sound, Pawn.Location, Volume, Radius, Pawn.OwnerConn, Pawn.Id * 16 + 3);
+	HearSound(Sound, Pawn.Location, Volume, Radius, Pawn.OwnerConn, Pawn.Id * 16 + int32(ArenaSounds::ESlot::Interact) * 2);
 }
 
 void FUE2ServerWorld::HearSound(const FUE2ObjectRef& Sound, const FVector3f& Location, float Volume, float Radius, int32 ExcludeConn, int32 Id)
@@ -2134,6 +2133,10 @@ void FUE2ServerWorld::RefreshWeaponEffects(FUE2SvActor& Pawn, int32 AttachmentId
 			Shield->Set(TEXT("Instigator"), UE2Codec::Actor(Pawn.Id));
 			Shield->Set(TEXT("Base"), UE2Codec::Actor(Pawn.Id));
 			Shield->Set(TEXT("bHidden"), UE2Codec::Bool(!Weapon->IsFiring(1)));
+			if (const AWeap_Gauntlet* Gun = Cast<AWeap_Gauntlet>(Weapon))
+			{
+				Shield->Set(TEXT("HitCount"), UE2Codec::Int(Gun->GetShieldHits()));
+			}
 			if (FUE2SvActor* Att = Server.FindActor(AttachmentId))
 			{
 				Att->Set(TEXT("ShieldEffect3rd"), UE2Codec::Actor(Shield->Id));
@@ -2497,6 +2500,15 @@ void FUE2ServerWorld::UpdatePossession(FRemotePlayer& P)
 			{
 				P.WeaponsSet.Add(*WId);
 				Server.CallClient(P.ConnId, *WId, TEXT("ClientWeaponSet"), { UE2Codec::Bool(Wp == Ch->GetCurrentWeapon()) });
+			}
+			// ShieldGun.DoReflectEffect
+			if (const AWeap_Gauntlet* Gun = WId ? Cast<AWeap_Gauntlet>(Wp) : nullptr; Gun && Gun->GetShieldHits() != P.ShieldHits)
+			{
+				if (Gun->GetShieldHits() > P.ShieldHits)
+				{
+					Server.CallClient(P.ConnId, *WId, TEXT("ClientTakeHit"), { UE2Codec::Int(Gun->GetLastDrain()) });
+				}
+				P.ShieldHits = Gun->GetShieldHits();
 			}
 		}
 	}

@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from . import lighting
+
 
 # EPolyFlags (UE2)
 PF_INVISIBLE = 0x00000001
@@ -59,8 +61,8 @@ class BspError(Exception):
     pass
 
 
-def read_model(obj):
-    """Parse a Model export: vectors, points, nodes, surfs, verts."""
+def read_model(obj, light_bin=None):
+    """Parse a Model export: vectors, points, nodes, surfs, verts; with a lighting.LightBin also the lightmaps."""
     r = obj.native_reader()
     extra = NODE_EXTRA_PRE126 if obj.pkg.version < 126 else 0
     r.box()
@@ -78,6 +80,9 @@ def read_model(obj):
     n_nverts = np.empty(nn, np.int64)
     n_flags = np.empty(nn, np.int64)
     n_zone = np.empty((nn, 2), np.int64)
+    n_section = np.empty(nn, np.int64)
+    n_first = np.empty(nn, np.int64)
+    n_next = np.empty(nn, np.int64)
     idx = r.index
     for i in range(nn):
         n_plane[i] = r.plane()
@@ -86,8 +91,8 @@ def read_model(obj):
         n_vpool[i] = idx()      # iVertPool
         n_surf[i] = idx()       # iSurf
         idx()
-        idx()
-        idx()                   # iBack, iFront, iPlane
+        idx()                   # iBack, iFront
+        n_next[i] = idx()       # iPlane
         idx()
         idx()                   # iCollisionBound, iRenderBound
         r.plane()               # ExclusiveSphereBound
@@ -96,7 +101,10 @@ def read_model(obj):
         n_zone[i, 0] = r.u8()
         n_zone[i, 1] = r.u8()
         n_nverts[i] = r.u8()
-        r.skip(20)              # iLeaf[2], iSection, iFirstVertex, iLightMap
+        r.skip(8)               # iLeaf[2]
+        n_section[i] = r.i32()  # iSection
+        n_first[i] = r.i32()    # iFirstVertex
+        r.i32()                 # iLightMap
     ns = r.index()
     if ns < 0 or ns > 4000000:
         raise BspError('bad surf count')
@@ -125,13 +133,21 @@ def read_model(obj):
         'node_plane': n_plane, 'node_vpool': n_vpool, 'node_surf': n_surf,
         'node_nverts': n_nverts, 'node_flags': n_flags, 'node_zone': n_zone,
         'surfs': surfs, 'verts': verts,
+        'node_section': n_section, 'node_first': n_first, 'node_next': n_next, 'sections': None, 'atlases': [],
     }
     _validate(model)
+    if light_bin is not None:
+        r.i32()                 # NumSharedSides
+        for _ in range(r.i32()):
+            idx()
+            r.skip(20)          # zone: actor, connectivity, visibility, last render time
+        model['sections'], model['atlases'] = lighting.read_bsp_light(r, light_bin)
     return model
 
 
 def _validate(m):
-    """Every node polygon vertex must lie on the node plane; catches layout drift."""
+    """Node polygon vertices lie on the node plane; catches layout drift. A few maps have warped polygons, up to 7 % of
+    their vertices (DM-Cruce-Island3), with a wrong layout nearly all are off."""
     nn = len(m['node_vpool'])
     if nn == 0:
         return
@@ -154,16 +170,19 @@ def _validate(m):
             total += 1
             if d > 2.0:
                 bad += 1
-    if total and bad > total * 0.02:
+    if total and bad > total * 0.25:
         raise BspError('node vertices are not on their planes (%d/%d): unsupported layout'
                        % (bad, total))
 
 
-def triangulate(model, surf_material_path, texture_size_for, scale):
+def triangulate(model, surf_material_path, texture_size_for, scale, has_sky=True, surface_size_for=None, may_blend=None):
     """Build glTF primitive dicts grouped by (material, render flags).
 
     surf_material_path(ref_index) -> material path string
     texture_size_for(material_path) -> (USize, VSize)
+    surface_size_for(material_path) -> size of the texture it shows with the coordinates of the surface, None if there are more
+    may_blend(material_path) -> whether one may see through it (such primitives tell which nodes of the tree they belong to)
+    has_sky: the level has a SkyZoneInfo; without one UT2004 draws the sky surfaces like any other
     """
     pts = model['points']
     vecs = model['vectors']
@@ -172,13 +191,21 @@ def triangulate(model, surf_material_path, texture_size_for, scale):
     groups = {}
     skipped = {'invisible_or_portal': 0, 'degenerate': 0}
     mat_cache = {}
+    # the polygons of one plane hang together at one node of the tree, UT2004 draws them together
+    follow = model['node_next']
+    head = np.arange(len(follow))
+    for i in np.setdiff1d(head, follow):
+        j = follow[i]
+        while 0 <= j < len(follow) and head[j] != i:
+            head[j] = i
+            j = follow[j]
     for i in range(len(model['node_vpool'])):
         n = int(model['node_nverts'][i])
         if n < 3:
             continue
         s = surfs[model['node_surf'][i]]
         mat_ref, flags = s[0], s[1]
-        if flags & SKIP_FLAGS:
+        if flags & (SKIP_FLAGS if has_sky else PF_INVISIBLE):
             skipped['invisible_or_portal'] += 1
             continue
         mp = mat_cache.get(mat_ref)
@@ -189,10 +216,12 @@ def triangulate(model, surf_material_path, texture_size_for, scale):
         if flags & PF_PORTAL and mp in ('None', 'Engine.DefaultTexture'):
             skipped['invisible_or_portal'] += 1
             continue
-        key = (mp, flags & RENDER_FLAGS)
+        section = model['sections'][model['node_section'][i]] if model['sections'] else None
+        atlas = section[1] if section else -1
+        key = (mp, flags & RENDER_FLAGS, atlas)
         g = groups.get(key)
         if g is None:
-            g = groups[key] = {'pos': [], 'nrm': [], 'uv': [], 'idx': [], 'count': 0,
+            g = groups[key] = {'pos': [], 'nrm': [], 'uv': [], 'luv': [], 'idx': [], 'runs': [], 'count': 0,
                                'surfs': set(), 'flags': flags & RENDER_FLAGS}
         vp = int(model['node_vpool'][i])
         poly = pts[verts[vp:vp + n]]
@@ -210,29 +239,51 @@ def triangulate(model, surf_material_path, texture_size_for, scale):
         tv = vecs[s[5]] if 0 <= s[5] < len(vecs) else np.zeros(3)
         us, vs = texture_size_for(mp)
         rel = poly - base
-        u = (rel @ tu) / float(us)
-        v = (rel @ tv) / float(vs)
+        uv = np.stack([(rel @ tu) / float(us), (rel @ tv) / float(vs)], 1)
+        if section:
+            # The render section has the texture coordinates UT2004 draws with: every polygon is shifted by whole
+            # repeats, which decides what a clamped texture (most skies) shows, and the scale is that of the whole material.
+            f = int(model['node_first'][i])
+            stored = section[0][f:f + n, 3:5]
+            if stored.shape == uv.shape:
+                # They are for the texture the level was built with. If its package has another size today, UT2004 calculates
+                # them again (DM-1on1-Mixer: a grating of 256 x 256 texels, now 64 x 64 with a TexScaler, four times as fine).
+                finite = np.isfinite(stored)
+                other = False
+                if surface_size_for and surface_size_for(mp) == (us, vs) and finite.all():
+                    size, was = np.ptp(uv, 0), np.ptp(stored, 0)
+                    other = bool(((was > 1e-3) & (abs(size / np.maximum(was, 1e-3) - 1.0) > 0.05)).any())
+                uv = uv - np.floor(uv.min(0)) if other else np.where(finite.all(1, keepdims=True), stored, uv)
         b = g['count']
         g['pos'].append(poly)
         g['nrm'].append(np.repeat(normal[None, :], n, 0))
-        g['uv'].append(np.stack([u, v], 1))
+        g['uv'].append(uv)
+        if atlas >= 0:
+            f = int(model['node_first'][i])
+            g['luv'].append(section[0][f:f + n, 5:7])
         # Unreal-native winding: geometric normal (right-hand rule) opposite the face normal
         if newell @ normal > 0:
             fan = [(b, b + k + 1, b + k) for k in range(1, n - 1)]
         else:
             fan = [(b, b + k, b + k + 1) for k in range(1, n - 1)]
+        if not g['runs'] or g['runs'][-2] != head[i]:
+            g['runs'] += [int(head[i]), 3 * len(g['idx'])]
         g['idx'].extend(fan)
         g['count'] += n
         g['surfs'].add(int(model['node_surf'][i]))
     prims = []
-    for (mp, fl), g in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1])):
+    for (mp, fl, atlas), g in sorted(groups.items(), key=lambda kv: kv[0]):
         prims.append({
+            'light_uvs': np.concatenate(g['luv']) if g['luv'] else None,
             'positions': np.concatenate(g['pos']) * scale,
             'normals': np.concatenate(g['nrm']),
             'uvs': np.concatenate(g['uv']),
             'indices': np.asarray(g['idx'], np.uint32).reshape(-1),
             'material': mp,
             'extras': {'poly_flags': fl, 'poly_flag_names': flag_names(fl),
-                       'surface_count': len(g['surfs'])},
+                       'surface_count': len(g['surfs']),
+                       **({'lightmap': atlas} if model['sections'] else {}),
+                       **({'nodes': g['runs']} if fl & (PF_TRANSLUCENT | PF_MODULATED | PF_ADDITIVE | PF_ALPHATEXTURE)
+                          or (may_blend and may_blend(mp)) else {})},
         })
     return prims, skipped

@@ -29,9 +29,19 @@ public:
 	/** UE2 ShieldGun.CheckReflect: the shield is up and HitLocation is in front of the view; OutRefNormal is the
 	 * view direction and AmmoDrain energy is used up on success. */
 	bool CheckReflect(const FVector& HitLocation, FVector& OutRefNormal, int32 AmmoDrain);
+	virtual bool IsShieldUp() const override;
+	/** ShieldGun.DoReflectEffect: the shield took a hit that drained this much. */
+	void TakeShieldHit(int32 Drain);
+	/** How often that was, and what the last one drained (for the clients of a hosted game). */
+	int32 GetShieldHits() const { return ShieldHits; }
+	int32 GetLastDrain() const { return LastDrain; }
 protected:
 	virtual void BuildViewModel() override;
-	virtual void FireMelee(uint8 Mode, float ChargeAlpha) override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+	int32 ShieldHits = 0, LastDrain = 0;
+	/** What the others see of the shield as it is now (UArenaHeldEffects::HoldShield). */
+	bool bShieldShown = false;
+	void ShowShield(bool bUp);
 	float ShieldDrainAccum = 0.f;
 	/** Net play: our shield is up (alt fire held with the energy to raise it). */
 	bool bNetShield = false;
@@ -42,8 +52,6 @@ protected:
 	UPROPERTY() TObjectPtr<class UStaticMeshComponent> ShieldPlate;
 	/** Emitter glow that swells while charging */
 	UPROPERTY() TObjectPtr<class UStaticMeshComponent> ChargeGlow;
-	/** Imported shield mesh in front of the imported first-person view model (owner only). */
-	UPROPERTY() TObjectPtr<class UStaticMeshComponent> ShieldArtView;
 };
 
 UCLASS() class OPENUT2K4_API AWeap_Carbine : public AArenaWeapon
@@ -74,6 +82,8 @@ protected:
 	float LastPrimaryFireTime = -100.f;
 	/** Second assault rifle (AssaultRifle.HandlePickupQuery): fire rate x0.55, spread x1.5, max ammo x2. */
 	bool bDualMode = false;
+	/** When an empty gun clicks again. */
+	float ClickTime[2] = {};
 };
 
 UCLASS() class OPENUT2K4_API AWeap_GooLauncher : public AArenaWeapon
@@ -88,6 +98,7 @@ public:
 protected:
 	virtual void BuildViewModel() override;
 	virtual void FireProjectile(uint8 Mode, float ChargeAlpha) override;
+	virtual void NetFireHeldChanged(uint8 Mode, bool bHeld) override;
 	int32 GoopLoad = 0;
 	void UpdateGoopLoad();
 	float NextGoopTime = 0.f;
@@ -112,13 +123,21 @@ public:
 	class AArenaCharacter* GetLinkedPawn() const { return LinkedPawn.Get(); }
 	/** Links powering this gun (team mates' beams on us, plus theirs). */
 	int32 GetLinks() const;
+	virtual int32 GetLinkCount() const override { return NetState.bValid ? NetState.Links : GetLinks(); }
+	virtual int32 GetLinkTeam() const override;
+	virtual FVector GetLiveBeamStart() const override;
 	bool IsBeamFiring() const { return bEquipped && bFireHeld[1]; }
 protected:
 	virtual void BuildViewModel() override;
 	virtual void FireBeamTick(uint8 Mode, float DeltaSeconds) override;
 	virtual void FireProjectile(uint8 Mode, float ChargeAlpha) override;
+	virtual void GetHeldBeam(uint8 Mode, AArenaLinkBeam::FState& Out) const override;
+	/** LinkFire.ModeTick: how far it reaches (cm). */
+	float GetBeamRange(int32 Links, bool bLinked) const;
 	TWeakObjectPtr<class AArenaCharacter> LinkedPawn;
 	float LinkBreakTime = 0.f;
+	/** Beam.bLockedOn: it hurts something. */
+	bool bBeamLockedOn = false;
 };
 
 UCLASS() class OPENUT2K4_API AWeap_RotaryGun : public AArenaWeapon
@@ -128,8 +147,11 @@ public:
 	AWeap_RotaryGun();
 	virtual void Tick(float DeltaSeconds) override;
 	virtual void StartFire(uint8 Mode) override;
+	/** The mode that fires now that the barrels have their speed (MinigunFire's state FireLoop); INDEX_NONE: none. */
+	int32 GetFireLoop() const { return FireLoop; }
 protected:
 	virtual void BuildViewModel() override;
+	int32 FireLoop = INDEX_NONE;
 	UPROPERTY() TObjectPtr<USceneComponent> Barrels;
 	float SpinSpeed = 0.f;
 	float ViewSpinSpeed = 0.f;
@@ -189,18 +211,12 @@ public:
 	AWeap_RailRifle();
 	bool IsLightningScopeActive() const;
 	float GetScopeCharge() const;
-	virtual float GetZoomFOV() const override;
-	virtual void StartFire(uint8 Mode) override;
-	virtual void StopFire(uint8 Mode) override;
-	virtual void Unequip() override;
-	virtual void Tick(float DeltaSeconds) override;
+	virtual bool ZoomsWith(uint8 Mode) const override { return Mode == 1; } // (SniperZoom)
 protected:
 	virtual void BuildViewModel() override;
 	virtual void FireHitscan(uint8 Mode, float ChargeAlpha) override;
-	float ZoomLevel = 0.f;
 	virtual void PlayFireEffects(uint8 Mode, float ChargeAlpha) override;
 	float ScopeShotTime = -100.f;
-	bool bZoomingIn = false;
 };
 
 UCLASS() class OPENUT2K4_API AWeap_InstaRifle : public AArenaWeapon
@@ -210,6 +226,19 @@ public:
 	AWeap_InstaRifle();
 protected:
 	virtual void BuildViewModel() override;
+};
+
+/** The one of servers with Zoom Instagib (XWeapons.ZoomSuperShockRifle): its alternate fire is the lightning gun's zoom. */
+UCLASS() class OPENUT2K4_API AWeap_ZoomInstaRifle : public AWeap_InstaRifle
+{
+	GENERATED_BODY()
+public:
+	AWeap_ZoomInstaRifle();
+	virtual bool ZoomsWith(uint8 Mode) const override { return Mode == 1; }
+	float GetScopeCharge() const;
+protected:
+	virtual void PlayFireEffects(uint8 Mode, float ChargeAlpha) override;
+	float ScopeShotTime = -100.f;
 };
 
 namespace ArenaWeaponList

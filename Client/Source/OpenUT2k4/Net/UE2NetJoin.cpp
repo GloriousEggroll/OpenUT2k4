@@ -3,6 +3,7 @@
 #include "../ArenaGameMode.h"
 #include "../ArenaGUI2K4.h"
 #include "../ArenaContent.h"
+#include "../ArenaEffectPreload.h"
 #include "../ArenaLevelBuilder.h"
 #include "../ArenaRuntimeMap.h"
 #include "../ArenaUserSettings.h"
@@ -24,6 +25,8 @@
 #include "UE2NetPlayerAgreement.h"
 #include "../ArenaGameState.h"
 #include "../UScript/UScriptCore.h"
+#include "../UScript/UScriptRuntime.h"
+#include "UE2NetModWeapons.h"
 #include "UE2NetLog.h"
 #include "HAL/FileManager.h"
 #include "Misc/FileHelper.h"
@@ -438,6 +441,29 @@ namespace UE2NetJoinLocal
 		GConnection->Close(TEXT(""));
 	}
 
+	/** The classes that the packages of a server's mods bring along and that shoot, hit or are seen. */
+	TArray<FString> GetModClasses(const FUE2PackageMap& Map)
+	{
+		TArray<FString> Classes;
+		for (const FUE2PackageInfo& Info : Map.GetList())
+		{
+			if (!Info.bFound || UE2NetModWeapons::IsStockClass(Info.Name) || !FPaths::GetExtension(Info.LocalPath).Equals(TEXT("u"), ESearchCase::IgnoreCase))
+			{
+				continue;
+			}
+			FUSLinker* Package = Info.ScriptLinker ? Info.ScriptLinker : FUSRuntime::Get().LoadPackage(FName(*Info.Name));
+			for (int32 i = 0; Package && i < Package->NumExports(); ++i)
+			{
+				FUSObject* Class = Package->IsTopLevelClass(i) ? Package->GetExport(i) : nullptr;
+				if (Class)
+				{
+					Classes.Add(Class->GetPathName());
+				}
+			}
+		}
+		return Classes;
+	}
+
 	void OnPostLoadMap(UWorld* World)
 	{
 		if (!World || !GConnection || !GConnection->IsOpen())
@@ -455,6 +481,7 @@ namespace UE2NetJoinLocal
 		if (bWaitingForMap)
 		{
 			bWaitingForMap = false;
+			ArenaEffectPreload::Load(*World, GetModClasses(GConnection->GetPackageMap()));
 			GJoinedTime = FPlatformTime::Seconds();
 			GNetWorld = MakeUnique<FUE2NetWorld>(*GConnection, World);
 			GNetPlay = MakeUnique<FUE2NetPlay>(*GConnection, World);
@@ -917,6 +944,19 @@ namespace ArenaNet
 			return GDownloader->DescribeStatus();
 		}
 		return (GConnection ? GConnection->DescribeStatus() : GLastError) + NoticeLine;
+	}
+
+	bool IsRoundOver(const UWorld* World, FString& OutText)
+	{
+		using namespace UE2NetJoinLocal;
+		OutText.Reset();
+		const FUE2NetWorld* Shown = FUE2NetWorld::Get();
+		if (!World || !World->URL.HasOption(TEXT("UE2Net")) || !GNetPlay || !GNetPlay->IsMatchOver())
+		{
+			return false;
+		}
+		OutText = Shown ? Shown->GetRoundWinner() : nullptr;
+		return true;
 	}
 
 	FString GetModStatusText(const UWorld* World)

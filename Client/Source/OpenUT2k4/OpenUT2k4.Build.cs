@@ -56,6 +56,12 @@ public class OpenUT2k4 : ModuleRules
 		}
 		PrivateDefinitions.Add("ARENA_WITH_UPSCALING=" + (bServerBinary ? "0" : "1"));
 
+		// ArenaBakedLight: the pass that makes linear colours of UE2's picture
+		if (!bServerBinary)
+		{
+			PrivateDependencyModuleNames.Add("Renderer");
+		}
+
 		// Server/ArenaDedicatedServer: the dedicated server's game instance class (UGameMapsSettings)
 		PrivateDependencyModuleNames.Add("EngineSettings");
 

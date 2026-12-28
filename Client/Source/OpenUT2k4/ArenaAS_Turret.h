@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "GameFramework/Pawn.h"
 #include "AIController.h"
+#include "ArenaScriptEffects.h"
 #include "ArenaTypes.h"
 #include "ArenaAS_Turret.generated.h"
 
@@ -12,18 +13,35 @@ class UCapsuleComponent;
 class AArenaCharacter;
 class USoundBase;
 
+/** What a turret does while it sees nobody. */
+enum class EArenaTurretLooks : uint8
+{
+	/** With nobody in sight it looks up and down in turn, to one side of the map or the other (TurretController). */
+	UpAndDown,
+	/** Somewhere else about it (ASSentinelController). */
+	Around,
+	/** 45 degrees to either side of where it was put up (LinkTurretController). */
+	ToAndFro
+};
+
 /**
  * One Assault turret as UT2004 places them with its ASVehicleFactory_* actors (UArenaRules_AS reads the map and the
  * stock class defaults through the UScript loader, ArenaAS_Turret.cpp): sentinels (ASVehicle_Sentinel_Floor /
  * _Ceiling: automatic), the minigun, link, energy (ball) turrets and the ion cannon (manned; the link and energy
  * turrets also fire on their own while empty: UE2 bAutoTurret). Numbers come from the stock classes: health, fire
  * rate, projectile speed / damage / splash, instant hit range, pitch limits, model parts.
+ *
+ * What one sees and hears of a turret is up to UT2004's own code, which runs for it from the player's packages
+ * (UArenaScriptEffects::RunTurret): its base and swivel, a sentinel's opening, the flash, tracers, shells, hum, hit glow
+ * and end. The model and the effects made here are only for when that cannot be.
  */
 struct FArenaASTurretDesc
 {
 	/** Short UT2004 class name ("ASTurret_Minigun") and the name players see ("Minigun Turret"). */
 	FString ClassName;
 	FString DisplayName;
+	/** The same with its package ("UT2k4Assault.ASTurret_Minigun"). */
+	FString ClassPath;
 	int32 Team = 1;
 	float Health = 500.f;
 	/** Fires at enemies by itself while nobody mans it (sentinels, bAutoTurret turrets). */
@@ -35,6 +53,10 @@ struct FArenaASTurretDesc
 	FString BaseMesh;
 	bool bBaseSkeletal = false;
 	float BaseScale = 1.f;
+	/** DrawScale of the gun, which is the turret's own mesh. */
+	float GunScale = 1.f;
+	/** AmbientGlow of the gun, the base and the swivel. */
+	uint8 Glow[3] = { 64, 64, 64 };
 	/** UE2 PrePivot of the base / swivel (cm). */
 	FVector BaseOffset = FVector::ZeroVector;
 	FVector SwivelOffset = FVector::ZeroVector;
@@ -52,16 +74,66 @@ struct FArenaASTurretDesc
 	float DamageRadius = 0.f;
 	float Momentum = 0.f;
 	float ProjSpeed = 8000.f;
+	/** Up to which it speeds up, by how much a second (cm). */
+	float ProjMaxSpeed = 8000.f, ProjThrust = 0.f;
 	float ProjLifeSpan = 3.f;
+	float ProjRadius = 0.f;
 	float Range = 20000.f;
 	/** Random spread (radians, UE2 Spread). */
 	float Spread = 0.f;
 	/** Muzzle relative to the gun (cm). */
 	FVector MuzzleOffset = FVector(200.f, 0.f, 0.f);
+	/** It has two, left and right, which take turns (FM_BallTurret_Fire). */
+	bool bTwin = false;
 	FLinearColor Color = FLinearColor(0.3f, 0.6f, 1.f);
+	/** The class of its shots, for either team. */
+	FString ProjectileClass[2];
+	/** A gun that hits at once does that much damage at least, and Damage at most (InstantFire.DamageMin). */
+	float DamageMin = 0.f;
+	/** Seconds the trigger has to be held until it fires, by itself; let go before, it does not (an ion cannon: bFireOnRelease, MaxHoldTime). */
+	float HoldTime = 0.f;
+	/** What shows that beam (FX_Turret_IonCannon_BeamFire.IonEffectClass). */
+	FString BeamClass;
+	/** What shows its shots: the class of its weapon's attachment (Weapon.AttachmentClass). */
+	FString AttachmentClass;
 	FString FireSound;
+	/** How loud that is, and how far it carries that well (WeaponFire.TransientSoundVolume, TransientSoundRadius). */
+	float FireVolume = 0.5f;
+	float FireRadius = 400.f;
+	/** UE2's collision cylinder: its radius and half its height (cm). */
+	FVector2D Size = FVector2D(160.f, 160.f);
+	/** A link turret's shield: as long as it has energy it takes two thirds of what comes from the front (ASTurret_LinkTurret.TakeDamage).
+	 *  Some seconds after the last hit it recharges, in RechargeTime. */
+	float ShieldEnergy = 0.f;
+	float RechargeWait = 4.f;
+	float RechargeTime = 10.f;
+	EArenaTurretLooks Looks = EArenaTurretLooks::UpAndDown;
 	/** The stock damage type of its shots ("UT2k4Assault.DamTypeSentinelLaser": the kill message text). */
 	FString DamageType;
+	/**
+	 * Its other mode of fire (FireModeClass[1]), for who mans it: a beam for as long as the trigger is held, which hurts at every
+	 * interval, vehicles more (FM_LinkTurret_AltFire), or a shield in front of it (FM_Turret_AltFire_Shield).
+	 */
+	struct FHeld
+	{
+		/** The class that shows the beam. Empty: it has none. */
+		FString Beam;
+		FString DamageType;
+		float Damage = 0.f;
+		float VehicleDamage = 1.f;
+		float Momentum = 0.f;
+		float Interval = 0.12f;
+		float Range = 10000.f;
+		/** What powers the shield (0: it has none): raising it takes some of that, each step up another one, and each step down gives one back. */
+		int32 Power = 0;
+		int32 Cost = 0;
+		float Step = 0.2f;
+		/** What one hears when it begins, and while it lasts with that SoundVolume (0: the turret's own). */
+		FString FireSound;
+		FString Hum;
+		uint8 HumVolume = 0;
+	};
+	FHeld Held;
 	/** Aim limits (degrees) and turn rate (deg / s). */
 	float PitchUp = 99.f;
 	float PitchDown = -90.f;
@@ -111,6 +183,8 @@ public:
 	/** Server: before FinishSpawning. */
 	void InitTurret(const FArenaASTurretDesc& InDesc);
 	const FArenaASTurretDesc& GetTurretDesc() const { return Desc; }
+	/** Which of the three UE2 actors a mesh belongs to: 0 the gun, 1 the base, 2 the swivel. */
+	int32 GetPartOf(const UPrimitiveComponent& Comp) const;
 	int32 GetTeam() const { return Team; }
 	void SetTeam(int32 InTeam);
 	bool IsDestroyedTurret() const { return bWrecked; }
@@ -118,6 +192,16 @@ public:
 	float GetHealthFraction() const { return Desc.Health > 0.f ? FMath::Clamp(Health / Desc.Health, 0.f, 1.f) : 0.f; }
 	/** Turned off (UE2 factories disabled by the map's scripts / a passed stage). */
 	void SetActiveTurret(bool bInActive) { bActiveTurret = bInActive; }
+	/** Which way it points: the Rotation of UT2004's turret (its Location is this actor's). */
+	const FRotator& GetAim() const { return AimRotation; }
+	/** Where to aim at to hit it: the middle of the largest of the parts that shots meet. */
+	FVector GetTargetPoint() const;
+	/** That kind of damage has hurt it: it glows. */
+	void ShowHit(const FString& DamageType);
+	/** Somebody else turns it and has its triggers (tests). Null: it stays as it is. */
+	void SetOrders(const FVector* AimPoint, bool bFire, bool bAltFire = false);
+	/** (tests) A sentinel opens or closes. */
+	void Wake(bool bAwake);
 
 	// ---- manning ----
 	bool CanBeEnteredBy(const AArenaCharacter* Char) const;
@@ -153,8 +237,25 @@ protected:
 	AActor* FindTarget() const;
 	bool CanSee(const AActor* Target, FVector& OutAimPoint) const;
 	void AimAt(const FRotator& Desired, float DeltaSeconds);
+	/** With nobody in sight it looks about: every 2 to 5 seconds another way (TurretController, ASSentinelController, LinkTurretController: ScanRotation). */
+	void LookAbout(float DeltaSeconds);
+	/** Its trigger is pressed, or not, in this frame: shots, or an ion cannon's charge. */
+	void TickTrigger(bool bPressed, AController* InstigatorController);
+	/** The same for its other mode of fire. */
+	void TickHeld(bool bPressed, AController* InstigatorController);
+	void SetHolding(bool bNow);
+	/** Where its shots point to, from there. */
+	FVector GetShotDirection(const FVector& Muzzle, const AController* InstigatorController) const { return (GetMark(InstigatorController) - Muzzle).GetSafeNormal(); }
 	void Fire(AController* InstigatorController);
+	/** The shot of an ion cannon has met something, or gone all its way. */
+	void FireBeam(const FVector& Muzzle, const FHitResult& Hit, AController* InstigatorController);
 	FVector GetMuzzle() const;
+	/** What the gun points at (ASVehicle.CalcWeaponFire): a player looks for it through the own eyes. */
+	FVector GetMark(const AController* InstigatorController) const;
+	/** The shot leaves it, and is let go: UT2004's code shows it. False: that cannot be. */
+	bool Show(UArenaScriptEffects::ETurret What, const FHitResult* Hit = nullptr);
+	/** UT2004's code shows the turret itself, or no longer: the model made here takes its place. */
+	void SetByScript(bool bNow);
 	void Wreck(AController* Killer);
 
 	FArenaASTurretDesc Desc;
@@ -165,6 +266,31 @@ protected:
 	FRotator AimRotation = FRotator::ZeroRotator;
 	FRotator RestRotation = FRotator::ZeroRotator;
 	float NextFireTime = 0.f;
+	/** Shots since the trigger was pressed (WeaponAttachment.FlashCount), and since when it is held for one that takes its time. */
+	uint8 FlashCount = 0;
+	float HeldSince = -1.f;
+	/** What is left of its shield, and when that was hit last. */
+	float Energy = 0.f;
+	float LastEnergyUse = -100.f;
+	/** (ASVehicle.TakeDamage: one hit of an attacker at a time) */
+	float LastDamageTime = -1.f;
+	TWeakObjectPtr<AController> LastDamager;
+	/** Where it looks with nobody in sight, and until when; a sentinel gets level before it closes. */
+	FRotator ScanRotation = FRotator::ZeroRotator;
+	float NextScanTime = 0.f;
+	bool bLevels = false;
+	bool bByScript = false;
+	bool bOrdered = false, bOrderedFire = false, bOrderedAlt = false;
+	/** The other mode of fire is on; its trigger has been let go since it was last (WeaponFire.bWaitForRelease). */
+	bool bHolding = false, bAltReleased = true;
+	float NextHeldTime = 0.f;
+	/** What is left for the shield (Ammo_BallTurret). */
+	int32 HeldPower = 0;
+	TWeakObjectPtr<class AArenaLinkBeam> HeldBeam;
+	/** Where the beam ends, and whether that is something, and something that can be hurt. */
+	FVector HeldEnd = FVector::ZeroVector;
+	bool bHeldHit = false, bHeldHurts = false;
+	FVector OrderedAim = FVector::ZeroVector;
 	float NextTargetTime = 0.f;
 	TWeakObjectPtr<AActor> Target;
 	FVector TargetAim = FVector::ZeroVector;
@@ -194,7 +320,7 @@ protected:
 	float LastTargetTime = -100.f;
 	void SetDeployState(int32 NewState);
 	/** Plays a sequence of the turret's meshes' own animation sets ("Open", "IdleOpen" ...) on gun, base and swivel. */
-	float PlayTurretAnim(const TCHAR* Seq, bool bLoop);
+	float PlayTurretAnim(const TCHAR* Seq, bool bLoop, float Rate = 1.f);
 };
 
 namespace ArenaASTurret

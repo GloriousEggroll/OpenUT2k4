@@ -173,6 +173,10 @@ public:
 	void DrawUTMutant(const FString& MutantName, const FVector* MutantLocation, bool bBottomFeeder);
 	/** HudCDeathmatch.DrawHudPassA in a vehicle: the driver's health, the vehicle's health box (PosX 0.139), adrenaline, crosshair. */
 	void DrawUTVehicleHud(const AArenaCharacter* Driver, int32 VehicleHealth, float VehicleHealthMax);
+	/** HudCDeathmatch.DrawVehicleName: what we have got into, for 1.5 s. Which: the seat we sit in, 0: none. Every frame. */
+	void DrawUTVehicleName(uint64 Which, const FString& Name);
+	/** HudCDeathmatch.DrawChargeBar, DrawVehicleChargeBar. Charge: 0..1 */
+	void DrawUTChargeBar(float Charge);
 	/**
 	 * HUD_Assault.DrawVisibleObjective: an objective's type icon (Type 0 touch, 1 hold, 2 destroy, 3 use) in the defender's
 	 * colour where it is in sight (shown 6 s, hidden for 1 s, as OBJ_FadedOutTime / OBJ_ReAppearTime), with its health /
@@ -232,7 +236,11 @@ protected:
 	/** ONS world health bars (ONSHUDOnslaught.DrawHealthBar) */
 	void DrawUTNodeHealthBar(const FUTPowerNode& Node);
 
+	/** HudCDeathmatch.ZoomFadeOut: the view is black for a moment when some weapons begin and end their zoom. */
+	void DrawZoomFade();
+
 	bool bUTHud = false;
+	/** The weapon shows its optics in place of the crosshair. */
 	bool bLightningScope = false;
 	ArenaHudUT::FHudFrame UTFrame;
 	/** HudCDeathmatch animation state */
@@ -252,6 +260,18 @@ protected:
 		const AActor* LastPawn = nullptr;
 	};
 	FUTAnimState UTAnim;
+	/** The name of what one has just taken into the hands or got into. */
+	struct FUTName
+	{
+		uint64 Of = 0;
+		FString Text;
+		float Until = 0.f;
+		FColor Color = FColor::White;
+	};
+	FUTName UTVehicleName, UTWeaponName;
+	void DrawUTName(const FUTName& Name);
+	/** HudBase.DrawWeaponName: that of Pawn.PendingWeapon, for 1.5 s. */
+	void DrawUTWeaponName(const AArenaCharacter* Char);
 	void UpdateUTAnimState(const AArenaCharacter* Char);
 
 	/** Draws one team / all-player scoreboard column. Returns the height used. */

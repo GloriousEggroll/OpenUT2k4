@@ -580,7 +580,6 @@ bool UArenaRules_INV::TrySpawnMonster(EArenaINVMonsterType Type)
 	Monsters.Add(Monster);
 	++MonsterSerial;
 
-	ArenaFX::SpawnExplosion(World, SpawnTM.GetLocation(), Def.GlowColor, Def.CapsuleHalfHeight * 1.5f, TEXT("Explosion.ShockCombo"));
 	UE_LOG(LogOpenUT2k4, Log, TEXT("Invasion: spawned %s #%d (wave %d, hp %.0f) at %s"), Def.Name, MonsterSerial, Wave, Monster->Health, *SpawnTM.GetLocation().ToCompactString());
 	return true;
 }
@@ -609,7 +608,6 @@ void UArenaRules_INV::RecallStragglers(float Now)
 				if (M->TeleportTo(Dest, FRotator(0.f, Yaw, 0.f)))
 				{
 					UE_LOG(LogOpenUT2k4, Log, TEXT("Invasion: recalled stuck %s to %s"), M->GetDef().Name, *Dest.ToCompactString());
-					ArenaFX::SpawnExplosion(GetWorld(), Dest, M->GetDef().GlowColor, 120.f, TEXT("Explosion.ShockCombo"));
 				}
 			}
 			Ctrl->ResetAfterTeleport();

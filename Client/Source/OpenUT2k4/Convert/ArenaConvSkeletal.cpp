@@ -13,6 +13,8 @@ namespace ArenaConvSkel
 {
 	constexpr int32 ToolVersion = 1;
 	constexpr int32 AnimToolVersion = 2;
+	/** Skeletal and vertex meshes: 3 with render_radius, 4 without the parts the engine never draws, 5 with normals, 6 with render_center. */
+	constexpr int32 MeshToolVersion = 6;
 
 	// ---- small linear algebra (column-vector convention, M[row][col]) ----
 	struct FM3
@@ -347,6 +349,8 @@ namespace ArenaConvSkel
 		TArray<uint32> SkinningData;
 		TArray<uint16> SoftIndices;
 		int32 NumSoftWedges = 0;
+		/** Normals of the soft part's points (3 each). */
+		TArray<float> SoftNormals;
 		TArray<FStreamVert> StreamVerts;
 		TArray<FInf> Influences;
 		TArray<FWedge> Wedges;
@@ -357,6 +361,9 @@ namespace ArenaConvSkel
 
 	struct FMesh
 	{
+		/** The stored bounding sphere: UE2 lights and shadows the mesh with it. */
+		float SphereCenter[3] = { 0.f, 0.f, 0.f };
+		float SphereRadius = 0.f;
 		int32 Version = 0;
 		TArray<uint32> Verts, Verts2;
 		TArray<int32> Textures;
@@ -493,7 +500,9 @@ namespace ArenaConvSkel
 
 	bool ReadLodMesh(FConvReader& R, FMesh& D, FString& Err)
 	{
-		R.Skip(25 + 16);
+		R.Skip(25);
+		R.Vector(D.SphereCenter);
+		D.SphereRadius = R.F32();
 		D.Version = R.I32();
 		R.I32();
 		if (!ReadArr(R, 4, D.Verts, Err)) return false;
@@ -526,9 +535,24 @@ namespace ArenaConvSkel
 
 	bool ReadPointArray(FConvReader& R, TArray<float>& Out, FString& Err);
 
+	/** The soft part's points in their reference pose: a place and a normal of 3 x 10 bits. */
+	bool ReadSoftNormals(FConvReader& R, TArray<float>& Out, FString& Err)
+	{
+		const int32 N = R.Index();
+		if (R.bError || N < 0 || int64(N) * 16 > R.Remaining()) { Err = TEXT("bad skin point count"); return false; }
+		Out.Reserve(N * 3);
+		for (int32 i = 0; i < N; ++i)
+		{
+			R.Skip(12);
+			const uint32 P = R.U32();
+			for (int32 c = 0; c < 3; ++c) Out.Add((float((P >> (10 * c)) & 0x3FF) - 511.5f) / 511.5f);
+		}
+		return !R.bError;
+	}
+
 	bool ReadStaticLodFixed(FConvReader& R, bool bSkip, FLod& L, FString& Err)
 	{
-		if (!ReadArr(R, 4, L.SkinningData, Err) || !SkipArr(R, 16, Err)) return false;
+		if (!ReadArr(R, 4, L.SkinningData, Err) || !ReadSoftNormals(R, L.SoftNormals, Err)) return false;
 		L.NumSoftWedges = R.I32();
 		if (!ReadSections(R, L.SoftSections, Err) || !ReadSections(R, L.RigidSections, Err)) return false;
 		if (!ReadArr(R, 2, L.SoftIndices, Err)) return false;
@@ -799,7 +823,7 @@ namespace ArenaConvSkel
 	struct FGeo
 	{
 		TArray<double> Positions; // 3 per wedge
-		TArray<double> Normals;   // optional
+		TArray<double> Normals;   // 3 per wedge, optional
 		TArray<float> UVs;        // 2 per wedge
 		TArray<int32> Joints;     // 4 per wedge
 		TArray<double> Weights;   // 4 per wedge
@@ -810,8 +834,13 @@ namespace ArenaConvSkel
 		FString Source;
 	};
 
+	/**
+	 * AllFacesW: every triangle of the mesh, drawn or not. The normals are the ones UE2 has in its render data (compared with
+	 * all meshes that carry them, exact): at each point of the mesh the sum of the triangles' normals by their area. Points at the
+	 * same place stay apart, that is how a mesh gets its hard edges.
+	 */
 	bool GeometryFrom(const TArray<float>& Points, const TArray<FWedge>& Wedges, const TArray<int32>& FacesW, const TArray<int32>& FacesMat,
-		const TArray<FInf>& Infs, int32 NBones, FGeo& G, FString& Err)
+		const TArray<int32>& AllFacesW, const TArray<FInf>& Infs, int32 NBones, FGeo& G, FString& Err)
 	{
 		const int32 NPts = Points.Num() / 3;
 		if (NPts == 0 || Wedges.Num() == 0 || FacesW.Num() == 0) { Err = TEXT("empty geometry"); return false; }
@@ -858,9 +887,22 @@ namespace ArenaConvSkel
 			if (S <= 0) S = 1.0;
 			for (int32 j = 0; j < 4; ++j) Weights[p * 4 + j] /= S;
 		}
+		TArray<FVector3d> Normals; Normals.SetNumZeroed(NPts);
+		for (int32 f = 0; f + 2 < AllFacesW.Num(); f += 3)
+		{
+			int32 V[3];
+			FVector3d P[3];
+			for (int32 k = 0; k < 3; ++k)
+			{
+				V[k] = Wedges.IsValidIndex(AllFacesW[f + k]) ? Wedges[AllFacesW[f + k]].V : 0;
+				P[k] = FVector3d(Points[V[k] * 3], Points[V[k] * 3 + 1], Points[V[k] * 3 + 2]);
+			}
+			const FVector3d N = FVector3d::CrossProduct(P[2] - P[0], P[1] - P[0]);
+			for (const int32 Point : V) Normals[Point] += N;
+		}
 		for (const FWedge& W : Wedges)
 		{
-			for (int32 c = 0; c < 3; ++c) G.Positions.Add(Points[W.V * 3 + c]);
+			for (int32 c = 0; c < 3; ++c) { G.Positions.Add(Points[W.V * 3 + c]); G.Normals.Add(Normals[W.V][c]); }
 			G.UVs.Add(W.U); G.UVs.Add(W.T);
 			for (int32 j = 0; j < 4; ++j) { G.Joints.Add(Joints[W.V * 4 + j]); G.Weights.Add(Weights[W.V * 4 + j]); }
 		}
@@ -988,6 +1030,7 @@ namespace ArenaConvSkel
 				G.Joints.Add(PointJoints[Wp * 4 + k]);
 				G.Weights.Add(PointWeights[Wp * 4 + k]);
 			}
+			for (int32 c = 0; c < 3 && L.SoftNormals.Num() >= NextPoint * 3; ++c) G.Normals.Add(L.SoftNormals[Wp * 3 + c]);
 		}
 		const int32 NW = WedgePoint.Num();
 		if (NW != L.NumSoftWedges)
@@ -1027,7 +1070,7 @@ namespace ArenaConvSkel
 	/**
 	 * The rigid sections of a LOD (vertex stream + RigidIndices, each vertex on its section's bone) added to geometry that
 	 * already holds the decoded soft sections: weapon meshes mix both (Ballistic Weapons' first-person meshes:
-	 * BallisticAnims2.X3, MRT6Shotgun ...). The soft part has no normals: the rigid part's are left out too.
+	 * BallisticAnims2.X3, MRT6Shotgun ...).
 	 */
 	bool AppendRigidStream(const FLod& L, int32 NBones, FGeo& G, FString& Err)
 	{
@@ -1042,6 +1085,7 @@ namespace ArenaConvSkel
 			return false;
 		}
 		const int32 Base = G.Positions.Num() / 3;
+		const bool bNormals = G.Normals.Num() == G.Positions.Num();
 		TArray<int32> Bone;
 		Bone.Init(0, Nsv);
 		for (const FSection& S : L.RigidSections)
@@ -1070,10 +1114,34 @@ namespace ArenaConvSkel
 			G.UVs.Append({ V.UV[0], V.UV[1] });
 			G.Joints.Append({ Bone[i], 0, 0, 0 });
 			G.Weights.Append({ 1.0, 0.0, 0.0, 0.0 });
+			if (bNormals) G.Normals.Append({ double(V.N[0]), double(V.N[1]), double(V.N[2]) });
 		}
-		G.Normals.Reset();
+		if (!bNormals) G.Normals.Reset();
 		G.PointCount += Nsv;
 		return true;
+	}
+
+	/** The engine draws the render sections of LOD 0; the import data can hold triangles that have none. */
+	bool IsDrawn(const FMesh& M, int32 Mat)
+	{
+		if (!M.Lods.Num() || (!M.Lods[0].SoftSections.Num() && !M.Lods[0].RigidSections.Num()))
+		{
+			return true;
+		}
+		const auto Is = [Mat](const FSection& S) { return S.Mat == Mat && S.NumFaces > 0; };
+		return M.Lods[0].SoftSections.ContainsByPredicate(Is) || M.Lods[0].RigidSections.ContainsByPredicate(Is);
+	}
+
+	/** Parts whose slot has no texture in the mesh get the first one, whatever skins the actor has (the screen of ONSWeapons-A.AVRiL_1st). */
+	void ClampSlots(const FMesh& M, FGeo& G)
+	{
+		for (int32& Mat : G.Mat)
+		{
+			if (!M.Materials.IsValidIndex(Mat) || !M.Textures.IsValidIndex(M.Materials[Mat].Value))
+			{
+				Mat = 0;
+			}
+		}
 	}
 
 	bool MeshGeometry(const FMesh& M, FGeo& G, FString& Err)
@@ -1081,9 +1149,14 @@ namespace ArenaConvSkel
 		const int32 Nb = M.Bones.Num();
 		if (M.bHasBase && M.Points.Num() && M.WedgesBase.Num() && M.Triangles.Num() && M.Influences.Num())
 		{
-			TArray<int32> Fw, Fm;
-			for (const FTri& T : M.Triangles) { Fw.Add(T.W[0]); Fw.Add(T.W[1]); Fw.Add(T.W[2]); Fm.Add(T.Mat); }
-			if (!GeometryFrom(M.Points, M.WedgesBase, Fw, Fm, M.Influences, Nb, G, Err)) return false;
+			TArray<int32> Fw, Fm, All;
+			for (const FTri& T : M.Triangles)
+			{
+				All.Append({ (int32)T.W[0], (int32)T.W[1], (int32)T.W[2] });
+				// (parts the engine kept no render section of are never drawn, e.g. the flares of ONSWeapons-A.PowerNode)
+				if (IsDrawn(M, T.Mat)) { Fw.Add(T.W[0]); Fw.Add(T.W[1]); Fw.Add(T.W[2]); Fm.Add(T.Mat); }
+			}
+			if (!GeometryFrom(M.Points, M.WedgesBase, Fw, Fm, All, M.Influences, Nb, G, Err)) return false;
 			G.Source = TEXT("base");
 			return true;
 		}
@@ -1112,7 +1185,9 @@ namespace ArenaConvSkel
 			{
 				for (const FFace& F : L.Faces) { Fw.Append({ (int32)F.W[0], (int32)F.W[1], (int32)F.W[2] }); Fm.Add(F.Mat); }
 			}
-			if (!GeometryFrom(L.Points, L.Wedges, Fw, Fm, L.Influences, Nb, G, Err)) return false;
+			TArray<int32> All;
+			for (const FFace& F : L.Faces) All.Append({ (int32)F.W[0], (int32)F.W[1], (int32)F.W[2] });
+			if (!GeometryFrom(L.Points, L.Wedges, Fw, Fm, All.Num() ? All : Fw, L.Influences, Nb, G, Err)) return false;
 			G.Source = FString::Printf(TEXT("lod%d"), Li);
 			return true;
 		}
@@ -1497,6 +1572,24 @@ namespace ArenaConvSkel
 
 	FConvJson F3(const float V[3]) { FConvJson A = FConvJson::Array(); A.Add(double(V[0])); A.Add(double(V[1])); A.Add(double(V[2])); return A; }
 	FConvJson I3(const int32 V[3]) { FConvJson A = FConvJson::Array(); A.Add(V[0]); A.Add(V[1]); A.Add(V[2]); return A; }
+	/** Radius of the mesh's bounding sphere as UE2 shows it at DrawScale 1, in cm. */
+	FConvJson RenderRadius(const FMesh& D, double Scale)
+	{
+		const double Mesh = FMath::Max3(FMath::Abs(double(D.MeshScale[0])), FMath::Abs(double(D.MeshScale[1])), FMath::Abs(double(D.MeshScale[2])));
+		return FConvJson::RoundTo(D.SphereRadius * Mesh * Scale, 4);
+	}
+
+	/** Centre of the same sphere, placed like the mesh, in cm. UE2 counts it from the root bone of the current pose. */
+	FConvJson RenderCenter(const FMesh& D, const FXf& Xf)
+	{
+		const double In[3] = { D.SphereCenter[0], D.SphereCenter[1], D.SphereCenter[2] };
+		double Out[3];
+		Xf.Point(In, Out);
+		FConvJson A = FConvJson::Array();
+		for (const double V : Out) A.Add(FConvJson::RoundTo(V, 4));
+		return A;
+	}
+
 	FConvJson BoundsOf(const TArray<double>& P)
 	{
 		double Mn[3] = { 0, 0, 0 }, Mx[3] = { 0, 0, 0 };
@@ -1615,7 +1708,7 @@ FString FConvExporter::ExportSkeletalMesh(FConvObject* Obj)
 		return FString();
 	}
 	const FConvRef AnimRef = D.Animation ? Obj->Pkg->MakeRef(D.Animation) : FConvRef();
-	if (Fresh(Obj, GPath))
+	if (Fresh(Obj, GPath, FString(), MeshToolVersion))
 	{
 		MeshMaterialNames(*this, Obj, D);
 		if (AnimRef.IsSet())
@@ -1630,6 +1723,7 @@ FString FConvExporter::ExportSkeletalMesh(FConvObject* Obj)
 		Error(What, Err);
 		return FString();
 	}
+	ClampSlots(D, Geo);
 	const FXf Xf(D.MeshScale, D.MeshOrigin, D.RotOrigin, Opt.Scale);
 	const FSkel Sk = FSkel::FromMesh(D, Xf);
 	const TArray<FString> MatNames = MeshMaterialNames(*this, Obj, D);
@@ -1693,7 +1787,7 @@ FString FConvExporter::ExportSkeletalMesh(FConvObject* Obj)
 	Meta.Set(TEXT("type"), TEXT("SkeletalMesh"));
 	Meta.Set(TEXT("path"), Obj->Path());
 	Meta.Set(TEXT("scale"), Opt.Scale);
-	Meta.Set(TEXT("tool_version"), ToolVersion);
+	Meta.Set(TEXT("tool_version"), MeshToolVersion);
 	Meta.Set(TEXT("gltf"), FPaths::GetCleanFilename(GPath));
 	Meta.Set(TEXT("geometry_source"), Geo.Source);
 	int32 NV = 0;
@@ -1703,6 +1797,8 @@ FString FConvExporter::ExportSkeletalMesh(FConvObject* Obj)
 	Meta.Set(TEXT("point_count"), Geo.PointCount);
 	Meta.Set(TEXT("unweighted_points"), Geo.Unweighted);
 	Meta.Set(TEXT("bounds"), BoundsOf(AllPos));
+	Meta.Set(TEXT("render_radius"), RenderRadius(D, Opt.Scale));
+	Meta.Set(TEXT("render_center"), RenderCenter(D, Xf));
 	FConvJson Mt = FConvJson::Object();
 	Mt.Set(TEXT("mesh_scale"), F3(D.MeshScale));
 	Mt.Set(TEXT("mesh_origin"), F3(D.MeshOrigin));
@@ -2063,7 +2159,7 @@ FString FConvExporter::ExportVertMesh(FConvObject* Obj)
 		return FString();
 	}
 	const TArray<FString> MatNames = MeshMaterialNames(*this, Obj, D);
-	if (Fresh(Obj, GPath, FString(), AnimToolVersion))
+	if (Fresh(Obj, GPath, FString(), MeshToolVersion))
 	{
 		return Rel(GPath);
 	}
@@ -2206,12 +2302,14 @@ FString FConvExporter::ExportVertMesh(FConvObject* Obj)
 	Meta.Set(TEXT("type"), TEXT("VertMesh"));
 	Meta.Set(TEXT("path"), Obj->Path());
 	Meta.Set(TEXT("scale"), Opt.Scale);
-	Meta.Set(TEXT("tool_version"), AnimToolVersion);
+	Meta.Set(TEXT("tool_version"), MeshToolVersion);
 	Meta.Set(TEXT("gltf"), FPaths::GetCleanFilename(GPath));
 	Meta.Set(TEXT("frame_count"), Nfr);
 	Meta.Set(TEXT("vertex_count"), Nv);
 	Meta.Set(TEXT("triangle_count"), D.Faces.Num());
 	Meta.Set(TEXT("bounds"), BoundsOf(Bind));
+	Meta.Set(TEXT("render_radius"), RenderRadius(D, Opt.Scale));
+	Meta.Set(TEXT("render_center"), RenderCenter(D, Xf));
 	FConvJson Mt = FConvJson::Object();
 	Mt.Set(TEXT("mesh_scale"), F3(D.MeshScale));
 	Mt.Set(TEXT("mesh_origin"), F3(D.MeshOrigin));

@@ -220,7 +220,7 @@ void AArenaINV_MonsterController::UpdateTarget(float Now)
 	if (Best && Best != Current && bBestVisible && Now - LastChallengeTime > 6.f)
 	{
 		LastChallengeTime = Now;
-		M->PlayMonsterSound(M->GetDef().Sounds.Challenge, 0.9f);
+		M->PlayMonsterSound(M->GetDef().Sounds.Challenge, ArenaSounds::ESlot::Talk);
 	}
 	Target = Best;
 	bTargetVisible = Best && bBestVisible;
@@ -602,12 +602,13 @@ void AArenaINV_MonsterController::DoMelee(float Damage, float Now)
 	}
 	FArenaHitInfo Info;
 	Info.WeaponName = M->GetDef().MeleeName;
+	Info.DamageType = TEXT("SkaarjPack.MeleeDamage");
 	Info.Momentum = (T->GetActorLocation() - M->GetActorLocation()).GetSafeNormal2D() * 250.f;
 	const float Applied = ArenaDamage::ApplyDamage(T, Damage * M->GetMonsterDamageScale(), this, M, Info);
 	M->PlayAction(AArenaINV_Monster::EAction::Melee);
 	if (M->GetDef().Sounds.Melee && M->HasImportedBody())
 	{
-		M->PlayMonsterSound(M->GetDef().Sounds.Melee);
+		M->PlayMonsterSound(M->GetDef().Sounds.Melee, ArenaSounds::ESlot::Interact);
 	}
 	else
 	{
@@ -671,11 +672,16 @@ void AArenaINV_MonsterController::UpdateAttack(float DeltaSeconds, float Now)
 		P.WeaponName = Shot.Name;
 		P.Style = Shot.Style;
 		P.ExplosionSound = TEXT("S_Explosion");
-		const FVector Right = FVector::CrossProduct(FVector::UpVector, Fwd).GetSafeNormal();
+		const bool bOfClass = Shot.UE2Class && AArenaProjectile::ReadClass(Shot.UE2Class, P);
+		if (bOfClass)
+		{
+			P.Damage *= M->GetMonsterDamageScale();
+			P.Kind = Shot.bSeeks ? EArenaProjKind::Rocket : P.Kind;
+			P.SeekTarget = Shot.bSeeks ? T : nullptr;
+		}
 		for (int32 i = 0; i < FMath::Max(1, Shot.Count); ++i)
 		{
-			const float Side = Shot.Count > 1 ? (i % 2 == 0 ? 1.f : -1.f) : 0.f;
-			const FVector Start = Loc + Fwd * (Def.CapsuleRadius + 30.f) + Right * Side * Def.CapsuleRadius * 0.6f + FVector(0.f, 0.f, Def.CapsuleHalfHeight * 0.35f);
+			const FVector Start = Loc + M->GetActorRotation().RotateVector(Shot.From * FVector(1.0, Shot.Count > 1 && i % 2 ? -1.0 : 1.0, 1.0));
 			const FVector Aim = PredictTarget(Dist / P.Speed) - FVector(0.f, 0.f, P.DamageRadius > 0.f ? 40.f : 0.f);
 			FVector Vel;
 			if (P.GravityScale <= 0.f || !SolveBallistic(Start, Aim, P.Speed, P.GravityScale, Vel))
@@ -690,7 +696,7 @@ void AArenaINV_MonsterController::UpdateAttack(float DeltaSeconds, float Now)
 		}
 		if (Shot.Sound && M->HasImportedBody())
 		{
-			M->PlayMonsterSound(Shot.Sound, 0.8f);
+			M->PlayMonsterSound(Shot.Sound, ArenaSounds::ESlot::Interact);
 		}
 		else
 		{
@@ -733,10 +739,11 @@ void AArenaINV_MonsterController::UpdateAttack(float DeltaSeconds, float Now)
 				bLeapHit = true;
 				FArenaHitInfo Info;
 				Info.WeaponName = TEXT("Pounce");
+				Info.DamageType = TEXT("SkaarjPack.MeleeDamage");
 				Info.Momentum = M->GetVelocity().GetSafeNormal2D() * 500.f;
 				const float Applied = ArenaDamage::ApplyDamage(T, 18.f * M->GetMonsterDamageScale(), this, M, Info);
 				M->PlayAction(AArenaINV_Monster::EAction::Melee);
-				M->PlayMonsterSound(Def.Sounds.Melee);
+				M->PlayMonsterSound(Def.Sounds.Melee, ArenaSounds::ESlot::Interact);
 				if (Applied > 0.f)
 				{
 					LastDamageDealtTime = Now;
@@ -840,7 +847,7 @@ void AArenaINV_MonsterController::UpdateAttack(float DeltaSeconds, float Now)
 				AttackPhase = 1;
 				PendingAttack = 2; // volley
 				AttackPhaseTime = Now;
-				M->PlayMonsterSound(Def.Sounds.Challenge);
+				M->PlayMonsterSound(Def.Sounds.Challenge, ArenaSounds::ESlot::Talk);
 				M->PlayAction(AArenaINV_Monster::EAction::Fire);
 			}
 		}

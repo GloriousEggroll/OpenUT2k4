@@ -22,7 +22,10 @@ from .gltf import GltfBuilder
 from .png import write_png
 
 TOOL_VERSION = 1
+TEXTURE_TOOL_VERSION = 2  # 2: the smaller versions stored with a texture (.mips)
 ANIM_TOOL_VERSION = 2   # animations / vertex meshes: 1-frame sequences carry two keys
+MESH_TOOL_VERSION = 6   # skeletal / vertex meshes: 3 with render_radius, 4 without the parts never drawn, 5 with normals,
+                        # 6 with render_center
 _SAFE = re.compile(r'[^A-Za-z0-9._\-]')
 
 # Classes whose objects are never walked for dependencies.
@@ -261,9 +264,7 @@ class Exporter:
             elif kind == 'vertmeshes':
                 result = self.export_vert_mesh(obj)
             elif kind == 'soundgroup':
-                for r in obj.props.get('Sounds', []) or []:
-                    if isinstance(r, ObjRef):
-                        self.export_ref(r)
+                result = self.export_sound_group(obj)
         except Exception as e:
             self.error('%s (%s)' % (obj.path, obj.class_name), e)
             result = None
@@ -273,7 +274,7 @@ class Exporter:
     def export_texture(self, obj):
         png_path = self.out_path('textures', obj, '.png')
         p = obj.props
-        if self.fresh(obj, png_path):
+        if self.fresh(obj, png_path, version=TEXTURE_TOOL_VERSION):
             for k in ('Detail', 'AnimNext'):
                 if p.get(k):
                     self.export_ref(p[k])
@@ -288,6 +289,10 @@ class Exporter:
         if img.ndim == 3 and not info['has_alpha']:
             img = img[:, :, :3]
         write_png(png_path, img, self.png_level)
+        mips = None if procedural else tex.lower_mips(obj)
+        if mips:
+            with open(os.path.splitext(png_path)[0] + '.mips', 'wb') as f:
+                f.write(mips)
         p = obj.props
         hints = tex.resolve_material(obj)
         meta = {
@@ -311,6 +316,8 @@ class Exporter:
                 'max_frame_rate': p.get('MaxFrameRate'),
                 'surface_type': p.get('SurfaceType'),
             },
+            **({'mips': os.path.basename(os.path.splitext(png_path)[0]) + '.mips'} if mips else {}),
+            'tool_version': TEXTURE_TOOL_VERSION,
         }
         self.write_json(os.path.splitext(png_path)[0] + '.json', meta)
         self.counts['textures'] += 1
@@ -512,7 +519,29 @@ class Exporter:
         self.counts['sounds'] += 1
         return self.rel(path)
 
+    def export_sound_group(self, obj):
+        """sounds/<Pkg>/<Name>.json without samples: the sounds of a SoundGroup, of which UT2004 plays any one."""
+        refs = [ObjRef(obj.pkg, i) for i in snd.read_group(obj)]
+        for r in refs:
+            self.export_ref(r)
+        path = self.out_path('sounds', obj, '.json')
+        if not (self.skip_existing and self.fresh(obj, path, path)):
+            self.write_json(path, {'type': 'SoundGroup', 'class': obj.class_name, 'path': obj.path, 'scale': self.scale,
+                                   'properties': self.jsonify(obj.props), 'file': None,
+                                   'sounds': [self.canon(r) for r in refs]})
+            self.counts['sounds'] += 1
+        return self.rel(path)
+
     # -- resumable runs ------------------------------------------------------------------------
+    def render_radius(self, mesh):
+        """Radius of the mesh's bounding sphere as UE2 shows it at DrawScale 1 (it lights and shadows the mesh with it)."""
+        return round(float(mesh['sphere'][3]) * max(abs(float(x)) for x in mesh['mesh_scale']) * self.scale, 4)
+
+    @staticmethod
+    def render_center(mesh, xf):
+        """Centre of the same sphere, placed like the mesh. UE2 counts it from the root bone of the current pose."""
+        return [round(float(x), 4) for x in xf.points(np.array([mesh['sphere'][:3]], float))[0]]
+
     def fresh(self, obj, main_path, meta_path=None, version=TOOL_VERSION):
         """True when skip_existing is set and an earlier run already wrote this object's
         files (the json sidecar is written last) after the package file last changed."""
@@ -558,12 +587,13 @@ class Exporter:
         gpath = self.out_path('skeletalmeshes', obj, '.gltf')
         d = skel.read_skeletal_mesh(obj)
         anim_ref = ObjRef(obj.pkg, d['animation']) if d['animation'] else None
-        if self.fresh(obj, gpath):
+        if self.fresh(obj, gpath, version=MESH_TOOL_VERSION):
             self._mesh_material_names(obj, d)
             if anim_ref:
                 self.export_ref(anim_ref)
             return self.rel(gpath)
         geo = skel.mesh_geometry(d)
+        skel.clamp_slots(d, geo)
         xf = skx.MeshTransform(d['mesh_scale'], d['mesh_origin'], d['rot_origin'], self.scale)
         sk_ = skx.Skeleton.from_mesh(d, xf)
         mat_names = self._mesh_material_names(obj, d)
@@ -592,7 +622,7 @@ class Exporter:
             })
         anim_path = self.canon(anim_ref) if anim_ref else None
         meta = {
-            'type': 'SkeletalMesh', 'path': obj.path, 'scale': self.scale, 'tool_version': TOOL_VERSION,
+            'type': 'SkeletalMesh', 'path': obj.path, 'scale': self.scale, 'tool_version': MESH_TOOL_VERSION,
             'gltf': os.path.basename(gpath),
             'geometry_source': geo['source'],
             'vertex_count': int(sum(len(p['positions']) for p in prims)),
@@ -600,6 +630,8 @@ class Exporter:
             'point_count': geo['point_count'], 'unweighted_points': geo['unweighted_points'],
             'bounds': {'min': [round(float(x), 4) for x in pos.min(0)],
                        'max': [round(float(x), 4) for x in pos.max(0)]},
+            'render_radius': self.render_radius(d),
+            'render_center': self.render_center(d, xf),
             'mesh_transform': {
                 'mesh_scale': list(d['mesh_scale']), 'mesh_origin': list(d['mesh_origin']),
                 'rot_origin': list(d['rot_origin']), 'rot_origin_deg': rot_to_deg(d['rot_origin']),
@@ -823,7 +855,7 @@ class Exporter:
         gpath = self.out_path('vertmeshes', obj, '.gltf')
         d = skel.read_vert_mesh(obj)
         mat_names = self._mesh_material_names(obj, d)
-        if self.fresh(obj, gpath, version=ANIM_TOOL_VERSION):
+        if self.fresh(obj, gpath, version=MESH_TOOL_VERSION):
             return self.rel(gpath)
         frames = skel.unpack_vert_mesh_frames(d)          # (F, V, 3) mesh space
         nfr, nv, _ = frames.shape
@@ -873,11 +905,13 @@ class Exporter:
                                       for x in s['notifies']]})
         gb.write_doc(gpath, roots + [mnode], {'source': obj.path, 'vertex_animation': True})
         meta = {
-            'type': 'VertMesh', 'path': obj.path, 'scale': self.scale, 'tool_version': ANIM_TOOL_VERSION,
+            'type': 'VertMesh', 'path': obj.path, 'scale': self.scale, 'tool_version': MESH_TOOL_VERSION,
             'gltf': os.path.basename(gpath), 'frame_count': nfr, 'vertex_count': nv,
             'triangle_count': int(len(faces)),
             'bounds': {'min': [round(float(x), 4) for x in bind.min(0)],
                        'max': [round(float(x), 4) for x in bind.max(0)]},
+            'render_radius': self.render_radius(d),
+            'render_center': self.render_center(d, xf),
             'mesh_transform': {'mesh_scale': list(d['mesh_scale']), 'mesh_origin': list(d['mesh_origin']),
                                'rot_origin': list(d['rot_origin']), 'baked': True},
             'materials': mat_names,

@@ -46,6 +46,11 @@ public:
 
 	FVector GetFloorLocation() const { return GetActorLocation(); }
 
+	/** The place of the map's xDomPoint, before BeginPlay: UT2004's own model is built there, like the script does. */
+	void SetMapPlace(const FVector& Location, const FRotator& Rotation);
+	/** Where UT2004 has the light of the point. */
+	FVector GetLightLocation() const { return bOnMap ? MapLocation : GetActorLocation(); }
+
 	UFUNCTION() void OnRep_State();
 
 protected:
@@ -53,6 +58,10 @@ protected:
 	virtual void Tick(float DeltaSeconds) override;
 	void BuildVisuals();
 	void UpdateVisuals();
+	/** The pad, the turning letter and ring of the map's point, each lit for itself. */
+	bool BuildMapModel();
+	void UpdateMapModel();
+	void TurnMapModel();
 	UStaticMeshComponent* AddPart(USceneComponent* Parent, class UStaticMesh* Mesh, const FVector& RelLocation, const FRotator& RelRotation, const FVector& SizeCm, class UMaterialInterface* Material, bool bShadow);
 
 	UPROPERTY(VisibleAnywhere) TObjectPtr<USceneComponent> Emblem;
@@ -66,4 +75,11 @@ protected:
 	/** Imported letter emblem and ring (materials follow the state). */
 	UPROPERTY() TObjectPtr<UStaticMeshComponent> ArtLetter;
 	UPROPERTY() TObjectPtr<UStaticMeshComponent> ArtRing;
+
+	bool bOnMap = false;
+	FVector MapLocation = FVector::ZeroVector;
+	FRotator MapRotation = FRotator::ZeroRotator;
+	UPROPERTY() TObjectPtr<class AArenaMapPart> MapPad;
+	UPROPERTY() TObjectPtr<AArenaMapPart> MapLetter;
+	UPROPERTY() TObjectPtr<AArenaMapPart> MapRing;
 };

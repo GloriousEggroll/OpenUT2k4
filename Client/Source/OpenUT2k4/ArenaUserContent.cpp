@@ -9,6 +9,7 @@
 #include "Convert/ArenaConverter.h"
 #include "Convert/ArenaConvJson.h"
 #include "Convert/ArenaConvUserContent.h"
+#include "Net/UE2NetDownload.h"
 #include "Async/Async.h"
 #include "Containers/Ticker.h"
 #include "Engine/Engine.h"
@@ -71,13 +72,24 @@ namespace ArenaUserContentLocal
 		return Opt;
 	}
 
+	/** A scan's passes: the maps of a net cache that an older version converted (they are played next), then everything else. */
+	TArray<ArenaConvUserContent::FOptions> MakePasses(bool bForce)
+	{
+		TArray<ArenaConvUserContent::FOptions> Passes;
+		if (ArenaConvUserContent::FOptions Net = UE2NetDownload::GetConvertOptions(); ArenaConvUserContent::HasOutdatedMaps(Net))
+		{
+			Passes.Add(MoveTemp(Net));
+		}
+		Passes.Add(MakeOptions(bForce));
+		return Passes;
+	}
+
 	/** One scan on the calling thread; updates Job().Status. */
-	void RunScan(const ArenaConvUserContent::FOptions& Opt)
+	void RunScan(const TArray<ArenaConvUserContent::FOptions>& Passes)
 	{
 		FJob& J = Job();
 		const double T0 = FPlatformTime::Seconds();
-		ArenaConvUserContent::FStats Stats;
-		const bool bOk = ArenaConvUserContent::Run(Opt, [&J, T0](const ArenaConvUserContent::FProgress& P)
+		const auto OnProgress = [&J, T0](const ArenaConvUserContent::FProgress& P)
 		{
 			FScopeLock L(&J.Lock);
 			J.Status.Stage = P.Stage;
@@ -86,7 +98,20 @@ namespace ArenaUserContentLocal
 			J.Status.Done = P.Done;
 			J.Status.Total = P.Total;
 			J.Status.ElapsedSeconds = FPlatformTime::Seconds() - T0;
-		}, &J.bCancel, Stats);
+		};
+		TArray<FString> Updated;
+		for (int32 i = 0; i + 1 < Passes.Num() && !J.bCancel; ++i)
+		{
+			ArenaConvUserContent::FStats Net;
+			const bool bDone = ArenaConvUserContent::Run(Passes[i], OnProgress, &J.bCancel, Net);
+			UE_LOG(LogOpenUT2k4, Log, TEXT("Custom content: downloaded maps %s in %.2fs: %d updated (%s), %d cannot be played, %d errors%s%s"), bDone ? TEXT("updated") : TEXT("not updated"),
+				FPlatformTime::Seconds() - T0, Net.ConvertedMaps.Num(), *FString::Join(Net.ConvertedMaps, TEXT(", ")), Net.UnplayableMaps, Net.Errors,
+				Net.FatalError.IsEmpty() ? TEXT("") : TEXT(": "), *Net.FatalError);
+			Updated.Append(Net.ConvertedMaps);
+		}
+		ArenaConvUserContent::FStats Stats;
+		const bool bOk = ArenaConvUserContent::Run(Passes.Last(), OnProgress, &J.bCancel, Stats);
+		Stats.UpdatedMaps.Append(Updated);
 		FString Stages;
 		for (const TPair<FString, double>& KV : Stats.StageSeconds)
 		{
@@ -490,7 +515,7 @@ namespace ArenaUserContentLocal
 						J.Status = FScanStatus();
 						J.Status.bRunning = true;
 					}
-					RunScan(MakeOptions(FParse::Param(Cmd, TEXT("UserContentForce"))));
+					RunScan(MakePasses(FParse::Param(Cmd, TEXT("UserContentForce"))));
 					bOk = GetStatus().bOk;
 				}
 				else
@@ -581,7 +606,7 @@ namespace ArenaUserContent
 		{
 			return false;
 		}
-		const ArenaConvUserContent::FOptions Opt = MakeOptions(bForce);
+		TArray<ArenaConvUserContent::FOptions> Passes = MakePasses(bForce);
 		J.bBusy = true;
 		J.bCancel = false;
 		{
@@ -590,14 +615,46 @@ namespace ArenaUserContent
 			J.Status.bRunning = true;
 			J.Status.Stage = TEXT("Starting");
 		}
-		UE_LOG(LogOpenUT2k4, Log, TEXT("Custom content: scanning %s"), *Opt.UserDir);
-		J.Future = Async(EAsyncExecution::Thread, [Opt]() { RunScan(Opt); });
+		UE_LOG(LogOpenUT2k4, Log, TEXT("Custom content: scanning %s"), *Passes.Last().UserDir);
+		J.Future = Async(EAsyncExecution::Thread, [Passes = MoveTemp(Passes)]() { RunScan(Passes); });
 		return true;
 	}
 
 	void CancelScan()
 	{
 		Job().bCancel = true;
+	}
+
+	void UpdateMapNow(const FString& MapName)
+	{
+		if (!CanScan() || FArenaConverter::Get().IsRunning())
+		{
+			return;
+		}
+		const FString Cache = ArenaContent::GetCacheDir();
+		const bool bScan = IsScanning();
+		if (!ArenaConvUserContent::IsOutdated(Cache, MapName) && !(bScan && GetStatus().Item.Equals(MapName, ESearchCase::IgnoreCase)))
+		{
+			return;
+		}
+		const double T0 = FPlatformTime::Seconds();
+		if (bScan)
+		{
+			CancelScan();
+			Job().Future.Wait();
+		}
+		const double T1 = FPlatformTime::Seconds();
+		if (ArenaConvUserContent::IsOutdated(Cache, MapName))
+		{
+			const bool bOk = ArenaConvUserContent::UpdateMap(UE2NetDownload::GetConvertOptions(), MapName);
+			UE_LOG(LogOpenUT2k4, Log, TEXT("Custom content: %s was converted by an older version: %s in %.2fs (waited %.2fs)"), *MapName,
+				bOk ? TEXT("updated") : TEXT("NOT updated"), FPlatformTime::Seconds() - T1, T1 - T0);
+		}
+		ArenaRuntimeContent::ResetCacheIndex();
+		if (bScan)
+		{
+			StartScan(false);
+		}
 	}
 
 	bool IsScanning()
@@ -614,7 +671,7 @@ namespace ArenaUserContent
 
 	bool HasChanges()
 	{
-		return ArenaConvUserContent::HasChanges(MakeOptions(false));
+		return ArenaConvUserContent::HasChanges(MakeOptions(false)) || ArenaConvUserContent::HasOutdatedMaps(UE2NetDownload::GetConvertOptions());
 	}
 
 	const TArray<FMapInfo>& GetMaps()

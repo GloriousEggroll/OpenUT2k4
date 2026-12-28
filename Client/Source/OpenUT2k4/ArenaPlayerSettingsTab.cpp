@@ -1,5 +1,6 @@
 #include "ArenaPlayerSettingsTab.h"
 #include "ArenaArt.h"
+#include "ArenaBakedLight.h"
 #include "ArenaContent.h"
 #include "ArenaGUI2K4Pages.h"
 #include "ArenaHUD.h"
@@ -210,6 +211,13 @@ namespace ArenaPlayerSettingsTabLocal
 			P.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 			P.ObjectFlags |= RF_Transient;
 			Actor = InWorld->SpawnActor<ASkeletalMeshActor>(ASkeletalMeshActor::StaticClass(), Origin(), FRotator::ZeroRotator, P);
+			bool bLights = true;
+			if (Actor.IsValid())
+			{
+				// (not one of the actors of a level with baked light)
+				Actor->Tags.Add(UArenaBakedLightSubsystem::OverlayTag);
+				bLights = !UArenaBakedLightSubsystem::ShowPreview(*Actor->GetSkeletalMeshComponent());
+			}
 			Capture = InWorld->SpawnActor<ASceneCapture2D>(ASceneCapture2D::StaticClass(), Origin() + FVector(330.f, 0.f, 0.f), FRotator(0.f, 180.f, 0.f), P);
 			Target.Reset(NewObject<UTextureRenderTarget2D>());
 			Target->RenderTargetFormat = RTF_RGBA16f;
@@ -219,11 +227,11 @@ namespace ArenaPlayerSettingsTabLocal
 			Mask->RenderTargetFormat = RTF_RGBA8;
 			Mask->ClearColor = FLinearColor::White;
 			Mask->InitAutoFormat(512, 768);
-			// SpinnyWeap is lit by the menu's light: a key light from the front above and a dimmer fill from the side
+			// where the materials need light: a key light from the front above, a dimmer fill from the side, one from behind
 			struct FL { FVector At; float Intensity; };
 			for (const FL& L : { FL{ FVector(300.f, 120.f, 160.f), 12000.f }, FL{ FVector(200.f, -260.f, 20.f), 4800.f }, FL{ FVector(-250.f, 0.f, 120.f), 4000.f } })
 			{
-				if (APointLight* Light = InWorld->SpawnActor<APointLight>(APointLight::StaticClass(), Origin() + L.At, FRotator::ZeroRotator, P))
+				if (APointLight* Light = !bLights ? nullptr : InWorld->SpawnActor<APointLight>(APointLight::StaticClass(), Origin() + L.At, FRotator::ZeroRotator, P))
 				{
 					UPointLightComponent* LC = Light->PointLightComponent;
 					LC->SetMobility(EComponentMobility::Movable);
@@ -306,7 +314,7 @@ namespace ArenaPlayerSettingsTabLocal
 				if (UMaterialInstanceDynamic* MI = ArenaRuntimeContent::CreateMaterialInstance(Comp->GetMaterial(BodySlot), Comp))
 				{
 					Comp->SetMaterial(BodySlot, MI);
-					MI->SetTextureParameterValue(TEXT("Base"), Skin);
+					ArenaRuntimeContent::SetMaterialTexture(*MI, TEXT("Base"), Skin);
 				}
 			}
 			ArenaArt::ApplyFaceSkin(Comp, R->FaceSkin, SkinMode == 1 ? 0 : (SkinMode == 2 ? 1 : -1));

@@ -172,7 +172,7 @@ AArenaDOM_ControlPoint* UArenaRules_DOM::GetPoint(int32 Index) const
 // Level setup
 // ---------------------------------------------------------------------------------------------
 
-bool UArenaRules_DOM::FindPositions(AArenaLevelBuilder* Builder, FVector OutPos[2]) const
+bool UArenaRules_DOM::FindPositions(AArenaLevelBuilder* Builder, FVector OutPos[2], TOptional<FTransform> OutPlaces[2]) const
 {
 	bool bHave[2] = { false, false };
 
@@ -196,6 +196,7 @@ bool UArenaRules_DOM::FindPositions(AArenaLevelBuilder* Builder, FVector OutPos[
 			{
 				FVector Floor;
 				OutPos[L] = Builder->TraceFloor(M.Location, 3000.f, Floor) ? Floor : M.Location;
+				OutPlaces[L] = FTransform(M.Rotation, M.Location);
 				bHave[L] = true;
 			}
 			else
@@ -212,6 +213,7 @@ bool UArenaRules_DOM::FindPositions(AArenaLevelBuilder* Builder, FVector OutPos[
 			}
 			FVector Floor;
 			OutPos[L] = Builder->TraceFloor(M->Location, 3000.f, Floor) ? Floor : M->Location;
+			OutPlaces[L] = FTransform(M->Rotation, M->Location);
 			bHave[L] = true;
 		}
 	}
@@ -317,7 +319,7 @@ bool UArenaRules_DOM::FindPositions(AArenaLevelBuilder* Builder, FVector OutPos[
 	return bHave[0] && bHave[1];
 }
 
-AArenaDOM_ControlPoint* UArenaRules_DOM::SpawnPoint(const FVector& Floor, const FString& InLabel)
+AArenaDOM_ControlPoint* UArenaRules_DOM::SpawnPoint(const FVector& Floor, const FString& InLabel, const TOptional<FTransform>& MapPlace)
 {
 	UWorld* World = GetWorld();
 	const FTransform T(FRotator::ZeroRotator, Floor);
@@ -325,6 +327,10 @@ AArenaDOM_ControlPoint* UArenaRules_DOM::SpawnPoint(const FVector& Floor, const 
 	if (P)
 	{
 		P->Label = InLabel;
+		if (MapPlace)
+		{
+			P->SetMapPlace(MapPlace->GetLocation(), MapPlace->Rotator());
+		}
 		P->FinishSpawning(T);
 	}
 	return P;
@@ -337,14 +343,15 @@ bool UArenaRules_DOM::OnLevelBuilt(AArenaLevelBuilder* Builder)
 		return false;
 	}
 	FVector Pos[2];
-	if (!FindPositions(Builder, Pos))
+	TOptional<FTransform> Places[2];
+	if (!FindPositions(Builder, Pos, Places))
 	{
 		UE_LOG(LogOpenUT2k4, Warning, TEXT("DOM: %s has no control point positions, playing Team Deathmatch instead"), *Builder->GetBuiltLayoutId());
 		return false;
 	}
 	for (int32 i = 0; i < 2; ++i)
 	{
-		Points[i] = SpawnPoint(Pos[i], ArenaDOM::PointLabels[i]);
+		Points[i] = SpawnPoint(Pos[i], ArenaDOM::PointLabels[i], Places[i]);
 	}
 	if (!Points[0] || !Points[1])
 	{

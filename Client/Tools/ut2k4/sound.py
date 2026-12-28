@@ -17,6 +17,12 @@ def read_sound(obj):
     return fmt, data
 
 
+def read_group(obj):
+    """References to the sounds of a SoundGroup (no property: an array behind the properties)."""
+    r = obj.native_reader()
+    return [i for i in (r.index() for _ in range(r.index())) if i]
+
+
 def sound_kind(data):
     if data[:4] == b'RIFF' and data[8:12] == b'WAVE':
         return 'wav'

@@ -187,8 +187,23 @@ protected:
 		TWeakObjectPtr<APawn> Pawn;
 		float RespawnAt = 0.f;
 		TWeakObjectPtr<AArenaAS_Objective> Objective;
+		/**
+		 * Turrets and sentinels appear as the map says (ASVehicleFactory): only while the factory is enabled, and an event
+		 * with the name of its Tag switches that. Function 1 (TriggeredSpawn): the event makes one, or takes it away;
+		 * 2 (SpawnProgress): an enabled one also switches the factory called NextTag and hands its own over to it.
+		 */
+		FName Tag;
+		FName NextTag;
+		uint8 Function = 0;
+		bool bInitial = true;
+		bool bEnabled = true;
+		/** Seconds until a destroyed one comes back, -1: it stays gone. */
+		float RespawnDelay = -1.f;
 	};
 	TArray<FAssaultVehicle> AssaultVehicles;
+	void SetFactoryEnabled(int32 Index, bool bEnabled);
+	void TriggerFactory(int32 Index);
+	void RemoveAssaultVehicle(FAssaultVehicle& AV);
 
 	/** UE2 UseTrigger (no native actor of its own): Use within its radius fires Event. */
 	struct FUseTrigger

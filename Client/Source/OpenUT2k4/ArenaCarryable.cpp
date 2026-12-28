@@ -76,7 +76,7 @@ void AArenaCarryable::SetHomeLocation(const FVector& FloorLocation)
 	SetActorLocation(FloorLocation);
 	if (CarryState == EArenaCarryState::Home)
 	{
-		PlaceModel(HomeLocation + FVector(0.f, 0.f, RestHeight), GetActorRotation().Yaw);
+		PlaceModel(HomeLocation + FVector(0.f, 0.f, GetHomeHeight()), GetActorRotation().Yaw);
 	}
 }
 
@@ -287,7 +287,7 @@ void AArenaCarryable::SendHome()
 	CarryState = EArenaCarryState::Home;
 	FlightVelocity = FVector::ZeroVector;
 	NoRepickUntil = 0.f;
-	PlaceModel(HomeLocation + FVector(0.f, 0.f, RestHeight), GetActorRotation().Yaw);
+	PlaceModel(HomeLocation + FVector(0.f, 0.f, GetHomeHeight()), GetActorRotation().Yaw);
 }
 
 void AArenaCarryable::SetNetState(EArenaCarryState NewState, AArenaCharacter* NewCarrier, const FVector& Location, const FVector& Velocity)
@@ -337,7 +337,7 @@ void AArenaCarryable::SetNetState(EArenaCarryState NewState, AArenaCharacter* Ne
 		default:
 			CarryState = EArenaCarryState::Home;
 			FlightVelocity = FVector::ZeroVector;
-			PlaceModel(HomeLocation + FVector(0.f, 0.f, RestHeight), GetActorRotation().Yaw);
+			PlaceModel(HomeLocation + FVector(0.f, 0.f, GetHomeHeight()), GetActorRotation().Yaw);
 			break;
 		}
 	}
@@ -437,7 +437,7 @@ void AArenaCarryable::TickFlight(float DeltaSeconds)
 	}
 
 	const AWorldSettings* WS = World->GetWorldSettings();
-	const float KillZ = WS ? WS->KillZ : -100000.f;
+	const float KillZ = Zones && Zones->HasBspTree() ? Zones->GetKillZAt(Model->GetComponentLocation()) : WS ? WS->KillZ : -100000.f;
 	if (bNetDriven)
 	{
 		return; // the server says where it is

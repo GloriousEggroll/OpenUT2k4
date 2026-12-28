@@ -2,14 +2,19 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
+#include "ArenaBeams.h"
+#include "ArenaSounds.h"
 #include "ArenaTypes.h"
+#include "ArenaZoom.h"
 #include "ArenaWeapon.generated.h"
 
+struct FArenaKeptEffect;
 class AArenaCharacter;
 class USceneComponent;
 class UStaticMeshComponent;
 class USkeletalMeshComponent;
 class UAnimSequence;
+class UArenaViewEffects;
 class UMaterialInterface;
 namespace ArenaArt { struct FWeaponArt; }
 namespace ArenaWeaponHand { struct FViewParams; }
@@ -35,8 +40,6 @@ struct FArenaNetStandIn
 	bool bIcon = false;
 	FVector4f IconCoords = FVector4f(0.f);
 	FString IconTexture;
-	/** The mod's fire modes' muzzle flash emitter classes (WeaponFire.FlashEmitterClass, "Pkg.Class"; empty: ours). */
-	FString FlashEmitterClass[2];
 	/** Weapon.SelectSound (a loaded sound; null: none, as ours). */
 	TObjectPtr<class USoundBase> SelectSound = nullptr;
 };
@@ -141,8 +144,19 @@ public:
 	virtual float AdjustPlayerDamage(float Damage, AController* InstigatedBy, const FVector& HitLocation, FVector& Momentum, bool bFell) { return Damage; }
 	float GetAmmoFraction() const { return MaxAmmo > 0 ? float(Ammo) / float(MaxAmmo) : 1.f; }
 
-	/** Current zoom FOV override (0 = none). Read by the player camera. */
-	virtual float GetZoomFOV() const { return 0.f; }
+	// ---- zoom (ArenaZoom.h: it is the player's; the weapon's part of it) ----
+	/**
+	 * The button of that mode zooms and does nothing else (the weapon's own ClientStartFire gives it to PlayerController.ToggleZoom): a server
+	 * hears nothing of it.
+	 */
+	virtual bool ZoomsWith(uint8 Mode) const { return false; }
+	/** Weapon.WantsZoomFade: the view is black for a moment when the zoom begins and ends. */
+	virtual bool WantsZoomFade() const { return false; }
+	/** The angle that the view shall have while the player who holds it zooms (degrees at 4:3), else 0. */
+	float GetZoomFOV() const;
+	/** Who drew its overlay last. Whether a script draws the gun with the optics counts only for a picture with optics. */
+	void SetOptics(EArenaOptics Now);
+	EArenaOptics GetOptics() const { return Optics; }
 	/** Damage multiplier for shield-type alt fire, 1 = no protection. Called by AArenaCharacter::TakeDamage. */
 	virtual float GetShieldDamageScale(const FVector& DamageDirection) const { return 1.f; }
 
@@ -167,21 +181,45 @@ public:
 	struct FNetWeaponState
 	{
 		bool bValid = false;
+		/** InventoryGroup, ItemName, HudColor */
+		int32 Group = 0;
+		FString ItemName;
+		FColor HudColor = FColor::Yellow;
 		/** ONSAVRiL.bLockedOn / HomingTarget (the target as we show it) */
 		bool bLockedOn = false;
 		TWeakObjectPtr<AActor> HomingTarget;
-		/** TransLauncher.TransBeacon is out */
+		/** HomingTarget.AlternateTarget: the camera that an ONSArtillery has in the air */
+		TWeakObjectPtr<AActor> AlternateTarget;
+		/** TransLauncher.TransBeacon is out, and that as we show it */
 		bool bBeaconOut = false;
-		/** Our PainterBeamEffect's TargetState (0 aiming, 1 marked, 2 acquired, 3 cancelled), and that the server still
-		 *  has it (it fades for 0.4 s after the button comes up) */
-		uint8 PainterTargetState = 0;
-		bool bPainterBeamOpen = false;
-		/** It went while the button was still held (after a strike the server paints no more until the next press) */
-		bool bPainterBeamGone = false;
+		TWeakObjectPtr<AActor> Beacon;
+		/** LinkGun.Links, Linking */
+		int32 Links = 0;
+		bool bLinking = false;
+		/** The number of the weapon that a mod's script has, whose slots ours shares (ArenaSounds::FVoice); 0: it has none. */
+		uint64 Voice = 0;
+		/** That script plays the sounds of its shots. */
+		bool bSoundsItself = false;
+
+		/** Our LinkBeamEffect's LinkColor (none: the server has no such beam now), bLockedOn, LinkedPawn. */
+		TOptional<int32> LinkColor;
+		bool bLinkLockedOn = false;
+		TWeakObjectPtr<AActor> LinkedPawn;
 	};
 	FNetWeaponState NetState;
-	/** UE2 Weapon.GetEffectStart: where our shot effects leave the weapon (the first-person muzzle). */
+	/** UE2 Weapon.GetEffectStart: where our shot effects leave the weapon. */
 	FVector GetEffectStart() const { return GetMuzzleLocation(); }
+	/** Where a beam that is held starts. */
+	virtual FVector GetLiveBeamStart() const { return GetMuzzleLocation(); }
+	/**
+	 * Where an effect starts that a trigger keeps as long as it is held (XWeapons.PainterBeamEffect, Onslaught.ONSMineLayerTargetBeamEffect):
+	 * for who looks through the gun off the place it is drawn at (Pawn.CalcDrawOffset, and the effect's EffectOffset), else at its end.
+	 */
+	FVector GetKeptEffectStart(const FString& Effect) const;
+	/** Its Location in UT2004: where the own player sees it, else where it was given to its owner. */
+	FVector GetPlace() const;
+	/** What the aim is on, from right in front of the eye (PainterFire.ModeTick, ONSMineLayerAltFire.ModeTick). False: nothing within Range (cm), OutPlace is where that ends. */
+	bool GetAimedPlace(float Range, FVector& OutPlace, FHitResult& OutHit) const;
 	/** Fire on release for charge modes. */
 	bool IsChargeMode(uint8 Mode) const;
 
@@ -194,10 +232,34 @@ public:
 	const ArenaArt::FWeaponArt* GetArt() const { return Art; }
 	/** True when the imported first-person mesh replaces the procedural view model. */
 	bool HasImportedViewModel() const { return ViewMesh != nullptr; }
+	/** Its effects in first person (ArenaWeaponEffects.h); null without the player's packages or an imported view model. */
+	UArenaViewEffects* GetViewEffects() const { return ViewEffects; }
+	/** How far from the eye (cm) the farthest part of the imported view model is. */
+	double GetViewReach() const { return ViewReach; }
+	/** When the button of a mode that charges went down. */
+	float GetHoldStart(uint8 Mode) const { return Mode < 2 ? ChargeStart[Mode] : 0.f; }
+	/** A mode's last shot is long enough ago for the next one. */
+	bool IsReadyToFire(uint8 Mode) const;
+	/** LinkGun.Links, and the team it shines for while it links somebody (INDEX_NONE: nobody). */
+	virtual int32 GetLinkCount() const { return 0; }
+	virtual int32 GetLinkTeam() const { return INDEX_NONE; }
+	/** ShieldAltFire: the shield is up. */
+	virtual bool IsShieldUp() const { return false; }
+	/** It zooms, and its RenderOverlays draws only its optics then: neither the gun nor what flashes on it. */
+	bool IsHiddenByZoom() const { return (Optics == EArenaOptics::Own || Optics == EArenaOptics::Script) && GetZoomFOV() > 0.f; }
+	/** Its own sound of being brought up (Weapon.SelectSound) is there. */
+	bool HasSelectSound() const { return FindSelectSound() != nullptr; }
+	/**
+	 * Seconds until another gun comes up if this one is put away now: its PutDownTime. If it has not come up itself yet, what is left
+	 * of the one before it (Pawn.PendingWeapon just becomes another one).
+	 */
+	float GetTimeToPutDown() const;
 	/** Time until which the put-down animation of this weapon is still on screen (< now when not putting down). */
 	float GetPutDownEndTime() const { return PutDownEndTime; }
 
 protected:
+	friend class UArenaViewEffects;
+
 	virtual void BeginPlay() override;
 	virtual void Tick(float DeltaSeconds) override;
 
@@ -234,15 +296,37 @@ protected:
 	void ApplyHandToViewModel();
 	float AppliedHand = 99.f;
 	int8 AppliedSmall = -1;
-	/** Imported fire sound for the mode if present, else our synthesized one. */
+	/** UT2004's fire sound of the mode if present, else our synthesized one. */
 	void PlayFireSound(uint8 Mode, const FVector& Location, float Volume, float Pitch);
-	/** Muzzle flash at the view model's muzzle (owner only), plus the imported-art flash on the third-person weapon. */
+	class USoundBase* FindSelectSound() const;
+	/** Weapon.PlaySound, PlayOwnedSound: what the one we look through carries is heard right in the middle, wherever the gun is. */
+	void PlayItsSound(class USoundBase* Sound, ArenaSounds::ESlot Through, float Volume, float Radius, float Pitch = 1.f) const;
+	void PlayItsSound(const TCHAR* Sound, ArenaSounds::ESlot Through = ArenaSounds::ESlot::None, float Volume = ArenaSounds::DefaultVolume,
+		float Radius = ArenaSounds::DefaultRadius, float Pitch = 1.f) const;
+	/** One that comes some time after a shot (WeaponFire.Timer, latent code of the scripts). */
+	struct FLateSound
+	{
+		float At = 0.f;
+		const TCHAR* Sound = nullptr;
+		float Radius = ArenaSounds::DefaultRadius;
+	};
+	TArray<FLateSound, TInlineAllocator<2>> LateSounds;
+	/** When the gun is reloaded (FWeaponArt::ReloadAnim; < 0: it is not). */
+	float ReloadTime = -1.f;
+	/** When that is due (< 0: it is not). */
+	float SelectSoundTime = -1.f;
+	ArenaSounds::FVoice GetVoice(ArenaSounds::ESlot Through) const;
+	/** What flashes with a shot: UT2004's own effects (ArenaWeaponEffects), or ours without the player's packages. */
+	void ShowMuzzleFlash(uint8 Mode, float Scale);
+	/** A flash of ours at the view model's muzzle (owner only), and on the third-person weapon. */
 	void SpawnViewMuzzleFlash(const FLinearColor& Color, float Scale, uint8 Mode = 0);
 	/** Imported-art effect style names for a fire mode (NAME_None when there is no art). */
 	FName GetArtImpactStyle(uint8 Mode) const;
 	FName GetArtBeamStyle(uint8 Mode) const;
 	/** Camera first-person FOV for the imported view model. */
 	void ApplyViewFOV();
+	/** How near to the eye the view model is drawn, so that no wall reaches it (its size on the screen stays the same). */
+	void ApplyViewDepth();
 
 	/** Helper to add a shape mesh to the view model */
 	UStaticMeshComponent* AddViewPart(class UStaticMesh* Mesh, const FVector& Location, const FRotator& Rotation, const FVector& Scale, const FLinearColor& Color, bool bGlow = false);
@@ -285,6 +369,8 @@ protected:
 	TWeakObjectPtr<class AArenaCharacter> ShotTarget;
 	/** Damage + FX for one hitscan hit. */
 	void ProcessHitscanHit(uint8 Mode, const FHitResult& Hit, const FVector& ShotDir, float BaseDamage);
+	/** UT2004's kind of damage of an instant shot of a mode, or of one to the head; empty without its packages. */
+	FString GetDamageType(uint8 Mode, bool bHead = false) const;
 	/** UE2 ProjectileFire.DoFireEffect: where a projectile of Mode starts (ProjSpawnOffset, pulled back from walls) and
 	 * the direction it leaves in (the view for players, Bot.AdjustAim for bots; also sets ShotTarget). */
 	FVector GetProjectileStart(uint8 Mode, FVector& OutDir);
@@ -298,6 +384,20 @@ protected:
 	virtual float GetModeRefireScale(uint8 Mode) const { return 1.f; }
 	/** Continuous beam visual (Beam fire type), visible to everyone. */
 	void UpdateLiveBeam(uint8 Mode);
+	/**
+	 * An effect of UT2004 that a trigger keeps as long as it is held: it starts, unless the last one has not gone yet, and GetKeptEffect
+	 * tells it in every frame what it needs. False without UT2004's code: ShowPlainBeam is for that.
+	 */
+	bool KeepEffect(const TCHAR* Class);
+	virtual void GetKeptEffect(FArenaKeptEffect& Out) const {}
+	int32 KeptEffect = 0;
+	/** Where the own player sees it, moved by EffectOffset (UT2004 units along the view); false where nobody sees it like that. */
+	bool GetViewPlace(const FVector& EffectOffset, FVector& Out) const;
+	FVector GivenAt = FVector::ZeroVector;
+	/** A beam in the colour of that mode, until HideLiveBeam. */
+	void ShowPlainBeam(uint8 Mode, const FVector& From, const FVector& To);
+	/** What a beam that is held does in this frame. */
+	virtual void GetHeldBeam(uint8 Mode, AArenaLinkBeam::FState& Out) const;
 	void HideLiveBeam();
 	/** Sound, muzzle flash and recoil for a shot. */
 	virtual void PlayFireEffects(uint8 Mode, float ChargeAlpha);
@@ -307,6 +407,22 @@ protected:
 	float GetWorldTime() const;
 
 	UPROPERTY() TObjectPtr<USkeletalMeshComponent> ViewMesh;
+	UPROPERTY() TObjectPtr<UArenaViewEffects> ViewEffects;
+	double ViewReach = 0.0;
+	EArenaOptics Optics = EArenaOptics::Own;
+	/** Its look and its sounds follow the player's zoom. */
+	virtual bool HasZoom() const { return ZoomsWith(0) || ZoomsWith(1) || Optics >= EArenaOptics::Script; }
+	class AArenaPlayerController* GetPlayer() const;
+	/** The button of the zoom is down, but the weapon is not up yet. */
+	bool bZoomWaits = false;
+	/** When it is (its BringUp is over). */
+	float UpTime = 0.f;
+	/** PlayerController.DesiredFOV as the last picture had it: the optics hum while it changes. */
+	float LastFOV = 0.f;
+	void TickZoom();
+	void PlayZoomSound();
+	/** When a mode showed its last shot. */
+	float LastShotTime[2] = { -100.f, -100.f };
 	UPROPERTY() TMap<FName, TObjectPtr<UAnimSequence>> ViewAnims;
 	const ArenaArt::FWeaponArt* Art = nullptr;
 	FArenaNetStandIn NetStandIn;
@@ -315,6 +431,8 @@ protected:
 	/** Keeps NetStandIn.ThirdPersonSkins loaded. */
 	UPROPERTY() TArray<TObjectPtr<UMaterialInterface>> NetStandInThirdPersonSkins;
 	float PutDownEndTime = -1.f;
+	/** Nobody sees it in the hands, whatever it does there (Weapon.RenderOverlays draws nothing with Hand > 1). */
+	bool IsViewHidden() const;
 	float ShowViewTime = 0.f;
 	bool bViewShown = false;
 	/** End of the current one-shot view animation (then back to idle); large while looping / holding. */
@@ -324,6 +442,8 @@ protected:
 	float LastImportedSoundTime[2] = { -100.f, -100.f };
 
 	UPROPERTY() TObjectPtr<UStaticMeshComponent> LiveBeam;
+	/** UT2004's own, if there is one (then none of the others below). */
+	TWeakObjectPtr<AArenaLinkBeam> HeldBeam;
 	/** Imported-art version of the continuous beam (textured quads), used instead of LiveBeam when available. */
 	UPROPERTY() TArray<TObjectPtr<class UArenaSpriteComponent>> LiveBeamSprites;
 	bool bLiveBeamArtTried = false;

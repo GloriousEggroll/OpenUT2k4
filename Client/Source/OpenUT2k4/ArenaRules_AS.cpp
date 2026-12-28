@@ -1019,6 +1019,11 @@ void UArenaRules_AS::OnRoundStart(int32 Round)
 			: FString(TEXT("Attack! Complete the objectives")), ArenaTeam::Color(Attack), 3.f);
 		GameMode->BroadcastTeamMessage(1 - Attack, TEXT("Defend the objectives!"), ArenaTeam::Color(1 - Attack), 3.f);
 	}
+	// (UE2 ASGameInfo tells the map's scripts: on AS-Convoy and AS-Junkyard it brings the attackers' first sentinels)
+	if (UArenaEventSubsystem* Events = UArenaEventSubsystem::Get(GetWorld()))
+	{
+		Events->TriggerEvent(TEXT("StartRound"), nullptr, nullptr);
+	}
 }
 
 void UArenaRules_AS::OnRoundReset(int32 Round)
@@ -1161,6 +1166,19 @@ void UArenaRules_AS::OnUE2Event(FName Event, AActor* Other, APawn* EventInstigat
 			UE_LOG(LogOpenUT2k4, Log, TEXT("AS: spawn %s %s by the map's event"), *G.Name, G.bEnabledNow ? TEXT("enabled") : TEXT("disabled"));
 		}
 	}
+	// (in the order of the level; one that switches the next one may have the same name)
+	TArray<int32> Called;
+	for (int32 i = 0; i < AssaultVehicles.Num(); ++i)
+	{
+		if (AssaultVehicles[i].bTurret && AssaultVehicles[i].Tag == Event)
+		{
+			Called.Add(i);
+		}
+	}
+	for (int32 i : Called)
+	{
+		TriggerFactory(i);
+	}
 	for (AArenaAS_Objective* Obj : Objectives)
 	{
 		if (Obj && Obj->bCompletedByEvent && Obj->UE2Tag == Event)
@@ -1287,6 +1305,10 @@ void UArenaRules_AS::FinishAttack(bool bSuccess)
 		return;
 	}
 	bAttackFinished = true;
+	if (UArenaEventSubsystem* Events = UArenaEventSubsystem::Get(GetWorld()))
+	{
+		Events->TriggerEvent(TEXT("EndRound"), nullptr, nullptr);
+	}
 	const float Elapsed = GetWorld()->GetTimeSeconds() - RoundStartTime;
 	const float Progress = GetAttackProgressScore();
 	const int32 StagesDone = bSuccess ? NumStages : CurrentStage;
@@ -2694,7 +2716,23 @@ void UArenaRules_AS::ReadAssaultVehicles(const FString& MapName)
 		if (bScripts && ArenaASTurret::DescribeFactory(Class, VehicleClass, AV.Turret))
 		{
 			AV.bTurret = true;
-			AV.RelTeam = bTeam ? int32(TeamNum) : AV.Turret.Team;
+			AV.RelTeam = bTeam ? FMath::Clamp(int32(TeamNum), 0, 1) : AV.Turret.Team; // (whatever isn't 0 are the defenders)
+			FString Tag, Next;
+			AV.Tag = FName(Props->TryGetStringField(TEXT("Tag"), Tag) && !Tag.IsEmpty() ? *Tag : *Class);
+			AV.NextTag = Props->TryGetStringField(TEXT("NextFactoryTag"), Next) && !Next.IsEmpty() ? FName(*Next) : FName();
+			Props->TryGetBoolField(TEXT("bEnabled"), AV.bInitial);
+			AV.bEnabled = AV.bInitial;
+			double Function = 0.0, Delay = 3.0;
+			Props->TryGetNumberField(TEXT("TriggeredFunction"), Function);
+			AV.Function = uint8(Function);
+			bool bComesBack = false;
+			Props->TryGetBoolField(TEXT("bRespawnWhenDestroyed"), bComesBack);
+			Props->TryGetNumberField(TEXT("RespawnDelay"), Delay);
+			AV.RespawnDelay = bComesBack ? FMath::Max(0.f, float(Delay)) : -1.f;
+			if (double Glow = 0.0; Props->TryGetNumberField(TEXT("VehicleAmbientGlow"), Glow) && Glow > 0.0)
+			{
+				AV.Turret.Glow[0] = uint8(FMath::Min(Glow, 254.0));
+			}
 			UE_LOG(LogOpenUT2k4, Log, TEXT("AS: turret %s (%s), damage type %s: \"%s\""), *AV.Turret.DisplayName, *Class, *AV.Turret.DamageType,
 				*ArenaASTurret::KillText(AV.Turret, TEXT("Someone")));
 			AssaultVehicles.Add(AV);
@@ -2761,6 +2799,7 @@ void UArenaRules_AS::SpawnAssaultVehicle(int32 Index)
 	FAssaultVehicle& AV = AssaultVehicles[Index];
 	const int32 Attack = GetAttackingTeam();
 	const int32 Team = AV.RelTeam == 1 ? 1 - Attack : Attack;
+	RemoveAssaultVehicle(AV); // (what is left of the one before)
 	if (AV.bTurret)
 	{
 		FArenaASTurretDesc D = AV.Turret;
@@ -2787,24 +2826,90 @@ void UArenaRules_AS::SpawnAssaultVehicle(int32 Index)
 	}
 }
 
+void UArenaRules_AS::SetFactoryEnabled(int32 Index, bool bEnabled)
+{
+	FAssaultVehicle& AV = AssaultVehicles[Index];
+	AV.bEnabled = bEnabled;
+	const AArenaAS_Turret* T = Cast<AArenaAS_Turret>(AV.Pawn.Get());
+	if (bEnabled && AV.Function != 1 && (!T || T->IsDestroyedTurret()))
+	{
+		SpawnAssaultVehicle(Index);
+	}
+	UE_LOG(LogOpenUT2k4, Log, TEXT("AS: %s %s by the map's event"), *AV.Source, bEnabled ? TEXT("enabled") : TEXT("disabled"));
+}
+
+void UArenaRules_AS::TriggerFactory(int32 Index)
+{
+	FAssaultVehicle& AV = AssaultVehicles[Index];
+	AArenaAS_Turret* T = Cast<AArenaAS_Turret>(AV.Pawn.Get());
+	const bool bLives = T && !T->IsDestroyedTurret();
+	if (AV.Function == 1)
+	{
+		if (bLives)
+		{
+			RemoveAssaultVehicle(AV);
+		}
+		else if (AV.bEnabled)
+		{
+			SpawnAssaultVehicle(Index);
+		}
+		UE_LOG(LogOpenUT2k4, Log, TEXT("AS: %s %s by the map's event"), *AV.Source, bLives ? TEXT("taken away") : TEXT("made"));
+		return;
+	}
+	const int32 Next = AV.bEnabled && AV.Function == 2 && !AV.NextTag.IsNone()
+		? AssaultVehicles.IndexOfByPredicate([&AV](const FAssaultVehicle& Other) { return Other.bTurret && Other.Tag == AV.NextTag; }) : INDEX_NONE;
+	if (Next != INDEX_NONE && Next != Index)
+	{
+		FAssaultVehicle& NextAV = AssaultVehicles[Next];
+		if (bLives)
+		{
+			// one left alone where the next place can't see it goes; else it counts as the one of the next place
+			FCollisionQueryParams Params(SCENE_QUERY_STAT(ArenaASFactory), false, T);
+			const bool bSeen = !GetWorld()->LineTraceTestByObjectType(NextAV.Transform.GetLocation(), T->GetActorLocation(), FCollisionObjectQueryParams(ECC_WorldStatic), Params);
+			if (T->IsManned() || bSeen)
+			{
+				NextAV.Pawn = T;
+				AV.Pawn.Reset();
+			}
+			else
+			{
+				RemoveAssaultVehicle(AV);
+			}
+		}
+		SetFactoryEnabled(Next, !NextAV.bEnabled);
+	}
+	SetFactoryEnabled(Index, !AV.bEnabled);
+}
+
+void UArenaRules_AS::RemoveAssaultVehicle(FAssaultVehicle& AV)
+{
+	if (AArenaAS_Turret* T = Cast<AArenaAS_Turret>(AV.Pawn.Get()))
+	{
+		T->LeaveTurret(true);
+		T->Destroy();
+	}
+	else if (AArenaONS_Vehicle* V = Cast<AArenaONS_Vehicle>(AV.Pawn.Get()))
+	{
+		V->EjectAll();
+		V->Destroy();
+	}
+	AV.Pawn.Reset();
+	AV.RespawnAt = 0.f;
+}
+
 void UArenaRules_AS::ResetAssaultVehicles()
 {
 	for (int32 i = 0; i < AssaultVehicles.Num(); ++i)
 	{
-		FAssaultVehicle& AV = AssaultVehicles[i];
-		if (AArenaAS_Turret* T = Cast<AArenaAS_Turret>(AV.Pawn.Get()))
+		RemoveAssaultVehicle(AssaultVehicles[i]);
+	}
+	for (int32 i = 0; i < AssaultVehicles.Num(); ++i)
+	{
+		AssaultVehicles[i].bEnabled = AssaultVehicles[i].bInitial;
+		if (AssaultVehicles[i].bEnabled && AssaultVehicles[i].Function != 1)
 		{
-			T->LeaveTurret(true);
-			T->Destroy();
+			SpawnAssaultVehicle(i);
 		}
-		else if (AArenaONS_Vehicle* V = Cast<AArenaONS_Vehicle>(AV.Pawn.Get()))
-		{
-			V->EjectAll();
-			V->Destroy();
-		}
-		AV.Pawn.Reset();
-		AV.RespawnAt = 0.f;
-		SpawnAssaultVehicle(i);
 	}
 }
 
@@ -2832,8 +2937,20 @@ void UArenaRules_AS::TickAssaultVehicles(float Now)
 			}
 			continue;
 		}
-		// bots leave a turret once no current objective of their team is near it
 		AArenaAS_Turret* T = Cast<AArenaAS_Turret>(P);
+		if (T && T->IsDestroyedTurret() && AV.bEnabled && AV.RespawnDelay >= 0.f)
+		{
+			if (AV.RespawnAt <= 0.f)
+			{
+				AV.RespawnAt = Now + FMath::Max(AV.RespawnDelay, 0.05f);
+			}
+			else if (Now >= AV.RespawnAt)
+			{
+				SpawnAssaultVehicle(i);
+				T = Cast<AArenaAS_Turret>(AV.Pawn.Get());
+			}
+		}
+		// bots leave a turret once no current objective of their team is near it
 		if (T && T->IsManned() && T->GetController() && !T->GetController()->IsA<APlayerController>())
 		{
 			bool bNeeded = false;
@@ -2960,7 +3077,8 @@ bool UArenaRules_AS::GetVehicleSiegeTarget(int32 Team, const FVector& Eye, float
 				{
 					Vehicle = AV.Objective.Get() == Obj ? AV.Pawn.Get() : Vehicle;
 				}
-				Consider(Vehicle ? Vehicle : static_cast<AActor*>(Obj), Vehicle ? Vehicle->GetActorLocation() + FVector(0.f, 0.f, 40.f) : Obj->GetMarkerLocation());
+				const AArenaAS_Turret* T = Cast<AArenaAS_Turret>(Vehicle);
+				Consider(Vehicle ? Vehicle : static_cast<AActor*>(Obj), T ? T->GetTargetPoint() : Vehicle ? Vehicle->GetActorLocation() + FVector(0.f, 0.f, 40.f) : Obj->GetMarkerLocation());
 			}
 		}
 	}
@@ -2969,7 +3087,7 @@ bool UArenaRules_AS::GetVehicleSiegeTarget(int32 Team, const FVector& Eye, float
 		const AArenaAS_Turret* T = Cast<AArenaAS_Turret>(AV.Pawn.Get());
 		if (T && !T->IsDestroyedTurret() && T->GetTeam() != Team)
 		{
-			Consider(const_cast<AArenaAS_Turret*>(T), T->GetActorLocation() + FVector(0.f, 0.f, 40.f));
+			Consider(const_cast<AArenaAS_Turret*>(T), T->GetTargetPoint());
 		}
 	}
 	return OutTarget != nullptr;

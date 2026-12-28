@@ -4,6 +4,10 @@
 #include "OpenUT2k4.h"
 #include "ArenaAssets.h"
 #include "ArenaArtItems.h"
+#include "ArenaArt.h"
+#include "ArenaBakedLight.h"
+#include "ArenaMapPart.h"
+#include "ArenaUE2World.h"
 #include "ArenaCharacter.h"
 #include "ArenaGameMode.h"
 #include "ArenaRules_BR.h"
@@ -47,6 +51,62 @@ AArenaBR_Ball::AArenaBR_Ball()
 	}
 }
 
+void AArenaBR_Ball::SetMapPlace(const FTransform& Place)
+{
+	MapPlace = Place;
+}
+
+bool AArenaBR_Ball::BuildMapModel()
+{
+	UStaticMesh* Mesh = ArenaArt::Load<UStaticMesh>(TEXT("StaticMeshes/E_Pickups/BombBall_FullBomb"));
+	if (!MapPlace || !Mesh || !UArenaBakedLightSubsystem::IsActive(this))
+	{
+		return false;
+	}
+	if (MapParts.IsEmpty())
+	{
+		const auto Part = [this](const TCHAR* Path, double Height, double Scale, bool bUnlit)
+		{
+			if (AArenaMapPart* P = AArenaMapPart::Spawn(*this, Path, AArenaMapPart::MeshPlace(MapPlace->GetLocation(), MapPlace->Rotator(), FVector(0.0, 0.0, Height), FVector(Scale), FVector::ZeroVector)))
+			{
+				P->bUnlit = P->bMovingLights = bUnlit;
+				MapParts.Add(P);
+			}
+		};
+		Part(TEXT("StaticMeshes/XGame_rc/BallMesh"), 0.0, 3.0, true); // xBombSpawn
+		Part(TEXT("StaticMeshes/XGame_rc/BombSpawnMesh"), -60.0, 1.5, false); // xBombBase
+	}
+	bOnMap = true;
+	HomeHeight = float(MapPlace->GetLocation().Z - GetHomeLocation().Z);
+	RestHeight = 20.f * float(ArenaUE2World::Scale); // (CollisionHeight)
+	CarryOffset = FVector(0.f, 0.f, 105.f); // (the bone "spine")
+	CarryScale = 1.f;
+	AddModelPart(Mesh, FVector::ZeroVector, FVector(100.f), nullptr, true);
+	Light->SetVisibility(false);
+	return true;
+}
+
+void AArenaBR_Ball::UpdateMapModel(int32 CarrierTeam)
+{
+	UStaticMeshComponent* Part = ModelParts.Num() > 0 ? ModelParts[0].Get() : nullptr;
+	const bool bTeam = CarrierTeam == 0 || CarrierTeam == 1;
+	UStaticMesh* Mesh = Part ? ArenaArt::Load<UStaticMesh>(bTeam ? TEXT("StaticMeshes/XGame_rc/BombEffectMesh") : TEXT("StaticMeshes/E_Pickups/BombBall_FullBomb")) : nullptr;
+	if (!Mesh)
+	{
+		return;
+	}
+	UMaterialInterface* Icon = ArenaArtItems::LoadMaterial(!bTeam ? TEXT("Materials/XGameShaders/BRShaders_BombIconYS")
+		: CarrierTeam == 1 ? TEXT("Materials/XGameShaders/BRShaders_BombIconBS") : TEXT("Materials/XGameShaders/BRShaders_BombIconRS"));
+	Part->EmptyOverrideMaterials();
+	Part->SetStaticMesh(Mesh);
+	Part->SetRelativeTransform(AArenaMapPart::MeshPlace(FVector::ZeroVector, FRotator::ZeroRotator, FVector::ZeroVector, FVector(bTeam ? 1.0 : 1.5), FVector(2.0, 0.0, 0.5)));
+	Part->SetMaterial(0, bTeam ? Icon : nullptr);
+	for (int32 i = 1; i < Part->GetNumMaterials(); ++i)
+	{
+		Part->SetMaterial(i, Icon);
+	}
+}
+
 void AArenaBR_Ball::BuildModel()
 {
 	for (UStaticMeshComponent* Part : ModelParts)
@@ -65,6 +125,13 @@ void AArenaBR_Ball::BuildModel()
 	{
 		SpawnPad->DestroyComponent();
 		SpawnPad = nullptr;
+	}
+	if (BuildMapModel())
+	{
+		ModelParts[0]->SetOwnerNoSee(true);
+		BeaconTeam = -2;
+		UpdateBeaconColor();
+		return;
 	}
 	if (UStaticMeshComponent* Ball = ArenaArtItems::AddItemMesh(this, Model, Art.Ball, 1.f, true))
 	{
@@ -113,6 +180,11 @@ void AArenaBR_Ball::UpdateBeaconColor()
 		return;
 	}
 	BeaconTeam = CarrierTeam;
+	if (bOnMap)
+	{
+		UpdateMapModel(CarrierTeam);
+		return;
+	}
 	const FLinearColor Col = (CarrierTeam == 0 || CarrierTeam == 1) ? ArenaTeam::Color(CarrierTeam) : ArenaBR::BallColor;
 	if (BeaconMaterial)
 	{
@@ -281,6 +353,6 @@ void AArenaBR_Ball::Tick(float DeltaSeconds)
 	// Gentle spin while resting / flying
 	if (Model && !IsCarried())
 	{
-		Model->AddLocalRotation(FRotator(0.f, 90.f * DeltaSeconds, 0.f));
+		Model->AddLocalRotation(FRotator(0.f, (bOnMap ? 30000.f * 360.f / 65536.f : 90.f) * DeltaSeconds, 0.f));
 	}
 }

@@ -118,8 +118,16 @@ namespace ArenaArt
 		float LowerRate = 0.f;
 		float IdleRate = 1.f;
 		float ShotRate[2] = {};
+		/** What a gun does some time after a shot of its first mode: WeaponFire.ReloadAnim, with a sound (an object's path). */
+		const TCHAR* ReloadAnim = nullptr;
+		const TCHAR* ReloadSound = nullptr;
+		float ReloadDelay = 0.f;
+		float ReloadRate = 1.f;
 		float HoldRate[2] = { 1.f, 1.f };
-		float FireTweenTime = 0.f;
+		/** Seconds in which the gun goes over to the animation of a shot or of a held mode (WeaponFire.TweenTime), and to the idle one (Weapon.PlayIdle). */
+		float ShotTween[2] = { 0.1f, 0.1f };
+		float HoldTween[2] = { 0.1f, 0.1f };
+		float IdleTween = 0.2f;
 		bool bScaleHoldWithRefire = false;
 		const TCHAR* HoldLoop[2] = {};
 		bool bMechanicalView = false;
@@ -139,7 +147,7 @@ namespace ArenaArt
 		FRotator ViewRotation = FRotator::ZeroRotator;
 		float ViewScale = 1.f;
 		float ViewFOV = 60.f;
-		/** Third-person mesh placement relative to the hand socket. */
+		/** Third-person mesh placement relative to the hand socket (cm, before the scale of the player's mesh). */
 		FVector HandOffset = FVector::ZeroVector;
 		FRotator HandRotation = FRotator::ZeroRotator;
 		float HandScale = 0.4f;
@@ -156,5 +164,7 @@ namespace ArenaArt
 
 	/** Art mapping for a weapon class (walks up the class hierarchy). nullptr if none. */
 	OPENUT2K4_API const FWeaponArt* FindWeaponArt(const UClass* WeaponClass);
+	/** Puts a weapon's third-person mesh, attached to the hand of a player's body, where it belongs there. */
+	OPENUT2K4_API void PlaceInHand(USkeletalMeshComponent& Gun, const FWeaponArt& Art, const USkeletalMeshComponent& Body);
 	OPENUT2K4_API const TArray<FWeaponArt>& GetWeaponArtTable();
 }

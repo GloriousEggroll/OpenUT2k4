@@ -366,6 +366,12 @@ FString ArenaLocalMessages::GetString(EArenaLocalMessage Kind, int32 Switch, con
 	}
 }
 
+FString ArenaLocalMessages::GetDamageType(const FString& WeaponName, bool bHeadshot)
+{
+	const TPair<FString, FString> Type = ArenaLocalMessagesLocal::DamageTypeFor(WeaponName, bHeadshot);
+	return Type.Key + TEXT(".") + Type.Value;
+}
+
 FString ArenaLocalMessages::GetDeathString(const FString& Killer, const FString& Victim, const FString& WeaponName, bool bHeadshot)
 {
 	using namespace ArenaLocalMessagesLocal;

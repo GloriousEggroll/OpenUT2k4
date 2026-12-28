@@ -13,7 +13,8 @@ class UWorld;
  * ClientDamageShake, WeaponShakeView). The shake state lives in the player's camera manager, which runs ViewShake
  * every unpaused frame and adds ShakeRot to the view rotation and ShakeOffset (along the view axes) to the view
  * location while the player looks through its own pawn or vehicle (PlayerController.CalcFirstPersonView,
- * Vehicle.SpecialCalcFirstPersonView / SpecialCalcBehindView). Bots and spectators of other players get none.
+ * Vehicle.SpecialCalcFirstPersonView / SpecialCalcBehindView). Bots and spectators of other players get none. The gun goes along with
+ * the offset (AArenaCharacter::PlaceGun).
  *
  * Callers (all UT2004's): every weapon shot (WeaponFire.ShakeView / ONSWeapon.ShakeView through WeaponShakeView, gated
  * by the "Weapons Shake View" setting and scaled by 1 - ZoomLevel), damage taken (UnrealPlayer.NotifyTakeHit ->
@@ -61,7 +62,7 @@ namespace ArenaViewShake
 	OPENUT2K4_API bool GetCurrentShake(const AController* Controller, FRotator& OutRot, FVector& OutOffset);
 }
 
-/** The player's camera manager: runs and applies the UE2 view shake. */
+/** The player's camera manager: runs and applies the UE2 view shake, and gives every view the player's field of view. */
 UCLASS()
 class OPENUT2K4_API AArenaPlayerCameraManager : public APlayerCameraManager
 {
@@ -75,6 +76,18 @@ public:
 	void ViewShake(float DeltaTime);
 	/** An ambient offset (UU, view axes) for this frame only; the strongest one of a frame is used. */
 	void AddAmbientOffset(const FVector& OffsetUU);
+
+	/**
+	 * The field of view of everything the player looks through, as UT2004 counts it (horizontal on a 4:3 screen; 0: that of
+	 * the camera itself). Not SetFOV: the engine takes that angle as it is, whatever aspect ratio the current view has
+	 * (camera components 16:9, views without one 4:3).
+	 */
+	float ViewFOV43 = 0.f;
+	/** The same for arena.UE2View (development). */
+	float ReferenceFOV43 = 0.f;
+	virtual float GetFOVAngle() const override;
+	/** The field of view of this world's player (horizontal on a 4:3 screen). */
+	static double GetFOV43(const UWorld* World);
 
 	/** UE2 ShakeRot in rotator units (pitch, yaw, roll) and ShakeOffset in UU. */
 	FVector ShakeRotUU = FVector::ZeroVector;

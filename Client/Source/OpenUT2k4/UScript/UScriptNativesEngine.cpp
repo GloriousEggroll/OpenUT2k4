@@ -10,6 +10,11 @@
 #include "../Convert/ArenaConvPackage.h"
 #include "../ArenaCharacter.h"
 #include "../ArenaGameMode.h"
+#include "../ArenaMarks.h"
+#include "../ArenaProjectors.h"
+#include "../ArenaSounds.h"
+#include "../ArenaUE2World.h"
+#include "../ArenaWorldZones.h"
 #include "Engine/World.h"
 #include "HAL/FileManager.h"
 #include "CollisionQueryParams.h"
@@ -18,6 +23,7 @@
 #include "Sound/SoundBase.h"
 #include "../ArenaRuntimeContent.h"
 #include "../Net/UE2NetCDKey.h"
+#include "../Net/UE2NetModContent.h"
 #include "../Net/UE2NetModMenus.h"
 #include "../Net/UE2NetPackageMap.h"
 #include "Misc/SecureHash.h"
@@ -106,7 +112,27 @@ namespace
 		}
 	}
 
-	/** Runs an actor iterator over a snapshot of the world's actors. */
+	/** Runs an actor iterator over these. */
+	void IterateOver(const TArray<FUSObject*>& Actors, FUSFrame& Stack, FUSObject** Out, FUSClass* BaseClass, TFunctionRef<bool(FUSObject*)> Filter)
+	{
+		int32 I = 0;
+		USRunIterator(Stack, [&]() -> bool
+		{
+			while (I < Actors.Num())
+			{
+				FUSObject* A = Actors[I++];
+				if (Live(A) && (!BaseClass || A->IsA(BaseClass)) && Filter(A))
+				{
+					*Out = A;
+					return true;
+				}
+			}
+			*Out = nullptr;
+			return false;
+		});
+	}
+
+	/** The same over a snapshot of the world's actors. */
 	void IterateActors(FUSObject* Self, FUSFrame& Stack, FUSObject** Out, FUSClass* BaseClass, TFunctionRef<bool(FUSObject*)> Filter)
 	{
 		FUSWorld* W = Self ? Self->World : nullptr;
@@ -126,31 +152,20 @@ namespace
 				}
 			}
 		}
-		int32 I = 0;
-		USRunIterator(Stack, [&]() -> bool
-		{
-			while (I < Snapshot.Num())
-			{
-				FUSObject* A = Snapshot[I++];
-				if (Live(A) && (!BaseClass || A->IsA(BaseClass)) && Filter(A))
-				{
-					*Out = A;
-					return true;
-				}
-			}
-			*Out = nullptr;
-			return false;
-		});
+		IterateOver(Snapshot, Stack, Out, BaseClass, Filter);
 	}
 
-	bool LineTrace(FUSObject* Self, const FUSVector& Start, const FUSVector& End, FHitResult& Hit)
+	/** Actor.bTraceWater: its traces end at water too. */
+	bool IsWaterTraced(const FUSObject* Self)
 	{
-		UWorld* World = UW(Self);
-		if (!World)
-		{
-			return false;
-		}
-		FCollisionQueryParams Params(SCENE_QUERY_STAT(UScriptTrace), true);
+		static const FName Name(TEXT("bTraceWater"));
+		const FUSProperty* P = Self && Self->Data ? Self->FindProperty(Name) : nullptr;
+		return P && *reinterpret_cast<const uint32*>(Self->Data + P->Offset) != 0;
+	}
+
+	FCollisionQueryParams TraceParams(FUSObject* Self, bool bComplex)
+	{
+		FCollisionQueryParams Params(SCENE_QUERY_STAT(UScriptTrace), bComplex);
 		if (FUSGameWorld* G = GW(Self))
 		{
 			if (AActor* Ignore = G->GetLinkedActor(Self))
@@ -158,7 +173,57 @@ namespace
 				Params.AddIgnoredActor(Ignore);
 			}
 		}
-		return World->LineTraceSingleByChannel(Hit, USUnits::FromUE2(Start), USUnits::FromUE2(End), ECC_Visibility, Params);
+		return Params;
+	}
+
+	bool LineTrace(FUSObject* Self, const FUSVector& Start, const FUSVector& End, FHitResult& Hit)
+	{
+		UWorld* World = UW(Self);
+		return World && World->LineTraceSingleByChannel(Hit, USUnits::FromUE2(Start), USUnits::FromUE2(End), ECC_Visibility, TraceParams(Self, true));
+	}
+
+	/** The same with an Extent: a box that does not turn, against what stops cameras. Without bActors it meets the level alone. */
+	bool BoxTrace(FUSObject* Self, const FUSVector& Start, const FUSVector& End, const FUSVector& Extent, bool bActors, FHitResult& Hit)
+	{
+		UWorld* World = UW(Self);
+		if (!World)
+		{
+			return false;
+		}
+		const FVector Half = Extent.ToFVector().GetAbs() * ArenaUE2World::Scale, From = USUnits::FromUE2(Start), To = USUnits::FromUE2(End);
+		FCollisionQueryParams Params = TraceParams(Self, false);
+		TArray<AActor*> Known;
+		double Time = 1.0;
+		FVector Normal = FVector::ZeroVector;
+		AActor* InWay = !GW(Self) && Self->World ? Self->World->FindInWay(Self, From, To, Half, Known, Time, Normal) : nullptr;
+		Params.AddIgnoredActors(Known);
+		bool bMet = false;
+		for (int32 Tries = 0; Tries < 16 && !bMet; ++Tries)
+		{
+			if (!World->SweepSingleByChannel(Hit, From, To, FQuat::Identity, ECC_Camera, FCollisionShape::MakeBox(Half), Params))
+			{
+				break;
+			}
+			const UPrimitiveComponent* Met = Hit.GetComponent();
+			if (bActors || !Met || Met->GetCollisionObjectType() == ECC_WorldStatic)
+			{
+				Hit.ImpactPoint = Hit.Location; // (HitLocation is the middle of the box)
+				bMet = true;
+			}
+			else
+			{
+				Params.AddIgnoredComponent(Met);
+			}
+		}
+		if (bActors && InWay && (!bMet || Time < Hit.Time))
+		{
+			// (that is where the trace says it is already: PlaceOf takes half a unit off)
+			const FVector Place = FMath::Lerp(From, To, Time) + (To - From).GetSafeNormal() * 0.5 * ArenaUE2World::Scale;
+			Hit = FHitResult(InWay, nullptr, Place, Normal);
+			Hit.Time = float(Time);
+			bMet = true;
+		}
+		return bMet;
 	}
 }
 
@@ -818,6 +883,10 @@ namespace USEngineNatives
 		USP_GET_BYTE(NewPhysics);
 		USP_FINISH;
 		USProps().Physics.Set<uint8>(Self, NewPhysics);
+		if (NewPhysics == 0)
+		{
+			USProps().Velocity.Set<FUSVector>(Self, FUSVector()); // (measured in UT2004: PHYS_None stops it)
+		}
 	}
 	US_NATIVE(SetOwner)
 	{
@@ -825,12 +894,81 @@ namespace USEngineNatives
 		USP_FINISH;
 		USProps().SetActorOwner(Self, Live(NewOwner));
 	}
+	FUSProperty* ActorProp(const TCHAR* Name)
+	{
+		FUSClass* A = FUSRuntime::Get().ActorClass;
+		return A ? A->FindPropertyByName(FName(Name)) : nullptr;
+	}
+	template <typename T>
+	void SetActorValue(FUSObject* Self, const TCHAR* Name, const T& V)
+	{
+		static TMap<FName, FUSProperty*> Cache;
+		FUSProperty*& P = Cache.FindOrAdd(FName(Name));
+		if (!P)
+		{
+			P = ActorProp(Name);
+		}
+		if (P && Self && Self->Data && (Self->Flags & USF_Actor) && P->ElementSize >= int32(sizeof(T)))
+		{
+			*reinterpret_cast<T*>(Self->Data + P->Offset) = V;
+		}
+	}
+	/** Actor.Base, and the list the base keeps of what is attached to it (Actor.Attached). */
+	void SetActorBase(FUSObject* Actor, FUSObject* NewBase)
+	{
+		FUSObject* const Old = USProps().Base.Get<FUSObject*>(Actor);
+		static const FName Attached(TEXT("Attached"));
+		const auto GetList = [](FUSObject* Of) -> FUSScriptArray*
+		{
+			const FUSProperty* P = Of && Of->Data && (Of->Flags & USF_Actor) ? Of->FindProperty(Attached) : nullptr;
+			return P && P->Type == EUSType::Array && P->Inner && P->Inner->ElementSize == int32(sizeof(FUSObject*)) ? reinterpret_cast<FUSScriptArray*>(Of->Data + P->Offset) : nullptr;
+		};
+		if (FUSScriptArray* List = GetList(Old))
+		{
+			// (those that are gone leave an empty place)
+			FUSObject** Items = reinterpret_cast<FUSObject**>(List->Data);
+			int32 Num = 0;
+			for (int32 i = 0; i < List->Num; ++i)
+			{
+				if (Items[i] && Items[i] != Actor)
+				{
+					Items[Num++] = Items[i];
+				}
+			}
+			List->Num = Num;
+		}
+		USProps().Base.Set<FUSObject*>(Actor, NewBase);
+		if (FUSScriptArray* List = GetList(NewBase))
+		{
+			if (List->Num >= List->Max)
+			{
+				List->Max = List->Num + 4;
+				List->Data = static_cast<uint8*>(FMemory::Realloc(List->Data, List->Max * sizeof(FUSObject*), 16));
+			}
+			reinterpret_cast<FUSObject**>(List->Data)[List->Num++] = Actor;
+		}
+	}
 	US_NATIVE(SetBase)
 	{
 		USP_GET_OBJECT(NewBase);
 		USP_GET_VECTOR_OPTX(Floor, FUSVector(0, 0, 1));
 		USP_FINISH;
-		USProps().Base.Set<FUSObject*>(Self, NewBase);
+		NewBase = Live(NewBase);
+		if (!Self || NewBase == Self)
+		{
+			return;
+		}
+		SetActorBase(Self, NewBase);
+		if (NewBase && (NewBase->Flags & USF_Actor))
+		{
+			// it stays where it is, and goes along from there
+			const FUSEngineProps& P = USProps();
+			const FTransform Carrier(USUnits::FromUE2(P.Rotation.Get<FUSRotator>(NewBase)), USUnits::FromUE2(Loc(NewBase)));
+			const FTransform Own = FTransform(USUnits::FromUE2(P.Rotation.Get<FUSRotator>(Self)), USUnits::FromUE2(Loc(Self))).GetRelativeTransform(Carrier);
+			SetActorValue<FUSVector>(Self, TEXT("RelativeLocation"), USUnits::ToUE2(Own.GetLocation()));
+			SetActorValue<FUSRotator>(Self, TEXT("RelativeRotation"), USUnits::ToUE2(Own.Rotator()));
+			SetActorValue<FName>(Self, TEXT("AttachmentBone"), NAME_None);
+		}
 	}
 	US_NATIVE(SetCollision)
 	{
@@ -864,6 +1002,13 @@ namespace USEngineNatives
 	}
 
 	// ---- traces ----
+	/** What a trace of UE2 calls the place of a hit: half a unit before the surface, on its way. */
+	FUSVector PlaceOf(const FVector& Hit, const FUSVector& Start, const FUSVector& End)
+	{
+		const FVector From = Start.ToFVector();
+		const FVector Way = (End.ToFVector() - From).GetSafeNormal();
+		return FUSVector(From + Way * FMath::Max(FVector::DotProduct(USUnits::ToUE2(Hit).ToFVector() - From, Way) - 0.5, 0.0));
+	}
 	US_NATIVE(Trace)
 	{
 		USP_GET_VECTOR_REF(HitLocation);
@@ -876,19 +1021,67 @@ namespace USEngineNatives
 		USP_FINISH;
 		FHitResult Hit;
 		FUSObject* HitActor = nullptr;
-		if (LineTrace(Self, TraceStart, TraceEnd, Hit))
+		*HitLocation = *HitNormal = FUSVector(); // (what it leaves there if it hits nothing)
+		const bool bBox = !Extent.ToFVector().IsNearlyZero();
+		if (bBox ? BoxTrace(Self, TraceStart, TraceEnd, Extent, bTraceActors != 0, Hit) : LineTrace(Self, TraceStart, TraceEnd, Hit))
 		{
-			*HitLocation = USUnits::ToUE2(Hit.ImpactPoint);
+			*HitLocation = PlaceOf(Hit.ImpactPoint, TraceStart, TraceEnd);
 			*HitNormal = FUSVector(Hit.ImpactNormal);
-			FUSGameWorld* G = GW(Self);
-			FUSObject* Proxy = nullptr;
-			if (G && Hit.GetActor())
+			if (FUSGameWorld* G = GW(Self))
 			{
-				Proxy = G->ProxyForPawn(Cast<APawn>(Hit.GetActor()), false);
+				FUSObject* Proxy = Hit.GetActor() ? G->ProxyForPawn(Cast<APawn>(Hit.GetActor()), false) : nullptr;
+				HitActor = Proxy ? Proxy : G->Level;
 			}
-			HitActor = Proxy ? Proxy : (G ? G->Level : nullptr);
+			else
+			{
+				HitActor = Self->World->GetHitActor(Hit.GetActor());
+			}
+		}
+		FVector Place, Normal;
+		FUSObject* LevelInfo = USProps().Level.Get<FUSObject*>(Self);
+		const UArenaWorldZoneSubsystem* Zones = LevelInfo && IsWaterTraced(Self) ? UArenaWorldZoneSubsystem::Get(UW(Self)) : nullptr;
+		if (const AActor* Water = Zones ? Zones->TraceWater(USUnits::FromUE2(TraceStart), HitActor ? Hit.ImpactPoint : USUnits::FromUE2(TraceEnd), Place, Normal) : nullptr)
+		{
+			*HitLocation = PlaceOf(Place, TraceStart, TraceEnd);
+			*HitNormal = FUSVector(Normal);
+			HitActor = Self->World->GetWater(*Water, LevelInfo);
 		}
 		US_RESULT(FUSObject*) = HitActor;
+	}
+	US_NATIVE(TraceThisActor)
+	{
+		USP_GET_VECTOR_REF(HitLocation);
+		USP_GET_VECTOR_REF(HitNormal);
+		USP_GET_VECTOR(TraceEnd);
+		USP_GET_VECTOR(TraceStart);
+		USP_GET_VECTOR_OPTX(Extent, FUSVector());
+		USP_FINISH;
+		// (true: the line misses it) what stands for it in the game, or its cylinder
+		const FVector Start = USUnits::FromUE2(TraceStart), End = USUnits::FromUE2(TraceEnd);
+		FHitResult Hit;
+		bool bHit = false;
+		if (FUSGameWorld* G = GW(Self))
+		{
+			const AActor* Native = G->GetLinkedActor(Self);
+			bHit = Native && Native->ActorLineTraceSingle(Hit, Start, End, ECC_Visibility, FCollisionQueryParams(SCENE_QUERY_STAT(UScriptTraceThisActor), true));
+		}
+		if (!bHit)
+		{
+			const FVector Center = USUnits::FromUE2(Loc(Self));
+			const double Radius = USProps().CollisionRadius.Get<float>(Self) * ArenaUE2World::Scale, Height = USProps().CollisionHeight.Get<float>(Self) * ArenaUE2World::Scale;
+			const FBox Box(Center - FVector(Radius, Radius, Height), Center + FVector(Radius, Radius, Height));
+			FVector Place, Normal;
+			float Time = 0.f;
+			bHit = Radius > 0.0 && FMath::LineExtentBoxIntersection(Box, Start, End, FVector::ZeroVector, Place, Normal, Time);
+			Hit.ImpactPoint = Place;
+			Hit.ImpactNormal = Normal;
+		}
+		if (bHit)
+		{
+			*HitLocation = PlaceOf(Hit.ImpactPoint, TraceStart, TraceEnd);
+			*HitNormal = FUSVector(Hit.ImpactNormal);
+		}
+		US_RESULT(uint32) = bHit ? 0u : 1u;
 	}
 	US_NATIVE(FastTrace)
 	{
@@ -993,18 +1186,31 @@ namespace USEngineNatives
 	US_NATIVE(AddController)
 	{
 		USP_FINISH;
-		if (FUSGameWorld* G = GW(Self))
+		if (Self && Self->World)
 		{
-			G->LinkController(Self, true);
+			Self->World->LinkController(Self, true);
 		}
 	}
 	US_NATIVE(RemoveController)
 	{
 		USP_FINISH;
-		if (FUSGameWorld* G = GW(Self))
+		if (Self && Self->World)
 		{
-			G->LinkController(Self, false);
+			Self->World->LinkController(Self, false);
 		}
+	}
+	US_NATIVE(AllControllers)
+	{
+		USP_GET_OBJECT(BaseClass);
+		USP_GET_OBJECT_REF(Out);
+		USP_FINISH;
+		const FUSEngineProps& P = USProps();
+		TArray<FUSObject*> All;
+		for (FUSObject* C = P.ControllerList.Get<FUSObject*>(P.Level.Get<FUSObject*>(Self)); C && All.Num() < 1024; C = P.NextController.Get<FUSObject*>(C))
+		{
+			All.Add(C);
+		}
+		IterateOver(All, Stack, Out, IsClass(BaseClass) ? static_cast<FUSClass*>(BaseClass) : nullptr, [](FUSObject*) { return true; });
 	}
 	US_NATIVE(LineOfSightTo)
 	{
@@ -1254,6 +1460,13 @@ namespace USEngineNatives
 		return false;
 	}
 
+	/** What script gives the console: its world may know what to do, else it asks the engine for something or is for a server's code. */
+	static bool RunCommand(const FString& Cmd, FString& Out, FUSObject* Self, FUSFrame& Stack)
+	{
+		const FUSRuntime& RT = FUSRuntime::Get();
+		return (Self && Self->World && Self->World->RunConsoleCommand(Self, Cmd, Out)) || RunEngineQuery(Cmd, Out, Self, Stack) || (RT.ConsoleCommandHook && RT.ConsoleCommandHook(Self, Cmd, Out));
+	}
+
 	US_NATIVE(ConsoleCommand)
 	{
 		USP_GET_STR(Cmd);
@@ -1261,7 +1474,7 @@ namespace USEngineNatives
 		USP_FINISH;
 		FString Out;
 		Cmd.LeftInline(1000);
-		if (RunEngineQuery(Cmd, Out, Self, Stack) || (FUSRuntime::Get().ConsoleCommandHook && FUSRuntime::Get().ConsoleCommandHook(Self, Cmd, Out)))
+		if (RunCommand(Cmd, Out, Self, Stack))
 		{
 			// Commands redirected to the log do not also return console text.
 			US_RESULT(FString) = bLog ? FString() : Out;
@@ -1277,7 +1490,7 @@ namespace USEngineNatives
 		USP_FINISH;
 		FString Out;
 		Cmd.LeftInline(1000);
-		if (RunEngineQuery(Cmd, Out, Self, Stack) || (FUSRuntime::Get().ConsoleCommandHook && FUSRuntime::Get().ConsoleCommandHook(Self, Cmd, Out)))
+		if (RunCommand(Cmd, Out, Self, Stack))
 		{
 			US_RESULT(uint32) = 1u;
 			return;
@@ -1324,7 +1537,7 @@ namespace USEngineNatives
 	// ---- sound ----
 	static float SoundDuration(FUSObject* Sound)
 	{
-		// USoundGroup uses its first sound, and UProceduralSound the currently
+		// USoundGroup uses one of its sounds, which are no property of it, and UProceduralSound the currently
 		// rendered pitch. Bound malformed or cyclic references in custom assets.
 		float Rate = 1.f;
 		for (int32 Depth = 0; Sound && Depth < 32; ++Depth)
@@ -1333,10 +1546,8 @@ namespace USEngineNatives
 			FUSPropRef Field;
 			if (Sound->IsA(TEXT("SoundGroup")))
 			{
-				if (!Field.Resolve(Sound->Class, TEXT("Sounds")) || Field.Prop->Type != EUSType::Array
-					|| !Field.Prop->Inner || Field.Prop->Inner->Type != EUSType::Object) return 0.f;
-				const auto* Items = Field.Ptr<FUSScriptArray>(Sound);
-				Sound = Items && Items->Num && Items->Data ? *reinterpret_cast<FUSObject**>(Items->Data) : nullptr;
+				const USoundBase* Group = ArenaRuntimeContent::LoadSoundByObjectPath(Sound->GetPathName());
+				return Group ? FMath::Max(0.f, Group->GetDuration()) / Rate : 0.f;
 			}
 			else if (Sound->IsA(TEXT("ProceduralSound")))
 			{
@@ -1368,13 +1579,20 @@ namespace USEngineNatives
 		US_RESULT(float) = SoundDuration(Sound);
 	}
 
+	/** A float of Engine.Actor. */
+	float GetActorFloat(const FUSObject* Self, const TCHAR* Name)
+	{
+		const FUSProperty* P = Self && Self->Data ? Self->FindProperty(FName(Name)) : nullptr;
+		return P && P->Type == EUSType::Float ? *reinterpret_cast<const float*>(Self->Data + P->Offset) : 0.f;
+	}
+
 	US_NATIVE(PlaySound)
 	{
 		USP_GET_OBJECT(Sound);
 		USP_GET_BYTE_OPTX(Slot, 0);
-		USP_GET_FLOAT_OPTX(Volume, 1.f);
+		USP_GET_FLOAT_OPTX(Volume, GetActorFloat(Self, TEXT("TransientSoundVolume")));
 		USP_GET_UBOOL_OPTX(bNoOverride, false);
-		USP_GET_FLOAT_OPTX(Radius, 0.f);
+		USP_GET_FLOAT_OPTX(Radius, GetActorFloat(Self, TEXT("TransientSoundRadius")));
 		USP_GET_FLOAT_OPTX(Pitch, 1.f);
 		USP_GET_UBOOL_OPTX(bAttenuate, true);
 		USP_FINISH;
@@ -1402,30 +1620,98 @@ namespace USEngineNatives
 			{
 				Self->World->GetPresentationLocation(Self, L);
 			}
-			UGameplayStatics::PlaySoundAtLocation(World, S, L, FMath::Clamp(Volume, 0.f, 2.f), FMath::Clamp(Pitch, 0.25f, 4.f));
+			ArenaSounds::Play(World, S, L, Volume, Radius, Pitch, Self->World && Self->World->HearsAllUpClose(), { USActors::GetVoice(*Self), ArenaSounds::ESlot(Slot), bNoOverride });
+		}
+	}
+
+	// ---- Projector: what it throws onto the level (UArenaProjectorSubsystem) ----
+
+	/** The marks of projectors that have not let go of them. */
+	TMap<const FUSObject*, TPair<TWeakObjectPtr<UArenaProjectorSubsystem>, int32>>& ProjectorMarks()
+	{
+		static TMap<const FUSObject*, TPair<TWeakObjectPtr<UArenaProjectorSubsystem>, int32>> Marks;
+		return Marks;
+	}
+
+	void DropProjectorMark(const FUSObject* Projector)
+	{
+		TPair<TWeakObjectPtr<UArenaProjectorSubsystem>, int32> Mark;
+		if (ProjectorMarks().RemoveAndCopyValue(Projector, Mark) && Mark.Key.IsValid())
+		{
+			Mark.Key->RemoveMark(Mark.Value);
+		}
+	}
+
+	template <typename T>
+	T GetValue(const FUSObject* O, const TCHAR* Name, const T& Default)
+	{
+		const FUSProperty* P = O && O->Data ? O->FindProperty(FName(Name)) : nullptr;
+		return P && P->ElementSize >= int32(sizeof(T)) ? *reinterpret_cast<const T*>(O->Data + P->Offset) : Default;
+	}
+
+	US_NATIVE(AttachProjector)
+	{
+		USP_GET_FLOAT_OPTX(FadeInTime, 0.f);
+		USP_FINISH;
+		DropProjectorMark(Self);
+		UWorld* World = UW(Self);
+		UArenaProjectorSubsystem* Projectors = World ? UArenaProjectorSubsystem::Get(World) : nullptr;
+		const FUSObject* Texture = GetValue<FUSObject*>(Self, TEXT("ProjTexture"), nullptr);
+		if (!Projectors || !Texture)
+		{
+			return;
+		}
+		const auto Flag = [Self](const TCHAR* Name) { return GetValue<uint32>(Self, Name, 0u) != 0; };
+		FArenaMark Mark;
+		Mark.Texture = Texture->GetPathName();
+		UE2NetModContent::EnsureConverted(Mark.Texture, FString()); // (a mod's own)
+		if (const FUSObject* Gradient = Flag(TEXT("bGradient")) ? GetValue<FUSObject*>(Self, TEXT("GradientTexture"), nullptr) : nullptr)
+		{
+			Mark.Gradient = Gradient->GetPathName();
+		}
+		Mark.Frame = FTransform(USUnits::FromUE2(USProps().Rotation.Get<FUSRotator>(Self)), USUnits::FromUE2(Loc(Self)));
+		Mark.DrawScale = GetValue<float>(Self, TEXT("DrawScale"), 1.f);
+		Mark.Fov = GetValue<int32>(Self, TEXT("FOV"), 0);
+		Mark.Trace = GetValue<int32>(Self, TEXT("MaxTraceDistance"), 1000);
+		Mark.FrameOp = GetValue<uint8>(Self, TEXT("FrameBufferBlendingOp"), 1);
+		Mark.MaterialOp = GetValue<uint8>(Self, TEXT("MaterialBlendingOp"), 0);
+		Mark.bBsp = Flag(TEXT("bProjectBSP"));
+		Mark.bTerrain = Flag(TEXT("bProjectTerrain"));
+		Mark.bMeshes = Flag(TEXT("bProjectStaticMesh"));
+		Mark.bClipBsp = Flag(TEXT("bClipBSP"));
+		Mark.bClipMeshes = Flag(TEXT("bClipStaticMesh"));
+		Mark.bOnUnlit = Flag(TEXT("bProjectOnUnlit"));
+		Mark.bOnAlpha = Flag(TEXT("bProjectOnAlpha"));
+		Mark.bBackfaces = Flag(TEXT("bProjectOnBackfaces"));
+		Mark.bDynamicAttach = Flag(TEXT("bDynamicAttach"));
+		Mark.bWholeMeshes = !Flag(TEXT("bStatic"));
+		Mark.ProjectTag = GetValue<FName>(Self, TEXT("ProjectTag"), NAME_None);
+		Mark.FadeIn = FadeInTime;
+		if (const int32 Id = Projectors->AddMark(Mark))
+		{
+			ProjectorMarks().Add(Self, { Projectors, Id });
+		}
+	}
+
+	US_NATIVE(DetachProjector)
+	{
+		USP_GET_UBOOL_OPTX(bForce, false);
+		USP_FINISH;
+		DropProjectorMark(Self);
+	}
+
+	US_NATIVE(AbandonProjector)
+	{
+		USP_GET_FLOAT_OPTX(Lifetime, 0.f);
+		USP_FINISH;
+		TPair<TWeakObjectPtr<UArenaProjectorSubsystem>, int32> Mark;
+		if (ProjectorMarks().RemoveAndCopyValue(Self, Mark) && Mark.Key.IsValid())
+		{
+			Mark.Key->LeaveMark(Mark.Value, Lifetime);
 		}
 	}
 
 	// ---- presentation (props script reads back; drawn by whatever shows the actor) ----
-	FUSProperty* ActorProp(const TCHAR* Name)
-	{
-		FUSClass* A = FUSRuntime::Get().ActorClass;
-		return A ? A->FindPropertyByName(FName(Name)) : nullptr;
-	}
-	template <typename T>
-	void SetActorValue(FUSObject* Self, const TCHAR* Name, const T& V)
-	{
-		static TMap<FName, FUSProperty*> Cache;
-		FUSProperty*& P = Cache.FindOrAdd(FName(Name));
-		if (!P)
-		{
-			P = ActorProp(Name);
-		}
-		if (P && Self && Self->Data && (Self->Flags & USF_Actor) && P->ElementSize >= int32(sizeof(T)))
-		{
-			*reinterpret_cast<T*>(Self->Data + P->Offset) = V;
-		}
-	}
 	US_NATIVE(SetDrawType)
 	{
 		USP_GET_BYTE(NewType);
@@ -1473,7 +1759,7 @@ namespace USEngineNatives
 		Attachment = Live(Attachment);
 		if (Attachment && (Attachment->Flags & USF_Actor) && Self)
 		{
-			USProps().Base.Set<FUSObject*>(Attachment, Self);
+			SetActorBase(Attachment, Self);
 			SetActorValue<FName>(Attachment, TEXT("AttachmentBone"), BoneName);
 		}
 		US_RESULT(uint32) = Attachment ? 1u : 0u;
@@ -1486,7 +1772,7 @@ namespace USEngineNatives
 		const bool bOurs = Attachment && USProps().Base.Get<FUSObject*>(Attachment) == Self;
 		if (bOurs)
 		{
-			USProps().Base.Set<FUSObject*>(Attachment, nullptr);
+			SetActorBase(Attachment, nullptr);
 			SetActorValue<FName>(Attachment, TEXT("AttachmentBone"), NAME_None);
 		}
 		US_RESULT(uint32) = bOurs ? 1u : 0u;
@@ -1527,6 +1813,37 @@ namespace USEngineNatives
 		USP_FINISH;
 		US_RESULT(FUSRotator) = USUnits::ToUE2(BoneTransform(Self, BoneName).Rotator());
 	}
+	/**
+	 * Of the bones with names of their own (attach aliases) the one that is nearest to a ray, which starts at Place and goes on without an
+	 * end; without a direction the nearest to that place. The distance it reports is always 0. (Measured, all of it.)
+	 */
+	US_NATIVE(GetClosestBone)
+	{
+		USP_GET_VECTOR(Place);
+		USP_GET_VECTOR(Ray);
+		USP_GET_FLOAT_REF(Distance);
+		USP_GET_NAME_OPTX(BiasBone, NAME_None);
+		USP_GET_FLOAT_OPTX(BiasDistance, 0.f);
+		USP_FINISH;
+		*Distance = 0.f;
+		TArray<TPair<FName, FVector>> Bones;
+		FName Nearest;
+		if (Self && Self->World && Self->World->GetPresentationBones(Self, Bones))
+		{
+			const FVector From = USUnits::FromUE2(Place), Dir = FVector(Ray.X, Ray.Y, Ray.Z).GetSafeNormal();
+			double Best = UE_BIG_NUMBER;
+			for (const TPair<FName, FVector>& Bone : Bones)
+			{
+				const FVector To = Bone.Value - From;
+				if (const double Off = (To - FMath::Max(To | Dir, 0.0) * Dir).SizeSquared(); Off < Best)
+				{
+					Best = Off;
+					Nearest = Bone.Key;
+				}
+			}
+		}
+		US_RESULT(FName) = Nearest;
+	}
 	US_NATIVE(HasAnim)
 	{
 		USP_GET_NAME(Sequence);
@@ -1536,11 +1853,45 @@ namespace USEngineNatives
 	US_NATIVE(EmitterKill)
 	{
 		USP_FINISH;
-		// Emitter.Kill: no new particles, the emitter goes when they are done (its native body lets them finish)
 		if (Self && Self->World)
 		{
-			Self->World->DestroyActor(Self);
+			Self->World->KillEmitter(Self);
 		}
+	}
+
+	/** On a ParticleEmitter: the calls come from its actor's script (Emitter.SpawnParticle, Trigger, Reset), which knows whose it is. */
+	void CallParticles(FUSObject* Self, const FUSObject* Emitter, USPresentation::FEmitterCall::EKind Kind, int32 Num = 0)
+	{
+		FUSProperty* P = Emitter && Emitter->Data && (Emitter->Flags & USF_Actor) ? Emitter->FindProperty(TEXT("Emitters")) : nullptr;
+		if (!P || P->Type != EUSType::Array || !P->Inner || P->Inner->Type != EUSType::Object)
+		{
+			return;
+		}
+		const FUSScriptArray& All = *reinterpret_cast<const FUSScriptArray*>(Emitter->Data + P->Offset);
+		for (int32 i = 0; i < All.Num && All.Data; ++i)
+		{
+			if (*reinterpret_cast<FUSObject* const*>(All.Data + i * P->Inner->ElementSize) == Self)
+			{
+				USPresentation::AddCall(Emitter, { Kind, i, Num });
+				return;
+			}
+		}
+	}
+	US_NATIVE(ParticlesSpawn)
+	{
+		USP_GET_INT(Amount);
+		USP_FINISH;
+		CallParticles(Self, Stack.Object, USPresentation::FEmitterCall::EKind::Spawn, Amount);
+	}
+	US_NATIVE(ParticlesTrigger)
+	{
+		USP_FINISH;
+		CallParticles(Self, Stack.Object, USPresentation::FEmitterCall::EKind::Trigger);
+	}
+	US_NATIVE(ParticlesReset)
+	{
+		USP_FINISH;
+		CallParticles(Self, Stack.Object, USPresentation::FEmitterCall::EKind::Reset);
 	}
 
 	US_NATIVE(PlayAnim)
@@ -1552,7 +1903,7 @@ namespace USEngineNatives
 		USP_FINISH;
 		if (Channel == 0)
 		{
-			USPresentation::SetAnim(Self, Sequence, Rate, false, false);
+			USPresentation::SetAnim(Self, Sequence, Rate, TweenTime, false, false);
 		}
 		US_RESULT(uint32) = 1u;
 	}
@@ -1565,7 +1916,7 @@ namespace USEngineNatives
 		USP_FINISH;
 		if (Channel == 0)
 		{
-			USPresentation::SetAnim(Self, Sequence, Rate, true, false);
+			USPresentation::SetAnim(Self, Sequence, Rate, TweenTime, true, false);
 		}
 		US_RESULT(uint32) = 1u;
 	}
@@ -1574,7 +1925,47 @@ namespace USEngineNatives
 		USP_GET_UBOOL_OPTX(bClearAllButBase, false);
 		USP_FINISH;
 		const USPresentation::FAnim* A = USPresentation::FindAnim(Self);
-		USPresentation::SetAnim(Self, A ? A->Sequence : NAME_None, 0.f, false, true);
+		USPresentation::SetAnim(Self, A ? A->Sequence : NAME_None, 0.f, 0.f, false, true);
+	}
+	/** Time: a share of the sequence, or with UnitFlag 1 the number of a frame. */
+	US_NATIVE(SetAnimFrame)
+	{
+		USP_GET_FLOAT(Time);
+		USP_GET_INT_OPTX(Channel, 0);
+		USP_GET_INT_OPTX(UnitFlag, 0);
+		USP_FINISH;
+		if (Channel == 0)
+		{
+			USPresentation::SetAnimFrame(Self, Time, UnitFlag == 1);
+		}
+	}
+	/** (Nothing is known of an actor that nobody shows.) */
+	US_NATIVE(IsAnimating)
+	{
+		USP_GET_INT_OPTX(Channel, 0);
+		USP_FINISH;
+		US_RESULT(uint32) = Channel == 0 && USPresentation::IsAnimating(Self) ? 1u : 0u;
+	}
+	/** So long the actions of a filmed scene take. */
+	US_NATIVE(GetTotalSceneTime)
+	{
+		USP_FINISH;
+		float Seconds = 0.f;
+		for (const FUSObject* Action : USValues::ReadObjects(Self, FName(TEXT("Actions"))))
+		{
+			Seconds += USValues::Read<float>(Action, TEXT("Duration"));
+		}
+		US_RESULT(float) = Seconds;
+	}
+	/** (Space: all of UT2004's code turns bones in their own frame, 0.) */
+	US_NATIVE(SetBoneRotation)
+	{
+		USP_GET_NAME(BoneName);
+		USP_GET_ROTATOR_OPTX(BoneTurn, FUSRotator(0, 0, 0));
+		USP_GET_INT_OPTX(Space, 0);
+		USP_GET_FLOAT_OPTX(Alpha, 1.f);
+		USP_FINISH;
+		USPresentation::TurnBone(Self, BoneName, FQuat::Slerp(FQuat::Identity, USUnits::FromUE2(BoneTurn).Quaternion(), FMath::Clamp(double(Alpha), 0.0, 1.0)));
 	}
 
 	// ---- StreamBase (music player paths) ----
@@ -1591,16 +1982,52 @@ namespace USEngineNatives
 	// ---- presentation (no visual effect for script actors yet): consume parameters quietly ----
 	US_NATIVE(Quiet) { USSkipNativeParms(Stack); }
 	US_NATIVE(ReturnFalse) { USSkipNativeParms(Stack); if (Result) { US_RESULT(uint32) = 0; } }
+	/** Any player sees it: it has been drawn a moment ago. */
+	US_NATIVE(PlayerCanSeeMe)
+	{
+		USP_FINISH;
+		const FUSEngineProps& P = USProps();
+		FUSObject* Level = P.Level.Get<FUSObject*>(Self);
+		US_RESULT(uint32) = Level && P.TimeSeconds.Get<float>(Level) - USValues::Read<float>(Self, TEXT("LastRenderTime"), -1000.f) < 0.5f ? 1u : 0u;
+	}
 	US_NATIVE(SetBoneScale)
 	{
 		USP_GET_INT(Slot);
 		USP_GET_FLOAT_OPTX(Scale, 1.f);
 		USP_GET_NAME_OPTX(Bone, NAME_None);
 		USP_FINISH;
-		if (Bone == FName(TEXT("head")))
+		if (Bone == FName(TEXT("head")) && Scale > 0.f)
 		{
 			USProps().HeadScale.Set<float>(Self, Scale);
 		}
+		else if (Self->World)
+		{
+			Self->World->SetPresentationBoneScale(Self, Bone, Scale);
+		}
+	}
+
+	/**
+	 * ONSWeapon.LimitPitch(Pitch, ForwardRotation, WeaponYaw): how far up and down one can look with a gun, on a vehicle that is turned like
+	 * that. Both limits, PitchUpLimit and PitchDownLimit, move by -Roll sin(a) + Pitch (1 + cos(a) - sin(a)) / 2, where a is the yaw at which
+	 * the gun stands now (CurrentAim: with a slow turret they follow the view later), or the given one. (Measured on a slope, in eight
+	 * directions each, with five kinds of seats; what is left over is less than a twentieth of a degree.)
+	 */
+	US_NATIVE(LimitPitch)
+	{
+		USP_GET_INT(Pitch);
+		USP_GET_ROTATOR(Forward);
+		USP_GET_INT_OPTX(WeaponYaw, USValues::Read<FUSRotator>(Self, TEXT("CurrentAim"), FUSRotator()).Yaw);
+		USP_FINISH;
+		const auto Signed = [](int32 V) { return int32(int16(V & 65535)); };
+		const int32 Up = USValues::Read<int32>(Self, TEXT("PitchUpLimit"), 0), Down = USValues::Read<int32>(Self, TEXT("PitchDownLimit"), 0);
+		int32 Now = Signed(Pitch);
+		if (Down - Up < 65536 && Down > Up)
+		{
+			const double A = Signed(WeaponYaw) * UE_DOUBLE_PI / 32768.0;
+			const double Tilt = -Signed(Forward.Roll) * FMath::Sin(A) + Signed(Forward.Pitch) * (1.0 + FMath::Cos(A) - FMath::Sin(A)) / 2.0;
+			Now = FMath::Clamp(Now, FMath::Min(Down - 65536 + int32(Tilt), Up + int32(Tilt)), Up + int32(Tilt));
+		}
+		US_RESULT(int32) = Now & 65535;
 	}
 }
 
@@ -1630,12 +2057,19 @@ void USNatives::RegisterEngine()
 		{ TEXT("Actor"), TEXT("SetCollision"), &SetCollision }, { TEXT("Actor"), TEXT("SetCollisionSize"), &SetCollisionSize },
 		{ TEXT("Actor"), TEXT("SetDrawScale"), &SetDrawScale },
 		{ TEXT("Actor"), TEXT("Trace"), &Trace }, { TEXT("Actor"), TEXT("FastTrace"), &FastTrace },
+		{ TEXT("Actor"), TEXT("TraceThisActor"), &TraceThisActor },
+		// (damage is the business of the game itself, not of the code that runs for its looks)
+		{ TEXT("Projectile"), TEXT("HurtRadius"), &Quiet },
+		{ TEXT("Projector"), TEXT("AttachProjector"), &AttachProjector }, { TEXT("Projector"), TEXT("DetachProjector"), &DetachProjector },
+		{ TEXT("Projector"), TEXT("AbandonProjector"), &AbandonProjector },
+		{ TEXT("Projector"), TEXT("AttachActor"), &Quiet }, { TEXT("Projector"), TEXT("DetachActor"), &Quiet },
 		{ TEXT("Actor"), TEXT("AllActors"), &AllActors }, { TEXT("Actor"), TEXT("DynamicActors"), &DynamicActors },
 		{ TEXT("Actor"), TEXT("ChildActors"), &ChildActors }, { TEXT("Actor"), TEXT("BasedActors"), &BasedActors },
 		{ TEXT("Actor"), TEXT("TouchingActors"), &TouchingActors }, { TEXT("Actor"), TEXT("RadiusActors"), &RadiusActors },
 		{ TEXT("Actor"), TEXT("VisibleActors"), &VisibleActors }, { TEXT("Actor"), TEXT("VisibleCollidingActors"), &VisibleCollidingActors },
 		{ TEXT("Actor"), TEXT("CollidingActors"), &CollidingActors }, { TEXT("ZoneInfo"), TEXT("ZoneActors"), &ZoneActors },
 		{ TEXT("Controller"), TEXT("AddController"), &AddController }, { TEXT("Controller"), TEXT("RemoveController"), &RemoveController },
+		{ TEXT("Actor"), TEXT("AllControllers"), &AllControllers }, { TEXT("SceneManager"), TEXT("GetTotalSceneTime"), &GetTotalSceneTime },
 		{ TEXT("Controller"), TEXT("LineOfSightTo"), &LineOfSightTo }, { TEXT("Controller"), TEXT("MoveTo"), &LatentMoveDone },
 		{ TEXT("Controller"), TEXT("MoveToward"), &LatentMoveDone }, { TEXT("Controller"), TEXT("FinishRotation"), &LatentMoveDone },
 		{ TEXT("Controller"), TEXT("WaitForLanding"), &LatentMoveDone },
@@ -1647,9 +2081,12 @@ void USNatives::RegisterEngine()
 		{ TEXT("Actor"), TEXT("GetCacheEntry"), &GetCacheEntry },
 		{ TEXT("Actor"), TEXT("Add_ColorColor"), &Add_ColorColor }, { TEXT("Actor"), TEXT("Subtract_ColorColor"), &Subtract_ColorColor },
 		{ TEXT("Actor"), TEXT("Multiply_ColorFloat"), &Multiply_ColorFloat }, { TEXT("Actor"), TEXT("Multiply_FloatColor"), &Multiply_FloatColor },
-		{ TEXT("Actor"), TEXT("SetBoneScale"), &SetBoneScale },
+		{ TEXT("Actor"), TEXT("SetBoneScale"), &SetBoneScale }, { TEXT("ONSWeapon"), TEXT("LimitPitch"), &LimitPitch },
 		{ TEXT("Actor"), TEXT("GetBoneCoords"), &GetBoneCoords }, { TEXT("Actor"), TEXT("GetBoneRotation"), &GetBoneRotation },
+		{ TEXT("Actor"), TEXT("GetClosestBone"), &GetClosestBone },
 		{ TEXT("Emitter"), TEXT("Kill"), &EmitterKill }, { TEXT("Actor"), TEXT("KSetStayUprightParams"), &Quiet },
+		{ TEXT("ParticleEmitter"), TEXT("SpawnParticle"), &ParticlesSpawn }, { TEXT("ParticleEmitter"), TEXT("Trigger"), &ParticlesTrigger },
+		{ TEXT("ParticleEmitter"), TEXT("Reset"), &ParticlesReset },
 		{ TEXT("Actor"), TEXT("KSetStayUpright"), &Quiet },
 		// (the pose is our native pawn's: xPawn.AssignInitialPose's BoneRefresh after its bone setup does nothing here)
 		{ TEXT("Actor"), TEXT("BoneRefresh"), &Quiet },
@@ -1657,16 +2094,17 @@ void USNatives::RegisterEngine()
 		{ TEXT("Actor"), TEXT("GetSoundDuration"), &GetSoundDuration },
 		{ TEXT("Actor"), TEXT("PlaySound"), &PlaySound }, { TEXT("Actor"), TEXT("PlayOwnedSound"), &PlaySound }, { TEXT("Actor"), TEXT("DemoPlaySound"), &Quiet },
 		{ TEXT("Actor"), TEXT("MakeNoise"), &Quiet }, { TEXT("Actor"), TEXT("PlayAnim"), &PlayAnim }, { TEXT("Actor"), TEXT("LoopAnim"), &LoopAnim },
-		{ TEXT("Actor"), TEXT("TweenAnim"), &ReturnFalse }, { TEXT("Actor"), TEXT("IsAnimating"), &ReturnFalse }, { TEXT("Actor"), TEXT("HasAnim"), &HasAnim },
+		{ TEXT("Actor"), TEXT("TweenAnim"), &ReturnFalse }, { TEXT("Actor"), TEXT("IsAnimating"), &IsAnimating }, { TEXT("Actor"), TEXT("HasAnim"), &HasAnim },
+		{ TEXT("Actor"), TEXT("SetAnimFrame"), &SetAnimFrame },
 		{ TEXT("Actor"), TEXT("StopAnimating"), &StopAnimating }, { TEXT("Actor"), TEXT("AnimBlendParams"), &Quiet }, { TEXT("Actor"), TEXT("AnimBlendToAlpha"), &Quiet },
 		{ TEXT("Actor"), TEXT("SetDrawType"), &SetDrawType }, { TEXT("Actor"), TEXT("SetStaticMesh"), &SetStaticMesh }, { TEXT("Actor"), TEXT("LinkMesh"), &LinkMesh },
-		{ TEXT("Actor"), TEXT("LinkSkelAnim"), &Quiet }, { TEXT("Actor"), TEXT("SetDrawScale3D"), &SetDrawScale3D }, { TEXT("Actor"), TEXT("SetBoneRotation"), &Quiet },
+		{ TEXT("Actor"), TEXT("LinkSkelAnim"), &Quiet }, { TEXT("Actor"), TEXT("SetDrawScale3D"), &SetDrawScale3D }, { TEXT("Actor"), TEXT("SetBoneRotation"), &SetBoneRotation },
 		{ TEXT("Actor"), TEXT("SetBoneDirection"), &Quiet }, { TEXT("Actor"), TEXT("SetBoneLocation"), &Quiet }, { TEXT("Actor"), TEXT("Clock"), &Quiet },
 		{ TEXT("Actor"), TEXT("UnClock"), &Quiet }, { TEXT("Actor"), TEXT("DrawDebugLine"), &Quiet }, { TEXT("Actor"), TEXT("DrawDebugSphere"), &Quiet },
 		{ TEXT("Actor"), TEXT("DrawStayingDebugLine"), &Quiet }, { TEXT("Actor"), TEXT("ClearStayingDebugLines"), &Quiet },
 		{ TEXT("Actor"), TEXT("KAddImpulse"), &Quiet }, { TEXT("Actor"), TEXT("KWake"), &Quiet }, { TEXT("Actor"), TEXT("StopAllMusic"), &Quiet },
 		{ TEXT("Actor"), TEXT("PlayFeedbackEffect"), &Quiet }, { TEXT("Actor"), TEXT("StopFeedbackEffect"), &Quiet },
-		{ TEXT("Actor"), TEXT("PlayerCanSeeMe"), &ReturnFalse }, { TEXT("Actor"), TEXT("AttachToBone"), &AttachToBone },
+		{ TEXT("Actor"), TEXT("PlayerCanSeeMe"), &PlayerCanSeeMe }, { TEXT("Actor"), TEXT("AttachToBone"), &AttachToBone },
 		{ TEXT("Actor"), TEXT("DetachFromBone"), &DetachFromBone }, { TEXT("Actor"), TEXT("AutonomousPhysics"), &Quiet }, { TEXT("Actor"), TEXT("MoveSmooth"), &ReturnFalse },
 		{ TEXT("Actor"), TEXT("SetRelativeLocation"), &SetRelativeLocation }, { TEXT("Actor"), TEXT("SetRelativeRotation"), &SetRelativeRotation },
 		{ TEXT("Actor"), TEXT("AddToPackageMap"), &Quiet }, { TEXT("Actor"), TEXT("ResetStaticFilterState"), &Quiet },
@@ -1693,6 +2131,16 @@ namespace USPresentationLocal
 		static TMap<const FUSObject*, USPresentation::FAnim> M;
 		return M;
 	}
+	TMap<const FUSObject*, TMap<FName, FQuat>>& Turns()
+	{
+		static TMap<const FUSObject*, TMap<FName, FQuat>> M;
+		return M;
+	}
+	TMap<const FUSObject*, TArray<USPresentation::FEmitterCall>>& Calls()
+	{
+		static TMap<const FUSObject*, TArray<USPresentation::FEmitterCall>> M;
+		return M;
+	}
 }
 
 const USPresentation::FAnim* USPresentation::FindAnim(const FUSObject* Actor)
@@ -1700,7 +2148,7 @@ const USPresentation::FAnim* USPresentation::FindAnim(const FUSObject* Actor)
 	return USPresentationLocal::Anims().Find(Actor);
 }
 
-void USPresentation::SetAnim(const FUSObject* Actor, FName Sequence, float Rate, bool bLoop, bool bStopped)
+void USPresentation::SetAnim(const FUSObject* Actor, FName Sequence, float Rate, float Tween, bool bLoop, bool bStopped)
 {
 	if (!Actor)
 	{
@@ -1709,14 +2157,71 @@ void USPresentation::SetAnim(const FUSObject* Actor, FName Sequence, float Rate,
 	FAnim& A = USPresentationLocal::Anims().FindOrAdd(Actor);
 	A.Sequence = Sequence;
 	A.Rate = Rate;
+	A.Tween = Tween;
 	A.bLoop = bLoop;
 	A.bStopped = bStopped;
+	A.bPlaying = A.bFollowed && !bStopped && Rate > 0.f;
 	++A.Serial;
+}
+
+void USPresentation::SetAnimFrame(const FUSObject* Actor, float Frame, bool bIsNumber)
+{
+	if (FAnim* A = USPresentationLocal::Anims().Find(Actor))
+	{
+		A->Frame = Frame;
+		A->bFrameIsNumber = bIsNumber;
+		++A->FrameSerial;
+	}
+}
+
+void USPresentation::FollowAnim(const FUSObject& Actor, bool bPlaying)
+{
+	FAnim& A = USPresentationLocal::Anims().FindOrAdd(&Actor);
+	A.bFollowed = true;
+	A.bPlaying = bPlaying;
+}
+
+bool USPresentation::IsAnimating(const FUSObject* Actor)
+{
+	const FAnim* A = USPresentationLocal::Anims().Find(Actor);
+	return A && A->bPlaying;
+}
+
+const TMap<FName, FQuat>* USPresentation::FindTurns(const FUSObject* Actor)
+{
+	return USPresentationLocal::Turns().Find(Actor);
+}
+
+void USPresentation::TurnBone(const FUSObject* Actor, FName Bone, const FQuat& Turn)
+{
+	if (Actor && !Bone.IsNone())
+	{
+		USPresentationLocal::Turns().FindOrAdd(Actor).Add(Bone, Turn);
+	}
+}
+
+void USPresentation::AddCall(const FUSObject* Emitter, const FEmitterCall& Call)
+{
+	TArray<FEmitterCall>& Calls = USPresentationLocal::Calls().FindOrAdd(Emitter);
+	if (Calls.Num() < 256) // (nobody may take them)
+	{
+		Calls.Add(Call);
+	}
+}
+
+TArray<USPresentation::FEmitterCall> USPresentation::TakeCalls(const FUSObject* Emitter)
+{
+	TArray<FEmitterCall> Calls;
+	USPresentationLocal::Calls().RemoveAndCopyValue(Emitter, Calls);
+	return Calls;
 }
 
 void USPresentation::Forget(const FUSObject* Actor)
 {
 	USPresentationLocal::Anims().Remove(Actor);
+	USPresentationLocal::Turns().Remove(Actor);
+	USPresentationLocal::Calls().Remove(Actor);
+	USEngineNatives::DropProjectorMark(Actor);
 }
 
 #endif // OPENUT2K4_USCRIPT_ENABLED
