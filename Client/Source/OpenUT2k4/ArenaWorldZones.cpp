@@ -9,6 +9,7 @@
 #include "ArenaMover.h"
 #include "ArenaProjectile.h"
 #include "ArenaRuntimeContent.h"
+#include "ArenaScriptEffects.h"
 #include "ArenaSounds.h"
 #include "Camera/CameraActor.h"
 #include "Camera/PlayerCameraManager.h"
@@ -198,9 +199,9 @@ bool FArenaBrushShape::Load(const TSharedPtr<FJsonObject>& Marker)
 	return true;
 }
 
-bool FArenaBrushShape::Encompasses(const FVector& Point, float Radius) const
+bool FArenaBrushShape::Reaches(const FVector& Point, const FVector& Extent, bool bRound) const
 {
-	if (!IsValid() || !Bounds.ExpandBy(Radius + 1.f).IsInside(Point))
+	if (!IsValid() || !Bounds.ExpandBy(Extent + FVector(1.0)).IsInside(Point))
 	{
 		return false;
 	}
@@ -208,8 +209,8 @@ bool FArenaBrushShape::Encompasses(const FVector& Point, float Radius) const
 	int32 Guard = 0;
 	while (Planes.IsValidIndex(i) && Guard++ < 4096)
 	{
-		const double D = Planes[i].PlaneDot(Point);
-		if (D > Radius)
+		const FPlane& Plane = Planes[i];
+		if (Plane.PlaneDot(Point) > (bRound ? Extent.X : FVector::DotProduct(FVector(Plane).GetAbs(), Extent)))
 		{
 			if (Front[i] < 0)
 			{
@@ -322,6 +323,7 @@ void AArenaZoneInfo::InitFromUE2(const FArenaUE2ActorDesc& Desc)
 	DistanceFogColor = P.Color(TEXT("DistanceFogColor"), DistanceFogColor);
 	DistanceFogStart = float(P.Num(TEXT("DistanceFogStart"), 3000.0) * ArenaUE2World::Scale);
 	DistanceFogEnd = float(P.Num(TEXT("DistanceFogEnd"), 8000.0) * ArenaUE2World::Scale);
+	DistanceFogBlendTime = float(P.Num(TEXT("DistanceFogBlendTime"), 1.0));
 	LocationName = P.Str(TEXT("LocationName"));
 	AmbientBrightness = uint8(P.Num(TEXT("AmbientBrightness"), 0));
 	AmbientHue = uint8(P.Num(TEXT("AmbientHue"), 0));
@@ -571,6 +573,7 @@ void AArenaPhysicsVolume::CausePainTo(AActor* Other)
 		}
 		FArenaHitInfo Info;
 		Info.WeaponName = GetDamageName();
+		Info.DamageType = DamageType;
 		ArenaDamage::ApplyDamage(Other, DamagePerSec, nullptr, this, Info);
 	}
 	else if (AArenaCharacter* C = Cast<AArenaCharacter>(Other))
@@ -738,6 +741,8 @@ void AArenaBlockingVolume::ApplyCollision()
 			Collision->SetCollisionResponseToChannel(ECC_WorldStatic, ECR_Block);
 		}
 		Collision->SetCollisionResponseToChannel(ECC_Vehicle, ECR_Block);
+		// (the boxes that scripts and cameras send out: ArenaDamage::TraceBox)
+		Collision->SetCollisionResponseToChannel(ECC_Camera, ECR_Block);
 	}
 	if (bBlockKarma)
 	{
@@ -907,17 +912,25 @@ bool UArenaWorldZoneSubsystem::IsBetween(const FVector& From, const FVector& To)
 	{
 		return true;
 	}
+	FHitResult Hit;
+	return MeetsTerrain(From, Until, Hit);
+}
+
+bool UArenaWorldZoneSubsystem::MeetsTerrain(const FVector& From, const FVector& To, FHitResult& OutHit) const
+{
+	bool bMet = false;
 	for (const TWeakObjectPtr<UPrimitiveComponent>& Part : Terrain)
 	{
 		FHitResult Hit;
 		UPrimitiveComponent* Comp = Part.Get();
-		if (Comp && FMath::LineBoxIntersection(Comp->Bounds.GetBox(), From, Until, Until - From)
-			&& Comp->LineTraceComponent(Hit, From, Until, FCollisionQueryParams(SCENE_QUERY_STAT(ArenaTerrainBetween), true)))
+		if (Comp && FMath::LineBoxIntersection(Comp->Bounds.GetBox(), From, To, To - From)
+			&& Comp->LineTraceComponent(Hit, From, To, FCollisionQueryParams(SCENE_QUERY_STAT(ArenaTerrain), true)) && (!bMet || Hit.Time < OutHit.Time))
 		{
-			return true;
+			OutHit = Hit;
+			bMet = true;
 		}
 	}
-	return false;
+	return bMet;
 }
 
 bool UArenaWorldZoneSubsystem::LoadBspTree(const FString& File, const TSharedPtr<FJsonObject>& TreeJson)
@@ -1123,6 +1136,20 @@ const AActor* UArenaWorldZoneSubsystem::TraceWater(const FVector& From, const FV
 	return First;
 }
 
+const AActor* UArenaWorldZoneSubsystem::GetWaterTouched(const FVector& Center, const FVector& Extent) const
+{
+	for (const TWeakObjectPtr<AArenaPhysicsVolume>& W : Volumes)
+	{
+		const AArenaPhysicsVolume* V = W.Get();
+		if (V && V->bWaterVolume && V->Shape.Touches(Center, Extent))
+		{
+			return V;
+		}
+	}
+	FVector Place, Normal;
+	return TraceWater(Center + FVector(0.0, 0.0, Extent.Z), Center - FVector(0.0, 0.0, Extent.Z), Place, Normal);
+}
+
 float UArenaWorldZoneSubsystem::GetGravityZAt(const FVector& Point) const
 {
 	if (AArenaPhysicsVolume* V = GetPhysicsVolumeAt(Point))
@@ -1141,12 +1168,24 @@ FVector UArenaWorldZoneSubsystem::GetGravityAt(const FVector& Point) const
 	return FVector(0.f, 0.f, GetWorld() ? GetWorld()->GetGravityZ() : UPhysicsSettings::Get()->DefaultGravityZ);
 }
 
+const UArenaWorldZoneSubsystem::FPlace* UArenaWorldZoneSubsystem::GetPlaceAt(const FVector& Point) const
+{
+	const FPlace* Best = nullptr;
+	for (const FPlace& Place : Places)
+	{
+		if ((!Best || Place.Priority > Best->Priority) && !Place.LocationName.IsEmpty() && Place.Shape.Encompasses(Point))
+		{
+			Best = &Place;
+		}
+	}
+	return Best;
+}
+
 FString UArenaWorldZoneSubsystem::GetLocationNameAt(const FVector& Point) const
 {
-	AArenaPhysicsVolume* V = GetPhysicsVolumeAt(Point);
-	if (V && !V->LocationName.IsEmpty())
+	if (const FPlace* const Place = GetPlaceAt(Point); Place && !Place->LocationName.Equals(TEXT("unspecified"), ESearchCase::IgnoreCase))
 	{
-		return V->LocationName;
+		return Place->LocationName;
 	}
 	AArenaZoneInfo* Z = GetZoneAt(Point);
 	return Z ? Z->LocationName : FString();
@@ -1384,6 +1423,13 @@ void UArenaWorldZoneSubsystem::UpdateActor(AActor* A, FTracked& T, float DeltaTi
 		}
 		else
 		{
+			// (Pawn.HeadVolumeChange)
+			const float Breath = T.UnderWaterTime > UnderWaterTime ? T.NextBreathDamage : UnderWaterTime - T.UnderWaterTime;
+			UArenaScriptEffects* Effects = T.bHeadInWater && !Char->IsDead() && Breath > 0.f && Breath < 8.f ? UArenaScriptEffects::Get(Char) : nullptr;
+			if (Effects)
+			{
+				Effects->Gasp(*Char, Breath);
+			}
 			T.UnderWaterTime = 0.f;
 			T.NextBreathDamage = 0.f;
 		}

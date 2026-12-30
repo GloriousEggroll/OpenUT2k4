@@ -158,6 +158,12 @@ struct FUSVector
 };
 static_assert(sizeof(FUSVector) == 12, "UE2 vector layout");
 
+/** A float cut to a whole number, as the processor does it: what doesn't fit, or is no number, is the least int. */
+inline int32 USToInt(float F)
+{
+	return F >= -2147483648.f && F < 2147483648.f ? int32(F) : MIN_int32;
+}
+
 struct FUSRotator
 {
 	int32 Pitch = 0, Yaw = 0, Roll = 0;
@@ -395,6 +401,10 @@ struct FUSFunction : FUSStruct
 	TArray<FUSProperty*> Parms;
 	/** Native implementation (FUNC_Native); null when missing. */
 	FUSNativeFunc Func = nullptr;
+	/** What our own games run in this script function's place (USRegisterBridgeOverrides); every other world runs the script. */
+	TUniquePtr<FUSFunction> InOwnGames;
+	/** Told when its script begins and when it is done (FArenaScriptCanvas::CoverScreen). */
+	void (*Around)(bool bBegins) = nullptr;
 	/** Inferred Context/Switch types; the token's size byte indexes this (255 = unknown). */
 	TArray<FUSExprType> ExprTypes;
 	bool bExprTypesDone = false;
@@ -422,6 +432,8 @@ struct FUSClass : FUSState
 	FName ConfigName;
 	/** Default property values (PropertiesSize bytes). */
 	TArray<uint8> Defaults;
+	/** Where the values it sets itself begin in its package's data (FUSLinker::ReadOwnDefaults). */
+	int64 DefaultsAt = -1;
 	FUSObject* DefaultObject = nullptr;
 	/** States visible in this class (own + inherited), by name. */
 	TMap<FName, FUSState*> StateMap;
@@ -551,6 +563,8 @@ namespace USVM
 	void ProcessState(FUSObject* Self, float DeltaSeconds);
 	/** GotoState (events BeginState/EndState). Returns false if the state does not exist. */
 	bool GotoState(FUSObject* Self, FName NewState, FName Label = NAME_None);
+	/** Says which state Self is in, without the state's events or code: for one whose states run elsewhere (our player's controller, on the server). */
+	void PutState(FUSObject* Self, FName State);
 	/** Finds a function in Self's current state then class ("virtual"). */
 	FUSFunction* FindFunction(const FUSObject* Self, FName Name, bool bGlobal = false);
 	/** Probe check (state ignores / disabled events). */

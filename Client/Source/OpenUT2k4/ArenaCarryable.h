@@ -41,6 +41,9 @@ public:
 	bool IsHome() const { return CarryState == EArenaCarryState::Home; }
 	bool IsCarried() const { return CarryState == EArenaCarryState::Carried; }
 	AArenaCharacter* GetCarrier() const { return Carrier; }
+	/** Who has it, or had it before it was dropped or thrown; whether they took it from its home. */
+	AController* GetLastCarrier() const { return LastHolder.Get(); }
+	bool WasTakenFromHome() const { return bTakenFromHome; }
 	/** Team that owns the object (-1 = neutral, e.g. the ball). */
 	int32 GetTeam() const { return Team; }
 	void SetTeam(int32 InTeam);
@@ -131,6 +134,8 @@ protected:
 	UStaticMeshComponent* AddModelPart(class UStaticMesh* Mesh, const FVector& Location, const FVector& SizeCm, class UMaterialInterface* Material, bool bShadow = true);
 
 	UPROPERTY() TObjectPtr<AArenaCharacter> Carrier;
+	TWeakObjectPtr<AController> LastHolder;
+	bool bTakenFromHome = false;
 	UPROPERTY() TArray<TObjectPtr<UStaticMeshComponent>> ModelParts;
 	EArenaCarryState CarryState = EArenaCarryState::Home;
 	int32 Team = -1;

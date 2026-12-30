@@ -54,6 +54,8 @@ public:
 	void DetachExportObject(const FUSObject* Obj);
 	/** Reads the export's saved properties (map actors) into an instance of its class. */
 	bool LoadInstanceProperties(int32 Ei, FUSObject* Obj, const TMap<int32, FUSObject*>* WorldExports = nullptr);
+	/** The default values a class sets itself, once more as its package has them (without ini files), over those in Data. */
+	bool ReadOwnDefaults(const FUSClass* C, uint8* Data);
 
 	/** Errors while loading (for diagnostics / CanRun). */
 	TArray<FString> Errors;
@@ -198,10 +200,17 @@ public:
 	/** Snapshot the mounted game package names for Object.AllPackageFiles. */
 	TArray<FString> GetPackageNames(const FString& FileExt, const FString& Prefix) const { return GameFiles.Names(FileExt, Prefix); }
 
-	enum class EConfigSource { Combined, System, User };
-	/** Combined lookups check script overrides and both game ini files. ini: and usr: select a single source. */
+	enum class EConfigSource { Combined, System, User, Defaults };
+	/**
+	 * Combined lookups check script overrides and both game ini files. ini: and usr: select a single source. Defaults: the files
+	 * the game came with (Default.ini, DefUser.ini).
+	 */
 	bool GetConfigValue(const FString& Section, const FString& Key, TArray<FString>& OutValues,
 		EConfigSource Source = EConfigSource::Combined);
+	/** The ini section of a class's config property: the class's own, a globalconfig one's that of the class declaring it. */
+	static FString GetConfigSection(const FUSClass* Class, const FUSProperty* P);
+	/** A config property's value from the ini files into an object's values (Data). False: it has none there. */
+	bool ImportConfig(const FUSProperty* P, const FString& Section, uint8* Data, EConfigSource Source = EConfigSource::Combined);
 	/** Resolve UE2 ini:Section.Key and usr:Section.Key references to game object names only. */
 	FString ResolveObjectName(const FString& Name);
 	/**
@@ -211,6 +220,11 @@ public:
 	 * property also in the class that declares it and in all that are derived from that one (measured).
 	 */
 	void SaveConfig(FUSClass* Class, const uint8* Data);
+	/**
+	 * Object.ResetConfig and StaticClearConfig (measured): the class's config values, or the one of that name, are again what they
+	 * were before anything was saved: what the ini files the game came with have, else what is compiled into the package.
+	 */
+	void ResetConfig(FUSClass* Class, const FString& Name = FString());
 	/** Our per-user ini (where SaveConfig writes). */
 	static FString UserConfigFile();
 	/** One value of our per-user ini (a mod's key bind ...): set, or removed when Value is empty. */
@@ -231,6 +245,8 @@ private:
 	struct FIniFile { TMap<FString, TMap<FString, TArray<FString>>> Sections; bool bLoaded = false; };
 	FIniFile* LoadIni(const FString& Path);
 	void WriteUserConfig(FIniFile* F);
+	/** Values of globalconfig properties (from Data) into every loaded class that has them. */
+	void ShareConfig(TConstArrayView<FUSProperty*> Properties, const uint8* Data);
 
 	FString GameDir;
 	bool bPreserveAllObjectsOutput = false;

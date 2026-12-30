@@ -67,9 +67,9 @@ namespace ArenaConverterVersions
 	 * became smaller; 17: the sky surfaces of levels without a sky zone are drawn; 18: lights
 	 * UnrealEd had not added to the colours of static meshes, the collision cylinders of pickups; 19: how far meshes and
 	 * pickups are seen, CullDistance; 20: the lights that reach each leaf of the BSP tree; 21: the tree nodes of see-through
-	 * BSP surfaces) and is exported again.
+	 * BSP surfaces; 22: the decoration layers of terrains: grass, bushes and stones) and is exported again.
 	 */
-	constexpr int32 MapSchemaVersion = 21;
+	constexpr int32 MapSchemaVersion = 22;
 
 	/**
 	 * "version" of <cache>/fonts/index.json (ArenaConvFonts.h). A cache whose fonts index is missing or older gets the

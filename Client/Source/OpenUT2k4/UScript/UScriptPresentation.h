@@ -42,10 +42,35 @@ namespace USPresentation
 	OPENUT2K4_API const TMap<FName, FQuat>* FindTurns(const FUSObject* Actor);
 	OPENUT2K4_API void TurnBone(const FUSObject* Actor, FName Bone, const FQuat& Turn);
 
+	/**
+	 * A body of several channels, that of a player: the script plays on them itself, and its engine does so too (ArenaPawnAnim.h). What
+	 * is said above is not for it: the natives ask it at once.
+	 */
+	class IBody
+	{
+	public:
+		virtual ~IBody() = default;
+		/** Actor.PlayAnim, LoopAnim, TweenAnim (Rate 0). False: it has no such sequence. */
+		virtual bool Play(int32 Channel, FName Sequence, float Rate, float Tween, bool bLoop) = 0;
+		/** Actor.StopAnimating. */
+		virtual void Stop(bool bAllButBase) = 0;
+		/** Actor.AnimBlendParams, AnimBlendToAlpha. */
+		virtual void Blend(int32 Channel, float Alpha, float InSeconds, float OutSeconds, FName Bone) = 0;
+		virtual void BlendTo(int32 Channel, float Alpha, float Seconds) = 0;
+		/** Actor.SetAnimFrame. */
+		virtual void SetFrame(int32 Channel, float Frame, bool bIsNumber) = 0;
+		virtual bool Has(FName Sequence) const = 0;
+		/** Actor.IsAnimating, GetAnimParams. */
+		virtual bool IsPlaying(int32 Channel) const = 0;
+		virtual void GetParams(int32 Channel, FName& OutSequence, float& OutFrame, float& OutRate) const = 0;
+	};
+	/** That of a pawn which one of the game's characters stands for (FUSWorld::GetPresentationActor). */
+	IBody* FindBody(FUSObject* Actor);
+
 	struct FEmitterCall
 	{
-		/** ParticleEmitter.SpawnParticle, Trigger, Reset; Emitter.Kill. */
-		enum class EKind : uint8 { Spawn, Trigger, Reset, Kill };
+		/** ParticleEmitter.SpawnParticle, Trigger, Reset; TrailEmitter.ResetTrail; Emitter.Kill. */
+		enum class EKind : uint8 { Spawn, Trigger, Reset, ResetTrail, Kill };
 		EKind Kind = EKind::Spawn;
 		/** Which of the actor's Emitters, and how many particles. */
 		int32 Index = 0, Num = 0;

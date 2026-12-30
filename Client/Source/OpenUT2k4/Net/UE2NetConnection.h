@@ -201,8 +201,8 @@ public:
 	int32 OpenFileChannel(const FGuid& Guid);
 	/** Closes a file channel we opened (cancels that download). */
 	void CloseFileChannel(int32 Channel);
-	/** Sends NETSPEED (bytes per second the server may send us, capped by its MaxClientRate). */
-	void SetNetSpeed(int32 BytesPerSecond);
+	/** Sends NETSPEED (bytes per second the server may send us, capped by its MaxClientRate). bKeep: it is the setting from now on. */
+	void SetNetSpeed(int32 BytesPerSecond, bool bKeep = false);
 
 	// ---- notifications for the game (step 3 builds the world from these) ----
 	TFunction<void()> OnWelcome;

@@ -2,6 +2,7 @@
 #include "ArenaBakedLight.h"
 #include "ArenaCharacter.h"
 #include "ArenaEmitters.h"
+#include "ArenaLinkFire.h"
 #include "ArenaMover.h"
 #include "ArenaScriptEffects.h"
 #include "ArenaUE2Effects.h"
@@ -51,14 +52,14 @@ FVector ArenaBeams::GetStart(const AArenaCharacter& Shooter, const FVector& End,
 	if (Shooter.IsViewedInFirstPerson())
 	{
 		const AArenaWeapon* Weapon = Shooter.GetCurrentWeapon();
-		return Weapon ? Weapon->GetEffectStart() : Shooter.GetActorLocation();
+		return Weapon ? Weapon->GetEffectStart() : Shooter.GetPlace();
 	}
 	const USkeletalMeshComponent* Gun = Shooter.GetThirdPersonWeapon();
 	if (FVector Tip; Gun && Gun->WasRecentlyRendered(1.f) && Shooter.GetThirdPersonMuzzle(Tip))
 	{
 		return Tip;
 	}
-	const FVector Here = Shooter.GetActorLocation();
+	const FVector Here = Shooter.GetPlace();
 	return Here + FVector(0.0, 0.0, bFromEyes ? Shooter.BaseEyeHeight : 0.0) + (End - Here).GetSafeNormal() * 25.0 * S;
 }
 
@@ -317,8 +318,7 @@ void AArenaLinkBeam::Tick(float DeltaSeconds)
 		Adjust(Now);
 	}
 
-	const FVector End = !Now.Linked ? Now.End : Now.Linked->GetActorLocation() - Way * 30.0 * S + FVector(0.0, 0.0, Holder && Now.Linked->IsA<AArenaCharacter>()
-		? CastChecked<AArenaCharacter>(Now.Linked)->BaseEyeHeight * 0.5 : 0.0);
+	const FVector End = !Now.Linked ? Now.End : FArenaLinkFire::GetHold(*Now.Linked) - Way * 30.0 * S;
 
 	// how far it swings: more with every move of the gun, less with time
 	const bool bLinks = Color > 0;

@@ -63,7 +63,6 @@ public:
 	/** Ids of adjustable rows, in display order. */
 	static const TArray<FName>& GetAdjustableSettingIds();
 	/** Id of the crosshair row (the HUD draws a preview next to it). */
-	static FName CrosshairSettingId() { return FName(TEXT("Crosshair")); }
 	/** Human readable label for an adjustable setting id. */
 	static FString GetSettingLabel(FName Id);
 	/** Current value as display text (e.g. "1.40", "On", "100", "85%"). */
@@ -152,7 +151,7 @@ public:
 	UPROPERTY(config) float Volume = 1.f;
 	/** Music volume 0..1, on top of the master volume (UArenaMusicSubsystem reads it every frame) */
 	UPROPERTY(config) float MusicVolume = 0.6f;
-	/** Crosshair choice: 0 = built-in, 1.. = crosshair textures (ArenaArtHUD::GetCrosshairName). */
+	/** The crosshair of versions that had one for all weapons, from 1 on; ArenaWeaponPrefs.h takes it over and sets this to 0. */
 	UPROPERTY(config) int32 Crosshair = 0;
 	/**
 	 * HUD.HudScale of UT2004 (1 = stock size): multiplies every HUD widget (ArenaHUDWidgets.h). The HUD already follows
@@ -180,6 +179,8 @@ public:
 	UPROPERTY(config) int32 ShadowDetail = 2;
 	UPROPERTY(config) int32 MeshDetail = 2;
 	UPROPERTY(config) int32 EffectsDetail = 2;
+	/** Grass, bushes and stones on terrains (UT2004's "Foliage"). */
+	UPROPERTY(config) bool bFoliage = true;
 
 	/** Fullscreen monitor: 0 = automatic (display at the desktop origin), 1.. = display (ArenaDisplay). */
 	UPROPERTY(config) int32 Monitor = 0;

@@ -41,20 +41,25 @@
  *                not with bDynamicAttach. Meshes without collision (bCollideActors False) are always left out.
  * Strength       BSP, terrain and the static meshes of the level get the cosine between their normal and the projector,
  *                nothing from behind; of a mesh the cosine at its corners, blended across each triangle. Meshes that move,
- *                and with bDynamicAttach or a DynamicProjector all meshes, get a steeper curve that depends on the view
- *                (UE2_FACING; within 6 % of UT2004's, which also depends on the turn of the projector a little).
- *                bProjectOnBackfaces: all of it, on BSP only in front.
+ *                all meshes under one that isn't bStatic, and with bDynamicAttach terrain as well get something else that
+ *                depends on where the camera looks: X / |(X, s, t)|, where X = the cosine and, with V = the normal + the
+ *                camera's direction and k = tan(FOV / 2), s = V | right + k (V | projector), t = V | up - k (V | projector)
+ *                (UE2_FACING). Seen from straight above the ground gets all of it. So a player's shadow on terrain is
+ *                darkest from above. bProjectOnBackfaces: all of it, on BSP only in front.
  * Not bStatic    (marks on walls, DynamicProjector): a static mesh that one of them touches is covered as a whole, behind the
  *                projector and beyond its end too. So the scorch mark on a wall also shows on the board that leans there, but
  *                not with bClipStaticMesh (bullet holes, slime).
- * Fading         bGradient with the default texture: linear, from 1 at the projector to 0 at MaxTraceDistance.
+ * Fading         bGradient: where the strength is the cosine linear, from 1 at the projector to 0 at MaxTraceDistance. Where
+ *                it depends on the camera by the alpha of GradientTexture, which with the default has 16 steps only: 1 at the
+ *                projector, then 14/15 from 1/20 of the way on ...
  * Coming, going  AttachProjector(FadeInTime): linear, in real time, whatever the speed of the game. AbandonProjector(Lifetime):
  *                linear during its last second, of game time.
  * Twice          a bLevelStatic projector is drawn two times (the same map with the flag taken away shows it once).
  * Order          on a see-through mesh right after it, onto everything seen there. One with bDisableSorting is drawn before the
  *                light on the level, which then shines on what is seen through it as well.
  * Shadows        ShadowProjector: FOV = atan((2 x bounds + 160) / LightDistance) in whole degrees, 5 units above the actor's
- *                place, black, linear fading; as a whole 1 - (distance from the camera / CullDistance)^2. Not with the own eyes,
+ *                place, black, with fading; as a whole 1 - (distance from the camera / CullDistance)^2, in steps of 18/255.
+ *                Not with the own eyes,
  *                and only of an actor that was in view during the last 4 seconds. The meshes with bActorShadows: the body and the weapon in its
  *                hands, not a vehicle's guns. Their picture is taken around the root bone, but thrown from the actor's place:
  *                the shadow is a little off, just as much as in UT2004.
@@ -62,6 +67,20 @@
 namespace ArenaProjectorsLocal
 {
 	constexpr double Scale = ArenaUE2World::Scale;
+
+	/** Projector's default GradientTexture. */
+	const TCHAR* const DefaultGradient = TEXT("Engine.GRADIENT_Fade");
+
+	/** Gives a material the GradientTexture that "ProjRange" z = Fade asks for. Returns that z: 1 (linear) if there is no such texture. */
+	float SetGradient(UMaterialInstanceDynamic& Material, int32 Fade, const FString& Path)
+	{
+		UTexture2D* Texture = Fade > 1 ? ArenaRuntimeContent::LoadTextureByObjectPath(Path, true, true) : nullptr;
+		if (Texture)
+		{
+			Material.SetTextureParameterValue(TEXT("Gradient"), Texture);
+		}
+		return float(Texture ? Fade : FMath::Min(Fade, 1));
+	}
 
 	struct FCorner
 	{
@@ -276,7 +295,7 @@ void UArenaProjectorSubsystem::Begin(const TSharedPtr<FJsonObject>& Map)
 
 void UArenaProjectorSubsystem::Finish(FProjector& P)
 {
-	P.Fade = P.Gradient.IsEmpty() || P.Gradient.EndsWith(TEXT("GRADIENT_Clip")) ? 0 : P.Gradient.EndsWith(TEXT("GRADIENT_Fade")) ? 1 : 2;
+	P.Fade = P.Gradient.IsEmpty() || P.Gradient.EndsWith(TEXT("GRADIENT_Clip")) ? 0 : P.Gradient.EndsWith(TEXT("GRADIENT_Fade")) ? 3 : 2;
 	const double Side = (P.Half + P.Growth * P.Far) * P.Wider * (P.bParallel ? 2.0 : 1.0);
 	P.Bounds = FBox(FVector(0.0, -Side, -Side), FVector(P.Far, Side, Side)).TransformBy(P.Frame);
 }
@@ -360,7 +379,8 @@ void UArenaProjectorSubsystem::Pick(const FProjector& P, TConstArrayView<FArenaP
 			}
 			return ToLocal.TransformVectorNoScale(N).GetSafeNormal();
 		};
-		const bool bFromView = Surface.Kind == EKind::Mover || (bMesh && (P.bDynamicAttach || P.bWholeMeshes)); // (UE2_FACING, in the material)
+		// (UE2_FACING, in the material)
+		const bool bFromView = Surface.Kind == EKind::Mover || (bMesh && (P.bDynamicAttach || P.bWholeMeshes)) || (Surface.Kind == EKind::Terrain && P.bDynamicAttach);
 		const auto Add = [&](const FPolygon& Polygon)
 		{
 			const uint32 First = uint32(S.Positions.Num());
@@ -368,7 +388,7 @@ void UArenaProjectorSubsystem::Pick(const FProjector& P, TConstArrayView<FArenaP
 			{
 				S.Positions.Add(FVector3f(C.Pos));
 				S.Normals.Add(FVector3f(C.Normal.GetSafeNormal()));
-				S.UV0.Add(P.bBackfaces ? FVector2f(1.f, 0.f) : bFromView ? FVector2f(0.f, 1.f) : FVector2f(float(FMath::Clamp(-C.Normal.X, 0.0, 1.0)), 0.f));
+				S.UV0.Add(P.bBackfaces ? FVector2f(1.f, bFromView ? -1.f : 0.f) : bFromView ? FVector2f(0.f, 1.f) : FVector2f(float(FMath::Clamp(-C.Normal.X, 0.0, 1.0)), 0.f));
 				S.UV1.Add(FVector2f(Surface.Kind == EKind::Terrain ? 1.f : 0.f, Surface.bBlends ? 1.f : 0.f));
 			}
 			for (int32 i = 2; i < Polygon.Num(); ++i)
@@ -507,20 +527,14 @@ UMaterialInstanceDynamic* UArenaProjectorSubsystem::MakeMaterial(const FProjecto
 		return nullptr;
 	}
 	M->SetVectorParameterValue(TEXT("ProjSize"), FLinearColor(float(P.Half), float(P.HalfHeight), float(P.Growth), float(P.Growth)));
-	M->SetVectorParameterValue(TEXT("ProjRange"), FLinearColor(float(P.Length), float(P.TexelsPerCm), float(P.Fade), 0.f));
+	const float Fade = ArenaProjectorsLocal::SetGradient(*M, P.Fade, P.Gradient);
+	M->SetVectorParameterValue(TEXT("ProjRange"), FLinearColor(float(P.Length), float(P.TexelsPerCm), Fade, 0.f));
 	M->SetScalarParameterValue(TEXT("MaterialOp"), float(P.MaterialOp));
-	if (P.Fade == 2)
-	{
-		if (UTexture2D* Tex = ArenaRuntimeContent::LoadTextureByObjectPath(P.Gradient, true))
-		{
-			M->SetTextureParameterValue(TEXT("Gradient"), Tex);
-		}
-	}
 	if (How == EDraw::Box)
 	{
 		// one that moves is drawn onto everything in its frustum, the others only onto actors, there without an end
 		const auto On = [&](bool b) { return P.bMoves && b ? 1.f : 0.f; };
-		M->SetVectorParameterValue(TEXT("ProjRange"), FLinearColor(float(P.Length), float(P.TexelsPerCm), float(P.Fade), On(true)));
+		M->SetVectorParameterValue(TEXT("ProjRange"), FLinearColor(float(P.Length), float(P.TexelsPerCm), Fade, On(true)));
 		M->SetVectorParameterValue(TEXT("Receivers"), FLinearColor(P.bActors ? 1.f : 0.f, On(P.bBsp), On(P.bMeshes), On(P.bTerrain)));
 		M->SetScalarParameterValue(TEXT("Backfaces"), P.bBackfaces ? 1.f : 0.f);
 		M->SetScalarParameterValue(TEXT("OnUnlit"), P.bOnUnlit ? 1.f : 0.f);
@@ -1012,7 +1026,8 @@ void UArenaProjectorSubsystem::DrawBeams()
 			P.Texture = Look->BeamTexture;
 			P.MaterialOp = 1;
 			P.FrameOp = 3;
-			P.Fade = 1;
+			P.Fade = 3;
+			P.Gradient = DefaultGradient;
 			P.bOnUnlit = P.bOnAlpha = true;
 			P.bMoves = true;
 			if (SetFrustum(P, Look->BeamScale, 40.0, 2048.0))
@@ -1092,7 +1107,7 @@ void UArenaProjectorSubsystem::DrawMoving(const FVector& Camera)
 	}
 }
 
-bool UArenaProjectorSubsystem::GetCaster(const AActor& Actor, const APlayerController* Viewer, FCaster& Out)
+bool UArenaProjectorSubsystem::GetCaster(const AActor& Actor, FCaster& Out)
 {
 	if (Actor.IsHidden())
 	{
@@ -1109,10 +1124,11 @@ bool UArenaProjectorSubsystem::GetCaster(const AActor& Actor, const APlayerContr
 	if (const AArenaCharacter* Character = Cast<AArenaCharacter>(&Actor))
 	{
 		const USkeletalMeshComponent* Body = Character->GetMesh();
-		if (Character->IsDead() || Character->IsInvisible() || !Body || !Body->GetSkeletalMeshAsset() || (Viewer && Viewer->GetViewTarget() == &Actor && Body->bOwnerNoSee))
+		if (Character->GetCorpse().IsDissolving() || Character->IsInvisible() || !Body || !Body->GetSkeletalMeshAsset() || Character->IsViewedInFirstPerson())
 		{
 			return false;
 		}
+		Out.Location = Character->GetPlace();
 		Add(Body);
 		for (const USceneComponent* Child : Body->GetAttachChildren())
 		{
@@ -1168,15 +1184,16 @@ void UArenaProjectorSubsystem::DrawShadows(const FVector& Camera, const APlayerC
 		{
 			FCaster Caster;
 			// (first what is cheap to tell)
-			if (FVector::DistSquared(Camera, Actor.GetActorLocation()) > FMath::Square(15000.0 * Scale) || !GetCaster(Actor, Viewer, Caster))
+			if (FVector::DistSquared(Camera, Actor.GetActorLocation()) > FMath::Square(15000.0 * Scale) || !GetCaster(Actor, Caster))
 			{
 				return;
 			}
 			FJob Job;
 			const FVector Place = Caster.Location + FVector(0.0, 0.0, 5.0 * Scale);
 			Job.Range = Caster.Range * Scale;
-			// weaker and weaker up to CullDistance, in 14 steps
-			Job.Strength = 1.0 - FMath::RoundToDouble(14.0 * FVector::DistSquared(Camera, Caster.Location) / FMath::Square(Caster.CullDistance * Scale)) / 14.0;
+			// weaker and weaker up to CullDistance, in steps
+			constexpr double Step = 18.0 / 255.0;
+			Job.Strength = 1.0 - FMath::RoundToDouble(FVector::DistSquared(Camera, Caster.Location) / FMath::Square(Caster.CullDistance * Scale) / Step) * Step;
 			if (Job.Strength <= 0.0 || ((Place - Camera) | Ahead) < -1.5 * Job.Range)
 			{
 				return;
@@ -1189,7 +1206,8 @@ void UArenaProjectorSubsystem::DrawShadows(const FVector& Camera, const APlayerC
 			FTransform Picture = Job.Frame;
 			if (const USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(Caster.Meshes[0]))
 			{
-				Picture.SetLocation(Skinned->GetBoneTransform(0).GetLocation());
+				const AArenaCharacter* Dead = Cast<AArenaCharacter>(&Actor);
+				Picture.SetLocation(Dead && Dead->IsDead() ? Dead->GetPlace() : Skinned->GetBoneTransform(0).GetLocation());
 			}
 			Job.Silhouette = MakeUnique<FArenaSilhouette>(Picture, Caster.LightDistance * Scale, Job.Growth);
 			for (const UMeshComponent* Mesh : Caster.Meshes)
@@ -1255,6 +1273,7 @@ void UArenaProjectorSubsystem::DrawShadows(const FVector& Camera, const APlayerC
 				Mine[i] = Shadows.AddDefaulted();
 				Shadows[Mine[i]].Draw = MakeBox(Material);
 				Shadows[Mine[i]].Texture = Texture;
+				Shadows[Mine[i]].Fade = SetGradient(*Material, 3, DefaultGradient);
 				Used.Add(false);
 			}
 			Used[Mine[i]] = true;
@@ -1275,7 +1294,7 @@ void UArenaProjectorSubsystem::DrawShadows(const FVector& Camera, const APlayerC
 			delete Regions;
 		});
 		Material->SetVectorParameterValue(TEXT("ProjSize"), FLinearColor(float(Job.Half), float(Job.Half), float(Job.Growth), float(Job.Growth)));
-		Material->SetVectorParameterValue(TEXT("ProjRange"), FLinearColor(float(Job.Range), 1.f, 1.f, 1.f));
+		Material->SetVectorParameterValue(TEXT("ProjRange"), FLinearColor(float(Job.Range), 1.f, S.Fade, 1.f));
 		Material->SetScalarParameterValue(TEXT("Darkness"), float(Job.Strength));
 		const double Far = Job.Range * FMath::Sqrt((1.0 + FMath::Square(Job.Growth)) / (1.0 + 2.0 * FMath::Square(Job.Growth)));
 		FBox Box(ForceInit);

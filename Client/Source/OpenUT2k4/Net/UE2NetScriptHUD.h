@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "UObject/WeakObjectPtr.h"
 #include "../ArenaScriptEffects.h"
+#include "../ArenaSounds.h"
 #include "../ArenaZoom.h"
 
 struct FUE2ObjectRef;
@@ -16,8 +17,8 @@ struct FUSClass;
 struct FUSFunction;
 
 /**
- * A modded UT2004 server's own HUD and scoreboard, drawn like the real client draws them: by the mod's client-side
- * UnrealScript, run by the script VM (Docs/UE2Net.md "Mod HUDs and scoreboards").
+ * The HUD and scoreboard of a UT2004 server, the game's own or a mod's, drawn like the real client draws them: by their
+ * client-side UnrealScript, run by the script VM (Docs/UE2Net.md "HUDs and scoreboards").
  *
  *  - Mirror: every replicated actor whose class the script runtime has (stock or downloaded) gets a script object of
  *    that class in a client-side script world, with the class defaults and the received properties on top (Role and
@@ -30,11 +31,15 @@ struct FUSFunction;
  *    HUD's PostRender draws on a script Canvas through the Canvas natives (UScript/UScriptCanvas.h), whose backend is
  *    our UCanvas with UT2004's fonts and the content cache's textures. Textures, fonts and materials only mod packages
  *    have are converted on demand (UE2NetModContent).
- *  - Fallback: stock HUD classes stay drawn by our native HUD (ArenaHUDUT); a mod HUD or scoreboard that fails (script
- *    error, nothing drawn, too slow) falls back to ours for that element. Messages, the kill feed, chat and our
- *    notices are always ours. The downloaded AntiTCC script uses the Security actor path.
+ *  - What the HUD tells the player comes from the server's calls (FeedMessage and RunKnownCall: messages, voices,
+ *    announcers), and what he sets for it from our settings (TakeSettings: crosshairs, HUD scale; the width is the
+ *    canvas's).
+ *  - Fallback: a HUD or scoreboard that fails (script error, nothing drawn, too slow) is left to our native one
+ *    (ArenaHUDUT) for that element. Our own notices about the connection are always ours. The downloaded AntiTCC script
+ *    uses the Security actor path.
  *
- * Test hooks: -UE2ScriptHUD=0 (off) / all (stock HUD classes too); -UE2ScriptHUDLog (per-frame statistics every 5 s).
+ * Test hooks: -UE2ScriptHUD=0 (off) / mods (the game's own classes by our native HUD); -UE2ScriptHUDLog (per-frame
+ * statistics every 5 s).
  */
 class OPENUT2K4_API FUE2NetScriptHUD
 {
@@ -136,6 +141,8 @@ public:
 		bool bHidesDriver = false;
 		/** The field of view (as in a picture of 4:3) of what is drawn around him then. 0: there is no such thing. */
 		float CabinFOV = 0.f;
+		/** That is in the world like anything else: what is nearer hides it (Canvas.DrawActor without clearing the depth). Else it is before everything. */
+		bool bCabinInWorld = false;
 	};
 	/**
 	 * Where he sees the world from. View: his controller's rotation, which the seat may limit (Pawn.LimitPitch) or turn (when he gets in, and
@@ -144,10 +151,22 @@ public:
 	bool GetSeatView(int32 VehicleChannel, FRotator& View, USceneComponent* Mount, FSeatView& Out);
 	/** He has got out (ClientKDriverLeave). */
 	void LeaveSeat();
-	/** Where one sees it from who watches it from behind, or who has just been killed in it (Vehicle.SpectatorSpecialCalcView). View: where he looks. */
-	bool GetWatchedView(int32 VehicleChannel, const FRotator& View, FVector& Location);
-	/** Where an actor is that the server names, how it is turned, and how wide its class is (CollisionRadius; all as ours). */
-	bool GetPlaceOf(const FUE2ObjectRef& Ref, FVector& Location, FRotator& Rotation, float& Radius);
+	/**
+	 * What a spectator sees who follows whom it belongs to (PlayerController.PlayerCalcView): that from behind, along his own view, which looking in or out
+	 * may turn, or as the one sees it whom he follows. False: there is no code for it, or it is gone.
+	 */
+	bool GetWatchedView(int32 Channel, FRotator& View, bool bBehind, FSeatView& Out);
+	/** He no longer does. */
+	void StopWatching();
+	/** He has been killed in it: that is what he goes on looking at, also when it leaves its channel (bTearOff). */
+	void KeepWatching(int32 VehicleChannel);
+	bool KeepsWatching(int32 VehicleChannel) const;
+	/** From where he sees that one, from behind and above (Vehicle.SpectatorSpecialCalcView). View: where he looks. False: it is gone. */
+	bool GetLostView(const FRotator& View, FVector& Location);
+	/** How he looks from then on whose seat is gone, and not just he from it (xPlayer.PawnDied). False: as before. */
+	bool GetLostLook(FRotator& View);
+	/** An actor of the map that the server names, seen from behind (FArenaScriptPlayer::GetViewOf), and its name. */
+	bool GetPlaceOf(const FUE2ObjectRef& Ref, FVector& Location, FRotator& Rotation, double& Distance, FString& Name);
 	enum class ESeatKey : uint8 { Next, Prev, Slot };
 	/** Keys that change weapons on foot: the camera's distance (Vehicle.NextWeapon, PrevWeapon), another seat (SwitchWeapon). */
 	bool PressSeatKey(int32 VehicleChannel, ESeatKey Key, int32 Slot);
@@ -166,8 +185,39 @@ public:
 	void DrawSeat(int32 VehicleChannel, AHUD* Hud, UCanvas* Canvas);
 	/** Its own crosshair (Pawn.SpecialDrawCrosshair: the turrets of Assault). False: it has none, the usual one is drawn. */
 	bool DrawSeatCrosshair(int32 VehicleChannel, AHUD* Hud, UCanvas* Canvas);
-	/** It follows his view only as fast as it can turn (a turret of Assault), and tells the server where it points (TurretServerMove). */
-	bool DoesSeatTurnItself(int32 VehicleChannel) const;
+	/** What our own weapon makes our pawn hum, or that it has stopped (Pawn.AmbientSound). */
+	void OwnWeaponHums(const ArenaSounds::FHum& Now);
+	/** Where it is, in units: a gunner's at his gun. False: we don't know. */
+	bool GetSeatPlace(int32 VehicleChannel, FVector& Place) const;
+	// ---- one that he flies himself, a space fighter of Assault (state PlayerSpaceFlying): its own code says how it answers to his controls ----
+	bool DoesSeatFly(int32 VehicleChannel) const;
+	/** PlayerController's aTurn, aLookUp, aForward, aStrafe, aUp, bDuck. */
+	struct FStick
+	{
+		float Turn = 0.f, LookUp = 0.f, Forward = 0.f, Strafe = 0.f, Up = 0.f;
+		bool bDuck = false;
+		/** How long the frame lasted, in game seconds (the move that comes of it may be shorter). */
+		float Time = 0.f;
+	};
+	/** A SavedMove of his: how long, and what came of it for the server to repeat, in its units. */
+	struct FSeatMove
+	{
+		float TimeStamp = 0.f, Delta = 0.f;
+		FVector Acceleration = FVector::ZeroVector;
+		/** Pitch, yaw, roll: as they are, they aren't always within one turn. */
+		FIntVector Rotation = FIntVector::ZeroValue;
+		/** Where it has brought him. */
+		FVector End = FVector::ZeroVector;
+		bool bDuck = false, bSent = false;
+	};
+	/** If one flies that oneself: one sits in it now, not only when it is seen. (The server's next call may have it start elsewhere: ASGameInfo.RespawnPlayer.) */
+	void TakeFighter(int32 VehicleChannel);
+	/** Flies on for Move.Delta. False: its code doesn't run here. */
+	bool FlySeat(int32 VehicleChannel, const FStick& Stick, FSeatMove& Move);
+	/** The server has it there and so fast (and turned like that), and has not known of the moves Since then. How far off (units) it was. */
+	double PutSeat(int32 VehicleChannel, const FVector& Place, const FVector& Velocity, TConstArrayView<FSeatMove> Since, const FIntVector* Rotation = nullptr);
+	/** Where it is, in units. */
+	bool GetFlight(int32 VehicleChannel, FVector& Place, FVector& Velocity, FRotator& Rotation) const;
 	/** Where the shots of a turret or fighter of Assault start (ASVehicle.GetFireStart), in cm. False: there is none. */
 	bool GetFireStart(int32 VehicleChannel, FVector& Out) const;
 	/** The link beam of the turret we sit in (on this channel): where its fire mode has let it end, and where it begins for who sits there and looks out (bInside). */
@@ -254,6 +304,10 @@ public:
 	bool RunsClass(const FUSClass* Class) const;
 	/** Of those, the ones that are drawn as their script has them, and not by actors of ours (the turrets of Assault). */
 	bool DrawsClass(const FUSClass* Class) const;
+	/** This effect runs and shows itself here: because of its class, or since it hangs on something that does (a fighter's shield, where the fighter is hit). */
+	bool RunsEffect(const FUE2NetActor& Effect) const;
+	/** The bones that the client code of one of the server's actors has turned (Actor.SetBoneRotation), each in its own frame. Null: none. */
+	const TMap<FName, FQuat>* GetTurns(const AActor& Native) const;
 	/** That projectile of the server's flies and looks as its own code has it (Fly). */
 	bool IsFlown(const FUE2NetActor& Projectile) const;
 	/** The same of a pickup that somebody has just let drop. */

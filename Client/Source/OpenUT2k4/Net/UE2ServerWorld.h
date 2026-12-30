@@ -4,6 +4,7 @@
 #include "UObject/WeakObjectPtr.h"
 #include "UObject/WeakObjectPtrTemplates.h"
 #include "UE2NetPackageMap.h"
+#include "../ArenaMessages.h"
 
 class AActor;
 class AController;
@@ -60,10 +61,9 @@ public:
 	int32 PRIActorOf(const APlayerState* PS) const;
 
 	// game events (UE2ServerHooks)
-	void OnKilled(AController* Killer, AController* Victim, AArenaCharacter* VictimPawn, const FString& WeaponName, bool bHeadshot);
-	void OnFlagEvent(AArenaFlag* Flag, AController* By, int32 Switch);
+	void OnDied(AArenaCharacter& Victim);
 	void OnChat(APlayerState* From, const FString& Text, bool bTeam);
-	void OnLocalMessage(const TCHAR* MessageClass, int32 Switch, APlayerState* PRI1, APlayerState* PRI2, AController* OnlyTo);
+	void Call(const AController& Player, FName Function, const TArray<ArenaMessages::FValue>& Values);
 	/** Next map of the rotation (?MapList=, else every map of this game type), clients sent there. */
 	bool TravelToNextMap(AArenaGameMode* GM);
 	bool TravelToMap(AArenaGameMode* GM, const FString& MapName, int32 RotationSize);
@@ -135,9 +135,8 @@ private:
 	TArray<TPair<FString, FName>> DefaultVehicleWeapons(const FString& VehicleClass, const TCHAR* Array, const TCHAR* ClassMember);
 	int32 PawnActorOf(const AActor* Pawn) const;
 	int32 TeamActor(int32 Team) const { return (Team == 0 || Team == 1) ? TeamActors[Team] : 0; }
-	/** The UE2 class of a weapon / its attachment / pickup / ammo pickup ("XWeapons.RocketLauncher" ...). */
+	/** The UE2 class of a weapon (0) or its attachment (1): "XWeapons.RocketLauncher". */
 	static FString UE2WeaponClass(const UClass* WeaponClass, int32 Which);
-	static FString UE2DamageType(const FString& WeaponName, bool bHeadshot);
 
 	// players
 	FRemotePlayer* FindPlayer(int32 ConnId) { return Players.Find(ConnId); }
@@ -149,13 +148,14 @@ private:
 	void MoveAutonomous(FRemotePlayer& P, float DeltaTime, bool bRun, bool bDuck, bool bPressedJump, bool bDoubleJump, uint8 DoubleClickMove, const FVector& AccelUU);
 	void SendAdjustment(FRemotePlayer& P);
 	void CallPC(int32 ConnId, FName Function, const TArray<FUE2NetValue>& Params, bool bForceUnreliable = false);
-	void BroadcastLocalized(const FString& MessageClass, int32 Switch, const APlayerState* PRI1, const APlayerState* PRI2, const FUE2NetValue* Optional);
+	/** A class or a sound as the clients know it; of a class that they don't have, the nearest of its super classes. */
+	FUE2ObjectRef FindShared(const FString& Path);
 	void HandleViewChange(FRemotePlayer& P, bool bNext);
 	/** The stock fire sound of a weapon's fire mode (its WeaponFire class defaults), cached. */
 	bool GetFireSound(const FString& WeaponClass, int32 Mode, FUE2ObjectRef& OutSound, float& OutVolume, float& OutRadius);
 	void PlayFireSound(const FUE2SvActor& Pawn, const FString& WeaponClass, int32 Mode);
-	/** PlayerController.ClientHearSound to every player in hearing range (ExcludeConn: PlayOwnedSound's owner). */
-	void HearSound(const FUE2ObjectRef& Sound, const FVector3f& Location, float Volume, float Radius, int32 ExcludeConn, int32 Id);
+	/** PlayerController.ClientHearSound to every player in hearing range (ExcludeConn: PlayOwnedSound's owner). Id: that of the actor x 16 + the slot x 2 + bNoOverride. */
+	void HearSound(const FUE2ObjectRef& Sound, const FVector3f& Location, float Volume, float Radius, int32 ExcludeConn, int32 Id, bool bAttenuate);
 	/** Class defaults of the stock classes: an object property as a static reference, a dynamic array of them, a name. */
 	FUE2ObjectRef DefaultObject(const FString& ClassPath, const TCHAR* Property, int32 Element = 0);
 	TArray<FUE2ObjectRef> DefaultObjectArray(const FString& ClassPath, const TCHAR* Property);
@@ -173,7 +173,7 @@ private:
 	/** The link gun's beam (XWeapons.LinkBeamEffect) and the shield gun's shield (ShieldEffect3rd*) of a pawn. */
 	void RefreshWeaponEffects(FUE2SvActor& Pawn, int32 AttachmentId, AArenaWeapon* Weapon, int32 Team);
 	/** Countdown and match end messages / announcements. */
-	void RefreshAnnouncements(AArenaGameState* GS);
+	void RefreshViewsAtEnd(AArenaGameState* GS);
 	/** Instant hit shots: bullet impacts (attachment mHitLocation / SpawnHitCount) or a beam effect actor. */
 	void SpawnShotEffect(const FUE2SvActor& Pawn, FUE2SvActor& Attachment, const AArenaWeapon* Weapon);
 
@@ -201,6 +201,7 @@ private:
 	double StartTime = 0.0;
 	double LastRemainingMinute = 0.0;
 	int32 KillMessages = 0;
+	FString GRIClass;
 	int32 ChatLines = 0;
 	int32 SoundsSent = 0;
 	struct FPawnState { float Health = -1.f; uint8 Physics = 0; double LastPain = 0.0; float FallSpeed = 0.f; };
@@ -213,7 +214,6 @@ private:
 	/** Vehicle actor -> its gun actors; driver character -> its vehicle actor (this refresh). */
 	TMap<int32, TArray<int32>> VehicleGuns;
 	TMap<const AActor*, int32> DriverVehicles;
-	int32 LastCountdown = -1;
 	uint8 LastPhase = 255;
 	struct FFireSound { FUE2ObjectRef Sound; float Volume = 1.f; float Radius = 300.f; };
 	TMap<FString, FFireSound> FireSounds;
@@ -222,15 +222,13 @@ private:
 /** Calls from the game into the UE2 server (no-ops while no UE2 server runs). */
 namespace UE2ServerHooks
 {
-	OPENUT2K4_API void Killed(AController* Killer, AController* Victim, AArenaCharacter* VictimPawn, const FString& WeaponName, bool bHeadshot);
-	/** CTF flag events: UE2 CTFMessage switches (0 captured, 1 returned, 2 dropped, 3 returned by a player, 4 taken, 6 picked up). */
-	OPENUT2K4_API void FlagEvent(AArenaFlag* Flag, AController* By, int32 Switch);
+	OPENUT2K4_API void Died(AArenaCharacter* Victim);
+	/** A function of the PlayerController of one who has joined (ArenaMessages::Call). */
+	OPENUT2K4_API void Call(const AController& Player, const TCHAR* Function, const TArray<ArenaMessages::FValue>& Values);
 	/** End of the match on a UE2 server: the next map of the rotation, clients told to follow (ClientTravel). False when not hosting. */
 	OPENUT2K4_API bool TravelToNextMap(class AArenaGameMode* GM);
 	/** The same to a given map ("DM-Rankin"; the current one restarts it). False when not hosting. */
 	OPENUT2K4_API bool TravelToMap(class AArenaGameMode* GM, const FString& MapName);
-	/** A stock local message (class path) to every UE2 client, or only to OnlyTo when that is a remote player. */
-	OPENUT2K4_API void LocalMessage(const TCHAR* MessageClass, int32 Switch, APlayerState* PRI1, APlayerState* PRI2, AController* OnlyTo);
 	/** Chat said by a local (listen host) player: relayed to the UE2 clients. */
 	OPENUT2K4_API void Chat(APlayerState* From, const FString& Text, bool bTeam);
 }

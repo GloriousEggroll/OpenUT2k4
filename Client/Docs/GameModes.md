@@ -104,7 +104,8 @@ Countdown (3 s) -> Playing: OnMatchStart() once, then OnRoundStart(Round) for ev
 Every tick: Tick(DeltaSeconds), all phases (check GS->Phase)
 Time limit reached: OnTimeLimitReached()
 Kills: ScoreKill -> OnKilled -> CanRespawn / GetRespawnDelay -> CheckEndConditions()
-EndMatch(...) -> OnMatchEnd(...), back to the menu after 20 s
+EndMatch(...) -> OnMatchEnd(...); everybody stands still, GetEndFocus / ShowEnd say what they see, AnnounceEnd who has won;
+                 back to the menu after 34 s, or with Fire after 5
 ```
 
 ### Hook reference (`UArenaGameRules`)
@@ -118,7 +119,7 @@ Identity and defaults. These are also called on the class default object, so the
 | `EArenaGameType GetLegacyGameType() const` | TDM if team game, else DM (compatibility only) |
 | `int32 GetDefaultGoalScore() const` | 25 |
 | `int32 GetDefaultNumBots() const` | 5 |
-| `int32 GetDefaultTimeLimit() const` | 15 (minutes, 0 = none) |
+| `int32 GetDefaultTimeLimit() const` | 20 (minutes, 0 = none) |
 | `FString GetDefaultLayout() const` | `"Imported:DM-Rankin"` |
 | `bool SupportsLayout(const FArenaLayoutInfo&) const` | `Layout.bSupportsDM` (every layout) |
 | `FString GetGoalLabel() const` | `"Frag Limit"` |
@@ -141,6 +142,10 @@ Lifecycle (server):
 | `void OnRoundReset(int32 Round)` | After the intermission: pawns are already removed. Reset objectives here; everyone respawns right after. |
 | `bool ShouldSwapSides(int32 Round) const` | Return true to toggle `GS->bSidesSwapped` before round `Round` (>= 2). |
 | `void OnMatchEnd(const FString& WinnerText, int32 WinningTeam, APlayerState* WinningPlayer)` | |
+| `const AActor* GetEndFocus(int32 WinTeam, const APlayerState* WinPlayer) const` | What everybody looks at once the match or a round is over (`EndGameFocus`): the winner, a flag's base, a core. nullptr: each at what they see already. |
+| `void ShowEnd(AArenaPlayerController& Player, int32 WinTeam, const APlayerState* WinPlayer) const` | Shows it to a player at this computer. Override it for a closing scene (Assault). |
+| `void AnnounceEnd() const`, `void AnnounceNextRound(int32 Seconds) const` | The announcer's words at the end, and before the next round (once a second). |
+| `bool TellsWinners() const`, `bool HasWon(const AArenaPlayerState&) const` | Whether "You have won the match!" is written at the end, and for whom. |
 | `void Tick(float DeltaSeconds)` | Every game mode tick, all phases. |
 | `void OnPlayerJoined(AController*)` / `void OnPlayerLeft(AController*)` | Humans and bots. |
 | `int32 ChooseTeam(AArenaPlayerState* PS, int32 PreferredTeam) const` | Default: smaller team, the preferred one on ties. Non-team modes return `ArenaTeam::None`. |
@@ -151,12 +156,15 @@ Spawning and inventory (server):
 |------|-------|
 | `UClass* GetPawnClass(AController*) const` | nullptr = `AArenaCharacter`. Return your subclass for special pawns. |
 | `AActor* ChoosePlayerStart(AController*, const TArray<APlayerStart*>& Candidates)` | Candidates are the level's starts, tagged `"Red"`, `"Blue"` or `"Any"`. You may return any actor; its transform is used. The default calls `PickBestStart(Player, Candidates, Side)` (own side's starts in team games, free and far from enemies). |
-| `bool CanRespawn(AController*) const` | false keeps the player dead (spectating its corpse). Checked at death and at every respawn attempt. |
+| `bool CanRespawn(AController*) const` | false keeps the player dead. Checked at death and at every respawn attempt. Fire then shows the next of those who are still in the game (`WatchNext`). |
 | `float GetRespawnDelay(AController*) const` | Default: bots 1.5 to 2.5 s, humans 1 s (then fire to respawn). |
-| `float GetForcedRespawnDelay(AController*) const` | Extra time after which a waiting human is respawned automatically. Default 4 s, bots 0. |
+| `bool ForcesRespawn() const` | Humans come back without pressing fire. Default: `bForceRespawn` of UT2004's game class (`USGameClassOf`), so false in most; `?ForceRespawn=1` or `0` wins over it. |
 | `void OnPawnSpawned(AArenaCharacter*)` | After possession and default inventory. Set health, give items, change appearance. |
 | `void ModifyDefaultInventory(AController*, TArray<TSubclassOf<AArenaWeapon>>& Weapons) const` | `Weapons` already holds gauntlet + carbine, or the instagib rifle. |
 | `bool AllowPickups() const` | false: the level builder places no pickups. |
+| `bool IsWeaponStay() const`, `bool GetDefaultTranslocator() const` | `bWeaponStay` (true) and `bDefaultTranslocator` (false) of UT2004's `DeathMatch`. |
+| `float GetSpawnProtectionTime() const` | 2 s; weapons and vehicles do no harm to who has just come in. |
+| `bool HasAdrenaline() const`, `float GetKillAdrenaline() const` | true, and 5 for a kill (2 in the team games with an objective). |
 | `bool AllowPickup(EArenaPickupType, TSubclassOf<AArenaWeapon>) const` | Spawn filter. Default: instagib keeps adrenaline only. **Call Super** to keep that behaviour. |
 | `bool CanPickUp(AArenaCharacter*, AArenaPickup*) const` | Runtime filter, also respected by bots. |
 
@@ -189,9 +197,10 @@ Accessors: `GetGameMode()` (server only), `GetGameState()`, `GetLevelBuilder()`,
 |----------|---------|
 | `EndMatch(WinnerText, WinTeam, WinPlayer)` | End the match (WinTeam -1 / WinPlayer null for none). |
 | `CheckEndConditions()` | Asks your rules. |
-| `AddTeamScore(Team, Delta)`, `SetTeamScore(Team, Score)` | `GS->TeamScores[0/1]`, clamped >= 0. |
+| `AddTeamScore(Team, Delta, By)`, `SetTeamScore(Team, Score)` | `GS->TeamScores[0/1]`, clamped >= 0. `By` is who scored: the end of the match shows them (`GetScorer`). |
 | `ScoreKillDefault(Killer, Victim, bHeadshot)` | Frags, suicides, team kills, sprees, multi kills, first blood. |
-| `BroadcastCenterMessage(Text, Color, Duration, Sound)` | Everyone. Sounds are `/Game/Audio` names, e.g. `TEXT("S_Flag_Taken")`. |
+| `ArenaMessages::Send(World, Class, Switch, PRI1, PRI2, Object, To)` (`ArenaMessages.h`) | A message class of UT2004 (`UnrealGame.CTFMessage` ...): text, place, colour and announcer are its own, for players here and for who has joined over the network. |
+| `BroadcastCenterMessage(Text, Color, Duration, Sound)` | Everyone, in our own words. Not shown while UT2004's HUD draws (section 7). Sounds are `/Game/Audio` names, e.g. `TEXT("S_Flag_Taken")`. |
 | `BroadcastTeamMessage(Team, Text, Color, Duration, Sound)` | One team's humans. |
 | `SendCenterMessage(Controller, Text, Color, Duration)` | One human. |
 | `RestartPlayer(Controller)` | (Re)spawn now. Respects `CanRespawn`; ignored after the match ended. |
@@ -420,6 +429,14 @@ Movement, aiming, weapon choice and dodging stay automatic. Bots move on the nav
 `AreOnSameTeam` says is an enemy. A bot carrying your object is told where to deliver it by an objective with
 `Action = Deliver`, a high priority and `bCompleteOnReach = false`.
 
+Known limits:
+
+- A vehicle that a bot drives follows the same graph (`AArenaONS_Vehicle::RepathAI`). The graph is made for a person on
+  foot and knows nothing about the width of a vehicle. The tank is caught by low platforms and trees most often; the bot
+  gives up after 40 s and walks. UT2004's own road network (`RoadPathNode` and the ReachSpecs with their widths) is not read.
+- On AS-RobotFactory the automatic link turrets shoot down every tank that bots attack with, and on AS-BP2-Thrust the
+  attackers get stuck below the first objective. Bots complete no objective on these two maps.
+
 ---
 
 ## 7. HUD
@@ -428,6 +445,11 @@ The HUD calls these hooks on the instance returned by `AArenaGameState::GetRules
 
 - on the server, the game mode's rules;
 - on a network client, a local instance created from the replicated `ModeId`, where `GetGameMode()` is null.
+
+With UT2004's packages its own HUD and scoreboard draw instead (`UArenaScriptHUD`; `USGameClassOf` names the game's class, Deathmatch
+for a mode that UT2004 doesn't have; Onslaught and Assault only on a map of UT2004). Then none of the hooks below is asked: what your
+mode has to show must reach the script objects (`Pull...` in `ArenaScriptHUD.cpp`) or be told as a message (`ArenaMessages.h`).
+`-UE2ScriptHUD=off` switches to the hooks.
 
 Use only replicated data in HUD hooks: game state, player states and replicated actors.
 
@@ -700,6 +722,9 @@ These are suggestions; the design is yours.
 - Completing the last objective, or `OnTimeLimitReached` (defenders win), calls
   `EndRound(Winner, Msg, 6)`. `ShouldSwapSides` returns true; `OnRoundReset` restores the objectives.
 - Two rounds per match: decide in `CheckEndConditions` / `OnRoundEnd`, and call `EndMatch` after the last.
+- On a map of UT2004 each side starts where the enabled `PlayerSpawnManager`s of its side point (`AssaultTeam`,
+  `PlayerStartTeam`). The map's script switches them on and off by their tag. Two of them can point to the same starts: on
+  AS-RobotFactory the attackers start later on where the defenders do at first (`UArenaRules_AS::BuildImportedSpawnGroups`).
 - Set `GS->TimeLimit` for the round length.
 
 **Onslaught (ONS)**

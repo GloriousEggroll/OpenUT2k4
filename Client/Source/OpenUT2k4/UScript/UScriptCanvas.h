@@ -28,6 +28,8 @@ public:
 	virtual void DrawText(FUSObject* Font, const FString& Text, float X, float Y, float ScaleX, float ScaleY, const FColor& Color, uint8 Style) = 0;
 	/** Size of a line of text in pixels (colour codes take no room). */
 	virtual void TextSize(FUSObject* Font, const FString& Text, float ScaleX, float ScaleY, float& OutXL, float& OutYL) = 0;
+	/** The space after each letter of a font; TextSize leaves out the last one's. */
+	virtual float LetterSpacing(FUSObject* Font) { return 0.f; }
 	/** UE2 size (USize, VSize) of a material; false when unknown. */
 	virtual bool MaterialSize(FUSObject* Material, int32& OutU, int32& OutV) = 0;
 	/** UE2 world location (UE2 units) to canvas pixels; Z > 0 when in front of the camera. */

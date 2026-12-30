@@ -181,16 +181,17 @@ namespace ArenaGUI2K4Local
 		// STY2NoBackground: no image, header font for large, (255,188,0) text
 		FStyle NoBk = GUI2Styles();
 		Fonts(NoBk, 2, TEXT("UT2HeaderFont"));
-		Fill5(NoBk.FontColors, FColor(255, 188, 0, 220), FColor(255, 188, 0), FColor(255, 188, 0), FColor(255, 188, 0), FColor(32, 32, 32));
+		Fill5(NoBk.FontColors, FColor(255, 188, 0), FColor(255, 188, 0), FColor(255, 188, 0), FColor(255, 188, 0), FColor(32, 32, 32));
 		for (uint8& R : NoBk.RStyles) R = 0;
 		Add(TEXT("NoBackground"), NoBk);
 
 		// STY2ListSelection (extends XInterface.STY_ListSelection): selected row colours (37,59,127), (255,230,0) text, BorderOffsets 3
 		FStyle ListSel = GUIStyles();
 		Fonts(ListSel, 2, TEXT("UT2HeaderFont"));
-		Fill5(ListSel.FontColors, FColor(255, 188, 0, 220), FColor(255, 230, 0), FColor(255, 230, 0), FColor(255, 230, 0), FColor(187, 159, 0, 140));
-		Fill5(ListSel.FontBKColors, FColor(37, 59, 127, 220), FColor(37, 59, 127), FColor(37, 59, 127), FColor(37, 59, 127), FColor(10, 30, 94, 140));
-		Fill5(ListSel.ImgColors, FColor(37, 59, 127, 220), FColor(37, 59, 127), FColor(28, 35, 128), FColor(28, 35, 128), FColor(10, 30, 94, 140));
+		// (the original's alpha has no effect: these are drawn without blending)
+		Fill5(ListSel.FontColors, FColor(255, 188, 0), FColor(255, 230, 0), FColor(255, 230, 0), FColor(255, 230, 0), FColor(187, 159, 0));
+		Fill5(ListSel.FontBKColors, FColor(37, 59, 127), FColor(37, 59, 127), FColor(37, 59, 127), FColor(37, 59, 127), FColor(10, 30, 94));
+		Fill5(ListSel.ImgColors, FColor(37, 59, 127), FColor(37, 59, 127), FColor(28, 35, 128), FColor(28, 35, 128), FColor(10, 30, 94));
 		Borders(ListSel, 3, 3, 3, 3);
 		Add(TEXT("ListSelection"), ListSel);
 		// STY2ListSectionHeader: (24,24,74,200) band, MediumFont / small header font
@@ -254,6 +255,7 @@ namespace ArenaGUI2K4Local
 		FStyle Grip = GUI2Styles();
 		Images(Grip, TEXT("2K4Menus.NewControls.ScrollGripBlurry"), TEXT("2K4Menus.NewControls.ScrollGripWatched"), TEXT("2K4Menus.NewControls.ScrollGripBlurry"),
 			TEXT("2K4Menus.NewControls.ScrollGripPressed"), TEXT("2K4Menus.NewControls.ScrollGripBlurry"));
+		for (int32 i = 0; i < 5; ++i) { Grip.ImgWidths[i] = 11.f; Grip.ImgHeights[i] = 19.f; }
 		Add(TEXT("VertGrip"), Grip);
 		// STY2Spinner: NewControls.Spinner* (scaled)
 		FStyle Spinner = GUI2Styles();
@@ -368,8 +370,8 @@ namespace ArenaGUI2K4Local
 		return H ? *H : 16;
 	}
 
-	/** GUIFont.GetFont(XRes) (native in UE2, reconstructed): fixed -> 0, scaled -> 0 (1 at or below FallBackRes), else by width. */
-	int32 FontIndexFor(const FFontDef& F, float XRes)
+	/** GUIFont.GetFont, as the client answers for every size of the screen: fixed -> 0, scaled -> 0 (1 at or below FallBackRes), some by the width, the others by the height. */
+	int32 FontIndexFor(const FFontDef& F, float XRes, float YRes)
 	{
 		const int32 Num = F.Names.Num();
 		if (F.bFixedSize || Num <= 1)
@@ -392,10 +394,10 @@ namespace ArenaGUI2K4Local
 			return Num - 1;
 		}
 		int32 Index = 4;
-		if (XRes < 640.f) Index = 0;
-		else if (XRes < 800.f) Index = 1;
-		else if (XRes < 1024.f) Index = 2;
-		else if (XRes < 1280.f) Index = 3;
+		if (YRes < 600.f) Index = 0;
+		else if (YRes < 768.f) Index = 1;
+		else if (YRes < 960.f) Index = 2;
+		else if (YRes < 1200.f) Index = 3;
 		return FMath::Clamp(Index, 0, Num - 1);
 	}
 
@@ -495,28 +497,22 @@ namespace ArenaGUI2K4Local
 	/** Width of Text drawn with a UFont at Scale (glyph cells + kerning, like UE2's canvas). */
 	float FontTextWidth(UFont* Font, const FString& Text, float Scale)
 	{
-		float W = 0.f;
-		int32 N = 0;
+		int32 Esc = INDEX_NONE;
+		if (!Text.FindChar(TCHAR(0x1B), Esc))
+		{
+			return ArenaRuntimeContent::GetTextWidth(*Font, Text) * Scale;
+		}
+		FString Plain;
 		for (int32 i = 0; i < Text.Len(); ++i)
 		{
-			const TCHAR C = Text[i];
-			if (C == 0x1B)
+			if (Text[i] == 0x1B)
 			{
 				i += 3; // UE2 colour code (ESC R G B): no width
 				continue;
 			}
-			const int32 Ch = int32(Font->RemapChar(C));
-			if (Font->Characters.IsValidIndex(Ch))
-			{
-				W += float(Font->Characters[Ch].USize);
-				++N;
-			}
+			Plain.AppendChar(Text[i]);
 		}
-		if (N > 1)
-		{
-			W += float(Font->Kerning * (N - 1));
-		}
-		return W * Scale;
+		return ArenaRuntimeContent::GetTextWidth(*Font, Plain) * Scale;
 	}
 
 	// ---- material json (for FAnimatedImage) ----
@@ -1012,6 +1008,14 @@ void FGUI::InjectClick(float X, float Y, bool bPixels)
 	InjectedClicks.Add(bPixels ? FVector2D(X, Y) : FVector2D(SafeX + X * SafeW, Y * D.H()));
 }
 
+void FGUI::InjectButton(bool bDown)
+{
+	FGuiEvent E;
+	E.Type = bDown ? FGuiEvent::EType::MouseDown : FGuiEvent::EType::MouseUp;
+	E.Key = EKeys::LeftMouseButton;
+	FArenaGUIInput::Get().Push(E);
+}
+
 void FGUI::InjectWheel(int32 InDelta)
 {
 	FGuiEvent E;
@@ -1069,7 +1073,7 @@ void FGUI::Begin(UCanvas* Canvas, APlayerController* InPC, bool bCaptureInput)
 	// 4:3 safe area by height; narrower screens use their whole width
 	SafeW = FMath::Min(W, H * 4.f / 3.f);
 	SafeX = FMath::RoundToFloat((W - SafeW) * 0.5f);
-	LScale = H / 768.f;
+	LScale = FMath::Max(1.f, H / 720.f);
 	// whole-number scale of pixel details (TextScale()): 1 up to 1439 px high, 2 at 1440, 3 at 2160
 	NScale = FMath::Max(1, FMath::FloorToInt(H / 720.f + 0.001f));
 	bHasArt = ResourceOf(LoadTex(TEXT("2K4Menus.NewControls.GradientButtonBlurry"))) != nullptr;
@@ -1084,6 +1088,7 @@ void FGUI::Begin(UCanvas* Canvas, APlayerController* InPC, bool bCaptureInput)
 	TabDir = 0;
 	NavDir = 0;
 	Hint.Reset();
+	DragTip.Reset();
 	PrevChain = MoveTemp(FocusChain);
 	FocusChain.Reset();
 	PrevPopupRect = PopupId != 0 ? PopupRect : FRect();
@@ -1123,7 +1128,11 @@ void FGUI::Begin(UCanvas* Canvas, APlayerController* InPC, bool bCaptureInput)
 		}
 		float MX = 0.f, MY = 0.f;
 		// an injected click keeps its position for its press and release frames
-		if (InjectedRelease == 0 && InjectedClicks.Num() == 0 && InPC && InPC->GetMousePosition(MX, MY))
+		if (InjectedMouse.IsSet())
+		{
+			MousePos = FVector2D(SafeX + InjectedMouse->X * SafeW, InjectedMouse->Y * D.H());
+		}
+		else if (InjectedRelease == 0 && InjectedClicks.Num() == 0 && InPC && InPC->GetMousePosition(MX, MY))
 		{
 			MousePos = FVector2D(MX, MY);
 		}
@@ -1294,31 +1303,38 @@ void FGUI::End()
 	static uint32 TipId = 0;
 	static double TipSince = 0.0;
 	static FVector2D TipMouse = FVector2D::ZeroVector;
-	if (HotId != TipId || (HotId != 0 && FVector2D::Distance(MousePos, TipMouse) > 2.f && Now - TipSince <= 0.25))
+	if (HotId != TipId || (HotId != 0 && FVector2D::Distance(MousePos, TipMouse) > 2.f && Now - TipSince <= 0.25 && !bMousePressed))
 	{
-		// the delay restarts while the mouse still moves over the control
+		// the delay restarts while the mouse still moves over the control; there is none if the last control's tip can still be seen
+		const bool bSeen = HotId != TipId && TipId != 0 && Now - TipSince > 0.25 && Now - TipSince < 0.25 + 3.0;
 		TipId = HotId;
-		TipSince = Now;
+		TipSince = bSeen ? Now - 0.26 : Now;
 		TipMouse = MousePos;
 	}
+	if (bMousePressed || Keys.Num() > 0)
+	{
+		TipSince = Now - 10.0; // (GUIToolTip.bTrackInput: any input ends it)
+	}
 	const double TipAge = Now - TipSince;
-	if (bCapture && HotId != 0 && !Hint.IsEmpty() && TipAge > 0.25 && TipAge < 0.25 + 3.0 && PopupId == 0 && CaptureId == 0)
+	if (bCapture && (!DragTip.IsEmpty() || (HotId != 0 && !Hint.IsEmpty() && TipAge > 0.25 && TipAge < 0.25 + 3.0 && PopupId == 0 && CaptureId == 0)))
 	{
 		const FStyle& S = GetStyle(TEXT("MouseOver"));
 		const FFontRef F = StyleFont(S, EMenuState::Blurry, EFontScale::Small);
 		const float PadL = L(S.BorderOffsets[0]), PadT = L(S.BorderOffsets[1]), PadR = L(S.BorderOffsets[2]), PadB = L(S.BorderOffsets[3]);
-		const TArray<FString> Lines = Wrap(F, Hint, FMath::Max(L(60.f), D.W() * 0.3f - PadL - PadR));
+		const TArray<FString> Lines = Wrap(F, DragTip.IsEmpty() ? Hint : DragTip, FMath::Max(L(60.f), D.W() * 0.3f - PadL - PadR));
 		float TW = 0.f;
 		for (const FString& Ln : Lines) TW = FMath::Max(TW, TextSize(F, Ln).X);
-		FRect R(MousePos.X + L(14.f), MousePos.Y + L(22.f), TW + PadL + PadR, Lines.Num() * F.Height + PadT + PadB);
-		R.X = FMath::Max(2.f, FMath::Min(R.X, D.W() - R.W - 2.f));
-		if (R.B() > D.H() - 2.f)
+		// GUIToolTip.GetLeft, GetTop: above the cursor, unless that stands in the uppermost eighth of the screen; left of it at the right edge
+		FRect R(MousePos.X, MousePos.Y, TW + PadL + PadR, Lines.Num() * F.Height + PadT + PadB);
+		if (R.R() > D.W())
 		{
-			// no room below the cursor: above it
-			R.Y = MousePos.Y - R.H - L(4.f);
+			R.X = FMath::Max(0.f, R.X - R.W - L(10.f));
 		}
-		R.Y = FMath::Max(2.f, R.Y);
+		const float Above = R.Y - R.H - L(10.f);
+		R.Y = MousePos.Y > D.H() / 8.f && Above >= 0.f ? Above : R.Y + L(18.f);
 		const FColor Tint = S.ImgColors[0];
+		// its shadow: the box once more, three pixels further right and down, at a fifth of the brightness
+		Image(S.Images[0], FRect(R.X + L(3.f), R.Y + L(3.f), R.W, R.H), EImgStyle::Stretched, ToLinear(FColor(Tint.R / 5, Tint.G / 5, Tint.B / 5, 255)), nullptr, false, true);
 		if (!Image(S.Images[0], R, EImgStyle::Stretched, ToLinear(FColor(Tint.R, Tint.G, Tint.B, 255)), nullptr, false, true))
 		{
 			D.Rect(R.X, R.Y, R.W, R.H, ToLinear(FColor(Tint.R, Tint.G, Tint.B, 255)));
@@ -1354,22 +1370,20 @@ FFontRef FGUI::Font(const FString& FontKey) const
 	{
 		Def = &FontDefs()[1];
 	}
-	// UE2 drew GUI fonts 1:1 and picked bigger ones for wider screens, up to 1280 (pages there are mostly empty space).
-	// Here a page is laid out like a 4:3 screen of the height: the font is picked for the virtual resolution of the
-	// height / 720 (that size factor, at least 1) and drawn that much larger, resampled to the exact pixel height.
-	const float SizeK = FMath::Max(1.f, D.H() / 720.f);
+	// UT2004 draws them 1:1 and picks bigger ones for higher screens, up to 1200 lines. Here a page is that of a 960 x 720
+	// screen, drawn as much larger as the screen is higher (LScale): the same fonts, resampled to the exact pixel height.
 	FString Name;
-	float K = SizeK;
+	float K = LScale;
 	if (Def->bScaled)
 	{
 		// scaled fonts (the main menu's Impact): page width / NormalXRes
-		Name = Def->Names[FontIndexFor(*Def, SafeW)];
+		Name = Def->Names[FontIndexFor(*Def, SafeW, SafeW * 0.75f)];
 		K = SafeW / float(FMath::Max(1, Def->NormalXRes));
 	}
 	else
 	{
-		const float VirtualXRes = FMath::Min((D.H() / SizeK) * 4.f / 3.f, SafeW / SizeK);
-		Name = Def->Names[FontIndexFor(*Def, VirtualXRes)];
+		const float VirtualXRes = SafeW / LScale; // (at most 4:3)
+		Name = Def->Names[FontIndexFor(*Def, VirtualXRes, VirtualXRes * 0.75f)];
 	}
 	const int32 StockCell = ArenaRuntimeContent::IsActive() ? ArenaRuntimeContent::GetFontCellHeight(Name) : 0;
 	const float BaseCell = float(StockCell > 0 ? StockCell : FontCellHeight(Name));
@@ -1411,6 +1425,8 @@ float FGUI::Text(const FFontRef& F, const FString& InText, float X, float Y, con
 	float DX = X;
 	if (Align == EAlign::Center) DX -= W * 0.5f;
 	else if (Align == EAlign::Right) DX -= W;
+	// the nearest whole pixel, from the middle between two the lower one
+	auto Pixel = [](float V) { return FMath::CeilToFloat(V - 0.5f); };
 	if (!F.Font)
 	{
 		// engine font before content exists, sized like the bitmap font
@@ -1430,7 +1446,7 @@ float FGUI::Text(const FFontRef& F, const FString& InText, float X, float Y, con
 			{
 				return;
 			}
-			FCanvasTextItem RunItem(FVector2D(FMath::RoundToFloat(RunX), FMath::RoundToFloat(Y)), FText::FromString(Run), F.Font, RunColor);
+			FCanvasTextItem RunItem(FVector2D(Pixel(RunX), Pixel(Y)), FText::FromString(Run), F.Font, RunColor);
 			RunItem.Scale = FVector2D(F.Scale, F.Scale);
 			RunItem.BlendMode = SE_BLEND_Translucent;
 			if (bShadow)
@@ -1460,7 +1476,7 @@ float FGUI::Text(const FFontRef& F, const FString& InText, float X, float Y, con
 		Flush();
 		return W;
 	}
-	FCanvasTextItem Item(FVector2D(FMath::RoundToFloat(DX), FMath::RoundToFloat(Y)), FText::FromString(InText), F.Font, Color);
+	FCanvasTextItem Item(FVector2D(Pixel(DX), Pixel(Y)), FText::FromString(InText), F.Font, Color);
 	Item.Scale = FVector2D(F.Scale, F.Scale);
 	Item.BlendMode = SE_BLEND_Translucent;
 	if (bShadow)
@@ -1472,7 +1488,7 @@ float FGUI::Text(const FFontRef& F, const FString& InText, float X, float Y, con
 	return W;
 }
 
-void FGUI::TextIn(const FFontRef& F, const FString& InText, const FRect& R, const FLinearColor& Color, EAlign Align, bool bShadow) const
+void FGUI::TextIn(const FFontRef& F, const FString& InText, const FRect& R, const FLinearColor& Color, EAlign Align, bool bShadow, bool bInList) const
 {
 	FString S = InText;
 	if (TextSize(F, S).X > R.W && S.Len() > 3)
@@ -1483,8 +1499,16 @@ void FGUI::TextIn(const FFontRef& F, const FString& InText, const FRect& R, cons
 		}
 		S += TEXT("...");
 	}
-	const float Y = R.Y + (R.H - F.Height) * 0.5f;
-	const float X = Align == EAlign::Left ? R.X : (Align == EAlign::Center ? R.X + R.W * 0.5f : R.R());
+	const float Y = R.Y + (FMath::RoundToFloat(R.H) - F.Height) * 0.5f;
+	const float Width = FMath::RoundToFloat(R.W);
+	float X = Align == EAlign::Left ? R.X : (Align == EAlign::Center ? R.X + Width * 0.5f : R.X + Width);
+	if (bInList && F.Font)
+	{
+		// lists cut to whole pixels, and count the space after the last letter as Canvas.StrLen does
+		const float Whole = TextSize(F, S).X + float(F.Font->Kerning) * F.Scale;
+		X = FMath::FloorToFloat(Align == EAlign::Left ? R.X : (Align == EAlign::Center ? R.X + (R.W - Whole) * 0.5f : R.R() - Whole));
+		Align = EAlign::Left;
+	}
 	Text(F, S, X, Y, Color, Align, bShadow);
 }
 
@@ -1618,39 +1642,34 @@ bool FGUI::Image(const FString& ObjectPath, const FRect& R, EImgStyle Style, con
 		TileUV(C, Res, R.X, R.Y, R.W, R.H, UV(SX1, SY1), UV(SX1 + R.W / L(SW) * SW, SY1 + R.H / L(SH) * SH), Color, Blend);
 		break;
 	case EImgStyle::PartialScaled:
-	{
-		// Canvas.DrawTilePartialStretched: the left and right halves keep their width (scaled with the page), the
-		// middle column stretches; vertically the image is scaled to the height
-		const float Cap = FMath::Min(L(SW * 0.5f), R.W * 0.5f);
-		const float SrcCap = SW * 0.5f;
-		TileUV(C, Res, R.X, R.Y, Cap, R.H, UV(SX1 + 0.5f, SY1), UV(SX1 + SrcCap, SY2), Color, Blend);
-		if (R.W > Cap * 2.f)
-		{
-			TileUV(C, Res, R.X + Cap, R.Y, R.W - Cap * 2.f, R.H, UV(SX1 + SrcCap - 0.5f, SY1), UV(SX1 + SrcCap + 0.5f, SY2), Color, Blend);
-		}
-		TileUV(C, Res, R.R() - Cap, R.Y, Cap, R.H, UV(SX2 - SrcCap, SY1), UV(SX2 - 0.5f, SY2), Color, Blend);
-		break;
-	}
 	case EImgStyle::Stretched:
 	default:
 	{
-		// Canvas.DrawTileStretched: the four corners (half the image each) keep their size (scaled with the page),
-		// the centre lines stretch, so borders stay crisp at any size
-		const float CW = FMath::Min(L(SW * 0.5f), R.W * 0.5f);
-		const float CH = FMath::Min(L(SH * 0.5f), R.H * 0.5f);
-		const float SCW = SW * 0.5f, SCH = SH * 0.5f;
-		const float DX[4] = { R.X, R.X + CW, R.R() - CW, R.R() };
-		const float DY[4] = { R.Y, R.Y + CH, R.B() - CH, R.B() };
-		const float UX[4] = { SX1 + 0.25f, SX1 + SCW - 0.5f, SX1 + SCW + 0.5f, SX2 - 0.25f };
-		const float VY[4] = { SY1 + 0.25f, SY1 + SCH - 0.5f, SY1 + SCH + 0.5f, SY2 - 0.25f };
-		for (int32 Row = 0; Row < 3; ++Row)
+		// Canvas.DrawTileStretched: the four corners (half the image each) keep their size, between them the line of texels behind
+		// the middle is stretched, so borders stay crisp at any size. DrawTilePartialStretched: across a side that is shorter
+		// than the image, the image is scaled.
+		struct FSide { float At[4]; float From[3]; float To[3]; int32 Num; };
+		auto Side = [&](float Start, float Length, float Src, float Size)
 		{
-			for (int32 Col = 0; Col < 3; ++Col)
+			// (Edge: enlarged pictures show no more of their opposite side than at 1:1)
+			const float End = Src + Size, Half = Src + Size * 0.5f, Edge = 0.5f - 0.5f / LScale;
+			if (Style == EImgStyle::PartialScaled && Length <= L(Size))
 			{
-				const float PW = DX[Col + 1] - DX[Col], PH = DY[Row + 1] - DY[Row];
+				return FSide{ { Start, Start + Length }, { Src + Edge }, { End - Edge }, 1 };
+			}
+			// (on a side shorter than the image the corners are cut off in the middle)
+			const float Corner = FMath::Min(L(Size * 0.5f), Length * 0.5f), Cut = Corner / LScale;
+			return FSide{ { Start, Start + Corner, Start + Length - Corner, Start + Length }, { Src + Edge, Half, End - Cut }, { Src + Cut, FMath::Min(Half + 1.f, End), End - Edge }, 3 };
+		};
+		const FSide H = Side(R.X, R.W, SX1, SW), V = Side(R.Y, R.H, SY1, SH);
+		for (int32 Row = 0; Row < V.Num; ++Row)
+		{
+			for (int32 Col = 0; Col < H.Num; ++Col)
+			{
+				const float PW = H.At[Col + 1] - H.At[Col], PH = V.At[Row + 1] - V.At[Row];
 				if (PW > 0.01f && PH > 0.01f)
 				{
-					TileUV(C, Res, DX[Col], DY[Row], PW, PH, UV(UX[Col], VY[Row]), UV(UX[Col + 1], VY[Row + 1]), Color, Blend);
+					TileUV(C, Res, H.At[Col], V.At[Row], PW, PH, UV(H.From[Col], V.From[Row]), UV(H.To[Col], V.To[Row]), Color, Blend);
 				}
 			}
 		}
@@ -1658,6 +1677,23 @@ bool FGUI::Image(const FString& ObjectPath, const FRect& R, EImgStyle Style, con
 	}
 	}
 	return true;
+}
+
+void FGUI::Mark(const FStyle& S, EMenuState State, const TCHAR* ObjectPath, const FRect& R) const
+{
+	Image(ObjectPath, R, EImgStyle::Scaled, FArenaDraw::UTColor(S.FontColors[int32(State)]));
+}
+
+void FGUI::DrawArrow(const TCHAR* StyleKey, EMenuState State, const FRect& R, bool bUp) const
+{
+	const FStyle& S = GetStyle(StyleKey);
+	if (!StyleImage(S, State, R))
+	{
+		FallbackBox(R.Inset(2.f, 2.f, 2.f, 2.f), State, true);
+		D.TextMid(bUp ? TEXT("^") : TEXT("v"), R.X + R.W * 0.5f, R.Y + R.H * 0.5f, FLinearColor::White, R.H * 0.6f, EArenaAlign::Center);
+		return;
+	}
+	Mark(S, State, bUp ? TEXT("2K4Menus.NewControls.UpMark") : TEXT("2K4Menus.NewControls.DownMark"), R);
 }
 
 bool FGUI::ImageUV(const FString& ObjectPath, const FRect& R, float U0, float V0, float U1, float V1, const FLinearColor& Color, bool bAdditive) const
@@ -1678,14 +1714,9 @@ bool FGUI::StyleImage(const FStyle& S, EMenuState State, const FRect& R, float A
 	{
 		return false;
 	}
-	FRect Box = R;
-	if (S.ImgWidths[I] > 0.f && S.ImgHeights[I] > 0.f)
-	{
-		// fixed image size (slider knob, scroll grip), centred
-		const float W = FMath::Min(R.W, L(S.ImgWidths[I])), H = FMath::Min(R.H, L(S.ImgHeights[I]));
-		Box = FRect(R.X + (R.W - W) * 0.5f, R.Y + (R.H - H) * 0.5f, W, H);
-	}
-	return Image(S.Images[I], Box, S.ImgStyle[I], ToLinear(S.ImgColors[I], Alpha), nullptr, S.RStyles[I] == 3);
+	// (some use only the first texels of their picture: slider knob, scroll grip)
+	const FBox2f Part(FVector2f(0.f, 0.f), FVector2f(S.ImgWidths[I], S.ImgHeights[I]));
+	return Image(S.Images[I], R, S.ImgStyle[I], ToLinear(S.ImgColors[I], Alpha), S.ImgWidths[I] > 0.f && S.ImgHeights[I] > 0.f ? &Part : nullptr, S.RStyles[I] == 3);
 }
 
 void FGUI::FallbackBox(const FRect& R, EMenuState State, bool bButton, float Alpha) const
@@ -1756,7 +1787,7 @@ FRect FGUI::Footer(const FString& InHint) const
 
 FRect FGUI::Section(const FRect& R, const FString& Caption, bool bAlt) const
 {
-	// GUISectionBackground: HeaderBase NewControls.Display98, ImageOffset 16 / 44 / 16 / 18, caption TextLabel small top left;
+	// GUISectionBackground: HeaderBase NewControls.Display98, ImageOffset 16 / 44 / 16 / 18, caption TextLabel small;
 	// AltSectionBackground: Display99, ImageOffset 16 / 32 / 16 / 32, caption centred at AltCaptionOffset 40 / 8 / 40 / 25
 	const FString Tex = bAlt ? TEXT("2K4Menus.NewControls.Display99") : TEXT("2K4Menus.NewControls.Display98");
 	if (!Image(Tex, R, EImgStyle::Stretched, FLinearColor::White))
@@ -1777,7 +1808,14 @@ FRect FGUI::Section(const FRect& R, const FString& Caption, bool bAlt) const
 		}
 		else
 		{
-			StyleText(S, EMenuState::Blurry, EFontScale::Small, Caption, FRect(R.X + L(20.f), R.Y + L(6.f), R.W - L(40.f), L(26.f)), EAlign::Left);
+			// the caption stands in a box at the right end of the frame's upper edge (HeaderTop), a bar (HeaderBar) runs up to it
+			const float TextW = FMath::Min(float(TextSize(StyleFont(S, EMenuState::Blurry, EFontScale::Small), Caption).X) + L(1.f), R.W - L(70.f));
+			const float BoxR = R.R() - L(28.5f), BoxX = FMath::FloorToFloat(BoxR - TextW - L(9.f));
+			const FRect Box(BoxX, R.Y + L(3.2f), BoxR - BoxX, L(22.f));
+			const float BarX = R.X + L(23.5f);
+			Image(TEXT("2K4Menus.NewControls.NewSliderBar"), FRect(BarX, R.Y + L(10.7f), Box.X - L(1.f) - BarX, L(8.f)), EImgStyle::Scaled, FLinearColor::White);
+			Image(TEXT("2K4Menus.NewControls.ComboTickFocused"), Box, EImgStyle::Stretched, FLinearColor::White);
+			StyleText(S, EMenuState::Blurry, EFontScale::Small, Caption, FRect(Box.X + L(7.f), Box.Y, TextW + L(2.f), Box.H), EAlign::Left);
 		}
 	}
 	return bAlt ? R.Inset(L(16.f), L(32.f), L(16.f), L(32.f)) : R.Inset(L(16.f), L(44.f), L(16.f), L(18.f));
@@ -1790,22 +1828,90 @@ void FGUI::Label(const FRect& R, const FString& InText, const FString& StyleKey,
 	TextIn(F, InText, R, ToLinear(S.FontColors[int32(State)]), Align);
 }
 
-void FGUI::ScrollText(uint32 InId, const FRect& R, const FString& InText, const FString& FontKey, const FLinearColor& Color)
+namespace
+{
+	/** Where the typing of a text has got to: the line, and how many of its letters are there. False: at its end. */
+	bool TypedTo(const TArray<FString>& Lines, double Age, int32& Line, int32& Letters)
+	{
+		// (measured in UT2004's menus, whose CharDelay of 0.0015 s is shorter than their frames; EOLDelay is 0.25 s)
+		constexpr double PerSecond = 180.0, AtLineEnd = 0.25;
+		for (Line = 0; Line < Lines.Num(); ++Line)
+		{
+			Letters = int32(FMath::Min(Age * PerSecond, 1.0e6));
+			if (Letters < Lines[Line].Len())
+			{
+				return true;
+			}
+			Age -= Lines[Line].Len() / PerSecond + AtLineEnd;
+			if (Age < 0.0)
+			{
+				// the pause is spent at the beginning of the next line
+				if (Lines.IsValidIndex(Line + 1))
+				{
+					++Line;
+					Letters = 0;
+				}
+				return true;
+			}
+		}
+		return false;
+	}
+}
+
+void FGUI::ScrollText(uint32 InId, const FRect& R, const FString& InText, const FString& FontKey, const FLinearColor& Color, bool bTyped)
 {
 	const FFontRef F = Font(FontKey);
-	const TArray<FString> Lines = Wrap(F, InText, R.W - L(6.f));
 	const int32 Visible = FMath::Max(1, FMath::FloorToInt(R.H / F.Height));
+	TArray<FString> Lines = Wrap(F, InText, R.W);
+	const bool bBar = Lines.Num() > Visible;
+	const FRect Area = bBar ? R.Inset(0.f, 0.f, ScrollBarWidth(), 0.f) : R;
+	if (bBar)
+	{
+		Lines = Wrap(F, InText, Area.W);
+	}
 	float& First = Scrolls.FindOrAdd(InId);
+	const float Before = First;
 	if (bCapture && Hovered(R) && Wheel != 0)
 	{
 		First -= Wheel * 2.f;
 	}
+	if (bBar)
+	{
+		ScrollBar(InId, FRect(Area.R(), R.Y, R.R() - Area.R(), R.H), Lines.Num(), Visible, First);
+	}
+	int32 Line = Lines.Num(), Letters = 0;
+	bool bTyping = false;
+	if (bTyped)
+	{
+		FTyping& T = Typing.FindOrAdd(InId);
+		const uint32 Hash = GetTypeHash(InText);
+		if (T.Text != Hash || Now - T.Drawn > 0.5)
+		{
+			T.Text = Hash;
+			T.Since = Now;
+			First = 0.f;
+		}
+		else if (First != Before || (bMousePressed && Hovered(R)))
+		{
+			T.Since = 0.0; // GUIScrollText.EndScrolling
+		}
+		T.Drawn = Now;
+		bTyping = TypedTo(Lines, Now - T.Since, Line, Letters);
+		if (bTyping)
+		{
+			First = float(FMath::Max(0, Line - Visible + 1));
+		}
+	}
 	First = FMath::Clamp(First, 0.f, float(FMath::Max(0, Lines.Num() - Visible)));
 	const FLinearColor C = Color.A > 0.f ? Color : ToLinear(GetStyle(TEXT("NoBackground")).FontColors[0]);
 	float Y = R.Y;
-	for (int32 i = int32(First); i < Lines.Num() && i < int32(First) + Visible; ++i)
+	for (int32 i = int32(First); i < Lines.Num() && i < int32(First) + Visible && i <= Line; ++i)
 	{
-		Text(F, Lines[i], R.X + L(3.f), Y, C);
+		const float Width = Text(F, i == Line ? Lines[i].Left(Letters) : Lines[i], FMath::FloorToFloat(R.X), Y, C);
+		if (bTyping && i == Line)
+		{
+			D.Rect(FMath::FloorToFloat(R.X) + L(1.f) + Width, Y, L(6.f), F.Height, FLinearColor(1.f, 1.f, 1.f, 0.5f + 0.5f * FMath::Cos(float(Now * 27.0))));
+		}
 		Y += F.Height;
 	}
 }
@@ -1819,6 +1925,10 @@ bool FGUI::Hovered(const FRect& R) const
 	if (!bCapture || !R.Contains(MousePos))
 	{
 		return false;
+	}
+	if (bInPopup)
+	{
+		return true;
 	}
 	// an overlay panel covers the page below it
 	if (!bInOverlay && PrevOverlayRect.W > 0.f && PrevOverlayRect.Contains(MousePos))
@@ -1839,7 +1949,7 @@ EMenuState FGUI::Interact(uint32 InId, const FRect& R, bool bEnabled, bool bFocu
 	if (bHover)
 	{
 		HotId = InId;
-		if (!InHint.IsEmpty())
+		if (!InHint.IsEmpty() && bEnabled) // (what is greyed out tells nothing)
 		{
 			Hint = InHint;
 		}
@@ -1947,7 +2057,7 @@ void FGUI::CaptionLabel(const FRect& R, const FString& Caption, EMenuState State
 	}
 	const FStyle& S = GetStyle(TEXT("TextLabel"));
 	const FFontRef F = StyleFont(S, State, EFontScale::Medium);
-	TextIn(F, Caption, R, ToLinear(S.FontColors[int32(State)]), EAlign::Left);
+	TextIn(F, Caption, R, ToLinear(State == EMenuState::Disabled ? FColor(63, 63, 63) : S.FontColors[int32(State)]), EAlign::Left);
 }
 
 bool FGUI::Button(uint32 InId, const FRect& R, const FString& StyleKey, const FString& Caption, const FString& InHint, bool bEnabled,
@@ -2028,7 +2138,11 @@ bool FGUI::Combo(uint32 InId, const FRect& R, const FString& Caption, int32& Ind
 	float CaptionWidth, bool bEnabled)
 {
 	CaptionWidth = CaptionWidthFor(R, Caption, CaptionWidth);
-	const EMenuState State = Interact(InId, R, bEnabled, true, InHint);
+	EMenuState State = Interact(InId, R, bEnabled, true, InHint);
+	if (PopupId == InId)
+	{
+		State = EMenuState::Blurry; // (its list has the focus)
+	}
 	const FRect Comp = Caption.IsEmpty() ? R : FRect(R.X + R.W * CaptionWidth, R.Y, R.W * (1.f - CaptionWidth), R.H);
 	CaptionLabel(FRect(R.X, R.Y, R.W * CaptionWidth, R.H), Caption, State);
 	// GUIComboBox: GUIEditBox (STY2EditBox) with the value, ShowList button (STY2ComboButton, square at the right)
@@ -2038,16 +2152,17 @@ bool FGUI::Combo(uint32 InId, const FRect& R, const FString& Caption, int32& Ind
 		FallbackBox(Comp, State, false);
 	}
 	const FRect Btn(Comp.R() - Comp.H, Comp.Y, Comp.H, Comp.H);
-	const FStyle& BS = GetStyle(TEXT("ComboButton"));
-	const EMenuState BtnState = !bEnabled ? EMenuState::Disabled : (PopupId == InId ? EMenuState::Pressed : (Hovered(Btn) ? EMenuState::Watched : EMenuState::Blurry));
-	if (!StyleImage(BS, BtnState, Btn))
+	const EMenuState BtnState = !bEnabled ? EMenuState::Disabled : (PopupId != InId && Hovered(Btn) ? EMenuState::Watched : EMenuState::Blurry);
+	if (PopupId != InId || !StyleImage(GetStyle(TEXT("ComboButton")), BtnState, Btn))
 	{
-		FallbackBox(Btn.Inset(2.f, 2.f, 2.f, 2.f), BtnState, true);
-		D.TextMid(TEXT("v"), Btn.X + Btn.W * 0.5f, Btn.Y + Btn.H * 0.5f, FLinearColor::White, Btn.H * 0.6f, EArenaAlign::Center);
+		DrawArrow(TEXT("ComboButton"), BtnState, Btn, false);
+	}
+	else
+	{
+		Mark(GetStyle(TEXT("ComboButton")), BtnState, TEXT("2K4Menus.NewControls.LeftMark"), Btn);
 	}
 	const FString Value = Items.IsValidIndex(Index) ? Items[Index] : FString();
-	StyleText(Edit, State == EMenuState::Disabled ? EMenuState::Disabled : EMenuState::Blurry, EFontScale::Medium, Value,
-		FRect(Comp.X, Comp.Y, Comp.W - Comp.H, Comp.H), EAlign::Left);
+	StyleText(Edit, State, EFontScale::Medium, Value, FRect(Comp.X, Comp.Y, Comp.W - Comp.H, Comp.H), EAlign::Left);
 
 	bool bChanged = false;
 	if (PopupResultId == InId)
@@ -2069,14 +2184,13 @@ bool FGUI::Combo(uint32 InId, const FRect& R, const FString& Caption, int32& Ind
 		PopupItems = Items;
 		PopupHover = FMath::Clamp(Index, 0, Items.Num() - 1);
 		const int32 Visible = FMath::Min(8, Items.Num()); // GUIComboBox.MaxVisibleItems
-		const FFontRef F = StyleFont(GetStyle(TEXT("ComboListBox")), EMenuState::Blurry, EFontScale::Medium);
-		const float RowH = FMath::RoundToFloat(F.Height * 1.1f);
-		PopupRect = FRect(Comp.X, Comp.B(), Comp.W, RowH * Visible + L(6.f));
+		PopupRect = FRect(Comp.X, Comp.B(), Comp.W, StyleFont(GetStyle(TEXT("ComboListBox")), EMenuState::Blurry, EFontScale::Small).Height * Visible + L(6.f));
+		PopupBar = Comp.H;
 		if (PopupRect.B() > D.H())
 		{
 			PopupRect.Y = Comp.Y - PopupRect.H;
 		}
-		PopupScroll = FMath::Clamp(PopupHover - Visible / 2, 0, FMath::Max(0, Items.Num() - Visible));
+		PopupScroll = FMath::Clamp(PopupHover, 0, FMath::Max(0, Items.Num() - Visible)); // (the chosen entry is the first one seen)
 		PlaySound(ESound::Click);
 	};
 	if (PopupId != InId)
@@ -2130,10 +2244,13 @@ void FGUI::DrawPopup()
 		return;
 	}
 	const FStyle& S = GetStyle(TEXT("ComboListBox"));
-	const FFontRef F = StyleFont(S, EMenuState::Blurry, EFontScale::Medium);
-	const float RowH = FMath::RoundToFloat(F.Height * 1.1f);
+	const FFontRef F = StyleFont(S, EMenuState::Blurry, EFontScale::Small);
+	const float RowH = F.Height;
 	const int32 Visible = FMath::Min(8, Num);
-	if (!StyleImage(S, EMenuState::Blurry, PopupRect))
+	// a scroll bar under the combo's button, as wide as it
+	const float BarW = Num > Visible ? PopupBar : 0.f;
+	const FRect Bar(PopupRect.R() - BarW, PopupRect.Y, BarW, PopupRect.H);
+	if (!StyleImage(S, EMenuState::Blurry, FRect(PopupRect.X, PopupRect.Y, PopupRect.W - BarW, PopupRect.H)))
 	{
 		D.Rect(PopupRect.X, PopupRect.Y, PopupRect.W, PopupRect.H, FArenaDraw::UTColor(FColor(10, 24, 70), 0.97f));
 		D.Outline(PopupRect.X, PopupRect.Y, PopupRect.W, PopupRect.H, FArenaDraw::UTColor(FColor(90, 160, 255)), 1.f);
@@ -2143,20 +2260,27 @@ void FGUI::DrawPopup()
 	if (AnyKey({ EKeys::Down, EKeys::Gamepad_DPad_Down, EKeys::Gamepad_LeftStick_Down })) PopupHover = FMath::Min(Num - 1, PopupHover + 1);
 	Keys.Remove(EKeys::Up); Keys.Remove(EKeys::Down); Keys.Remove(EKeys::Gamepad_DPad_Up); Keys.Remove(EKeys::Gamepad_DPad_Down);
 	Keys.Remove(EKeys::Gamepad_LeftStick_Up); Keys.Remove(EKeys::Gamepad_LeftStick_Down); Keys.Remove(EKeys::Tab);
-	if (PopupRect.Contains(MousePos) && Wheel != 0)
-	{
-		PopupScroll -= Wheel;
-	}
 	if (PopupHover < PopupScroll) PopupScroll = PopupHover;
 	if (PopupHover >= PopupScroll + Visible) PopupScroll = PopupHover - Visible + 1;
 	PopupScroll = FMath::Clamp(PopupScroll, 0, FMath::Max(0, Num - Visible));
-
-	const FStyle& Sel = GetStyle(TEXT("ListSelection"));
 	const float Top = PopupRect.Y + L(3.f);
+	float First = float(PopupScroll) - (PopupRect.Contains(MousePos) ? float(Wheel) : 0.f);
+	if (Bar.W > 0.f)
+	{
+		bInPopup = true;
+		ScrollBar(PopupId, Bar, Num, Visible, First);
+		bInPopup = false;
+	}
+	if (const int32 Moved = FMath::Clamp(FMath::RoundToInt(First), 0, FMath::Max(0, Num - Visible)); Moved != PopupScroll)
+	{
+		PopupScroll = Moved;
+		PopupHover = FMath::Clamp(PopupHover, Moved, Moved + Visible - 1);
+	}
+
 	for (int32 i = 0; i < Visible; ++i)
 	{
 		const int32 Item = PopupScroll + i;
-		const FRect Row(PopupRect.X + L(3.f), Top + i * RowH, PopupRect.W - L(6.f), RowH);
+		const FRect Row(PopupRect.X + L(4.f), Top + i * RowH, Bar.X - PopupRect.X - L(10.f), RowH);
 		if (Row.Contains(MousePos) && (MousePos != FVector2D::ZeroVector))
 		{
 			PopupHover = Item;
@@ -2164,16 +2288,16 @@ void FGUI::DrawPopup()
 		const bool bSel = Item == PopupHover;
 		if (bSel)
 		{
-			D.Rect(Row.X, Row.Y, Row.W, Row.H, ToLinear(Sel.ImgColors[int32(EMenuState::Focused)]));
+			D.Rect(Row.X, Row.Y, Row.W, Row.H, FArenaDraw::UTColor(FColor(28, 35, 128)));
 		}
-		TextIn(F, PopupItems[Item], Row.Inset(L(S.BorderOffsets[0]), 0.f, 0.f, 0.f), ToLinear(bSel ? Sel.FontColors[2] : S.FontColors[0]), EAlign::Left);
+		TextIn(F, PopupItems[Item], Row.Inset(L(1.f), 0.f, 0.f, 0.f), ToLinear(bSel ? FColor(255, 230, 0) : FColor::White), EAlign::Left);
 	}
 	bool bClose = false;
 	if (bMousePressed && !PopupRect.Contains(MousePos))
 	{
 		bClose = true; // clicking outside closes (the click still reaches what is below)
 	}
-	else if (bMouseReleased && PopupRect.Contains(MousePos) && PressedId != PopupId)
+	else if (bMouseReleased && PopupRect.Contains(MousePos) && PressedId != PopupId && !Bar.Contains(MousePos) && CaptureId == 0)
 	{
 		PopupResult = PopupHover;
 		PopupResultId = PopupId;
@@ -2208,24 +2332,35 @@ bool FGUI::Slider(uint32 InId, const FRect& R, const FString& Caption, float& Va
 	const EMenuState State = Interact(InId, R, bEnabled, true, InHint);
 	CaptionLabel(FRect(R.X, R.Y, R.W * CaptionWidth, R.H), Caption, State);
 	const FRect Comp(R.X + R.W * CaptionWidth, R.Y, R.W * (1.f - CaptionWidth), R.H);
-	// GUISlider: STY2SliderBar (NewSliderBar) across, FillImage SliderFill* up to the value, STY2SliderKnob 26 x 13,
-	// the value as caption (STY2SliderCaption) in the middle of the bar
-	const FRect Bar = Comp.Inset(0.f, R.H * 0.2f, 0.f, R.H * 0.2f);
+	// GUISlider: STY2SliderBar (NewSliderBar) across, FillImage in the text colour up to the value, STY2SliderKnob 13 high,
+	// a value as caption (STY2SliderCaption) in the middle of the bar
+	const FRect Bar = Comp.Inset(0.f, R.H * 0.25f, 0.f, R.H * 0.25f);
 	const float Frac = Max > Min ? FMath::Clamp((Value - Min) / (Max - Min), 0.f, 1.f) : 0.f;
 	if (!StyleImage(GetStyle(TEXT("SliderBar")), State, Bar))
 	{
 		D.Rect(Bar.X, Bar.Y, Bar.W, Bar.H, FArenaDraw::UTColor(FColor(10, 40, 100), 0.9f));
 	}
-	static const TCHAR* Fills[5] = { TEXT("2K4Menus.NewControls.SliderFillBlurry"), TEXT("2K4Menus.NewControls.SliderFillWatched"),
-		TEXT("2K4Menus.NewControls.SliderFillFocused"), TEXT("2K4Menus.NewControls.SliderFillPressed"), TEXT("2K4Menus.NewControls.SliderFillDisabled") };
-	const FRect Fill(Bar.X, Bar.Y, Bar.W * Frac, Bar.H);
-	if (Fill.W > 0.5f && !Image(Fills[int32(State)], Fill, EImgStyle::Stretched, FLinearColor::White))
-	{
-		D.Rect(Fill.X, Fill.Y, Fill.W, Fill.H, FArenaDraw::UTColor(FColor(230, 170, 30), 0.9f));
-	}
+	// GUISlider.GetMarkerPosition: the knob stays within the bar, the filled part ends at it
 	const FStyle& Knob = GetStyle(TEXT("SliderKnob"));
-	const float KW = L(26.f), KH = FMath::Min(R.H, L(13.f) * 1.3f);
-	const FRect KR(Bar.X + Bar.W * Frac - KW * 0.5f, R.Y + (R.H - KH) * 0.5f, KW, KH);
+	const float KW = FMath::Min(SafeW * 0.025f, Bar.W * 0.5f), KH = FMath::Min(R.H, L(13.f));
+	const FRect KR(Bar.X + (Bar.W - KW) * Frac, R.Y + (R.H - KH) * 0.5f, KW, KH);
+	const FRect Fill(Bar.X, Bar.Y, KR.X - Bar.X, Bar.H);
+	if (Fill.W > 0.5f)
+	{
+		// (stretched over the bar and cut off: only its left end is round)
+		const TCHAR* const Image1 = TEXT("2K4Menus.NewControls.SliderFillBlurry");
+		const FLinearColor Color = ToLinear(Knob.FontColors[int32(State)]);
+		const float End = FMath::Min(L(16.f), Fill.W);
+		const FBox2f Left(FVector2f(0.f, 0.f), FVector2f(16.f * End / L(16.f), 8.f)), Middle(FVector2f(15.5f, 0.f), FVector2f(16.5f, 8.f));
+		if (!Image(Image1, FRect(Fill.X, Fill.Y, End, Fill.H), EImgStyle::Scaled, Color, &Left))
+		{
+			D.Rect(Fill.X, Fill.Y, Fill.W, Fill.H, FArenaDraw::UTColor(FColor(230, 170, 30), 0.9f));
+		}
+		else if (Fill.W > End)
+		{
+			Image(Image1, FRect(Fill.X + End, Fill.Y, Fill.W - End, Fill.H), EImgStyle::Scaled, Color, &Middle);
+		}
+	}
 	if (!StyleImage(Knob, State, KR))
 	{
 		FallbackBox(KR, State, true);
@@ -2262,7 +2397,11 @@ bool FGUI::Slider(uint32 InId, const FRect& R, const FString& Caption, float& Va
 	}
 	if (CaptureId == InId)
 	{
-		SetFrac((MousePos.X - Bar.X) / FMath::Max(1.f, Bar.W));
+		SetFrac((MousePos.X - Bar.X - KW * 0.5f) / FMath::Max(1.f, Bar.W - KW));
+		if (ValueText.IsEmpty())
+		{
+			DragTip = Step >= 1.f ? FString::FromInt(FMath::RoundToInt(Value)) : FString::Printf(TEXT("%.2f"), Value); // bShowValueTooltip
+		}
 		if (!bMouseDown)
 		{
 			bOutReleased = true;
@@ -2529,22 +2668,108 @@ float FGUI::ListRowHeight(const FString& FontKey, bool bLargeRows) const
 	return FMath::RoundToFloat(Font(FontKey).Height * (bLargeRows ? 1.15f : 1.05f));
 }
 
+bool FGUI::Repeats(uint32 InId, const FRect& R)
+{
+	// (the rhythm was measured: at once, after 0.75 s, then every 0.25 s)
+	if (bMousePressed && Hovered(R))
+	{
+		RepeatId = InId;
+		RepeatAt = Now + 0.75;
+		return true;
+	}
+	if (RepeatId != InId)
+	{
+		return false;
+	}
+	if (!bMouseDown)
+	{
+		RepeatId = 0;
+		return false;
+	}
+	const bool bAgain = Now >= RepeatAt && Hovered(R);
+	if (bAgain)
+	{
+		RepeatAt = Now + 0.25;
+	}
+	return bAgain;
+}
+
+bool FGUI::ArrowButton(uint32 InId, const FRect& R, const TCHAR* StyleKey, bool bUp, const FString& InHint)
+{
+	DrawArrow(StyleKey, Interact(InId, R, true, false, InHint), R, bUp);
+	const bool bClicked = Repeats(InId, R);
+	if (bClicked)
+	{
+		PlaySound(bUp ? ESound::Up : ESound::Down);
+	}
+	return bClicked;
+}
+
+float FGUI::ScrollBarWidth() const
+{
+	return FMath::RoundToFloat(SafeW * 0.025f); // GUIVertScrollBar.WinWidth
+}
+
+void FGUI::ScrollBar(uint32 InId, const FRect& Bar, int32 Num, int32 Visible, float& First)
+{
+	const uint32 GripId = InId ^ 0x5a5a5a5au;
+	const float MaxFirst = float(FMath::Max(0, Num - Visible));
+	const FRect Up(Bar.X, Bar.Y, Bar.W, Bar.W), Down(Bar.X, Bar.B() - Bar.W, Bar.W, Bar.W);
+	const FRect Zone(Bar.X, Up.B(), Bar.W, FMath::Max(1.f, Down.Y - Up.B()));
+	const float GripH = FMath::Clamp(Zone.H * float(Visible) / float(FMath::Max(1, Num)), FMath::Min(L(12.f), Zone.H), Zone.H); // MinGripPixels
+	auto Grip = [&]() { return FRect(Zone.X, Zone.Y + (MaxFirst > 0.f ? (Zone.H - GripH) * First / MaxFirst : 0.f), Zone.W, GripH); };
+	First = FMath::Clamp(First, 0.f, MaxFirst);
+	if (bMousePressed && Hovered(Grip()))
+	{
+		CaptureId = GripId;
+		GrabOffset = float(MousePos.Y) - Grip().Y;
+	}
+	else if (bMousePressed && Hovered(Zone))
+	{
+		First += MousePos.Y < Grip().Y ? -Visible : Visible;
+	}
+	if (CaptureId == GripId && bMouseDown)
+	{
+		First = (float(MousePos.Y) - GrabOffset - Zone.Y) / FMath::Max(1.f, Zone.H - GripH) * MaxFirst;
+	}
+	if (Repeats(InId ^ 0x3c3c3c3cu, Up)) { First -= 1.f; PlaySound(ESound::Click); }
+	if (Repeats(InId ^ 0xc3c3c3c3u, Down)) { First += 1.f; PlaySound(ESound::Click); }
+	First = FMath::Clamp(First, 0.f, MaxFirst);
+
+	if (!StyleImage(GetStyle(TEXT("ScrollZone")), EMenuState::Blurry, Zone))
+	{
+		D.Rect(Zone.X, Zone.Y, Zone.W, Zone.H, FArenaDraw::UTColor(FColor(10, 30, 80), 0.8f));
+	}
+	auto St = [this](const FRect& B) { return Hovered(B) ? (bMouseDown ? EMenuState::Pressed : EMenuState::Watched) : EMenuState::Blurry; };
+	DrawArrow(TEXT("VertUpButton"), St(Up), Up, true);
+	DrawArrow(TEXT("VertDownButton"), St(Down), Down, false);
+	const FRect G = Grip();
+	const EMenuState GS = CaptureId == GripId ? EMenuState::Pressed : St(G);
+	if (!StyleImage(GetStyle(TEXT("VertGrip")), GS, G))
+	{
+		FallbackBox(G, GS, true);
+	}
+}
+
 bool FGUI::List(uint32 InId, const FRect& R, const TArray<FListItem>& Items, int32& Selected, bool& bOutActivated, const FString& InHint,
-	const FString& FontKey, bool bLargeRows, const TArray<FListColumn>* Columns)
+	const FString& FontKey, bool bLargeRows, const TArray<FListColumn>* Columns, int32* OutDrop)
 {
 	bOutActivated = false;
+	if (OutDrop)
+	{
+		*OutDrop = INDEX_NONE;
+	}
 	const EMenuState State = Interact(InId, R, true, true, InHint);
 	const FStyle& S = GetStyle(TEXT("NoBackground"));
 	const FStyle& Sel = GetStyle(TEXT("ListSelection"));
 	const FStyle& SecS = GetStyle(TEXT("ListSection"));
 	const FFontRef F = Font(FontKey);
-	const float RowH = FMath::RoundToFloat(F.Height * (bLargeRows ? 1.15f : 1.05f));
+	const float RowH = bLargeRows ? FMath::RoundToFloat(F.Height * 1.15f) : F.Height;
 	const int32 Num = Items.Num();
 	const int32 Visible = FMath::Max(1, FMath::FloorToInt(R.H / RowH));
 	const bool bScrollBar = Num > Visible;
-	// GUIVertScrollBar at the right: up / down ticks, NewScrollZone, ScrollGrip
-	const float SBW = FMath::RoundToFloat(L(16.f));
-	const FRect Rows = bScrollBar ? FRect(R.X, R.Y, R.W - SBW - L(2.f), R.H) : R;
+	const float SBW = ScrollBarWidth();
+	const FRect Rows = bScrollBar ? FRect(R.X, R.Y, R.W - SBW, R.H) : R;
 	float& First = Scrolls.FindOrAdd(InId);
 	const float MaxFirst = float(FMath::Max(0, Num - Visible));
 
@@ -2593,37 +2818,74 @@ bool FGUI::List(uint32 InId, const FRect& R, const TArray<FListItem>& Items, int
 		{
 			First -= Wheel * 3.f;
 		}
+		// GUIListBase: a click takes the row under the mouse when the button is let go; if the mouse has moved three pixels by then,
+		// that row is dragged
+		auto RowAtMouse = [&]() { return int32(First) + FMath::FloorToInt((MousePos.Y - Rows.Y) / RowH); };
+		auto Take = [&]()
+		{
+			const int32 Row = RowAtMouse();
+			if (Row != Selected && Items.IsValidIndex(Row) && !Items[Row].bSection && !Items[Row].bDisabled)
+			{
+				Selected = Row;
+				bChanged = true;
+				PlaySound(ESound::Click);
+			}
+		};
 		if (Hovered(Rows) && bMousePressed)
 		{
-			const int32 Row = int32(First) + FMath::FloorToInt((MousePos.Y - Rows.Y) / RowH);
+			DragList = InId;
+			DragStart = MousePos;
+			bDragging = false;
+			const int32 Row = RowAtMouse();
 			if (Items.IsValidIndex(Row) && !Items[Row].bSection && !Items[Row].bDisabled)
 			{
-				if (Row != Selected)
-				{
-					Selected = Row;
-					bChanged = true;
-					PlaySound(ESound::Click);
-				}
 				const double* Last = LastClickTime.Find(InId);
 				if (bDoubleClick || (Last && Now - *Last < 0.35))
 				{
+					Take();
 					bOutActivated = true;
 				}
 				LastClickTime.Add(InId, Now);
 			}
 		}
-		// a selection set from outside (page opened, game type changed) is scrolled into view once
+		if (DragList == InId)
+		{
+			if (bMouseDown)
+			{
+				if (OutDrop && !bDragging && (FMath::Abs(MousePos.X - DragStart.X) >= 3.f || FMath::Abs(MousePos.Y - DragStart.Y) >= 3.f))
+				{
+					Take();
+					bDragging = true;
+					DragGrab = MousePos - FVector2D(Rows.X, Rows.Y + (RowAtMouse() - int32(First)) * RowH);
+					CaptureId = InId;
+				}
+			}
+			else
+			{
+				if (Rows.Contains(MousePos))
+				{
+					if (bDragging)
+					{
+						*OutDrop = FMath::Min(RowAtMouse(), Num - 1);
+					}
+					else
+					{
+						Take();
+					}
+				}
+				DragList = 0;
+				bDragging = false;
+			}
+		}
+		// a selection set from outside (page opened, game type changed) is scrolled into view once, too
+		bool bShow = bChanged;
 		int32& Known = KnownSelection.FindOrAdd(InId);
 		if (Known != Selected)
 		{
 			Known = Selected;
-			bChanged |= false;
-			if (Selected >= 0 && (Selected < First || Selected >= First + Visible))
-			{
-				First = float(FMath::Max(0, Selected - Visible / 2));
-			}
+			bShow = true;
 		}
-		if (bChanged && Selected >= 0)
+		if (bShow && Selected >= 0)
 		{
 			// keep the selection visible
 			if (Selected < First) First = float(Selected);
@@ -2631,38 +2893,20 @@ bool FGUI::List(uint32 InId, const FRect& R, const TArray<FListItem>& Items, int
 			KnownSelection.Add(InId, Selected);
 		}
 	}
-	// scrollbar dragging
-	const uint32 GripId = InId ^ 0x5a5a5a5au;
 	if (bScrollBar)
 	{
-		const FRect Bar(R.R() - SBW, R.Y, SBW, R.H);
-		const FRect UpB(Bar.X, Bar.Y, SBW, SBW), DownB(Bar.X, Bar.B() - SBW, SBW, SBW);
-		const FRect Zone(Bar.X, Bar.Y + SBW, SBW, FMath::Max(1.f, Bar.H - SBW * 2.f));
-		const float GripH = FMath::Max(L(12.f), Zone.H * float(Visible) / float(Num));
-		const float GripY = Zone.Y + (Zone.H - GripH) * (MaxFirst > 0.f ? First / MaxFirst : 0.f);
-		const FRect GripR(Bar.X, GripY, SBW, GripH);
-		if (bMousePressed && Hovered(GripR)) { CaptureId = GripId; }
-		if (CaptureId == GripId && bMouseDown)
-		{
-			First = (MousePos.Y - Zone.Y - GripH * 0.5f) / FMath::Max(1.f, Zone.H - GripH) * MaxFirst;
-		}
-		if (bMouseReleased && Hovered(UpB)) { First -= 1.f; PlaySound(ESound::Click); }
-		if (bMouseReleased && Hovered(DownB)) { First += 1.f; PlaySound(ESound::Click); }
-		if (bMousePressed && Hovered(Zone) && !Hovered(GripR)) { First += MousePos.Y < GripY ? -Visible : Visible; }
-		First = FMath::Clamp(First, 0.f, MaxFirst);
-		const float GripY2 = Zone.Y + (Zone.H - GripH) * (MaxFirst > 0.f ? First / MaxFirst : 0.f);
-		if (!StyleImage(GetStyle(TEXT("ScrollZone")), EMenuState::Blurry, Zone))
-		{
-			D.Rect(Zone.X, Zone.Y, Zone.W, Zone.H, FArenaDraw::UTColor(FColor(10, 30, 80), 0.8f));
-		}
-		auto St = [this](const FRect& B) { return Hovered(B) ? (bMouseDown ? EMenuState::Pressed : EMenuState::Watched) : EMenuState::Blurry; };
-		if (!StyleImage(GetStyle(TEXT("VertUpButton")), St(UpB), UpB)) FallbackBox(UpB, St(UpB), true);
-		if (!StyleImage(GetStyle(TEXT("VertDownButton")), St(DownB), DownB)) FallbackBox(DownB, St(DownB), true);
-		const FRect G2(Bar.X, GripY2, SBW, GripH);
-		const EMenuState GS = CaptureId == GripId ? EMenuState::Pressed : St(G2);
-		if (!StyleImage(GetStyle(TEXT("VertGrip")), GS, G2)) FallbackBox(G2, GS, true);
+		ScrollBar(InId, FRect(R.R() - SBW, R.Y, SBW, R.H), Num, Visible, First);
 	}
 	First = FMath::Clamp(First, 0.f, MaxFirst);
+
+	// STY2ItemOutline: around the row that is dragged, around the one whose place it would take, and one that moves with the mouse
+	auto Outline = [&](const FRect& B)
+	{
+		if (!Image(TEXT("InterfaceContent.Menu.WhiteBorder"), B, EImgStyle::Stretched, FLinearColor::White))
+		{
+			D.Outline(B.X, B.Y, B.W, B.H, FLinearColor::White, FMath::Max(1.f, FMath::RoundToFloat(L(1.f))));
+		}
+	};
 
 	// rows
 	const int32 Start = FMath::FloorToInt(First);
@@ -2675,7 +2919,7 @@ bool FGUI::List(uint32 InId, const FRect& R, const TArray<FListItem>& Items, int
 		{
 			// STY2ListSectionHeader band
 			D.Rect(Row.X, Row.Y, Row.W, Row.H, ToLinear(SecS.ImgColors[0]));
-			TextIn(F, It.Text, TextR.Inset(L(SecS.BorderOffsets[0]), 0.f, 0.f, 0.f), ToLinear(SecS.FontColors[0]), EAlign::Left);
+			TextIn(F, It.Text, TextR.Inset(L(SecS.BorderOffsets[0]), 0.f, 0.f, 0.f), ToLinear(SecS.FontColors[0]), EAlign::Left, false, true);
 			continue;
 		}
 		const bool bSel = (Start + i) == Selected;
@@ -2713,20 +2957,29 @@ bool FGUI::List(uint32 InId, const FRect& R, const TArray<FListItem>& Items, int
 						}
 					}
 				}
-				TextIn(F, It.Cells[c], FRect(CX + L(4.f) + IconsW, Row.Y, FMath::Max(0.f, CW - L(8.f) - IconsW), Row.H), TextC, (*Columns)[c].Align);
+				TextIn(F, It.Cells[c], FRect(CX + L(4.f) + IconsW, Row.Y, FMath::Max(0.f, CW - L(8.f) - IconsW), Row.H), TextC, (*Columns)[c].Align, false, true);
 				CX += CW;
 			}
 		}
 		else if (!It.Right.IsEmpty())
 		{
 			const float RW = TextSize(F, It.Right).X;
-			TextIn(F, It.Text, FRect(TextR.X, TextR.Y, TextR.W - RW - L(8.f), TextR.H), TextC, EAlign::Left);
-			TextIn(F, It.Right, TextR, TextC, EAlign::Right);
+			TextIn(F, It.Text, FRect(TextR.X, TextR.Y, TextR.W - RW - L(8.f), TextR.H), TextC, EAlign::Left, false, true);
+			TextIn(F, It.Right, TextR, TextC, EAlign::Right, false, true);
 		}
 		else
 		{
-			TextIn(F, It.Text, TextR, TextC, EAlign::Left);
+			TextIn(F, It.Text, TextR, TextC, EAlign::Left, false, true);
 		}
+		if (bDragging && DragList == InId && (bSel || Row.Contains(MousePos)))
+		{
+			Outline(Row);
+		}
+	}
+	if (bDragging && DragList == InId)
+	{
+		const FVector2D Hover = MousePos - DragGrab;
+		Outline(FRect(Hover.X, Hover.Y, Rows.W, RowH));
 	}
 	(void)State;
 	return bChanged;
@@ -2748,17 +3001,14 @@ bool FGUI::Tabs(uint32 InId, const FRect& R, const TArray<FString>& Captions, co
 	const FFontRef F = StyleFont(S, EMenuState::Blurry, EFontScale::Medium);
 	TArray<float> Widths;
 	float Total = 0.f;
-	const float Pad = L(24.f);
 	for (const FString& C : Captions)
 	{
-		const float W = FMath::Max(L(70.f), TextSize(F, C).X + Pad * 2.f);
-		Widths.Add(W);
-		Total += W;
+		// (as Canvas.StrLen has it, with the space after the last letter; whole pixels)
+		Widths.Add(FMath::RoundToFloat(TextSize(F, C).X + (F.Font ? float(F.Font->Kerning) * F.Scale : 0.f) + L(17.f)));
+		Total += Widths.Last();
 	}
-	const float Gap = L(2.f);
-	Total += Gap * (Num - 1);
 	const float Scale = Total > R.W ? R.W / Total : 1.f;
-	float X = R.X + (R.W - Total * Scale) * 0.5f;
+	float X = FMath::FloorToFloat(R.X);
 	bool bChanged = false;
 	// the tab row is one focus stop; Left / Right switch tabs while it has focus
 	const EMenuState RowState = Interact(InId, R, true, true, Hints.IsValidIndex(Active) ? Hints[Active] : FString());
@@ -2786,7 +3036,7 @@ bool FGUI::Tabs(uint32 InId, const FRect& R, const TArray<FString>& Captions, co
 			bChanged = true;
 			PlaySound(ESound::Edit);
 		}
-		X += (Widths[i] + Gap) * Scale;
+		X += Widths[i] * Scale;
 	}
 	int32 Dir = TabDir;
 	if (Focused == InId)

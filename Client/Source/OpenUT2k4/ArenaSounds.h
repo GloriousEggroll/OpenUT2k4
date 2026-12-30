@@ -19,6 +19,10 @@ struct FSoundAttenuationSettings;
  *               hide nothing, and nothing is muffled. What stands in the level's solid space is not heard at all (some map
  *               makers have left sounds there).
  *   direction   see ArenaAudioPanner. What is at the listener's own place sounds like something straight ahead.
+ *   one's own   what the one we look through plays, or what belongs to it (its gun: Actor.Owner), is as loud as right beside it and
+ *               sounds like something straight ahead, in any view, if it is sent without bAttenuate. That is what PlayOwnedSound
+ *               does unless it is told otherwise, and PlaySound does not: a shot is heard so, one's own steps from one's feet. And
+ *               so is what these two hum.
  *   animations  a sound that an animation brings along (AnimNotify_Sound) counts twice its volume, and the actor's own values
  *               play no part.
  *   slots       an actor sends a sound through one of its slots (ESoundSlot). The next one through the same slot ends it, or is not
@@ -51,6 +55,35 @@ namespace ArenaSounds
 
 	/** Whether that place is in the solid space of the level, and not just at a surface. */
 	OPENUT2K4_API bool IsInGround(const UWorld* World, const FVector& At);
+
+	/** What an actor hums: Actor.AmbientSound, SoundRadius, SoundVolume and SoundPitch. */
+	struct FHum
+	{
+		FString Sound;
+		float Radius = 64.f;
+		uint8 Volume = 128;
+		uint8 Pitch = 64;
+		/** How much louder than an ordinary actor's (FUE2NetScriptVisuals::GetHum: the guns of vehicles). */
+		float Gain = 1.f;
+		/** It is that of the one we look through, or of its gun; unset: if that is the actor it is fastened to. */
+		TOptional<bool> bOurs;
+
+		bool operator==(const FHum& Other) const
+		{
+			return Sound == Other.Sound && Radius == Other.Radius && Volume == Other.Volume && Pitch == Other.Pitch && Gain == Other.Gain && bOurs == Other.bOurs;
+		}
+	};
+
+	/**
+	 * A loop begins with its sample, and runs on where nobody hears it (measured). The engine gives up one that is out of earshot and begins it anew
+	 * when it comes back: these keep where in its sample it is. Component: UAudioComponent::GetAudioComponentID.
+	 */
+	OPENUT2K4_API void StartLoop(uint64 Component, double Rate);
+	/** So many seconds have passed since it was told last; it goes on with that pitch. */
+	OPENUT2K4_API void RunLoop(uint64 Component, double Seconds, double Rate);
+	OPENUT2K4_API void EndLoop(uint64 Component);
+	/** The engine begins to play it (audio thread): so many seconds into its sample. 0 for all other sounds. */
+	OPENUT2K4_API double TakeLoop(uint64 Component);
 
 	/** Actor.ESoundSlot. */
 	enum class ESlot : uint8 { None, Misc, Pain, Interact, Ambient, Talk, Interface };

@@ -22,6 +22,7 @@
 #include "GameFramework/Character.h"
 #include "GameFramework/PlayerController.h"
 #include "Materials/MaterialInterface.h"
+#include "Serialization/JsonSerializer.h"
 #include "UE2NetLog.h"
 #include "UE2NetModContent.h"
 #include "UE2NetModWeapons.h"
@@ -179,8 +180,9 @@ namespace UE2NetScriptVisualsLocal
 			case EUSType::Object:
 			case EUSType::Class:
 			{
+				static const FName Material(TEXT("Material"));
 				const FUSObject* Object = *reinterpret_cast<FUSObject* const*>(Value);
-				return MakeShared<FJsonValueString>(Object ? Object->GetPathName() : FString(TEXT("None")));
+				return MakeShared<FJsonValueString>(!Object ? FString(TEXT("None")) : Object->IsA(Material) ? FUE2NetScriptVisuals::GetMaterialPath(Object) : Object->GetPathName());
 			}
 			case EUSType::Struct:
 			{
@@ -204,6 +206,54 @@ namespace UE2NetScriptVisualsLocal
 			}
 			default: return MakeShared<FJsonValueNull>();
 		}
+	}
+
+	/** A material that no package has. */
+	FString DescribeMaterial(const FUSObject& M)
+	{
+		static const FName Texture(TEXT("Texture")), Object(TEXT("Object"));
+		static int32 Depth = 0;
+		const TGuardValue<int32> Deeper(Depth, Depth + 1);
+		if (Depth > 16 || M.IsA(Texture))
+		{
+			return TEXT("None"); // (a ring, or a ScriptedTexture ...: no picture)
+		}
+		// (what is not said has the value of the class)
+		TSharedRef<FJsonObject> Props = MakeShared<FJsonObject>();
+		const FUSObject* Default = M.Class->GetDefaultObject();
+		for (const FUSProperty* P : M.Class->AllProps)
+		{
+			for (int32 i = 0; i < P->ArrayDim && P->Outer && P->Outer->Name != Object && (P->PropertyFlags & USFlags::CPF_Transient) == 0; ++i)
+			{
+				const int32 Offset = P->Offset + i * P->ElementSize;
+				if (!Default || !Default->Data || !P->IdenticalSingle(M.Data + Offset, Default->Data + Offset))
+				{
+					Props->SetField(i == 0 ? P->GetName() : FString::Printf(TEXT("%s[%d]"), *P->GetName(), i), ToJson(*P, M.Data + Offset));
+				}
+			}
+		}
+		// the same content is the same material, whichever object holds it
+		FString Content;
+		FJsonSerializer::Serialize(Props, TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Content));
+		static TMap<FString, FString> Known;
+		FString& Path = Known.FindOrAdd(M.Class->GetName() + Content);
+		if (Path.IsEmpty())
+		{
+			Path = FString::Printf(TEXT("MadeByScript.%s%d"), *M.Class->GetName(), Known.Num());
+			TArray<TSharedPtr<FJsonValue>> Chain;
+			for (const FUSClass* C = M.Class; C; C = C->GetSuperClass())
+			{
+				Chain.Add(MakeShared<FJsonValueString>(C->GetName()));
+			}
+			TSharedRef<FJsonObject> Record = MakeShared<FJsonObject>();
+			Record->SetStringField(TEXT("path"), Path);
+			Record->SetStringField(TEXT("class"), M.Class->GetName());
+			Record->SetArrayField(TEXT("class_chain"), Chain);
+			Record->SetObjectField(TEXT("properties"), Props);
+			ArenaRuntimeContent::AddMaterial(Path, Record);
+			UE_LOG(LogUE2Net, Log, TEXT("UE2NetScriptVisuals: %s is made of %s"), *Path, *Content);
+		}
+		return Path;
 	}
 
 	/** One of an actor's Emitters, null without. */
@@ -296,6 +346,23 @@ namespace UE2NetScriptVisualsLocal
 	 */
 	void SyncEmitterValues(FUSObject* O, AArenaEmitter& Native, TArray<TArray<uint8>>& Seen)
 	{
+		for (int32 i = 0; i < Seen.Num(); ++i)
+		{
+			// (it says that all its particles are dead, and is woken by who takes that back)
+			FUSObject* E = GetEmitter(O, i);
+			const FUSProperty* P = E ? Prop(E, TEXT("AllParticlesDead")) : nullptr;
+			if (!P || Seen[i].Num() < P->Offset + int32(sizeof(uint32)))
+			{
+				continue;
+			}
+			uint32& Now = *reinterpret_cast<uint32*>(E->Data + P->Offset);
+			uint32& Told = *reinterpret_cast<uint32*>(Seen[i].GetData() + P->Offset);
+			if (Told && !Now)
+			{
+				Native.WakeEmitter(i);
+			}
+			Now = Told = Native.IsEmitterDead(i) ? 1 : 0;
+		}
 		bool bChanged = false;
 		for (int32 i = 0; i < Seen.Num() && !bChanged; ++i)
 		{
@@ -642,6 +709,24 @@ void AUE2NetScriptVisual::EndPlay(const EEndPlayReason::Type Reason)
 	Super::EndPlay(Reason);
 }
 
+FString FUE2NetScriptVisuals::GetMaterialPath(const FUSObject* M)
+{
+	const bool bMade = M && M->World && M->Data && (M->Flags & USF_Placeholder) == 0;
+	return bMade ? DescribeMaterial(*M) : M ? M->GetPathName() : FString();
+}
+
+TArray<FString> FUE2NetScriptVisuals::GetSkins(FUSObject* O)
+{
+	TArray<FString> Out;
+	const FUSProperty* P = Prop(O, TEXT("Skins"));
+	const FUSScriptArray* A = P && P->Type == EUSType::Array && P->Inner && P->Inner->Type == EUSType::Object ? reinterpret_cast<const FUSScriptArray*>(O->Data + P->Offset) : nullptr;
+	for (int32 i = 0; A && A->Data && i < A->Num; ++i)
+	{
+		Out.Add(GetMaterialPath(*reinterpret_cast<FUSObject* const*>(A->Data + i * P->Inner->ElementSize)));
+	}
+	return Out;
+}
+
 FUE2NetScriptVisuals::FUE2NetScriptVisuals(UWorld* InWorld) : World(InWorld)
 {
 }
@@ -734,16 +819,43 @@ FString FUE2NetScriptVisuals::Describe() const
 
 void FUE2NetScriptVisuals::Play(FUSObject* O, TWeakObjectPtr<AArenaAmbientSound>& Hum, USceneComponent* At)
 {
-	const FUSObject* Sound = O && At ? Get<FUSObject*>(O, TEXT("AmbientSound")) : nullptr;
-	if (Sound)
+	if (ArenaSounds::FHum Its = O && At ? GetHum(*O) : ArenaSounds::FHum(); !Its.Sound.IsEmpty())
 	{
-		AArenaAmbientSound::Play(Hum, *At, { Sound->GetPathName(), Get<float>(O, TEXT("SoundRadius"), 64.f), Get<uint8>(O, TEXT("SoundVolume"), 128), Get<uint8>(O, TEXT("SoundPitch"), 64),
-			Get<float>(O, TEXT("AmbientSoundScaling"), 1.f) });
+		Its.bOurs = O->World && O->World->HearsUpClose(*O);
+		AArenaAmbientSound::Play(Hum, *At, Its);
 	}
 	else if (Hum.IsValid())
 	{
 		Hum->Destroy();
 	}
+}
+
+FArenaActorLook FUE2NetScriptVisuals::GetLight(FUSClass* Class)
+{
+	FArenaActorLook Look;
+	FArenaUE2Light Given;
+	if (FUSObject* const Defaults = Class ? Class->GetDefaultObject() : nullptr; Defaults && Defaults->Data)
+	{
+		ReadLighting(Defaults, Look, Given);
+	}
+	return Look;
+}
+
+ArenaSounds::FHum FUE2NetScriptVisuals::GetHum(const FUSObject& O)
+{
+	ArenaSounds::FHum Its;
+	if (const FUSObject* const Sound = USValues::Read<FUSObject*>(&O, TEXT("AmbientSound"), nullptr))
+	{
+		Its.Sound = Sound->GetPathName();
+		Its.Radius = USValues::Read<float>(&O, TEXT("SoundRadius"), 64.f);
+		Its.Volume = USValues::Read<uint8>(&O, TEXT("SoundVolume"), 128);
+		Its.Pitch = USValues::Read<uint8>(&O, TEXT("SoundPitch"), 64);
+		// (measured: a vehicle's gun hums as loudly as a sound that is played once, everything else half as loudly; what
+		// pawns are scaled by comes to just that half with the 0.8 that all of them have)
+		const float Scaling = USValues::Read<float>(&O, TEXT("AmbientSoundScaling"), 1.f);
+		Its.Gain = O.IsA(TEXT("ONSWeapon")) ? 2.f * Scaling : O.IsA(TEXT("Pawn")) ? Scaling / 0.8f : 1.f;
+	}
+	return Its;
 }
 
 void FUE2NetScriptVisuals::Sync(const TArray<FUSObject*>& Actors, TFunctionRef<USceneComponent*(FUSObject*)> Mirrored)
@@ -943,6 +1055,14 @@ bool FUE2NetScriptVisuals::Show(FUSObject* O, TFunctionRef<USceneComponent*(FUSO
 			using EKind = USPresentation::FEmitterCall::EKind;
 			SyncEmitterValues(O, *E, V.EmitterValues);
 			SyncOldEmitter(O, *E, V.OldValues);
+			for (int32 i = 0; i < V.EmitterValues.Num(); ++i)
+			{
+				if (FUSObject* Part = E->StartsOnBones(i) ? GetEmitter(O, i) : nullptr)
+				{
+					FUSObject* Of = Get<FUSObject*>(Part, TEXT("SkeletalMeshActor"));
+					E->SetSkeleton(i, Cast<USkeletalMeshComponent>(Of && !Of->IsPendingKill() && Of->Data ? GetNativeOf(Of) : nullptr));
+				}
+			}
 			if (FUSObject* Of = P.Owner.Get<FUSObject*>(O); Of && !Of->IsPendingKill() && Of->Data)
 			{
 				const USceneComponent* Native = GetNativeOf(Of);
@@ -956,6 +1076,7 @@ bool FUE2NetScriptVisuals::Show(FUSObject* O, TFunctionRef<USceneComponent*(FUSO
 					case EKind::Spawn: E->SpawnParticles(Call.Num, Call.Index); break;
 					case EKind::Trigger: E->TriggerEmitter(Call.Index); break;
 					case EKind::Reset: E->ResetEmitter(Call.Index); break;
+					case EKind::ResetTrail: E->ResetTrail(Call.Index); break;
 					case EKind::Kill: E->Kill(); break;
 				}
 			}
@@ -969,7 +1090,7 @@ bool FUE2NetScriptVisuals::Show(FUSObject* O, TFunctionRef<USceneComponent*(FUSO
 	UMeshComponent* MeshComp = V.bStatic ? static_cast<UMeshComponent*>(A->Static.Get()) : static_cast<UMeshComponent*>(A->Skeletal.Get());
 	if (MeshComp)
 	{
-		const TArray<FString> Skins = ObjPaths(O, TEXT("Skins"));
+		const TArray<FString> Skins = GetSkins(O);
 		if (Skins != V.Skins)
 		{
 			V.Skins = Skins;
@@ -986,7 +1107,7 @@ bool FUE2NetScriptVisuals::Show(FUSObject* O, TFunctionRef<USceneComponent*(FUSO
 		// (UE2 draws a mesh by so much beside its actor's place, in its own axes and size)
 		const FUSVector PrePivot = Get<FUSVector>(O, TEXT("PrePivot"));
 		MeshComp->SetRelativeLocation(FVector(PrePivot.X, PrePivot.Y, PrePivot.Z) * -ArenaUE2World::Scale);
-		const FString Glow = ObjPath(O, TEXT("OverlayMaterial"));
+		const FString Glow = GetMaterialPath(Get<FUSObject*>(O, TEXT("OverlayMaterial")));
 		const float GlowLeft = Get<float>(O, TEXT("OverlayTimer"));
 		if (Glow != V.Glow || GlowLeft > V.GlowLeft)
 		{
@@ -1068,7 +1189,7 @@ bool FUE2NetScriptVisuals::Show(FUSObject* O, TFunctionRef<USceneComponent*(FUSO
 	else if (Parent)
 	{
 		const FName Bone = Get<FName>(O, TEXT("AttachmentBone"));
-		const FName Socket = !Bone.IsNone() && Parent->DoesSocketExist(Bone) ? Bone : NAME_None;
+		const FName Socket = ArenaRuntimeSkeletal::FindBone(*Parent, Bone);
 		if (const ACharacter* Pawn = Socket.IsNone() ? Cast<ACharacter>(Parent->GetOwner()) : nullptr; Pawn && Parent == Pawn->GetMesh())
 		{
 			Parent = Pawn->GetRootComponent(); // (that has the pawn's place)

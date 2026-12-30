@@ -9,6 +9,7 @@
 #include "ArenaHUD.h"
 #include "ArenaArtHUD.h"
 #include "ArenaLevelBuilder.h"
+#include "ArenaMessages.h"
 #include "ArenaNavGraph.h"
 #include "ArenaPickup.h"
 #include "ArenaBR_Ball.h"
@@ -519,7 +520,7 @@ void UArenaRules_BR::ScoreGoal(int32 ScoringTeam, AController* Scorer, int32 Poi
 	ScoreLockUntil = Now + 1.f;
 	AArenaCharacter* Carrier = Ball ? Ball->GetCarrier() : nullptr;
 
-	GameMode->AddTeamScore(ScoringTeam, Points);
+	GameMode->AddTeamScore(ScoringTeam, Points, Scorer);
 	if (AArenaPlayerState* PS = Scorer ? Scorer->GetPlayerState<AArenaPlayerState>() : nullptr)
 	{
 		PS->Captures++;
@@ -537,6 +538,10 @@ void UArenaRules_BR::ScoreGoal(int32 ScoringTeam, AController* Scorer, int32 Poi
 		? FString::Printf(TEXT("%s dives through the hoop! +%d %s"), *ArenaBR::NameOf(Scorer), Points, *ArenaTeam::Name(ScoringTeam).ToUpper())
 		: FString::Printf(TEXT("%s sinks a long shot! +%d %s"), *ArenaBR::NameOf(Scorer), Points, *ArenaTeam::Name(ScoringTeam).ToUpper()),
 		ArenaTeam::Color(ScoringTeam), 3.f, TEXT("S_Flag_Captured"));
+
+	ArenaMessages::Send(GetWorld(), TEXT("XGame.xBombMessage"), 0, Scorer ? Scorer->PlayerState : nullptr);
+	AArenaCharacter::AwardAdrenaline(Scorer, 25.f);
+	ArenaMessages::AnnounceScore(GetWorld(), ScoringTeam, Points);
 
 	if (Ball)
 	{
@@ -598,6 +603,12 @@ void UArenaRules_BR::OnBallPickedUp(AArenaBR_Ball* InBall, AArenaCharacter* By)
 	}
 	if (InBall)
 	{
+		// xBombFlag.LogTaken: news only if it comes from its base or changes the team
+		if (InBall->WasTakenFromHome() || Team != TeamOfBall)
+		{
+			ArenaMessages::Send(GetWorld(), TEXT("XGame.xBombMessage"), InBall->WasTakenFromHome() ? 6 : 4, C ? C->PlayerState : nullptr, nullptr, ArenaMessages::FValue::Team(Team));
+		}
+		TeamOfBall = Team;
 		InBall->ClearThrowInfo();
 	}
 	AArenaBotController::ReportNoise(By, By->GetActorLocation(), 1.f);
@@ -621,6 +632,15 @@ void UArenaRules_BR::OnBallDropped(AArenaBR_Ball* InBall, AController* By, bool 
 	{
 		UE_LOG(LogOpenUT2k4, Log, TEXT("BR: ball dropped (%s)"), *ArenaBR::NameOf(By));
 		GameMode->BroadcastCenterMessage(TEXT("The ball is loose!"), FLinearColor(1.f, 0.8f, 0.3f), 1.5f);
+		// xBombFlag.LogDropped (By is his killer)
+		if (const AController* const Carrier = InBall ? InBall->GetLastCarrier() : nullptr)
+		{
+			const int32 Team = GetTeamOf(Carrier);
+			const AArenaBR_Goal* const Goal = GetGoal(1 - Team);
+			const bool bSaved = Goal && GameMode->IsLastSecondSave(Carrier, By, Goal->GetActorLocation());
+			ArenaMessages::Send(GetWorld(), bSaved ? TEXT("UnrealGame.LastSecondMessage") : TEXT("XGame.xBombMessage"), bSaved ? 0 : 2, Carrier->PlayerState, nullptr,
+				ArenaMessages::FValue::Team(bSaved ? 1 - Team : Team));
+		}
 	}
 	for (AController* Bot : GameMode->GetBots())
 	{
@@ -639,6 +659,7 @@ void UArenaRules_BR::OnBallReturned(AArenaBR_Ball* InBall)
 	}
 	UE_LOG(LogOpenUT2k4, Log, TEXT("BR: ball reset to the centre"));
 	GameMode->BroadcastCenterMessage(TEXT("The ball is back at the centre"), FLinearColor(1.f, 0.8f, 0.3f), 2.f, TEXT("S_Flag_Returned"));
+	ArenaMessages::Send(GetWorld(), TEXT("XGame.xBombMessage"), 3);
 }
 
 // ---------------------------------------------------------------------------------------------

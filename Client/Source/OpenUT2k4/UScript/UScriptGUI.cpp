@@ -715,13 +715,14 @@ namespace
 		float X = R.L;
 		if (Align == TXTA_Center)
 		{
-			X = R.L + (R.W - XL) * 0.5f;
+			X = R.L + (FMath::RoundToFloat(R.W) - XL) * 0.5f;
 		}
 		else if (Align == TXTA_Right)
 		{
-			X = R.R() - XL;
+			X = R.L + FMath::RoundToFloat(R.W) - XL;
 		}
-		DrawText(Font, Shown, FMath::RoundToFloat(X), FMath::RoundToFloat(R.T + (R.H - YL) * 0.5f), Color, Style);
+		// the nearest whole pixel, from the middle between two the lower one
+		DrawText(Font, Shown, FMath::CeilToFloat(X - 0.5f), FMath::CeilToFloat(R.T + (FMath::RoundToFloat(R.H) - YL) * 0.5f - 0.5f), Color, Style);
 	}
 
 	/** Word wrapped lines of Text within Width ("|" and newlines break). */

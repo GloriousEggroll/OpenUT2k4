@@ -1,4 +1,5 @@
 #include "ArenaBotController.h"
+#include "ArenaINV_MonsterController.h"
 #include "ArenaMover.h"
 #include "OpenUT2k4.h"
 #include "ArenaCharacter.h"
@@ -525,6 +526,7 @@ void AArenaBotController::ReportNoise(APawn* Maker, const FVector& Location, flo
 			It->HearNoise(Maker, Location, Loudness);
 		}
 	}
+	AArenaINV_MonsterController::ReportNoise(*Maker, Location, Loudness);
 }
 
 void AArenaBotController::HearNoise(APawn* Maker, const FVector& Location, float Loudness)
@@ -1836,8 +1838,7 @@ FVector AArenaBotController::ComputeAimPoint(const AArenaWeapon* Weapon, uint8 M
 	{
 		return LastSeenEnemyLocation;
 	}
-	const FVector EnemyLoc = Enemy->GetActorLocation();
-	FVector Aim = EnemyLoc;
+	FVector Aim = Enemy->GetPlace();
 	if (!Weapon || Mode > 1)
 	{
 		return Aim;
@@ -1849,7 +1850,7 @@ FVector AArenaBotController::ComputeAimPoint(const AArenaWeapon* Weapon, uint8 M
 
 	if ((FM.FireType == EArenaFireType::Hitscan) && FM.HeadshotMultiplier > 0.f && bAimHead)
 	{
-		Aim = Enemy->GetHeadLocation();
+		Aim.Z += 0.9 * Enemy->GetHalfHeight(); // (Bot.AdjustAim)
 	}
 
 	const float Speed = Weapon->GetProjectileSpeed(Mode);
@@ -1859,7 +1860,7 @@ FVector AArenaBotController::ComputeAimPoint(const AArenaWeapon* Weapon, uint8 M
 		if (bSplash && bGrounded && Skill >= 2.f)
 		{
 			// Aim at the feet so splash damage still connects on a near miss
-			Aim.Z = EnemyLoc.Z - Enemy->GetSimpleCollisionHalfHeight() + 15.f;
+			Aim.Z = Enemy->GetActorLocation().Z - Enemy->GetSimpleCollisionHalfHeight() + 15.f;
 		}
 		FVector Vel = Enemy->GetVelocity();
 		if (bGrounded)

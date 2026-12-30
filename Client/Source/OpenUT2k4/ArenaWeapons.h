@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "ArenaLinkFire.h"
 #include "ArenaWeapon.h"
 #include "ArenaWeapons.generated.h"
 
@@ -43,6 +44,8 @@ protected:
 	bool bShieldShown = false;
 	void ShowShield(bool bUp);
 	float ShieldDrainAccum = 0.f;
+	/** The mode that hums: one that charges, or the shield. */
+	int32 HumMode = INDEX_NONE;
 	/** Net play: our shield is up (alt fire held with the energy to raise it). */
 	bool bNetShield = false;
 	virtual void NetFireHeldChanged(uint8 Mode, bool bHeld) override;
@@ -62,7 +65,10 @@ public:
 	virtual bool GiveAmmoPickup() override;
 	virtual bool OnRepeatPickup(bool bWeaponStay) override;
 	bool IsDualMode() const { return bDualMode; }
+	/** There are two of them now, or (a new one that a server gives) only one. */
+	void SetDual(bool bDual);
 	virtual void Tick(float DeltaSeconds) override;
+	virtual void PlayFireEffects(uint8 Mode, float ChargeAlpha) override;
 	/** First-person second rifle (dual mode), nullptr until shown. */
 	USkeletalMeshComponent* GetOffhandViewMesh() const { return OffhandViewMesh; }
 	bool HasMirroredViewParts() const { return bMirroredParts; }
@@ -73,7 +79,6 @@ protected:
 	float DualPickupTime = -100.f;
 	bool bMirroredParts = false;
 	virtual float GetHitscanSpread(uint8 Mode) const override;
-	virtual float GetHitscanDamageScale(uint8 Mode) const override;
 	virtual float GetModeRefireScale(uint8 Mode) const override;
 	virtual void FireHitscan(uint8 Mode, float ChargeAlpha) override;
 	virtual void FireProjectile(uint8 Mode, float ChargeAlpha) override;
@@ -84,6 +89,11 @@ protected:
 	bool bDualMode = false;
 	/** When an empty gun clicks again. */
 	float ClickTime[2] = {};
+	/** AssaultGrenade.UpdateRoll: the drum of the classic model goes on by a grenade some time after a shot. How it stands and will stand (degrees), and when it starts. */
+	float DrumRoll = 0.f;
+	float DrumGoal = 0.f;
+	float DrumStart = 0.f;
+	void TurnDrum(float DeltaSeconds);
 };
 
 UCLASS() class OPENUT2K4_API AWeap_GooLauncher : public AArenaWeapon
@@ -102,6 +112,10 @@ protected:
 	int32 GoopLoad = 0;
 	void UpdateGoopLoad();
 	float NextGoopTime = 0.f;
+	/** No more goop goes in: it hums. NetFullAt: net play, when that will be. */
+	bool bFull = false;
+	float NetFullAt = -1.f;
+	void Fill();
 };
 
 UCLASS() class OPENUT2K4_API AWeap_PulseRifle : public AArenaWeapon
@@ -119,25 +133,40 @@ UCLASS() class OPENUT2K4_API AWeap_ArcLinker : public AArenaWeapon
 	GENERATED_BODY()
 public:
 	AWeap_ArcLinker();
-	/** LinkFire: the team mate this beam is linked to (powering their link gun). */
-	class AArenaCharacter* GetLinkedPawn() const { return LinkedPawn.Get(); }
+	/** Whom the beam has hold of: a team mate whose link gun it feeds, or what it mends. */
+	APawn* GetLinkedPawn() const { return Link.GetLinked(); }
+	/** The beam has the colour of its team: it links, or mends something. */
+	bool IsBeamOfTeam() const { return Link.bOfTeam; }
+	/** It hurts something. */
+	bool IsBeamLockedOn() const { return Link.bLockedOn; }
 	/** Links powering this gun (team mates' beams on us, plus theirs). */
 	int32 GetLinks() const;
 	virtual int32 GetLinkCount() const override { return NetState.bValid ? NetState.Links : GetLinks(); }
 	virtual int32 GetLinkTeam() const override;
 	virtual FVector GetLiveBeamStart() const override;
 	bool IsBeamFiring() const { return bEquipped && bFireHeld[1]; }
+	/** LinkGun.BestMode: a bot takes the beam as far as it reaches. */
+	virtual uint8 GetBotFireMode(float DistanceToEnemy) const override;
+	/** LinkGun.GetAIRating: the same at any distance. */
+	virtual float GetBotRating(float DistanceToEnemy) const override;
+	virtual void GetHeldBeam(uint8 Mode, AArenaLinkBeam::FState& Out) const override;
+	virtual void Tick(float DeltaSeconds) override;
 protected:
 	virtual void BuildViewModel() override;
 	virtual void FireBeamTick(uint8 Mode, float DeltaSeconds) override;
+	virtual void HoldBeam(uint8 Mode, float DeltaSeconds) override;
 	virtual void FireProjectile(uint8 Mode, float ChargeAlpha) override;
-	virtual void GetHeldBeam(uint8 Mode, AArenaLinkBeam::FState& Out) const override;
 	/** LinkFire.ModeTick: how far it reaches (cm). */
 	float GetBeamRange(int32 Links, bool bLinked) const;
-	TWeakObjectPtr<class AArenaCharacter> LinkedPawn;
-	float LinkBreakTime = 0.f;
-	/** Beam.bLockedOn: it hurts something. */
-	bool bBeamLockedOn = false;
+	/** A frame of the beam (FArenaLinkFire::Tick). */
+	bool WorkBeam(uint8 Mode, float DeltaSeconds, bool bShot);
+	/** The tube's colour (LinkGun.UpdateLinkColor). */
+	void ShowColor();
+	FArenaLinkFire Link;
+	TWeakObjectPtr<const USkeletalMeshComponent> Colored;
+	int32 ShownColor = 0;
+	/** The beam hums as one that so many others feed (INDEX_NONE: there is none). */
+	int32 HumLinks = INDEX_NONE;
 };
 
 UCLASS() class OPENUT2K4_API AWeap_RotaryGun : public AArenaWeapon
@@ -146,18 +175,34 @@ UCLASS() class OPENUT2K4_API AWeap_RotaryGun : public AArenaWeapon
 public:
 	AWeap_RotaryGun();
 	virtual void Tick(float DeltaSeconds) override;
-	virtual void StartFire(uint8 Mode) override;
-	/** The mode that fires now that the barrels have their speed (MinigunFire's state FireLoop); INDEX_NONE: none. */
-	int32 GetFireLoop() const { return FireLoop; }
+	virtual void Unequip() override;
+	virtual bool MayStart() const override { return States[0] == EState::Idle && States[1] == EState::Idle; }
+	virtual bool MayShoot(uint8 Mode) const override { return Mode < 2 && (States[Mode] == EState::FireLoop || GetWindUp(Mode) <= 0.f); }
+	virtual void TickNetFire(const bool (&bFires)[2], float DeltaSeconds) override { Turn(bFires, DeltaSeconds); }
+	/** The mode that fires now that the barrels have their speed; INDEX_NONE: none. */
+	int32 GetFireLoop() const { return States[0] == EState::FireLoop ? 0 : States[1] == EState::FireLoop ? 1 : INDEX_NONE; }
 protected:
 	virtual void BuildViewModel() override;
-	int32 FireLoop = INDEX_NONE;
 	UPROPERTY() TObjectPtr<USceneComponent> Barrels;
-	float SpinSpeed = 0.f;
-	float ViewSpinSpeed = 0.f;
+	/**
+	 * MinigunFire's states, each mode has its own: the barrels take WindUpTime to their speed before it shoots, and as long to a stop once the button is
+	 * up. Only then either mode can start again.
+	 */
+	enum class EState : uint8 { Idle, WindUp, FireLoop, WindDown };
+	EState States[2] = { EState::Idle, EState::Idle };
+	/** WeaponFire.bIsFiring. */
+	bool bRuns[2] = { false, false };
+	/** So much of that time the barrels have got (MinigunFire.FireTime). */
+	float FireTime[2] = { 0.f, 0.f };
+	/** The mode that turns the barrels, and is heard (Minigun.CurrentMode). */
+	uint8 CurrentMode = 0;
+	/** Minigun.CurrentRoll (degrees). */
 	float BarrelRoll = 0.f;
-	float GearRoll = 0.f;
-	uint8 SpinMode = 0;
+	/** MinigunFire.WindUpTime; 0: the mode is none of that kind (a mod's), and shoots at once. */
+	float GetWindUp(uint8 Mode) const;
+	void Enter(uint8 Mode, EState Next);
+	/** A frame of both: whether they are being fired. */
+	void Turn(const bool (&bFires)[2], float DeltaSeconds);
 };
 
 UCLASS() class OPENUT2K4_API AWeap_ShardCannon : public AArenaWeapon

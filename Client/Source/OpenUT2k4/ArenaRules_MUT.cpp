@@ -7,6 +7,8 @@
 #include "ArenaCharacter.h"
 #include "ArenaBotController.h"
 #include "ArenaHUD.h"
+#include "ArenaMessages.h"
+#include "ArenaSPData.h"
 #include "ArenaWeapon.h"
 #include "ArenaWeapons.h"
 #include "ArenaAssets.h"
@@ -30,8 +32,13 @@ namespace ArenaMUT
 	constexpr float RegenPerSecond = 10.f;
 	constexpr float ShieldRegenCap = 100.f;
 	constexpr float FeederCheckInterval = 0.5f;
-	/** The Bottom Feeder only exists with at least this many players. */
-	constexpr int32 MinPlayersForFeeder = 3;
+
+	/** One of xMutantGame's numbers of points. */
+	int32 GetPoints(const TCHAR* Property, int32 Fallback)
+	{
+		const FString Value = ArenaSP::GetStockValue(TEXT("BonusPack.xMutantGame"), Property);
+		return Value.IsEmpty() ? Fallback : FCString::Atoi(*Value);
+	}
 
 	enum EObjectiveTag : int32
 	{
@@ -185,7 +192,12 @@ void UArenaRules_MUT::MakeMutant(AController* Controller)
 	AArenaCharacter* Pawn = Controller ? Cast<AArenaCharacter>(Controller->GetPawn()) : nullptr;
 	if (!PS || !Pawn || Pawn->IsDead())
 	{
-		ClearMutant();
+		// (they have killed each other)
+		if (Mutant.IsValid())
+		{
+			ClearMutant();
+			TellMutant();
+		}
 		return;
 	}
 	if (Mutant.Get() != Controller)
@@ -194,8 +206,8 @@ void UArenaRules_MUT::MakeMutant(AController* Controller)
 	}
 	Mutant = Controller;
 	PS->ModeFlags |= FlagMutant;
-	PS->ModeFlags &= ~FlagBottomFeeder;
 	RegenAccum = 0.f;
+	PS->MultiKillCount = 1; // (SetMutant: the kill that made him the Mutant counts for no further one)
 	ApplyMutantBuffs(Pawn, true);
 
 	if (!Aura.IsValid())
@@ -213,6 +225,7 @@ void UArenaRules_MUT::MakeMutant(AController* Controller)
 	ArenaAssets::PlaySoundAt(Pawn, TEXT("S_Pickup_Power"), Pawn->GetActorLocation());
 	GameMode->BroadcastCenterMessage(FString::Printf(TEXT("%s has mutated!"), *PS->GetPlayerName()), AArenaMUT_Aura::AuraColor(), 3.f, TEXT("S_Spree"));
 	GameMode->SendCenterMessage(Controller, TEXT("You are the MUTANT - every kill scores"), AArenaMUT_Aura::AuraColor(), 3.f);
+	TellMutant();
 	UE_LOG(LogOpenUT2k4, Log, TEXT("MUT: %s is now the Mutant"), *PS->GetPlayerName());
 }
 
@@ -251,65 +264,72 @@ void UArenaRules_MUT::ClearMutant()
 	Mutant = nullptr;
 }
 
+void UArenaRules_MUT::TellMutant() const
+{
+	const AArenaGameState* const GS = GetGameState();
+	if (!GS || GS->Phase == EArenaMatchPhase::Ended)
+	{
+		return;
+	}
+	const TCHAR* const Class = TEXT("BonusPack.MutantMessage");
+	if (const AController* const Its = Mutant.Get())
+	{
+		ArenaMessages::Send(GetWorld(), Class, 0, nullptr, nullptr, ArenaMessages::FValue(), ArenaMessages::FTo::One(Its));
+		ArenaMessages::Send(GetWorld(), Class, 1, Its->PlayerState, nullptr, ArenaMessages::FValue(), ArenaMessages::FTo::Others(Its));
+	}
+	else
+	{
+		ArenaMessages::Send(GetWorld(), Class, 2);
+	}
+}
+
 void UArenaRules_MUT::UpdateBottomFeeder()
 {
-	const AArenaGameState* GS = GetGameState();
+	const AArenaGameState* const GS = GetGameState();
 	if (!GS)
 	{
 		return;
 	}
-	TArray<AArenaPlayerState*> Players;
-	for (APlayerState* P : GS->PlayerArray)
+	// ComparePRI: above zero, if A does better. More points are better, then fewer deaths, then to have come later.
+	const auto Compare = [this](const AArenaPlayerState& A, const AArenaPlayerState& B)
 	{
-		AArenaPlayerState* PS = Cast<AArenaPlayerState>(P);
-		if (PS && !PS->IsOnlyASpectator())
+		if (A.GetScore() != B.GetScore())
 		{
-			Players.Add(PS);
+			return A.GetScore() > B.GetScore() ? 1 : -1;
 		}
-	}
-	AArenaPlayerState* Current = FindFlagged(GS, FlagBottomFeeder);
+		return A.Deaths != B.Deaths ? B.Deaths - A.Deaths : FMath::Max(A.GetStartTime(), StartedAt) - FMath::Max(B.GetStartTime(), StartedAt);
+	};
+	AArenaPlayerState* const Old = FindFlagged(GS, FlagBottomFeeder);
 	AArenaPlayerState* New = nullptr;
-	const bool bHasMutant = FindFlagged(GS, FlagMutant) != nullptr;
-	if (bHasMutant && Players.Num() >= ArenaMUT::MinPlayersForFeeder)
+	for (APlayerState* const P : GS->PlayerArray)
 	{
-		float MinScore = BIG_NUMBER;
-		for (const AArenaPlayerState* PS : Players)
+		AArenaPlayerState* const PS = Cast<AArenaPlayerState>(P);
+		if (PS && !PS->IsOnlyASpectator() && !(PS->ModeFlags & FlagMutant) && (!New || Compare(*New, *PS) > 0))
 		{
-			if (!(PS->ModeFlags & FlagMutant))
-			{
-				MinScore = FMath::Min(MinScore, PS->GetScore());
-			}
-		}
-		if (Current && !(Current->ModeFlags & FlagMutant) && Current->GetScore() <= MinScore)
-		{
-			New = Current; // keep the current one on ties
-		}
-		else
-		{
-			for (AArenaPlayerState* PS : Players)
-			{
-				if ((PS->ModeFlags & FlagMutant) || PS->GetScore() > MinScore)
-				{
-					continue;
-				}
-				if (!New || PS->Kills < New->Kills || (PS->Kills == New->Kills && PS->GetPlayerId() < New->GetPlayerId()))
-				{
-					New = PS;
-				}
-			}
+			New = PS;
 		}
 	}
-	if (New == Current)
+	if (New == Old)
 	{
 		return;
 	}
-	for (AArenaPlayerState* PS : Players)
+	const auto Tell = [&](const AArenaPlayerState* PS, int32 Switch)
 	{
-		PS->ModeFlags &= ~FlagBottomFeeder;
+		const AController* const Its = PS && GS->Phase != EArenaMatchPhase::Ended ? Cast<AController>(PS->GetOwner()) : nullptr;
+		if (Its)
+		{
+			ArenaMessages::Send(GetWorld(), TEXT("BonusPack.MutantMessage"), Switch, nullptr, nullptr, ArenaMessages::FValue(), ArenaMessages::FTo::One(Its));
+		}
+	};
+	if (Old)
+	{
+		Old->ModeFlags &= ~FlagBottomFeeder;
+		Tell(Old, 4);
 	}
 	if (New)
 	{
 		New->ModeFlags |= FlagBottomFeeder;
+		Tell(New, 3);
 		if (GameMode)
 		{
 			GameMode->SendCenterMessage(Cast<AController>(New->GetOwner()), TEXT("You're the Bottom Feeder - anyone is fair game"), ArenaMUT::FeederColor(), 3.f);
@@ -325,8 +345,20 @@ void UArenaRules_MUT::UpdateBottomFeeder()
 void UArenaRules_MUT::Tick(float DeltaSeconds)
 {
 	AArenaGameState* GS = GetGameState();
-	if (!GameMode || !GS || !GS->IsPlaying())
+	if (!GameMode || !GS)
 	{
+		return;
+	}
+	// (there is one before the match begins, as in UT2004)
+	FeederCheckAccum += DeltaSeconds;
+	if (FeederCheckAccum >= ArenaMUT::FeederCheckInterval && GS->Phase != EArenaMatchPhase::Ended)
+	{
+		FeederCheckAccum = 0.f;
+		UpdateBottomFeeder();
+	}
+	if (!GS->IsPlaying())
+	{
+		StartedAt = FMath::CeilToInt32(GetWorld()->GetTimeSeconds());
 		return;
 	}
 
@@ -337,6 +369,7 @@ void UArenaRules_MUT::Tick(float DeltaSeconds)
 		if (!Pawn || Pawn->IsDead() || !HasFlag(C, FlagMutant))
 		{
 			ClearMutant();
+			TellMutant();
 			UpdateBottomFeeder();
 		}
 		else
@@ -354,13 +387,6 @@ void UArenaRules_MUT::Tick(float DeltaSeconds)
 			}
 		}
 	}
-
-	FeederCheckAccum += DeltaSeconds;
-	if (FeederCheckAccum >= ArenaMUT::FeederCheckInterval)
-	{
-		FeederCheckAccum = 0.f;
-		UpdateBottomFeeder();
-	}
 }
 
 void UArenaRules_MUT::OnPlayerLeft(AController* Controller)
@@ -368,6 +394,7 @@ void UArenaRules_MUT::OnPlayerLeft(AController* Controller)
 	if (Controller && Mutant.Get() == Controller)
 	{
 		ClearMutant();
+		TellMutant();
 	}
 	if (AArenaPlayerState* PS = Controller ? Controller->GetPlayerState<AArenaPlayerState>() : nullptr)
 	{
@@ -441,21 +468,21 @@ bool UArenaRules_MUT::ScoreKill(AController* Killer, AController* Victim, bool b
 	if (VictimPS)
 	{
 		VictimPS->Deaths++;
-		VictimPS->Spree = 0;
-		VictimPS->MultiKillCount = 0;
 	}
+	const int32 Base = ArenaMUT::GetPoints(TEXT("BaseKillScore"), 2);
 
 	if (bSuicide || !KillerPS)
 	{
 		if (bSuicide && VictimPS)
 		{
-			VictimPS->AddScore(-1.f);
+			VictimPS->AddScore(-float(bVictimMutant ? ArenaMUT::GetPoints(TEXT("MutantSuicidePenalty"), 4) : Base));
 			VictimPS->Suicides++;
 		}
 		if (bVictimMutant)
 		{
 			GameMode->BroadcastCenterMessage(TEXT("The Mutant destroyed itself - next kill takes the power"), AArenaMUT_Aura::AuraColor(), 3.f);
 			ClearMutant();
+			TellMutant();
 		}
 		UpdateBottomFeeder();
 		return true;
@@ -464,22 +491,23 @@ bool UArenaRules_MUT::ScoreKill(AController* Killer, AController* Victim, bool b
 	const bool bKillerMutant = (KillerPS->ModeFlags & FlagMutant) != 0;
 	const bool bKillerFeeder = (KillerPS->ModeFlags & FlagBottomFeeder) != 0;
 	KillerPS->Kills++;
-	KillerPS->Spree++;
 	int32 Points = 0;
-	if (bKillerMutant)
+	if (bVictimMutant)
 	{
-		Points = 1;
+		Points = FMath::Max(Base, FMath::TruncToInt32(0.5f * (VictimPS->GetScore() - KillerPS->GetScore())));
+	}
+	else if (bKillerMutant)
+	{
+		// (bots get no more for a multi kill)
+		Points = KillerPS->IsABot() ? Base : VictimPS && (VictimPS->ModeFlags & FlagBottomFeeder) ? ArenaMUT::GetPoints(TEXT("BottomFeederKillScore"), 5)
+			: FMath::Min(Base + FMath::Max(0, KillerPS->MultiKillCount - 1) * ArenaMUT::GetPoints(TEXT("MultiKillBonus"), 1), ArenaMUT::GetPoints(TEXT("MaxMultiKillScore"), 4));
 		KillerPS->ObjectiveScore++;
 	}
-	else if (bVictimMutant || bNoMutant || bKillerFeeder)
+	else if (bNoMutant || bKillerFeeder)
 	{
-		Points = 1;
+		Points = Base;
 	}
 	KillerPS->AddScore(float(Points));
-	if (AArenaCharacter* KillerPawn = Cast<AArenaCharacter>(Killer->GetPawn()))
-	{
-		KillerPawn->GiveAdrenaline(ArenaTuning::AdrenalinePerKill);
-	}
 
 	if (bVictimMutant)
 	{

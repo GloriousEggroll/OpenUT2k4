@@ -2,7 +2,11 @@
 #include "ArenaBotController.h"
 #include "ArenaSPData.h"
 #include "ArenaUserSettings.h"
+#include "ArenaWeaponPrefs.h"
+#include "Engine/SkeletalMesh.h"
 #include "GameFramework/PlayerController.h"
+#include "Misc/PackageName.h"
+#include "Net/UE2NetModWeapons.h"
 
 float ArenaWeaponHand::GetHandedness(const AController* Controller)
 {
@@ -96,4 +100,39 @@ const ArenaWeaponHand::FViewParams& ArenaWeaponHand::GetViewParams(const UClass*
 		}
 	}
 	return Cache.Add(WeaponClass, P);
+}
+
+const ArenaWeaponHand::FClassic* ArenaWeaponHand::FindClassic(const FString& Class, const ArenaArt::FWeaponArt& Art, const FViewParams& View)
+{
+	using namespace ArenaWeaponHandLocal;
+	if (Class.IsEmpty() || !ArenaWeaponPrefs::UsesClassic(Class))
+	{
+		return nullptr;
+	}
+	static TMap<FString, TUniquePtr<FClassic>> Cache;
+	TUniquePtr<FClassic>& Its = Cache.FindOrAdd(Class);
+	if (!Its)
+	{
+		const auto Number = [&Class](const TCHAR* Name) { return FCString::Atof(*ArenaSP::GetStockValue(Class, Name)); };
+		const auto Vector = [&Class](const TCHAR* Name) { return ParseVector(ArenaSP::GetStockValue(Class, Name), FVector::ZeroVector); };
+		const FString Model = FPackageName::ExportTextPathToObjectPath(ArenaSP::GetStockValue(Class, TEXT("OldMesh")));
+		const FString Pivot = ArenaSP::GetStockValue(Class, TEXT("OldPlayerViewPivot"));
+		const auto Turn = [&Pivot](const TCHAR* Axis) { return FCString::Atoi(*ArenaSP::StructField(Pivot, Axis)); };
+		Its = MakeUnique<FClassic>();
+		Its->Mesh = UE2NetModWeapons::ArtPathOf(TEXT("SkeletalMeshes"), Model);
+		Its->Anims = UE2NetModWeapons::AnimPrefixForMesh(Model);
+		Its->View = View;
+		Its->View.bValid = true;
+		Its->View.Offset = Vector(TEXT("OldPlayerViewOffset"));
+		Its->View.SmallOffset = Vector(TEXT("OldSmallViewOffset"));
+		Its->View.CenteredOffsetY = Number(TEXT("OldCenteredOffsetY"));
+		Its->View.CenteredRoll = int32(Number(TEXT("OldCenteredRoll")));
+		Its->View.CenteredYaw = int32(Number(TEXT("OldCenteredYaw")));
+		Its->Art = Art;
+		Its->Art.SetViewFromSource(Its->View.Offset, FIntVector(Turn(TEXT("Pitch")), Turn(TEXT("Yaw")), Turn(TEXT("Roll"))), Number(TEXT("OldDrawScale")), View.DisplayFOV,
+			ArenaArt::Load<USkeletalMesh>(Its->Mesh));
+		Its->Art.FirstPersonMesh = *Its->Mesh;
+		Its->Art.AnimPrefix = *Its->Anims;
+	}
+	return !Its->Anims.IsEmpty() && ArenaArt::Load<USkeletalMesh>(Its->Mesh) ? Its.Get() : nullptr;
 }

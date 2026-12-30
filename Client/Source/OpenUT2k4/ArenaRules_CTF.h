@@ -51,6 +51,8 @@ public:
 	virtual void OnFlagReturned(AArenaFlag* Flag, AController* By);
 	virtual void OnFlagCaptured(AArenaFlag* Flag, AController* By);
 
+	virtual const AActor* GetEndFocus(int32 WinTeam, const APlayerState* WinPlayer) const override;
+	virtual void OnMatchEnd(const FString& WinnerText, int32 WinningTeam, APlayerState* WinningPlayer) override;
 	AArenaFlag* GetFlag(int32 Team) const { return (Team == 0 || Team == 1) ? Flags[Team].Get() : nullptr; }
 
 	/** Bot objective tags */

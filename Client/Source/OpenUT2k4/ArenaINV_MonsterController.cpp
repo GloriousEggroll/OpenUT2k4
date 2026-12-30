@@ -1,28 +1,79 @@
 #include "ArenaINV_MonsterController.h"
 #include "OpenUT2k4.h"
-#include "ArenaINV_Monster.h"
 #include "ArenaCharacter.h"
-#include "ArenaGameMode.h"
-#include "ArenaNavGraph.h"
+#include "ArenaCharacterMovement.h"
 #include "ArenaDamage.h"
-#include "ArenaProjectile.h"
-#include "ArenaAssets.h"
-#include "ArenaFX.h"
+#include "ArenaGameMode.h"
+#include "ArenaINV_Monster.h"
+#include "ArenaNavGraph.h"
+#include "ArenaPlayerController.h"
+#include "ArenaSPData.h"
 #include "ArenaTypes.h"
+#include "ArenaUE2World.h"
+#include "ArenaRules_INV.h"
+#include "ArenaWeapon.h"
+#include "ArenaWeaponHand.h"
+#include "ArenaWeapons.h"
 #include "Components/CapsuleComponent.h"
-#include "GameFramework/CharacterMovementComponent.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "CollisionQueryParams.h"
+#include "GameFramework/PhysicsVolume.h"
 
 namespace ArenaINVAI
 {
-	constexpr float TargetInterval = 0.4f;
-	constexpr float RepathInterval = 2.5f;
+	constexpr double Unit = ArenaUE2World::Scale;
+	constexpr double TurnToDeg = 360.0 / 65536.0;
+	constexpr double RepathInterval = 2.5;
 	/** Nav graph nodes sit at floor + standard capsule half height. */
 	constexpr float NavNodeHeight = ArenaTuning::CapsuleHalfHeight;
+	/** One that flies goes its way so high above it (cm). */
+	constexpr double FlyHeight = 140.0;
+	// constants of MonsterController
+	constexpr double MaxStakeOutDist = 2000.0, MinStrafeDist = 200.0, HeightAdvantage = 320.0, MinViewDist = 200.0, MaxStepHeight = 35.0, CombatStyle = 0.2, AimError = 600.0;
 
+	double Rnd() { return FMath::FRand(); }
+
+	/** Trace(…, false) from there to there: what of the level is met. */
+	bool HitWorld(const UWorld& World, const FVector& From, const FVector& To, FHitResult& Hit)
+	{
+		FCollisionResponseParams R;
+		R.CollisionResponse.SetResponse(ECC_Pawn, ECR_Ignore);
+		R.CollisionResponse.SetResponse(ECC_PhysicsBody, ECR_Ignore);
+		R.CollisionResponse.SetResponse(ECC_Projectile, ECR_Ignore);
+		return World.LineTraceSingleByChannel(Hit, From, To, ECC_Visibility, FCollisionQueryParams(SCENE_QUERY_STAT(INVMonsterSight), false), R);
+	}
+
+	/** Weapon.SuggestDefenseStyle of what one holds, and bMeleeWeapon. */
+	double GetDefenseStyle(const AArenaCharacter& Its)
+	{
+		static const TMap<FString, double> Styles = { { TEXT("ClassicSniperRifle"), 0.2 }, { TEXT("SniperRifle"), 0.2 }, { TEXT("Redeemer"), -1.0 }, { TEXT("LinkGun"), -0.4 },
+			{ TEXT("FlakCannon"), -0.4 }, { TEXT("ShieldGun"), -0.8 }, { TEXT("Painter"), 2.0 }, { TEXT("ONSAVRiL"), 0.5 } };
+		const AArenaWeapon* const Held = Its.GetCurrentWeapon();
+		const double* const Found = Held ? Styles.Find(FPaths::GetExtension(ArenaWeaponHand::UE2WeaponClass(Held->GetClass()))) : nullptr;
+		return Found ? *Found : 0.0;
+	}
+
+	bool HoldsShieldGun(const AArenaCharacter& Its)
+	{
+		return Its.GetCurrentWeapon() && Its.GetCurrentWeapon()->IsA<AWeap_Gauntlet>();
+	}
+
+	bool IsPlayer(const AArenaCharacter& Its) { return !Its.IsA<AArenaINV_Monster>(); }
+
+	bool IsOver(const UWorld& World)
+	{
+		const AArenaGameMode* const GM = World.GetAuthGameMode<AArenaGameMode>();
+		return GM && !GM->IsPlaying();
+	}
+
+	FVector GetEye(const AArenaCharacter& Its)
+	{
+		return Its.GetPlace() + FVector(0.0, 0.0, Its.BaseEyeHeight);
+	}
 }
+
+using namespace ArenaINVAI;
 
 AArenaINV_MonsterController::AArenaINV_MonsterController()
 {
@@ -36,26 +87,49 @@ AArenaINV_Monster* AArenaINV_MonsterController::GetMonster() const
 	return Cast<AArenaINV_Monster>(GetPawn());
 }
 
+double AArenaINV_MonsterController::Now() const
+{
+	return GetWorld()->GetTimeSeconds();
+}
+
+bool AArenaINV_MonsterController::IsFalling() const
+{
+	const ACharacter* const M = GetCharacter();
+	return M && M->GetCharacterMovement()->IsFalling();
+}
+
+const TCHAR* AArenaINV_MonsterController::GetMode() const
+{
+	static const TCHAR* const Names[] = { TEXT("None"), TEXT("RestFormation"), TEXT("Hunting"), TEXT("Charging"), TEXT("TacticalMove"), TEXT("RangedAttack"), TEXT("StakeOut"),
+		TEXT("WaitForAnim"), TEXT("WaitingForLanding") };
+	return Names[int32(State)];
+}
+
+bool AArenaINV_MonsterController::IsFree(const UWorld& World, const FVector& From, const FVector& To)
+{
+	FHitResult Hit;
+	return !HitWorld(World, From, To, Hit);
+}
+
 void AArenaINV_MonsterController::OnPossess(APawn* InPawn)
 {
 	Super::OnPossess(InPawn);
-	Rng.Initialize(GetUniqueID() * 7919 + 17);
-	const float Now = GetWorld()->GetTimeSeconds();
-	LastProgressTime = Now;
-	NextSpecialTime = Now + Rng.FRandRange(1.f, 2.5f);
-	OrbitAngle = Rng.FRandRange(0.f, 2.f * PI);
-	OrbitDir = Rng.FRand() < 0.5f ? -1.f : 1.f;
+	LastProgressTime = float(Now());
+	LookAt = Now() + 0.2 * Rnd();
+	PaceTimer(GetCombatTime());
 	if (InPawn)
 	{
 		LastPosition = InPawn->GetActorLocation();
-		DesiredRotation = InPawn->GetActorRotation();
-		SetControlRotation(DesiredRotation);
+		SetControlRotation(InPawn->GetActorRotation());
+		LookTo(nullptr, LastPosition + InPawn->GetActorForwardVector() * 500.0);
 	}
+	SetSkill(Skill);
 }
 
 void AArenaINV_MonsterController::OnUnPossess()
 {
 	Super::OnUnPossess();
+	State = EState::None;
 	// Monsters live for one pawn: the controller (and its hidden player state) goes away shortly after.
 	SetLifeSpan(0.5f);
 }
@@ -64,821 +138,2053 @@ void AArenaINV_MonsterController::ResetAfterTeleport()
 {
 	Path.Reset();
 	PathLinks.Reset();
-	NextRepathTime = 0.f;
+	NextRepathTime = 0.0;
 	StuckTime = 0.f;
-	AttackPhase = 0;
-	PendingAttack = 0;
-	const float Now = GetWorld()->GetTimeSeconds();
-	LastProgressTime = Now;
-	if (APawn* P = GetPawn())
+	LastProgressTime = float(Now());
+	if (const APawn* const P = GetPawn())
 	{
 		LastPosition = P->GetActorLocation();
 	}
 }
 
-void AArenaINV_MonsterController::UpdateControlRotation(float DeltaTime, bool bUpdatePawn)
+void AArenaINV_MonsterController::SetSkill(float InSkill)
 {
-	APawn* P = GetPawn();
-	if (!P)
+	Skill = FMath::Clamp(InSkill, 0.f, 7.f);
+	if (AArenaINV_Monster* const M = GetMonster())
 	{
-		return;
-	}
-	const AArenaINV_Monster* M = GetMonster();
-	const float TurnRate = (M && M->IsBoss()) ? 110.f : ((M && M->GetDef().Health >= 300.f) ? 200.f : 540.f);
-	FRotator Current = GetControlRotation().GetNormalized();
-	const FRotator Wanted = DesiredRotation.GetNormalized();
-	const float DeltaYaw = FRotator::NormalizeAxis(Wanted.Yaw - Current.Yaw);
-	Current.Yaw = FRotator::NormalizeAxis(Current.Yaw + FMath::Clamp(DeltaYaw, -TurnRate * DeltaTime, TurnRate * DeltaTime));
-	Current.Pitch = FMath::FInterpTo(Current.Pitch, FMath::Clamp(Wanted.Pitch, -80.f, 80.f), DeltaTime, 6.f);
-	Current.Roll = 0.f;
-	SetControlRotation(Current);
-	if (bUpdatePawn)
-	{
-		P->FaceRotation(Current, DeltaTime);
+		// (SetMaxDesiredSpeed; it goes for how fast it falls, too)
+		M->SetSpeedShare(State == EState::TacticalMove && Skill < 4.f ? 0.4f + 0.08f * Skill : Skill > 3.f ? 1.f : 0.6f + 0.1f * Skill);
 	}
 }
 
+double AArenaINV_MonsterController::GetTurnRate() const
+{
+	return Skill > 7.f ? 90000.0 : Skill >= 4.f ? 20000.0 + 7000.0 * Skill : 30000.0 + 4000.0 * Skill;
+}
+
 // ---------------------------------------------------------------------------------------------
-// Tick
+// The frame
 // ---------------------------------------------------------------------------------------------
 
 void AArenaINV_MonsterController::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
-
-	AArenaINV_Monster* M = GetMonster();
+	AArenaINV_Monster* const M = GetMonster();
 	if (!M || M->IsDead())
 	{
 		return;
 	}
-	UWorld* World = GetWorld();
-	const AArenaGameMode* GM = World->GetAuthGameMode<AArenaGameMode>();
-	if (GM && !GM->IsPlaying())
-	{
-		M->SetChargeGlow(0.f);
-		AttackPhase = 0;
-		return;
-	}
-	const float Now = World->GetTimeSeconds();
-
 	if (bJumpHeld)
 	{
 		M->StopJumping();
 		bJumpHeld = false;
 	}
-
-	UpdateTarget(Now);
-	if (M->IsFlyer())
+	if (State == EState::None)
 	{
-		UpdateFlyingMovement(DeltaSeconds, Now);
+		Decide(); // (Possess)
 	}
-	else
+	if (AArenaCharacter* const Its = Enemy.Get(); !Its || Its->IsDead())
 	{
-		UpdateGroundMovement(DeltaSeconds, Now);
+		Enemy = nullptr;
 	}
-	UpdateAttack(DeltaSeconds, Now);
+	if (bLandedNow)
+	{
+		bLandedNow = false;
+		if (State == EState::WaitForLanding)
+		{
+			bJustLanded = true;
+			Decide();
+		}
+	}
+	if (Now() >= LookAt)
+	{
+		LookAt = Now() + 0.12 + 0.08 * Rnd();
+		Look(*M);
+	}
+	MayFall(*M);
+	TickMove(*M, DeltaSeconds);
+	Run();
+	if (Now() >= TimerAt && !M->IsDead())
+	{
+		OnTimer(*M); // (after its state's code, as every actor's)
+	}
+	TickJumps(*M, DeltaSeconds);
+	if (!M->CanStrafe() && (M->GetCharacterMovement()->IsFlying() || M->GetCharacterMovement()->IsSwimming()))
+	{
+		M->Drive = M->GetBodyRotation().Vector(); // (measured: who can't strafe goes where it looks in the air, whatever it is about)
+	}
+	FVector Input = M->Drive;
+	const uint32 Before = Changes;
+	MeetOthers(*M, DeltaSeconds, Input);
+	if (Changes != Before)
+	{
+		Run(); // (what it does about whom it met begins at once)
+	}
+	if (GetMonster() == M && !Input.IsNearlyZero())
+	{
+		M->AddMovementInput(Input, 1.f);
+	}
 
 	// Progress tracking (the rules recall monsters that make none for a long time)
-	const FVector Loc = M->GetActorLocation();
-	if (FVector::DistSquared(Loc, LastPosition) > FMath::Square(150.f))
+	if (const FVector Loc = M->GetActorLocation(); FVector::DistSquared(Loc, LastPosition) > FMath::Square(150.0))
 	{
 		LastPosition = Loc;
-		LastProgressTime = Now;
+		LastProgressTime = float(Now());
 	}
 }
 
-// ---------------------------------------------------------------------------------------------
-// Perception
-// ---------------------------------------------------------------------------------------------
-
-bool AArenaINV_MonsterController::HasClearShot(const FVector& From, const AActor* Other) const
+void AArenaINV_MonsterController::UpdateControlRotation(float DeltaTime, bool bUpdatePawn)
 {
-	if (!Other)
-	{
-		return false;
-	}
-	FCollisionQueryParams Q(SCENE_QUERY_STAT(INVMonsterSight), false, GetPawn());
-	Q.AddIgnoredActor(Other);
-	FCollisionResponseParams RP;
-	RP.CollisionResponse.SetResponse(ECC_Pawn, ECR_Ignore);
-	RP.CollisionResponse.SetResponse(ECC_PhysicsBody, ECR_Ignore);
-	FHitResult Hit;
-	return !GetWorld()->LineTraceSingleByChannel(Hit, From, Other->GetActorLocation() + FVector(0.f, 0.f, 30.f), ECC_Visibility, Q, RP);
-}
-
-void AArenaINV_MonsterController::UpdateTarget(float Now)
-{
-	AArenaINV_Monster* M = GetMonster();
-	AArenaCharacter* Current = Target.Get();
-	if (Current && (!IsValid(Current) || Current->IsDead()))
-	{
-		Target = nullptr;
-		Current = nullptr;
-		NextTargetTime = 0.f;
-	}
-	if (Now < NextTargetTime)
+	AArenaINV_Monster* const M = GetMonster();
+	if (!M || M->IsDead())
 	{
 		return;
 	}
-	NextTargetTime = Now + ArenaINVAI::TargetInterval * Rng.FRandRange(0.8f, 1.2f);
-
-	const FVector Eye = M->GetPawnViewLocation();
-	AArenaCharacter* Best = nullptr;
-	bool bBestVisible = false;
-	float BestScore = TNumericLimits<float>::Max();
-	for (TActorIterator<AArenaCharacter> It(GetWorld()); It; ++It)
+	const FVector To = GetLookPlace() - M->GetPlace();
+	if (To.IsNearlyZero(1.0))
 	{
-		AArenaCharacter* C = *It;
-		if (!IsValid(C) || C->IsDead() || C->IsA<AArenaINV_Monster>() || !C->GetController())
-		{
-			continue;
-		}
-		const float Dist = FVector::Dist(C->GetActorLocation(), M->GetActorLocation());
-		if (C->IsInvisible() && Dist > 700.f && C != Current)
-		{
-			continue;
-		}
-		const bool bVisible = Dist < 6000.f && HasClearShot(Eye, C);
-		float Score = Dist * (bVisible ? 0.5f : 1.f);
-		if (C == Current)
-		{
-			Score *= 0.75f;
-		}
-		if (Score < BestScore)
-		{
-			BestScore = Score;
-			Best = C;
-			bBestVisible = bVisible;
-		}
+		return;
 	}
-	if (Best != Current)
+	// Measured: it turns as fast as its controller (not its pawn) says, and a quarter slower until it has faced a new enemy
+	const FRotator Want = To.Rotation();
+	const double Most = GetTurnRate() * TurnToDeg * (bEnemyAcquired ? 1.0 : 0.75) * DeltaTime;
+	FRotator R = GetControlRotation().GetNormalized();
+	R.Yaw = FMath::FixedTurn(R.Yaw, Want.Yaw, Most);
+	R.Pitch = FMath::FixedTurn(R.Pitch, Want.Pitch, Most);
+	R.Roll = 0.0;
+	SetControlRotation(R);
+	if (bUpdatePawn)
 	{
-		Path.Reset();
-		PathLinks.Reset();
-		NextRepathTime = 0.f;
+		M->FaceRotation(R, DeltaTime);
 	}
-	if (Best && Best != Current && bBestVisible && Now - LastChallengeTime > 6.f)
+	if (Focus.IsValid() && Focus == Enemy && FMath::Abs(FMath::FindDeltaAngleDegrees(R.Yaw, Want.Yaw)) < 1.0)
 	{
-		LastChallengeTime = Now;
-		M->PlayMonsterSound(M->GetDef().Sounds.Challenge, ArenaSounds::ESlot::Talk);
-	}
-	Target = Best;
-	bTargetVisible = Best && bBestVisible;
-	if (bTargetVisible)
-	{
-		LastSeenTargetTime = Now;
+		bEnemyAcquired = true;
 	}
 }
 
+void AArenaINV_MonsterController::LookTo(AArenaCharacter* Whom, const FVector& Where)
+{
+	Focus = Whom;
+	FocalPoint = Whom ? Whom->GetPlace() : Where;
+}
+
+FVector AArenaINV_MonsterController::GetLookPlace() const
+{
+	const AArenaCharacter* const Its = Focus.Get();
+	return Its ? Its->GetPlace() : FocalPoint;
+}
+
 // ---------------------------------------------------------------------------------------------
-// Ground movement
+// States
 // ---------------------------------------------------------------------------------------------
 
-bool AArenaINV_MonsterController::IsWalkableStraight(const FVector& From, const FVector& To) const
+void AArenaINV_MonsterController::Go(EState New, int32 At)
 {
-	const AArenaINV_Monster* M = GetMonster();
-	const float HalfHeight = M->GetDef().CapsuleHalfHeight;
-	const FVector FromFeet = From - FVector(0.f, 0.f, HalfHeight);
-	if (FMath::Abs(To.Z - From.Z) > 140.f + HalfHeight)
+	const uint32 Mine = ++Changes;
+	const bool bOther = New != State;
+	if (bOther)
+	{
+		EndState();
+		if (Mine != Changes)
+		{
+			return;
+		}
+	}
+	State = New;
+	Step = At;
+	Wait = EWait::None;
+	Move = EMove::None;
+	if (bOther)
+	{
+		bTellsUnseen = bTellsBump = true;
+		BeginState();
+	}
+}
+
+void AArenaINV_MonsterController::BeginState()
+{
+	AArenaINV_Monster* const M = GetMonster();
+	UArenaCharacterMovement* const Its = M ? Cast<UArenaCharacterMovement>(M->GetCharacterMovement()) : nullptr;
+	if (!Its)
+	{
+		return;
+	}
+	switch (State)
+	{
+	case EState::Rest:
+		Enemy = nullptr;
+		Its->bStopAtLedges = Its->bUE2Walking = true;
+		break;
+	case EState::TacticalMove:
+		bForcedDirection = false;
+		Its->bStopAtLedges = true;
+		SetSkill(Skill);
+		break;
+	case EState::RangedAttack:
+		StopStartTime = Now();
+		bHasFired = false;
+		M->Drive = FVector::ZeroVector;
+		if (!Target.IsValid())
+		{
+			Target = Enemy;
+		}
+		break;
+	case EState::StakeOut:
+		StopStartTime = Now();
+		M->Drive = FVector::ZeroVector;
+		if (Enemy.IsValid())
+		{
+			LookTo(nullptr, bEnemyInfoValid ? LastSeenPos : Enemy->GetPlace());
+			if (!bEnemyInfoValid || !HasClearShot(FocalPoint) || (Now() - LastSeenTime > 6.0 && Rnd() < 0.5))
+			{
+				FindStakeOutView(*M);
+			}
+		}
+		break;
+	case EState::WaitForLanding:
+		bJustLanded = false;
+		break;
+	default:
+		break;
+	}
+}
+
+void AArenaINV_MonsterController::EndState()
+{
+	AArenaINV_Monster* const M = GetMonster();
+	UArenaCharacterMovement* const Its = M ? Cast<UArenaCharacterMovement>(M->GetCharacterMovement()) : nullptr;
+	if (!Its)
+	{
+		return;
+	}
+	Its->bStopAtLedges = false;
+	if (State == EState::Rest || State == EState::TacticalMove)
+	{
+		Its->bUE2Walking = false;
+		State = EState::None;
+		SetSkill(Skill);
+	}
+}
+
+void AArenaINV_MonsterController::Sleep(double Seconds, int32 Next)
+{
+	WakeAt = Now() + Seconds;
+	SleptIn = GFrameCounter;
+	Await(EWait::Sleep, Next);
+}
+
+void AArenaINV_MonsterController::Await(EWait What, int32 Next)
+{
+	Wait = What;
+	Step = Next;
+}
+
+bool AArenaINV_MonsterController::IsWaiting(const AArenaINV_Monster& M)
+{
+	switch (Wait)
+	{
+	case EWait::None:
+		return false;
+	case EWait::Sleep:
+		// (as UT2004's: not in the same frame, then in the one that comes nearest to its time)
+		if (SleptIn == GFrameCounter || WakeAt - Now() >= 0.5 * GetWorld()->GetDeltaSeconds() || WakeAt <= 0.0)
+		{
+			return true;
+		}
+		break;
+	case EWait::Turn: // (FinishRotation)
+		if (const FVector To = GetLookPlace() - M.GetPlace();
+			!To.IsNearlyZero(1.0) && FMath::Abs(FMath::FindDeltaAngleDegrees(GetControlRotation().Yaw, To.Rotation().Yaw)) > 2000.0 * TurnToDeg)
+		{
+			return true;
+		}
+		break;
+	case EWait::Land:
+		if (IsFalling())
+		{
+			return true;
+		}
+		break;
+	case EWait::Move:
+	case EWait::Forever:
+		return true;
+	}
+	Wait = EWait::None;
+	return false;
+}
+
+void AArenaINV_MonsterController::Run()
+{
+	// (as in UE2 the code goes on until it has to wait for something)
+	for (int32 i = 0; i < 8; ++i)
+	{
+		AArenaINV_Monster* const M = GetMonster();
+		if (!M || M->IsDead() || State == EState::None || IsWaiting(*M))
+		{
+			return;
+		}
+		RunStep(*M);
+	}
+}
+
+void AArenaINV_MonsterController::RunStep(AArenaINV_Monster& M)
+{
+	const uint32 Mine = Changes;
+	const auto DecideOr = [this, Mine](int32 Next)
+	{
+		Decide();
+		if (Mine == Changes)
+		{
+			Sleep(0.1, Next); // (nothing came of it)
+		}
+	};
+	AArenaCharacter* const Its = Enemy.Get();
+	const auto AwaitLanding = [&](int32 Next)
+	{
+		if (IsFalling())
+		{
+			LookTo(Its, Its ? FVector::ZeroVector : GetLookPlace());
+			Await(EWait::Land, Next);
+		}
+		else
+		{
+			Step = Next;
+		}
+	};
+
+	switch (State)
+	{
+	case EState::Rest:
+		switch (Step)
+		{
+		case 0:
+			Await(EWait::Land, 1);
+			break;
+		case 1: // Camping
+			M.Drive = FVector::ZeroVector;
+			LookTo(nullptr, FMath::VRand() * Unit);
+			LookAlongWall(M);
+			Await(EWait::Turn, 2);
+			break;
+		case 2:
+			Sleep(3.0 + Rnd(), 3);
+			break;
+		case 3: // Moving
+			Await(EWait::Land, 4);
+			break;
+		case 4:
+			if (!TestDirection(M, FMath::VRand()))
+			{
+				TestDirection(M, FMath::VRand());
+			}
+			Step = 5;
+			break;
+		case 5:
+			if (M.IsAttacking())
+			{
+				Sleep(0.5, 5);
+			}
+			else
+			{
+				WalkTo(Destination, nullptr, 6);
+			}
+			break;
+		default:
+			if (M.GetDef().bCanFly && M.GetCharacterMovement()->IsMovingOnGround())
+			{
+				M.GetCharacterMovement()->SetMovementMode(MOVE_Flying);
+			}
+			DecideOr(0);
+			break;
+		}
+		break;
+
+	case EState::Charging:
+		switch (Step)
+		{
+		case 0:
+			AwaitLanding(1);
+			break;
+		case 1:
+			if (!Its)
+			{
+				DecideOr(1);
+			}
+			else if (M.IsAttacking())
+			{
+				Sleep(0.35, 1);
+			}
+			else if (!FindWay(M, false))
+			{
+				Go(EState::TacticalMove);
+			}
+			else
+			{
+				WalkToward(1.0, 2);
+			}
+			break;
+		default:
+			DecideOr(1);
+			break;
+		}
+		break;
+
+	case EState::TacticalMove:
+		switch (Step)
+		{
+		case 0:
+			AwaitLanding(1);
+			break;
+		case 1:
+			if (Its)
+			{
+				PickTacticalPlace(M);
+				Step = 2;
+			}
+			else
+			{
+				DecideOr(1);
+			}
+			break;
+		case 2: // DoMove
+			Step = M.CanStrafe() ? 4 : 3;
+			break;
+		case 3: // WaitForAnim
+			if (M.IsAttacking())
+			{
+				Sleep(0.5, 3);
+			}
+			else
+			{
+				WalkTo(Destination, nullptr, 5);
+			}
+			break;
+		case 4: // DoStrafeMove
+			WalkTo(Destination, Its, 5);
+			break;
+		case 5:
+			if (Its && bForcedDirection && Now() - StartTacticalTime < 0.2)
+			{
+				if (Skill > 2.0 + 3.0 * Rnd())
+				{
+					bMustCharge = true;
+					DecideOr(9);
+				}
+				else
+				{
+					AttackFromAfar(Its);
+				}
+			}
+			else
+			{
+				const bool bDone = !Its || IsEnemyVisible() || !IsFree(*GetWorld(), Its->GetPlace(), LastSeeingPos) || M.PrefersMelee() || !M.CanStrafe();
+				Step = bDone ? 9 : 6;
+			}
+			break;
+		case 6: // RecoverEnemy
+			Sleep(0.1 + 0.2 * Rnd(), 7);
+			break;
+		case 7:
+			Destination = LastSeeingPos + (LastSeeingPos - M.GetPlace()).GetSafeNormal() * (4.0 * M.GetDef().Radius * Unit);
+			WalkTo(Destination, Its, 8);
+			break;
+		case 8:
+			Step = 9;
+			FireAt(Its);
+			break;
+		default:
+			DecideOr(9);
+			break;
+		}
+		break;
+
+	case EState::RangedAttack:
+		switch (Step)
+		{
+		case 0:
+			if (!Target.IsValid())
+			{
+				DecideOr(0);
+				break;
+			}
+			bHasFired = false;
+			LookTo(Target.Get());
+			Sleep(0.001, 1); // (the next frame)
+			break;
+		case 1:
+			if (const AArenaCharacter* const Whom = Target.Get(); Whom
+				&& FVector::DotProduct(M.GetActorForwardVector().GetSafeNormal2D(), (Whom->GetPlace() - M.GetPlace()).GetSafeNormal2D()) < 0.93)
+			{
+				Await(EWait::Turn, 2);
+			}
+			else
+			{
+				Step = 2;
+			}
+			break;
+		case 2:
+			bHasFired = true;
+			Sleep(0.1, 3);
+			if (Target == Enemy)
+			{
+				FireAtEnemy();
+			}
+			else
+			{
+				FireAt(Target.Get());
+			}
+			break;
+		case 3:
+			if (M.PrefersMelee() || !Target.IsValid() || Target != Enemy || M.IsBoss())
+			{
+				DecideOr(0);
+				break;
+			}
+			LookTo(Target.Get());
+			Sleep(0.2 + (0.5 + 0.5 * Rnd()) * 0.4 * (7.0 - Skill), 4);
+			break;
+		default:
+			DecideOr(0);
+			break;
+		}
+		break;
+
+	case EState::Hunting:
+		switch (Step)
+		{
+		case 0:
+			Await(EWait::Land, 1);
+			break;
+		case 1:
+			Step = 2;
+			if (Its && CanSee(*Its))
+			{
+				SeePlayer(*Its);
+			}
+			break;
+		case 2:
+			if (M.IsAttacking())
+			{
+				Sleep(0.35, 2);
+				break;
+			}
+			PickHuntingPlace(M);
+			if (Mine != Changes)
+			{
+				break;
+			}
+			if (Now() - ChallengeTime > 10.0)
+			{
+				ChallengeTime = Now();
+				M.Challenge();
+			}
+			if (Step == 2)
+			{
+				WalkToward(10.0, 3);
+			}
+			break;
+		case 4: // AdjustFromWall
+			WalkTo(Destination, nullptr, 0);
+			break;
+		case 5:
+			WalkTo(Destination, nullptr, 3);
+			break;
+		default:
+			DecideOr(0);
+			break;
+		}
+		break;
+
+	case EState::StakeOut:
+		switch (Step)
+		{
+		case 0:
+			M.Drive = FVector::ZeroVector;
+			LookTo(nullptr, GetLookPlace());
+			Await(EWait::Turn, 1);
+			break;
+		case 1:
+			Sleep(1.0 + Rnd(), 2);
+			break;
+		default:
+			DecideOr(0);
+			break;
+		}
+		break;
+
+	case EState::WaitForAnim:
+	case EState::WaitForLanding:
+		Await(EWait::Forever, 0);
+		break;
+
+	case EState::None:
+		break;
+	}
+}
+
+void AArenaINV_MonsterController::OnAnimEnd()
+{
+	if (const AArenaINV_Monster* const M = GetMonster(); M && State == EState::WaitForAnim && !M->IsAttacking())
+	{
+		Decide();
+	}
+}
+
+void AArenaINV_MonsterController::OnLanded()
+{
+	bLandedNow = true;
+	AArenaINV_Monster* const M = GetMonster();
+	if (!M)
+	{
+		return;
+	}
+	M->Drive = FVector::ZeroVector; // (measured: whoever lands stops running, unless a move goes on)
+	// (NotifyLanded: it lands beyond where it wanted to go)
+	if (Wait == EWait::Move && Move == EMove::Toward && FVector::DotProduct(M->GetVelocity(), ((bToEnemy && Enemy.IsValid() ? Enemy->GetPlace() : MoveGoal) - M->GetPlace()).GetSafeNormal2D()) < 0.0)
+	{
+		MoveUntil = 0.0;
+	}
+}
+
+void AArenaINV_MonsterController::FlyOff(const FVector& Where)
+{
+	Destination = Where;
+	Go(EState::TacticalMove, 2);
+}
+
+void AArenaINV_MonsterController::StandStill()
+{
+	if (const AArenaINV_Monster* const M = GetMonster())
+	{
+		Destination = M->GetPlace();
+		Go(EState::TacticalMove, 3);
+	}
+}
+
+void AArenaINV_MonsterController::NoteStrike()
+{
+	LastStrikeTime = LastProgressTime = float(Now());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Decisions
+// ---------------------------------------------------------------------------------------------
+
+void AArenaINV_MonsterController::Decide()
+{
+	AArenaINV_Monster* const M = GetMonster();
+	if (!M || M->IsDead() || Deciding > 3)
+	{
+		return;
+	}
+	ChooseAttackCounter = ChooseAttackTime == Now() ? ChooseAttackCounter + 1 : 0;
+	ChooseAttackTime = Now();
+	if (M->GetDef().bTryToWalk && M->IsInAir() && Deciding == 0 && ChooseAttackCounter == 0)
+	{
+		TryToWalk(*M);
+	}
+	++Deciding;
+	DecideNow(*M);
+	--Deciding;
+}
+
+void AArenaINV_MonsterController::TryToWalk(AArenaINV_Monster& M)
+{
+	// just above ground: so it lands
+	const double Radius = M.GetDef().Radius * Unit, Height = AArenaINV_Monster::GetHeight(M) * Unit;
+	FHitResult Hit;
+	if (!M.GetPhysicsVolume()->bWaterVolume
+		&& ArenaDamage::TraceBox(GetWorld(), M.GetPlace(), M.GetPlace() - FVector(0.0, 0.0, 100.0 * Unit), FVector(Radius, Radius, Height), FCollisionQueryParams(SCENE_QUERY_STAT(INVMonsterLand), false, &M), Hit)
+		&& Hit.ImpactNormal.Z > 0.7)
+	{
+		M.Descend();
+	}
+}
+
+void AArenaINV_MonsterController::DecideNow(AArenaINV_Monster& M)
+{
+	bHasFired = false;
+	if (M.IsRooted() && M.IsAttacking())
+	{
+		M.Drive = FVector::ZeroVector;
+		Go(EState::WaitForAnim);
+		return;
+	}
+	if (M.GetCharacterMovement()->MovementMode == MOVE_None)
+	{
+		M.GetCharacterMovement()->SetMovementMode(M.GetDef().bFlying ? MOVE_Flying : MOVE_Falling);
+	}
+	if (IsFalling() && !(State == EState::WaitForLanding && bJustLanded))
+	{
+		if (State == EState::WaitForLanding)
+		{
+			BeginState();
+		}
+		else
+		{
+			Go(EState::WaitForLanding);
+		}
+		return;
+	}
+	const AArenaCharacter* Its = Enemy.Get();
+	if (Its && (Its->IsDead() || (IsPlayer(*Its) && IsOver(*GetWorld()))))
+	{
+		Enemy = nullptr;
+	}
+	if (!Enemy.IsValid() || !IsEnemyVisible())
+	{
+		FindNewEnemy();
+	}
+	if (Enemy.IsValid())
+	{
+		FightEnemy(M, true);
+	}
+	else
+	{
+		Go(EState::Rest);
+	}
+}
+
+void AArenaINV_MonsterController::FightEnemy(AArenaINV_Monster& M, bool bCanCharge)
+{
+	if (Enemy == FailedHuntEnemy && FailedHuntTime == Now())
+	{
+		if (!IsPlayer(*Enemy))
+		{
+			FindNewEnemy();
+		}
+		if (Enemy == FailedHuntEnemy)
+		{
+			if (!IsEnemyVisible() && LastRespawnTime != Now() && Now() - LastSeenTime > 15.0)
+			{
+				// (it hasn't got at anybody for long: it turns up somewhere else)
+				LastRespawnTime = Now();
+				EnemyVisibilityTime = -1.0;
+				const AArenaGameMode* const GM = GetWorld()->GetAuthGameMode<AArenaGameMode>();
+				if (UArenaRules_INV* const Rules = GM ? Cast<UArenaRules_INV>(GM->GetRules()) : nullptr; Rules && !Rules->IsSeen(M))
+				{
+					Rules->PutElsewhere(M);
+				}
+			}
+			if (!IsEnemyVisible())
+			{
+				Go(EState::Rest);
+				return;
+			}
+			bCanCharge = false;
+		}
+	}
+	AArenaCharacter& Its = *Enemy;
+	const bool bOldForcedCharge = bMustCharge;
+	bMustCharge = false;
+	const FVector To = (Its.GetPlace() - M.GetPlace()) / Unit;
+	const double Distance = To.Size();
+	double Aggression = 1.5 * Rnd() - 0.8 + 2.0 * CombatStyle + Rnd() * FVector::DotProduct((Its.GetVelocity() - M.GetVelocity()).GetSafeNormal(), To.GetSafeNormal());
+	Aggression += 2.0 * GetDefenseStyle(Its);
+	if (Distance > MaxStakeOutDist)
+	{
+		Aggression += 0.5;
+	}
+	bool bFarAway = false;
+	if (!M.IsInAir())
+	{
+		if (To.Z < -HeightAdvantage)
+		{
+			Aggression = FMath::Max(0.0, Aggression - 1.0 + CombatStyle);
+		}
+		else if (Skill < 4.f && Distance > 0.65 * MaxStakeOutDist)
+		{
+			bFarAway = true;
+			Aggression += 0.5;
+		}
+		else if (To.Z > AArenaINV_Monster::GetHeight(M)) // below enemy
+		{
+			Aggression += CombatStyle;
+		}
+	}
+	if (!IsEnemyVisible())
+	{
+		if (bCanCharge)
+		{
+			Go(EState::Hunting);
+		}
+		else
+		{
+			HoldPlace();
+		}
+		return;
+	}
+
+	Target = Enemy;
+	if (M.PrefersMelee() || (bCanCharge && bOldForcedCharge) || (bCanCharge && Skill < 5.f && bFarAway && Aggression > 1.0 && Rnd() < 0.5))
+	{
+		Go(EState::Charging);
+		return;
+	}
+	if (Rnd() > 0.17 * (Skill - 1.0) && !DefendsMelee(Distance))
+	{
+		AttackFromAfar(&Its);
+		return;
+	}
+	if (bCanCharge && Aggression > 1.0)
+	{
+		Go(EState::Charging);
+		return;
+	}
+	if (!M.CanStrafe())
+	{
+		AttackFromAfar(&Its);
+		return;
+	}
+	if (M.GetDef().bCanDodge && Rnd() < 0.7 && Rnd() * Skill > 3.0)
+	{
+		TryToDuck(M, FRotationMatrix(M.GetBodyRotation()).GetUnitAxis(EAxis::Y) * (Rnd() < 0.5 ? -1.0 : 1.0));
+	}
+	Go(EState::TacticalMove);
+}
+
+void AArenaINV_MonsterController::AttackFromAfar(AArenaCharacter* Whom)
+{
+	Target = Whom;
+	Go(EState::RangedAttack);
+}
+
+void AArenaINV_MonsterController::HoldPlace()
+{
+	const AArenaINV_Monster* const M = GetMonster();
+	if (State == EState::StakeOut && M && Enemy.IsValid())
+	{
+		// (twice in a row)
+		LookTo(nullptr, bEnemyInfoValid ? LastSeenPos : Enemy->GetPlace());
+		if (Rnd() < 0.3 || !IsFree(*GetWorld(), FocalPoint + FVector(0.0, 0.0, 0.9 * Enemy->GetHalfHeight()), M->GetPlace() + FVector(0.0, 0.0, 0.8 * M->GetHalfHeight())))
+		{
+			FindStakeOutView(*M);
+		}
+	}
+	Go(EState::StakeOut);
+}
+
+bool AArenaINV_MonsterController::TryToDuck(AArenaINV_Monster& M, FVector Way)
+{
+	if (M.GetPhysicsVolume()->bWaterVolume)
 	{
 		return false;
 	}
-	FCollisionObjectQueryParams Obj(ECC_WorldStatic);
-	FCollisionQueryParams Q(SCENE_QUERY_STAT(INVMonsterWalk), false, GetPawn());
-	const FVector Knee(0.f, 0.f, 50.f);
-	if (GetWorld()->LineTraceTestByObjectType(FromFeet + Knee, FVector(To.X, To.Y, FromFeet.Z) + Knee, Obj, Q))
+	Way.Z = 0.0;
+	const double Radius = M.GetDef().Radius * Unit;
+	const FVector Half(Radius, Radius, M.GetHalfHeight()), Own = M.GetPlace();
+	const FCollisionQueryParams Query(SCENE_QUERY_STAT(INVMonsterDuck), false, &M);
+	FHitResult Hit;
+	bool bHit = false;
+	for (int32 Side = 0;; ++Side)
+	{
+		bHit = ArenaDamage::TraceBox(GetWorld(), Own, Own + Way * (240.0 * Unit), Half, Query, Hit);
+		if (!bHit || FVector::Dist(Hit.Location, Own) > 150.0 * Unit)
+		{
+			break;
+		}
+		if (Side == 1)
+		{
+			return false;
+		}
+		Way *= -1.0;
+	}
+	const FVector There = bHit ? FVector(Hit.Location) : Own + Way * (240.0 * Unit);
+	if (!ArenaDamage::TraceBox(GetWorld(), There, There - FVector(0.0, 0.0, MaxStepHeight * Unit), Half, Query, Hit))
 	{
 		return false;
 	}
-	// Floor at the midpoint and three quarters (no pits in between)
-	for (const float Alpha : { 0.5f, 0.8f })
+	M.Evade(Way.GetSafeNormal());
+	return true;
+}
+
+bool AArenaINV_MonsterController::TryStrafe(AArenaINV_Monster& M, FVector Way)
+{
+	const double Radius = M.GetDef().Radius * Unit;
+	const FVector Half(Radius, Radius, M.GetHalfHeight()), Own = M.GetPlace();
+	const FCollisionQueryParams Query(SCENE_QUERY_STAT(INVMonsterStrafe), false, &M);
+	FHitResult Hit;
+	if (ArenaDamage::TraceBox(GetWorld(), Own, Own + Way * (MinStrafeDist * Unit), Half, Query, Hit))
 	{
-		const FVector P = FMath::Lerp(FromFeet, FVector(To.X, To.Y, FromFeet.Z), Alpha) + FVector(0.f, 0.f, 40.f);
-		if (!GetWorld()->LineTraceTestByObjectType(P, P - FVector(0.f, 0.f, 260.f), Obj, Q))
+		Way *= -1.0;
+		if (ArenaDamage::TraceBox(GetWorld(), Own, Own + Way * (MinStrafeDist * Unit), Half, Query, Hit))
 		{
 			return false;
 		}
 	}
+	const FVector There = Own + Way * (MinStrafeDist * Unit);
+	if (M.GetCharacterMovement()->IsMovingOnGround() && !ArenaDamage::TraceBox(GetWorld(), There, There - FVector(0.0, 0.0, MaxStepHeight * Unit), Half, Query, Hit))
+	{
+		return false;
+	}
+	Destination = Own + Way * (2.0 * MinStrafeDist * Unit);
+	Go(EState::TacticalMove, 4);
 	return true;
-}
-
-void AArenaINV_MonsterController::Repath(const FVector& Goal, float Now)
-{
-	AArenaINV_Monster* M = GetMonster();
-	const AArenaGameMode* GM = GetWorld()->GetAuthGameMode<AArenaGameMode>();
-	AArenaNavGraph* Nav = GM ? GM->GetNavGraph() : nullptr;
-	NextRepathTime = Now + ArenaINVAI::RepathInterval * Rng.FRandRange(0.8f, 1.2f);
-	PathGoal = Goal;
-	Path.Reset();
-	PathLinks.Reset();
-	if (!Nav || Nav->NumNodes() == 0)
-	{
-		bPathFailed = true;
-		return;
-	}
-	// The graph lives at standard capsule height: query from our feet + that height.
-	const FVector Start = M->GetFeetLocation() + FVector(0.f, 0.f, ArenaINVAI::NavNodeHeight);
-	bPathFailed = !Nav->FindPath(Start, Goal, Path, PathLinks);
-}
-
-FVector AArenaINV_MonsterController::GetPathDirection(const FVector& Goal, float Now, bool& bOutJumpLink)
-{
-	bOutJumpLink = false;
-	AArenaINV_Monster* M = GetMonster();
-	const FVector Loc = M->GetActorLocation();
-
-	if (bTargetVisible && IsWalkableStraight(Loc, Goal))
-	{
-		Path.Reset();
-		PathLinks.Reset();
-		return (Goal - Loc).GetSafeNormal2D();
-	}
-
-	const bool bGoalMoved = FVector::DistSquared(Goal, PathGoal) > FMath::Square(400.f);
-	if ((Path.Num() == 0 || bGoalMoved || bPathFailed) && Now >= NextRepathTime)
-	{
-		Repath(Goal, Now);
-	}
-
-	const float NavZ = M->GetFeetLocation().Z + ArenaINVAI::NavNodeHeight;
-	const float Reach = FMath::Max(90.f, M->GetDef().CapsuleRadius + 50.f);
-	while (Path.Num() > 0)
-	{
-		const FVector& Pt = Path[0];
-		const float D2 = FVector::Dist2D(Loc, Pt);
-		const float Dz = NavZ - Pt.Z;
-		if (D2 < Reach && Dz > -60.f && Dz < 160.f)
-		{
-			Path.RemoveAt(0);
-			PathLinks.RemoveAt(0);
-			continue;
-		}
-		break;
-	}
-	if (Path.Num() > 0)
-	{
-		bOutJumpLink = PathLinks[0] == EArenaNavLinkType::Jump;
-		return (Path[0] - Loc).GetSafeNormal2D();
-	}
-	return (Goal - Loc).GetSafeNormal2D();
-}
-
-void AArenaINV_MonsterController::UpdateGroundMovement(float DeltaSeconds, float Now)
-{
-	AArenaINV_Monster* M = GetMonster();
-	UCharacterMovementComponent* Move = M->GetCharacterMovement();
-	AArenaCharacter* T = Target.Get();
-	const FVector Loc = M->GetActorLocation();
-	const bool bOnGround = Move->IsMovingOnGround();
-
-	// Rooted while winding up an attack or flying through a leap
-	if (AttackPhase != 0)
-	{
-		if (T)
-		{
-			DesiredRotation = (T->GetActorLocation() - Loc).Rotation();
-		}
-		return;
-	}
-
-	if (!T)
-	{
-		// Nothing to hunt: idle in place (waves only spawn while players are alive)
-		return;
-	}
-
-	const FVector TLoc = T->GetActorLocation();
-	const float Dist2D = FVector::Dist2D(Loc, TLoc);
-	const float SurfaceDist = Dist2D - M->GetDef().CapsuleRadius - ArenaTuning::CapsuleRadius;
-	FVector Dir = FVector::ZeroVector;
-	bool bJumpLink = false;
-
-	if (M->GetBehavior() == EArenaINVBehavior::Spitter && bTargetVisible && Dist2D < 1500.f && SurfaceDist > M->GetDef().MeleeReach)
-	{
-		// Keep a comfortable lobbing distance: back off when crowded, sidestep otherwise
-		const FVector Away = (Loc - TLoc).GetSafeNormal2D();
-		const FVector Side = FVector::CrossProduct(FVector::UpVector, Away) * OrbitDir;
-		if (Now > NextOrbitFlip)
-		{
-			OrbitDir = -OrbitDir;
-			NextOrbitFlip = Now + Rng.FRandRange(1.5f, 3.f);
-		}
-		Dir = Dist2D < 700.f ? (Away * 0.9f + Side * 0.4f) : Side * 0.6f;
-		// Don't back off a ledge
-		const FVector Probe = M->GetFeetLocation() + Dir.GetSafeNormal() * 120.f + FVector(0.f, 0.f, 40.f);
-		FCollisionQueryParams Q(SCENE_QUERY_STAT(INVMonsterLedge), false, M);
-		if (!GetWorld()->LineTraceTestByObjectType(Probe, Probe - FVector(0.f, 0.f, 200.f), FCollisionObjectQueryParams(ECC_WorldStatic), Q))
-		{
-			Dir = -Dir;
-		}
-	}
-	else if (SurfaceDist > M->GetDef().MeleeReach * 0.6f)
-	{
-		Dir = GetPathDirection(TLoc, Now, bJumpLink);
-	}
-
-	if (!Dir.IsNearlyZero())
-	{
-		M->AddMovementInput(Dir.GetSafeNormal2D(), 1.f);
-	}
-
-	// Face the target when close and visible, else where we go
-	if (bTargetVisible && Dist2D < 2500.f)
-	{
-		DesiredRotation = (TLoc - Loc).Rotation();
-	}
-	else if (!Dir.IsNearlyZero())
-	{
-		DesiredRotation = Dir.Rotation();
-	}
-
-	// Jumps: path jump links, and getting unstuck
-	const float Speed2D = M->GetVelocity().Size2D();
-	const bool bTryingToMove = !Dir.IsNearlyZero();
-	if (bTryingToMove && bOnGround && Speed2D < M->GetDef().Speed * 0.15f)
-	{
-		StuckTime += DeltaSeconds;
-	}
-	else if (Speed2D > M->GetDef().Speed * 0.4f)
-	{
-		StuckTime = FMath::Max(0.f, StuckTime - DeltaSeconds);
-	}
-
-	if (bOnGround && Now >= NextJumpTime)
-	{
-		const bool bNeedJumpLink = bJumpLink && Path.Num() > 0 && FVector::Dist2D(Loc, Path[0]) < 350.f;
-		if (bNeedJumpLink || StuckTime > 0.8f)
-		{
-			M->Jump();
-			bJumpHeld = true;
-			bWantDoubleJump = true;
-			NextJumpTime = Now + 0.9f;
-			if (StuckTime > 3.f)
-			{
-				// Really stuck: forget the path and try again
-				Path.Reset();
-				PathLinks.Reset();
-				NextRepathTime = 0.f;
-				StuckTime = 0.f;
-			}
-		}
-	}
-	else if (bWantDoubleJump && Move->IsFalling() && M->GetVelocity().Z < 60.f)
-	{
-		bWantDoubleJump = false;
-		const bool bNeedHeight = Path.Num() > 0 && Path[0].Z > M->GetFeetLocation().Z + ArenaINVAI::NavNodeHeight + 40.f;
-		if (bNeedHeight || StuckTime > 0.8f)
-		{
-			M->Jump();
-			bJumpHeld = true;
-		}
-	}
-}
-
-// ---------------------------------------------------------------------------------------------
-// Flying movement
-// ---------------------------------------------------------------------------------------------
-
-FVector AArenaINV_MonsterController::AvoidObstacles3D(const FVector& Dir, float LookAhead) const
-{
-	const APawn* P = GetPawn();
-	if (!P || Dir.IsNearlyZero())
-	{
-		return Dir;
-	}
-	const FVector Loc = P->GetActorLocation();
-	FCollisionQueryParams Q(SCENE_QUERY_STAT(INVFlyerAvoid), false, P);
-	FCollisionObjectQueryParams Obj(ECC_WorldStatic);
-	FHitResult Hit;
-	FVector Result = Dir;
-	if (GetWorld()->SweepSingleByObjectType(Hit, Loc, Loc + Dir * LookAhead, FQuat::Identity, Obj, FCollisionShape::MakeSphere(40.f), Q))
-	{
-		// Slide along the obstacle and climb a little
-		FVector Slide = FVector::VectorPlaneProject(Dir, Hit.ImpactNormal);
-		if (Slide.IsNearlyZero())
-		{
-			Slide = FVector::CrossProduct(Hit.ImpactNormal, FVector::UpVector);
-		}
-		Result = (Slide.GetSafeNormal() + Hit.ImpactNormal * 0.5f + FVector(0.f, 0.f, 0.4f)).GetSafeNormal();
-	}
-	// Keep off the floor and the ceiling
-	if (GetWorld()->LineTraceSingleByObjectType(Hit, Loc, Loc - FVector(0.f, 0.f, 140.f), Obj, Q))
-	{
-		Result.Z = FMath::Max(Result.Z, 0.5f);
-	}
-	if (GetWorld()->LineTraceSingleByObjectType(Hit, Loc, Loc + FVector(0.f, 0.f, 90.f), Obj, Q))
-	{
-		Result.Z = FMath::Min(Result.Z, -0.3f);
-	}
-	return Result.GetSafeNormal();
-}
-
-void AArenaINV_MonsterController::UpdateFlyingMovement(float DeltaSeconds, float Now)
-{
-	AArenaINV_Monster* M = GetMonster();
-	AArenaCharacter* T = Target.Get();
-	const FVector Loc = M->GetActorLocation();
-	if (!T)
-	{
-		// hover in place
-		M->AddMovementInput(AvoidObstacles3D(FVector(0.f, 0.f, 0.1f), 100.f), 0.2f);
-		return;
-	}
-	const FVector TLoc = T->GetActorLocation();
-
-	if (Now > NextOrbitFlip)
-	{
-		OrbitDir = Rng.FRand() < 0.35f ? -OrbitDir : OrbitDir;
-		NextOrbitFlip = Now + Rng.FRandRange(2.f, 4.f);
-	}
-	OrbitAngle += DeltaSeconds * 0.7f * OrbitDir;
-
-	FVector Desired;
-	const bool bLostSight = Now - LastSeenTargetTime > 2.f;
-	if (bLostSight || FVector::Dist(Loc, TLoc) > 2800.f)
-	{
-		// Follow the ground route (raised) towards the target
-		bool bJump = false;
-		const FVector PathDir = GetPathDirection(TLoc, Now, bJump);
-		const float WantZ = (Path.Num() > 0 ? Path[0].Z : TLoc.Z) + 140.f;
-		Desired = Loc + PathDir * 400.f;
-		Desired.Z = WantZ;
-	}
-	else if (M->GetBehavior() == EArenaINVBehavior::FlyerMelee)
-	{
-		// Dive at the target (Razorfly / Manta), slightly above its centre; swerve around it between bites.
-		const bool bJustBit = Now < NextMeleeTime - M->GetDef().MeleeInterval * 0.4f;
-		const FVector Side = FVector::CrossProduct(FVector::UpVector, (TLoc - Loc).GetSafeNormal2D()) * OrbitDir;
-		Desired = TLoc + FVector(0.f, 0.f, 40.f) + (bJustBit ? Side * 260.f + FVector(0.f, 0.f, 160.f) : FVector::ZeroVector);
-	}
-	else
-	{
-		// Strafe in a circle above the target
-		const float Radius = 620.f;
-		Desired = TLoc + FVector(FMath::Cos(OrbitAngle) * Radius, FMath::Sin(OrbitAngle) * Radius, 300.f);
-		// Don't orbit into walls: if the orbit point is out of sight of the target, tighten the circle
-		FCollisionQueryParams Q(SCENE_QUERY_STAT(INVFlyerOrbit), false, M);
-		Q.AddIgnoredActor(T);
-		FHitResult Hit;
-		if (GetWorld()->LineTraceSingleByObjectType(Hit, TLoc, Desired, FCollisionObjectQueryParams(ECC_WorldStatic), Q))
-		{
-			Desired = FMath::Lerp(TLoc, Hit.Location, 0.7f);
-		}
-	}
-
-	const FVector ToDesired = Desired - Loc;
-	const float Strength = FMath::Clamp(ToDesired.Size() / 250.f, 0.15f, 1.f);
-	const FVector Dir = AvoidObstacles3D(ToDesired.GetSafeNormal(), 260.f);
-	M->AddMovementInput(Dir, Strength);
-
-	DesiredRotation = (TLoc - Loc).Rotation();
-	if (Now - LastSeenTargetTime > 1.f && !Dir.IsNearlyZero())
-	{
-		DesiredRotation = Dir.Rotation();
-	}
 }
 
 // ---------------------------------------------------------------------------------------------
 // Attacks
 // ---------------------------------------------------------------------------------------------
 
-FVector AArenaINV_MonsterController::PredictTarget(float Time) const
+double AArenaINV_MonsterController::GetCombatTime() const
 {
-	const AArenaCharacter* T = Target.Get();
-	if (!T)
-	{
-		return FVector::ZeroVector;
-	}
-	FVector V = T->GetVelocity();
-	V.Z = FMath::Clamp(V.Z, -300.f, 300.f);
-	return T->GetActorLocation() + V * FMath::Clamp(Time, 0.f, 1.5f) * 0.8f;
+	return 1.2 - 0.09 * Skill;
 }
 
-bool AArenaINV_MonsterController::SolveBallistic(const FVector& Start, const FVector& TargetLoc, float Speed, float GravityScale, FVector& OutVelocity) const
+void AArenaINV_MonsterController::PaceTimer(double Seconds)
 {
-	const float G = -GetWorld()->GetGravityZ() * GravityScale;
-	const FVector Delta = TargetLoc - Start;
-	const float Dx = FVector(Delta.X, Delta.Y, 0.f).Size();
-	const float Dy = Delta.Z;
-	if (G < 1.f || Dx < 1.f)
-	{
-		OutVelocity = Delta.GetSafeNormal() * Speed;
-		return true;
-	}
-	const float V2 = Speed * Speed;
-	const float Disc = V2 * V2 - G * (G * Dx * Dx + 2.f * Dy * V2);
-	if (Disc < 0.f)
-	{
-		return false;
-	}
-	const float Angle = FMath::Atan((V2 - FMath::Sqrt(Disc)) / (G * Dx));
-	const FVector Flat = FVector(Delta.X, Delta.Y, 0.f) / Dx;
-	OutVelocity = Flat * Speed * FMath::Cos(Angle) + FVector(0.f, 0.f, Speed * FMath::Sin(Angle));
-	return true;
+	TimerPace = Seconds;
+	TimerAt = Now() + Seconds;
 }
 
-void AArenaINV_MonsterController::FireProjectile(const FVector& Start, const FVector& Velocity, const FArenaProjectileParams& Params)
+void AArenaINV_MonsterController::OnTimer(AArenaINV_Monster& M)
 {
-	AArenaINV_Monster* M = GetMonster();
-	UWorld* World = GetWorld();
-	const FTransform SpawnTM(Velocity.Rotation(), Start);
-	AArenaProjectile* Proj = World->SpawnActorDeferred<AArenaProjectile>(AArenaProjectile::StaticClass(), SpawnTM, M, M,
-		ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
-	if (!Proj)
+	TimerAt = FMath::Max(TimerAt + TimerPace, Now());
+	switch (State)
 	{
-		return;
-	}
-	Proj->Init(Params, this, 1.f);
-	Proj->FinishSpawning(SpawnTM);
-}
-
-void AArenaINV_MonsterController::DoMelee(float Damage, float Now)
-{
-	AArenaINV_Monster* M = GetMonster();
-	AArenaCharacter* T = Target.Get();
-	if (!T)
-	{
-		return;
-	}
-	FArenaHitInfo Info;
-	Info.WeaponName = M->GetDef().MeleeName;
-	Info.DamageType = TEXT("SkaarjPack.MeleeDamage");
-	Info.Momentum = (T->GetActorLocation() - M->GetActorLocation()).GetSafeNormal2D() * 250.f;
-	const float Applied = ArenaDamage::ApplyDamage(T, Damage * M->GetMonsterDamageScale(), this, M, Info);
-	M->PlayAction(AArenaINV_Monster::EAction::Melee);
-	if (M->GetDef().Sounds.Melee && M->HasImportedBody())
-	{
-		M->PlayMonsterSound(M->GetDef().Sounds.Melee, ArenaSounds::ESlot::Interact);
-	}
-	else
-	{
-		ArenaAssets::PlaySoundAt(M, TEXT("S_Hit"), T->GetActorLocation(), 0.8f, 0.7f);
-	}
-	if (Applied > 0.f)
-	{
-		LastDamageDealtTime = Now;
-		LastProgressTime = Now;
-	}
-	UE_LOG(LogOpenUT2k4, Verbose, TEXT("Invasion: %s hits %s for %.0f"), M->GetDef().Name, *T->GetName(), Applied);
-}
-
-void AArenaINV_MonsterController::UpdateAttack(float DeltaSeconds, float Now)
-{
-	AArenaINV_Monster* M = GetMonster();
-	AArenaCharacter* T = Target.Get();
-	const FArenaINVMonsterDef& Def = M->GetDef();
-	UWorld* World = GetWorld();
-	UCharacterMovementComponent* Move = M->GetCharacterMovement();
-
-	if (!T)
-	{
-		if (AttackPhase == 1)
+	case EState::Rest:
+	case EState::StakeOut:
+		bTellsBump = true;
+		PaceTimer(GetCombatTime());
+		break;
+	case EState::Hunting:
+		PaceTimer(GetCombatTime());
+		StopFiring();
+		break;
+	case EState::Charging:
+	case EState::TacticalMove:
+		bTellsBump = true;
+		Target = Enemy;
+		FireAtEnemy();
+		break;
+	case EState::RangedAttack:
+		if (M.PrefersMelee())
 		{
-			AttackPhase = 0;
-			M->SetChargeGlow(0.f);
-		}
-		return;
-	}
-
-	const FVector Loc = M->GetActorLocation();
-	const FVector TLoc = T->GetActorLocation();
-	const float Dist = FVector::Dist(Loc, TLoc);
-	const float SurfaceDist = FVector::Dist2D(Loc, TLoc) - Def.CapsuleRadius - ArenaTuning::CapsuleRadius;
-	const bool bVerticalOverlap = FMath::Abs(TLoc.Z - Loc.Z) < Def.CapsuleHalfHeight + ArenaTuning::CapsuleHalfHeight + 20.f;
-	const bool bInMelee = SurfaceDist < Def.MeleeReach && bVerticalOverlap;
-	const FVector Fwd = M->GetActorForwardVector();
-
-	// Plain melee for everyone (the boss and the brute use their slams instead when ready)
-	if (bInMelee && AttackPhase == 0 && Now >= NextMeleeTime && bTargetVisible)
-	{
-		NextMeleeTime = Now + Def.MeleeInterval * Rng.FRandRange(0.9f, 1.1f);
-		DoMelee(Def.MeleeDamage, Now);
-	}
-
-	// Ranged shots of the type (UT2004 projectile), fanned out a little when several.
-	const FArenaINVShot& Shot = Def.Shot;
-	auto FireShots = [&](float Spread)
-	{
-		FArenaProjectileParams P;
-		P.Speed = Shot.Speed;
-		P.MaxSpeed = Shot.Speed;
-		P.GravityScale = Shot.GravityScale;
-		P.Damage = Shot.Damage * M->GetMonsterDamageScale();
-		P.DamageRadius = Shot.DamageRadius;
-		P.Momentum = Shot.DamageRadius > 0.f ? 400.f : 150.f;
-		P.LifeSpan = 6.f;
-		P.Size = Shot.Size;
-		P.Color = Def.GlowColor;
-		P.WeaponName = Shot.Name;
-		P.Style = Shot.Style;
-		P.ExplosionSound = TEXT("S_Explosion");
-		const bool bOfClass = Shot.UE2Class && AArenaProjectile::ReadClass(Shot.UE2Class, P);
-		if (bOfClass)
-		{
-			P.Damage *= M->GetMonsterDamageScale();
-			P.Kind = Shot.bSeeks ? EArenaProjKind::Rocket : P.Kind;
-			P.SeekTarget = Shot.bSeeks ? T : nullptr;
-		}
-		for (int32 i = 0; i < FMath::Max(1, Shot.Count); ++i)
-		{
-			const FVector Start = Loc + M->GetActorRotation().RotateVector(Shot.From * FVector(1.0, Shot.Count > 1 && i % 2 ? -1.0 : 1.0, 1.0));
-			const FVector Aim = PredictTarget(Dist / P.Speed) - FVector(0.f, 0.f, P.DamageRadius > 0.f ? 40.f : 0.f);
-			FVector Vel;
-			if (P.GravityScale <= 0.f || !SolveBallistic(Start, Aim, P.Speed, P.GravityScale, Vel))
-			{
-				Vel = (Aim - Start).GetSafeNormal() * P.Speed;
-			}
-			if (Shot.Count > 1)
-			{
-				Vel = Vel.RotateAngleAxis(-Spread * 0.5f + Spread * (float(i) / float(Shot.Count - 1)), FVector::UpVector);
-			}
-			FireProjectile(Start, Vel, P);
-		}
-		if (Shot.Sound && M->HasImportedBody())
-		{
-			M->PlayMonsterSound(Shot.Sound, ArenaSounds::ESlot::Interact);
+			PaceTimer(GetCombatTime());
+			StopFiring();
+			Decide();
 		}
 		else
 		{
-			ArenaAssets::PlaySoundAt(M, TEXT("S_JumpPad"), Loc, 0.5f, 0.6f);
+			FireAtEnemy();
 		}
-		M->PlayAction(AArenaINV_Monster::EAction::Fire);
-	};
-	const bool bHasShot = Shot.Speed > 0.f;
+		break;
+	case EState::WaitForLanding:
+		if (Focus == Enemy)
+		{
+			FireAtEnemy();
+		}
+		else
+		{
+			PaceTimer(GetCombatTime());
+		}
+		break;
+	default: // (who waits for the end of an attack has no code for it: afterwards it tries at the old pace again)
+		break;
+	}
+}
 
-	switch (Def.Behavior)
+void AArenaINV_MonsterController::FireAtEnemy()
+{
+	if (Enemy.IsValid())
 	{
-	case EArenaINVBehavior::Leaper:
+		PaceTimer(0.1); // (UT2004 thinks that it never succeeds, so it goes on trying)
+		FireAt(Enemy.Get());
+	}
+	else
 	{
-		if (AttackPhase == 0 && Move->IsMovingOnGround() && bTargetVisible && Dist > 350.f && Dist < 1300.f && Now >= NextSpecialTime)
+		PaceTimer(GetCombatTime());
+	}
+}
+
+void AArenaINV_MonsterController::FireAt(AArenaCharacter* Whom)
+{
+	AArenaINV_Monster* const M = GetMonster();
+	Whom = Whom ? Whom : Enemy.Get();
+	if (M && Whom && Focus == Whom && !Whom->IsDead())
+	{
+		Target = Whom;
+		M->Attack(*Whom);
+	}
+}
+
+void AArenaINV_MonsterController::StopFiring()
+{
+	if (State == EState::RangedAttack && bHasFired)
+	{
+		bHasFired = false;
+		Decide();
+	}
+}
+
+bool AArenaINV_MonsterController::IsStopped() const
+{
+	const AArenaINV_Monster* const M = GetMonster();
+	return State == EState::RangedAttack || State == EState::StakeOut || (M && M->IsRooted());
+}
+
+bool AArenaINV_MonsterController::DefendsMelee(double Distance) const
+{
+	const AArenaCharacter* const Its = Enemy.Get();
+	return Its && Distance < 1000.0 && HoldsShieldGun(*Its);
+}
+
+double AArenaINV_MonsterController::GetAimError(const AArenaCharacter& Whom, double Distance, bool bDefendsMelee) const
+{
+	// MonsterController.AdjustAimError
+	const AArenaINV_Monster& M = *GetMonster();
+	const FVector To = Whom.GetPlace() - M.GetPlace(), Moves = Whom.GetVelocity();
+	double Error = AimError * (Whom.IsInvisible() ? 2.5 : 1.0);
+	Error *= FMath::Min(5.0, 12.0 - 11.0 * FVector::DotProduct(To.GetSafeNormal(), (To + 1.2 * Moves - M.GetVelocity()).GetSafeNormal()));
+	Error *= bDefendsMelee ? 0.5 : 1.0;
+	Error *= Moves.IsNearlyZero(1.0) ? 0.6 : 1.0;
+	if (IsStopped() && Now() > StopStartTime)
+	{
+		Error *= Skill > 4.f ? 0.9 : 1.0;
+		Error *= FMath::Clamp((2.0 - 0.08 * Skill - Rnd()) / (Now() - StopStartTime + 0.4), 0.7, 1.0);
+	}
+	Error *= bDefendsMelee ? 1.0 : 3.3 - 0.37 * (Skill + 0.5 * Rnd());
+	if ((Skill < 7.f || Rnd() < 0.5) && Now() - LastPainTime < 0.2)
+	{
+		Error *= 1.3;
+	}
+	Error *= IsFalling() || Whom.GetCharacterMovement()->IsFalling() ? 1.6 : 1.0;
+	Error *= AcquireTime > Now() - 0.5 - 0.6 * (7.0 - Skill) ? 1.5 : 1.0;
+	return FMath::FRandRange(-Error, Error);
+}
+
+FRotator AArenaINV_MonsterController::AdjustAim(const FVector& Start, const AArenaCharacter* Whom) const
+{
+	const AArenaINV_Monster* const M = GetMonster();
+	const UWorld& World = *GetWorld();
+	Whom = Whom ? Whom : Enemy.Get();
+	if (!M || !Whom)
+	{
+		return GetControlRotation();
+	}
+	FHitResult Hit;
+	if (State == EState::StakeOut)
+	{
+		FVector Spot = GetLookPlace();
+		if (HitWorld(World, Start, Spot, Hit))
 		{
-			AttackPhase = 1; // crouch
-			AttackPhaseTime = Now;
-			M->SetChargeGlow(1.f);
+			const FVector Beside = Spot + Hit.ImpactNormal * (2.0 * Whom->GetHalfHeight());
+			Spot = IsFree(World, Start, Beside) ? Beside : Spot;
 		}
-		else if (AttackPhase == 1 && Now - AttackPhaseTime > 0.35f)
+		return (Spot - Start).Rotation();
+	}
+
+	const FVector There = Whom->GetPlace();
+	const double Height = Whom->GetHalfHeight(), Distance = FVector::Dist(There, M->GetPlace()) / Unit, Speed = FMath::Max(double(M->GetDef().Shot.Speed), 1.0);
+	const bool bFalls = Whom->GetCharacterMovement()->IsFalling();
+	double Error = GetAimError(*Whom, Distance, Whom == Enemy.Get() && DefendsMelee(Distance));
+	FVector Spot = There;
+	if (Skill >= 4.f)
+	{
+		// it leads
+		FVector Moves = Whom->GetVelocity();
+		const double Seconds = Distance * Unit / Speed;
+		if (bFalls)
 		{
-			// Leap: ballistic arc onto the predicted spot
-			const float Gravity = -Move->GetGravityZ();
-			const float Time = FMath::Clamp(Dist / 1150.f, 0.45f, 1.f);
-			const FVector Aim = PredictTarget(Time);
-			FVector Vel = (Aim - Loc) / Time;
-			Vel.Z = (Aim.Z - Loc.Z) / Time + 0.5f * Gravity * Time;
-			M->LaunchCharacter(Vel, true, true);
-			M->PlayAction(AArenaINV_Monster::EAction::Leap);
-			ArenaAssets::PlaySoundAt(M, TEXT("S_JumpPad"), Loc, 0.6f, 1.4f);
-			AttackPhase = 2;
-			AttackPhaseTime = Now;
-			bLeapHit = false;
-			M->SetChargeGlow(0.4f);
+			Moves.Z = FMath::Min(Moves.Z + FMath::Max(-400.0, -950.0 * FMath::Min(1.0, Seconds)) * Unit, 0.0);
 		}
-		else if (AttackPhase == 2)
+		Spot += FMath::Min(1.0, 0.7 + 0.6 * Rnd()) * Seconds * Moves;
+		Spot.Z = FMath::Min(There.Z, Spot.Z);
+		bool bClean = IsFree(World, Start, Spot);
+		if (!bFalls && Rnd() < 0.55 && FVector::Dist(Spot, Start) > 1000.0 * Unit)
 		{
-			if (!bLeapHit && Dist < Def.CapsuleRadius + ArenaTuning::CapsuleRadius + 70.f)
+			bClean = bClean && FVector::DotProduct(Whom->GetActorForwardVector(), Whom->GetVelocity().GetSafeNormal()) >= 0.71;
+		}
+		if (!bClean)
+		{
+			Spot = Rnd() < 0.3 ? There : 0.5 * (Spot + There);
+		}
+	}
+	Spot.Z = There.Z;
+	bool bClean = IsFree(World, Start, Spot);
+	if (!bClean)
+	{
+		Spot.Z = There.Z + 0.9 * Height;
+		bClean = IsFree(World, Start, Spot);
+	}
+	if (!bClean && Whom == Enemy.Get() && bEnemyInfoValid)
+	{
+		Spot = LastSeenPos;
+		Spot.Z -= M->GetPlace().Z >= LastSeenPos.Z ? 0.4 * Height : 0.0;
+		if (HitWorld(World, Start, Spot, Hit))
+		{
+			Spot = LastSeenPos + Hit.ImpactNormal * (2.0 * Height);
+		}
+	}
+
+	FRotator Aim = (Spot - Start).Rotation();
+	const double Yaw = Aim.Yaw, Own = GetControlRotation().Yaw;
+	Error *= TurnToDeg;
+	// (ScriptedController.SetFireYaw: no farther aside than 45 degrees)
+	const auto Bound = [Own](double Its) { return Own + FMath::Clamp(FMath::FindDeltaAngleDegrees(Own, Its), -45.0, 45.0); };
+	Aim.Yaw = Bound(Yaw + Error);
+	const double Ahead = FMath::Min(FVector::Dist(Spot, Start), 400.0 * Unit);
+	Spot = Start + Aim.Vector() * Ahead;
+	if (HitWorld(World, Start, Spot, Hit))
+	{
+		bool bBlocked = true;
+		if (Hit.ImpactNormal.Z < 0.7)
+		{
+			Aim.Yaw = Bound(Yaw - Error);
+			Spot = Start + Aim.Vector() * Ahead;
+			bBlocked = HitWorld(World, Start, Spot, Hit);
+		}
+		if (bBlocked)
+		{
+			Spot += Hit.ImpactNormal * (2.0 * Height);
+			if (Skill >= 4.f && HitWorld(World, Start, Spot, Hit))
 			{
-				bLeapHit = true;
-				FArenaHitInfo Info;
-				Info.WeaponName = TEXT("Pounce");
-				Info.DamageType = TEXT("SkaarjPack.MeleeDamage");
-				Info.Momentum = M->GetVelocity().GetSafeNormal2D() * 500.f;
-				const float Applied = ArenaDamage::ApplyDamage(T, 18.f * M->GetMonsterDamageScale(), this, M, Info);
-				M->PlayAction(AArenaINV_Monster::EAction::Melee);
-				M->PlayMonsterSound(Def.Sounds.Melee, ArenaSounds::ESlot::Interact);
-				if (Applied > 0.f)
-				{
-					LastDamageDealtTime = Now;
-					LastProgressTime = Now;
-				}
+				Spot += Hit.ImpactNormal * Height;
 			}
-			if ((Move->IsMovingOnGround() && Now - AttackPhaseTime > 0.25f) || Now - AttackPhaseTime > 2.5f)
+			Aim = (Spot - Start).Rotation();
+		}
+	}
+	return Aim;
+}
+
+void AArenaINV_MonsterController::OnHurt(APawn* By, float Damage)
+{
+	AArenaINV_Monster* const M = GetMonster();
+	if (!M || M->IsDead() || Damage <= 0.f)
+	{
+		return;
+	}
+	LastPainTime = Now();
+	AArenaCharacter* const Other = Cast<AArenaCharacter>(By);
+	// (DamageAttitudeTo)
+	if (Other && Other != M && SetEnemy(Other, true))
+	{
+		Decide();
+	}
+	if (State == EState::Charging && Enemy.IsValid() && Rnd() * Damage >= 0.15 * CombatStyle * M->Health)
+	{
+		// (StrafeFromDamage)
+		FVector Way = FVector::CrossProduct((Enemy->GetPlace() - M->GetPlace()).GetSafeNormal(), FVector::UpVector).GetSafeNormal();
+		TryStrafe(*M, FVector::DotProduct(M->GetVelocity(), Way) > 0.0 ? -Way : Way);
+	}
+	else if (State == EState::StakeOut)
+	{
+		if (Other && Other == Enemy.Get())
+		{
+			AcquireTime = Now();
+		}
+		Decide();
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// Enemies
+// ---------------------------------------------------------------------------------------------
+
+bool AArenaINV_MonsterController::HasLineOfSight(const AArenaCharacter& Other) const
+{
+	const AArenaINV_Monster* const M = GetMonster();
+	if (!M)
+	{
+		return false;
+	}
+	const FVector Eye = GetEye(*M);
+	return IsFree(*GetWorld(), Eye, Other.GetPlace()) || IsFree(*GetWorld(), Eye, GetEye(Other));
+}
+
+bool AArenaINV_MonsterController::CanSee(const AArenaCharacter& Other) const
+{
+	const AArenaINV_Monster* const M = GetMonster();
+	if (!M)
+	{
+		return false;
+	}
+	const FVector To = Other.GetPlace() - M->GetPlace();
+	const double Distance = To.Size() / Unit, Edge = Skill < 2.f ? 0.7 : Skill > 5.f ? 0.0 : 1.0 - 0.2 * Skill;
+	return Distance < 12000.0 && !(Other.IsInvisible() && Distance > 350.0) && FVector::DotProduct(To.GetSafeNormal(), GetControlRotation().Vector()) > Edge && HasLineOfSight(Other);
+}
+
+bool AArenaINV_MonsterController::IsEnemyVisible()
+{
+	const AArenaCharacter* const Its = Enemy.Get();
+	if (EnemyVisibilityTime != Now())
+	{
+		EnemyVisibilityTime = Now();
+		bEnemyIsVisible = Its && HasLineOfSight(*Its);
+	}
+	return bEnemyIsVisible;
+}
+
+void AArenaINV_MonsterController::RememberEnemy()
+{
+	const AArenaINV_Monster* const M = GetMonster();
+	if (M && Enemy.IsValid())
+	{
+		LastSeenTime = Now();
+		LastSeenPos = Enemy->GetPlace();
+		LastSeeingPos = M->GetPlace();
+		bEnemyInfoValid = true;
+	}
+}
+
+void AArenaINV_MonsterController::ChangeEnemy(AArenaCharacter& New, bool bSeen)
+{
+	Enemy = &New;
+	EnemyVisibilityTime = -1.0;
+	bEnemyAcquired = false;
+	AcquireTime = Now();
+	LastSeenTime = -1000.0;
+	bEnemyInfoValid = false;
+	if (bSeen)
+	{
+		RememberEnemy();
+	}
+	if (const AArenaINV_Monster* const M = GetMonster())
+	{
+		M->Challenge();
+	}
+}
+
+bool AArenaINV_MonsterController::FindNewEnemy()
+{
+	const AArenaINV_Monster* const M = GetMonster();
+	if (!M || IsOver(*GetWorld()))
+	{
+		return false;
+	}
+	AArenaCharacter* Best = nullptr;
+	double BestDistance = 0.0;
+	bool bSeesBest = false;
+	for (TActorIterator<AArenaCharacter> It(GetWorld()); It; ++It)
+	{
+		if (It->IsDead() || !IsPlayer(**It) || !It->GetController())
+		{
+			continue;
+		}
+		const double Distance = FVector::Dist(It->GetPlace(), M->GetPlace());
+		if (!Best)
+		{
+			Best = *It;
+			BestDistance = Distance;
+			bSeesBest = CanSee(**It);
+		}
+		else if (!bSeesBest || Distance < BestDistance)
+		{
+			const bool bSees = CanSee(**It);
+			if (bSees || (!bSeesBest && Distance < BestDistance))
 			{
-				AttackPhase = 0;
-				NextSpecialTime = Now + Rng.FRandRange(2.2f, 3.5f);
-				M->SetChargeGlow(0.f);
+				Best = *It;
+				BestDistance = Distance;
+				bSeesBest = bSees;
 			}
 		}
-		// Skaarj: twin bolts between leaps
-		if (AttackPhase == 0 && bHasShot && bTargetVisible && Dist > 400.f && Dist < 3000.f && Now >= NextShotTime)
+	}
+	if (!Best || Best == Enemy.Get())
+	{
+		return false;
+	}
+	ChangeEnemy(*Best, bSeesBest);
+	return true;
+}
+
+bool AArenaINV_MonsterController::SetEnemy(AArenaCharacter* New, bool bHates)
+{
+	const AArenaINV_Monster* const M = GetMonster();
+	if (!M || !New || New->IsDead() || New == Enemy.Get() || New == M || !New->GetController() || (IsPlayer(*New) && IsOver(*GetWorld())))
+	{
+		return false;
+	}
+	bool bNewMonster = false;
+	if (const AArenaINV_Monster* const Other = Cast<AArenaINV_Monster>(New))
+	{
+		int32 People = 0;
+		for (FConstPlayerControllerIterator It = GetWorld()->GetPlayerControllerIterator(); It; ++It)
 		{
-			NextShotTime = Now + Shot.Interval * Rng.FRandRange(0.8f, 1.3f);
-			FireShots(6.f);
+			++People;
+		}
+		bNewMonster = bHates && People < 4 && !M->IsKinOf(*Other);
+		if (!bNewMonster)
+		{
+			return false;
+		}
+	}
+	if ((bNewMonster && HasLineOfSight(*New)) || !Enemy.IsValid() || !IsEnemyVisible())
+	{
+		ChangeEnemy(*New, CanSee(*New));
+		return true;
+	}
+	if (!CanSee(*New) || (!bHates && !IsPlayer(*Enemy) && IsPlayer(*New)))
+	{
+		return false;
+	}
+	const double Distance = FVector::Dist(Enemy->GetPlace(), M->GetPlace()) / Unit;
+	if (Distance < M->GetDef().MeleeRange || Distance <= 1.7 * FVector::Dist(New->GetPlace(), M->GetPlace()) / Unit)
+	{
+		return false;
+	}
+	ChangeEnemy(*New, true);
+	return true;
+}
+
+void AArenaINV_MonsterController::Look(AArenaINV_Monster& M)
+{
+	// (what the engine tells: EnemyNotVisible, SeePlayer)
+	if (AArenaCharacter* const Its = Enemy.Get())
+	{
+		if (HasLineOfSight(*Its))
+		{
+			RememberEnemy();
+			bTellsUnseen = true;
+		}
+		else if (bTellsUnseen)
+		{
+			LoseSight();
+		}
+	}
+	const bool bBlind = State == EState::Charging || State == EState::TacticalMove || State == EState::RangedAttack || State == EState::WaitForAnim || State == EState::None;
+	if (bBlind || IsOver(*GetWorld()))
+	{
+		return;
+	}
+	TArray<AArenaCharacter*, TInlineAllocator<16>> Seen;
+	for (TActorIterator<AArenaCharacter> It(GetWorld()); It; ++It)
+	{
+		if (!It->IsDead() && IsPlayer(**It) && It->GetController() && CanSee(**It))
+		{
+			Seen.Add(*It);
+		}
+	}
+	const uint32 Mine = Changes;
+	for (AArenaCharacter* const Its : Seen)
+	{
+		if (Mine == Changes)
+		{
+			SeePlayer(*Its);
+		}
+	}
+}
+
+void AArenaINV_MonsterController::SeePlayer(AArenaCharacter& Seen)
+{
+	AArenaINV_Monster* const M = GetMonster();
+	const auto NoteSeen = [this]()
+	{
+		EnemyVisibilityTime = Now();
+		bEnemyIsVisible = true;
+		RememberEnemy();
+	};
+	if (State == EState::Hunting && &Seen == Enemy.Get())
+	{
+		if (Now() - ChallengeTime > 7.0)
+		{
+			ChallengeTime = Now();
+			M->Challenge();
+		}
+		NoteSeen();
+		LookTo(&Seen);
+		Decide();
+		return;
+	}
+	if (State == EState::StakeOut)
+	{
+		if (&Seen == Enemy.Get())
+		{
+			NoteSeen();
+			if (Rnd() < 0.5)
+			{
+				LookTo(&Seen);
+				FireAt(&Seen);
+			}
+			Decide();
+		}
+		else if (SetEnemy(&Seen))
+		{
+			NoteSeen();
+			Decide();
+		}
+		return;
+	}
+	if ((ChooseAttackCounter < 2 || ChooseAttackTime != Now()) && SetEnemy(&Seen))
+	{
+		Decide();
+	}
+	if (&Seen == Enemy.Get())
+	{
+		NoteSeen();
+	}
+}
+
+void AArenaINV_MonsterController::LoseSight()
+{
+	// EnemyNotVisible
+	EnemyVisibilityTime = Now();
+	bEnemyIsVisible = false;
+	switch (State)
+	{
+	case EState::Charging:
+	case EState::RangedAttack:
+		Decide();
+		break;
+	case EState::TacticalMove:
+		bTellsUnseen = false;
+		if (IsFree(*GetWorld(), Enemy->GetPlace(), LastSeeingPos) && bEnemyInfoValid)
+		{
+			Go(EState::TacticalMove, 6);
+		}
+		else
+		{
+			Decide();
 		}
 		break;
-	}
-	case EArenaINVBehavior::Spitter:
-	{
-		if (AttackPhase == 0 && bHasShot && bTargetVisible && Dist > 250.f && Dist < 2600.f && Now >= NextSpecialTime)
-		{
-			AttackPhase = 1;
-			AttackPhaseTime = Now;
-			M->PlayAction(AArenaINV_Monster::EAction::Fire);
-		}
-		if (AttackPhase == 1)
-		{
-			M->SetChargeGlow((Now - AttackPhaseTime) / 0.35f);
-			if (Now - AttackPhaseTime > 0.35f)
-			{
-				FireShots(0.f);
-				AttackPhase = 0;
-				NextSpecialTime = Now + Shot.Interval * Rng.FRandRange(0.9f, 1.5f);
-				M->SetChargeGlow(0.f);
-			}
-		}
-		break;
-	}
-	case EArenaINVBehavior::Brute:
-	{
-		if (AttackPhase == 0 && SurfaceDist < 170.f && bVerticalOverlap && Now >= NextSpecialTime)
-		{
-			AttackPhase = 1;
-			AttackPhaseTime = Now;
-			M->PlayAction(AArenaINV_Monster::EAction::Melee);
-		}
-		if (AttackPhase == 1)
-		{
-			M->SetChargeGlow((Now - AttackPhaseTime) / 0.7f);
-			if (Now - AttackPhaseTime > 0.7f)
-			{
-				const FVector Origin = M->GetFeetLocation() + Fwd * 70.f + FVector(0.f, 0.f, 30.f);
-				ArenaDamage::ApplyRadialDamage(World, Origin, 42.f * M->GetMonsterDamageScale(), 380.f, 750.f, this, M, TEXT("Ground Slam"), 0.f, M);
-				ArenaFX::SpawnExplosion(World, Origin, Def.GlowColor, 260.f, TEXT("Explosion.Grenade"));
-				ArenaAssets::PlaySoundAt(M, TEXT("S_ExplosionBig"), Origin, 0.9f, 0.7f);
-				if (FVector::Dist(Origin, TLoc) < 420.f)
-				{
-					LastDamageDealtTime = Now;
-					LastProgressTime = Now;
-				}
-				AttackPhase = 0;
-				NextSpecialTime = Now + Rng.FRandRange(2.2f, 3.f);
-				NextMeleeTime = Now + 0.8f;
-				M->SetChargeGlow(0.f);
-			}
-		}
-		// Brute rockets from both arms at range
-		else if (AttackPhase == 0 && bHasShot && bTargetVisible && Dist > 500.f && Dist < 3500.f && Now >= NextShotTime)
-		{
-			NextShotTime = Now + Shot.Interval * Rng.FRandRange(0.8f, 1.3f);
-			FireShots(4.f);
-		}
-		break;
-	}
-	case EArenaINVBehavior::Flyer:
-	{
-		if (bHasShot && bTargetVisible && Dist < 3200.f && Now >= NextSpecialTime)
-		{
-			FireShots(0.f);
-			NextSpecialTime = Now + Shot.Interval * Rng.FRandRange(0.8f, 1.3f);
-		}
-		break;
-	}
-	case EArenaINVBehavior::Boss:
-	{
-		if (AttackPhase == 0)
-		{
-			if (SurfaceDist < 230.f && bVerticalOverlap && Now >= NextMeleeTime)
-			{
-				AttackPhase = 1;
-				PendingAttack = 1; // stomp
-				AttackPhaseTime = Now;
-				M->PlayAction(AArenaINV_Monster::EAction::Melee);
-			}
-			else if (bTargetVisible && Dist > 450.f && Dist < 5000.f && Now >= NextSpecialTime)
-			{
-				AttackPhase = 1;
-				PendingAttack = 2; // volley
-				AttackPhaseTime = Now;
-				M->PlayMonsterSound(Def.Sounds.Challenge, ArenaSounds::ESlot::Talk);
-				M->PlayAction(AArenaINV_Monster::EAction::Fire);
-			}
-		}
-		if (AttackPhase == 1)
-		{
-			const float WindUp = PendingAttack == 1 ? 0.55f : 0.6f;
-			M->SetChargeGlow((Now - AttackPhaseTime) / WindUp);
-			if (Now - AttackPhaseTime > WindUp)
-			{
-				if (PendingAttack == 1)
-				{
-					const FVector Origin = M->GetFeetLocation() + FVector(0.f, 0.f, 30.f);
-					ArenaDamage::ApplyRadialDamage(World, Origin, 55.f * M->GetMonsterDamageScale(), 500.f, 1100.f, this, M, TEXT("Titan Stomp"), 0.f, M);
-					ArenaFX::SpawnExplosion(World, Origin, Def.GlowColor, 400.f, TEXT("Explosion.Grenade"));
-					ArenaAssets::PlaySoundAt(M, TEXT("S_ExplosionBig"), Origin, 1.f, 0.5f);
-					LastDamageDealtTime = Now;
-					NextMeleeTime = Now + 3.f;
-				}
-				else if (bHasShot)
-				{
-					FireShots(30.f);
-					NextSpecialTime = Now + Shot.Interval * Rng.FRandRange(0.9f, 1.2f);
-				}
-				AttackPhase = 0;
-				PendingAttack = 0;
-				M->SetChargeGlow(0.f);
-			}
-		}
-		break;
-	}
 	default:
 		break;
 	}
+}
+
+bool AArenaINV_MonsterController::HasClearShot(const FVector& Where) const
+{
+	const AArenaINV_Monster* const M = GetMonster();
+	const AArenaCharacter* const Its = Enemy.Get();
+	const UWorld& World = *GetWorld();
+	return M && Its && FVector::Dist(Its->GetPlace(), Where) <= MaxStakeOutDist * Unit && IsFree(World, GetEye(*M), Where) && IsFree(World, GetEye(*Its), Where)
+		&& IsFree(World, M->GetPlace(), Where + FVector(0.0, 0.0, 0.9 * Its->GetHalfHeight()));
+}
+
+void AArenaINV_MonsterController::OnKilled(const AController* Killer, const APawn* Killed)
+{
+	AArenaINV_Monster* const M = GetMonster();
+	if (!M || M->IsDead())
+	{
+		return;
+	}
+	if (Killer == this)
+	{
+		M->Celebrate();
+	}
+	const AArenaCharacter* const Its = Cast<AArenaCharacter>(Killed);
+	if (Its && (Its == Enemy.Get() || (!Enemy.IsValid() && IsPlayer(*Its))))
+	{
+		Enemy = nullptr;
+		FindNewEnemy();
+	}
+}
+
+void AArenaINV_MonsterController::ReportNoise(APawn& Maker, const FVector& Location, float Loudness)
+{
+	AArenaCharacter* const Its = Cast<AArenaCharacter>(&Maker);
+	for (TActorIterator<AArenaINV_MonsterController> It(Maker.GetWorld()); Its && It; ++It)
+	{
+		// (HearNoise; Pawn.HearingThreshold 2800, through walls as far as our bots do)
+		const AArenaINV_Monster* const M = It->GetMonster();
+		const bool bDeaf = It->State == EState::Charging || It->State == EState::TacticalMove || It->State == EState::RangedAttack || It->State == EState::WaitForAnim || It->State == EState::None;
+		const double Range = 2800.0 * Unit * FMath::Sqrt(Loudness);
+		if (!M || M == Its || M->IsDead() || bDeaf || Its == It->Enemy.Get())
+		{
+			continue;
+		}
+		const double Distance = FVector::Dist(M->GetPlace(), Location);
+		if (Distance < Range && (Distance < Range * 0.35 || IsFree(*M->GetWorld(), GetEye(*M), Location)) && (It->ChooseAttackCounter < 2 || It->ChooseAttackTime != It->Now()) && It->SetEnemy(Its))
+		{
+			It->Decide();
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ways
+// ---------------------------------------------------------------------------------------------
+
+void AArenaINV_MonsterController::PickTacticalPlace(AArenaINV_Monster& M)
+{
+	// TacticalMove.PickDestination
+	const bool bWalks = M.GetCharacterMovement()->IsMovingOnGround();
+	bChangeDir = false;
+	FVector At = (Enemy->GetPlace() - M.GetPlace()).GetSafeNormal();
+	const FVector Side = FVector::CrossProduct(At, FVector::UpVector) * FVector(1.0, 1.0, bWalks ? 0.0 : 1.0);
+	At.Z = bWalks ? 0.0 : FMath::Max(0.0, At.Z);
+	const double Share = FMath::Max(0.4 * Rnd() - 0.2, FMath::Clamp(2.0 * Rnd() - 0.65, -0.7, 0.7));
+	FVector Ahead = At * Share;
+	if (M.GetDef().bCanFly)
+	{
+		Ahead.Z += (M.GetPlace().Z - Enemy->GetPlace().Z < 1000.0 * Unit ? 1.0 : -0.7) * Rnd();
+	}
+	const FVector Aside = Side * (FMath::Max(0.0, 1.0 - FMath::Abs(Share)) * (bStrafeDir ? -1.0 : 1.0));
+	bStrafeDir = !bStrafeDir;
+	if (!TryDirection(M, Ahead + Aside, false) && !TryDirection(M, Ahead - Aside, false))
+	{
+		bForcedDirection = true;
+		StartTacticalTime = Now();
+		TryDirection(M, Ahead + Aside, true);
+	}
+}
+
+bool AArenaINV_MonsterController::TryDirection(AArenaINV_Monster& M, const FVector& Way, bool bForced)
+{
+	// EngageDirection
+	const double Radius = M.GetDef().Radius, Height = AArenaINV_Monster::GetHeight(M);
+	const FVector Own = M.GetPlace(), Least = Own + Way * (MinStrafeDist * Unit);
+	if (!bForced)
+	{
+		const FCollisionQueryParams Query(SCENE_QUERY_STAT(INVMonsterEngage), false, &M);
+		FVector Half = FVector(Radius, Radius, FMath::Max(6.0, Height - Radius)) * Unit;
+		FHitResult Hit;
+		if (ArenaDamage::TraceBox(GetWorld(), Own, Least, Half, Query, Hit))
+		{
+			return false;
+		}
+		if (M.GetCharacterMovement()->IsMovingOnGround())
+		{
+			Half.X = Half.Y = FMath::Min(14.0, 0.5 * Radius) * Unit;
+			if (!ArenaDamage::TraceBox(GetWorld(), Least, Least - FVector(0.0, 0.0, (Radius + MaxStepHeight) * Unit), Half, Query, Hit))
+			{
+				return false;
+			}
+		}
+	}
+	const double Distance = FVector::Dist(Enemy->GetPlace(), Own) / Unit;
+	Destination = Least + Way * ((0.5 * MinStrafeDist + FMath::Min(Distance, MinStrafeDist * (Rnd() + Rnd()))) * Unit);
+	return true;
+}
+
+void AArenaINV_MonsterController::PickHuntingPlace(AArenaINV_Monster& M)
+{
+	// Hunting.PickDestination; Step 2: it goes toward somebody or the next point of its way (FindWay), 5: to Destination
+	AArenaCharacter* const Its = Enemy.Get();
+	if (!Its)
+	{
+		Decide();
+		return;
+	}
+	if (CanReach(M, *Its))
+	{
+		Destination = Its->GetPlace();
+		Step = 5;
+		return;
+	}
+	const UWorld& World = *GetWorld();
+	const FVector Eye = GetEye(M), Own = M.GetPlace();
+	const double Radius = M.GetDef().Radius * Unit;
+	const bool bSeesLast = bEnemyInfoValid && IsFree(World, Eye, LastSeenPos);
+	if (FindWay(M, true))
+	{
+		return;
+	}
+	if (!bEnemyInfoValid)
+	{
+		Enemy = nullptr;
+		Decide();
+		return;
+	}
+	Destination = LastSeeingPos;
+	bEnemyInfoValid = false;
+	Step = 5;
+	if (IsFree(World, Eye, Its->GetPlace()) && FVector::Dist(Own, Destination) > Radius)
+	{
+		SeePlayer(*Its);
+		return;
+	}
+	FVector Next = LastSeenPos - Its->GetVelocity().GetSafeNormal() * Radius;
+	Next.Z = LastSeenPos.Z + M.GetHalfHeight() - Its->GetHalfHeight();
+	if (IsFree(World, Eye, Next))
+	{
+		Destination = Next;
+	}
+	else if (bSeesLast)
+	{
+		if (FVector::Dist2D(Own, LastSeenPos) < Radius)
+		{
+			Go(EState::StakeOut);
+			return;
+		}
+		Destination = LastSeenPos;
+	}
+	else
+	{
+		// (FindViewSpot)
+		const FVector Side = FRotationMatrix(GetControlRotation()).GetUnitAxis(EAxis::Y);
+		Destination = Own + Side * (2.5 * Radius) * (IsFree(World, Own + Side * (2.0 * Radius), Its->GetPlace()) ? 1.0 : -1.0);
+		Step = 4;
+	}
+}
+
+bool AArenaINV_MonsterController::TestDirection(const AArenaINV_Monster& M, const FVector& Way)
+{
+	const FVector Own = M.GetPlace();
+	const double Radius = M.GetDef().Radius * Unit;
+	FVector Pick = Way * (MinStrafeDist * (1.0 + 2.0 * Rnd()) * Unit);
+	FHitResult Hit;
+	Destination = Own + Pick;
+	if (HitWorld(*GetWorld(), Own, Own + Pick + Way * (1.5 * Radius), Hit))
+	{
+		Destination = Hit.Location + (Hit.ImpactNormal - Way) * (2.0 * Radius);
+		if (!IsFree(*GetWorld(), Own, Destination))
+		{
+			return false;
+		}
+	}
+	Pick = Destination - Own;
+	Pick.Z = M.GetCharacterMovement()->IsMovingOnGround() ? 0.0 : Pick.Z;
+	return Pick.Size() > MinStrafeDist * Unit;
+}
+
+void AArenaINV_MonsterController::LookAlongWall(const AArenaINV_Monster& M)
+{
+	// NearWall
+	const UWorld& World = *GetWorld();
+	const FVector Ahead = GetControlRotation().Vector(), Eye = GetEye(M);
+	FHitResult Hit;
+	if (!HitWorld(World, Eye, Eye + Ahead * (MinViewDist * Unit), Hit))
+	{
+		return;
+	}
+	const FVector Along = FVector::CrossProduct(Hit.ImpactNormal, FVector::UpVector).GetSafeNormal() * (MinViewDist * Unit * (Rnd() < 0.5 ? -1.0 : 1.0));
+	LookTo(nullptr, M.GetPlace() + (IsFree(World, Eye, Eye + Along) ? Along : IsFree(World, Eye, Eye - Along) ? -Along : Ahead * (-300.0 * Unit)));
+}
+
+void AArenaINV_MonsterController::FindStakeOutView(const AArenaINV_Monster& M)
+{
+	// FindNewStakeOutDir
+	const AArenaGameMode* const GM = GetWorld()->GetAuthGameMode<AArenaGameMode>();
+	const AArenaNavGraph* const Nav = GM ? GM->GetNavGraph() : nullptr;
+	if (!Nav || !Enemy.IsValid())
+	{
+		return;
+	}
+	const FVector Own = M.GetPlace(), Eye = GetEye(M), At = (Enemy->GetPlace() - Own).GetSafeNormal();
+	double Best = 0.0;
+	for (const FArenaNavNode& Node : Nav->GetNodes())
+	{
+		const FVector Way = Node.Location - Own;
+		const double Distance = Way.Size() / Unit;
+		if (Distance < MaxStakeOutDist && Distance > MinStrafeDist)
+		{
+			const double Value = FVector::DotProduct(At, Way.GetSafeNormal()) + Rnd();
+			if (Value > Best && IsFree(*GetWorld(), Eye, Node.Location))
+			{
+				Best = Value;
+				LookTo(nullptr, Node.Location + FVector(0.0, 0.0, 0.5 * M.GetHalfHeight()));
+			}
+		}
+	}
+}
+
+bool AArenaINV_MonsterController::IsWalkableStraight(const AArenaINV_Monster& M, const FVector& To) const
+{
+	// Pawn.actorReachable: it goes there in thought, with its whole body, up and down the steps on the way
+	constexpr double Stride = 120.0, Longest = 6000.0, Deepest = 260.0, Shrink = 2.0;
+	const UCapsuleComponent& Body = *M.GetCapsuleComponent();
+	const UCharacterMovementComponent& Mover = *M.GetCharacterMovement();
+	const double Up = Mover.MaxStepHeight, HalfHeight = Body.GetScaledCapsuleHalfHeight();
+	FCollisionQueryParams Query(SCENE_QUERY_STAT(INVMonsterWalk), false, &M);
+	FCollisionResponseParams Meets;
+	Body.InitSweepCollisionParams(Query, Meets);
+	Meets.CollisionResponse.SetResponse(ECC_Pawn, ECR_Ignore);
+	const FCollisionShape Shape = FCollisionShape::MakeCapsule(FMath::Max(Body.GetScaledCapsuleRadius() - float(Shrink), 10.f), float(HalfHeight - Shrink));
+	const auto Sweep = [&](const FVector& From, const FVector& Where, FHitResult& Hit)
+	{
+		return GetWorld()->SweepSingleByChannel(Hit, From, Where, FQuat::Identity, ECC_Pawn, Shape, Query, Meets) && !Hit.bStartPenetrating;
+	};
+	FVector At = M.GetActorLocation();
+	double Left = FVector::Dist2D(At, To);
+	if (Left > Longest)
+	{
+		return false;
+	}
+	const FVector Way = (To - At).GetSafeNormal2D();
+	FHitResult Hit;
+	if (FMath::Abs(To.Z - At.Z) < Up && !Sweep(At + FVector(0.0, 0.0, Up), FVector(To.X, To.Y, At.Z + Up), Hit))
+	{
+		// (nothing in the way: only the floor is left to be looked at)
+		bool bFloor = true;
+		for (double Gone = 0.0; Gone < Left && bFloor; Gone += Stride)
+		{
+			const FVector P = At + Way * Gone;
+			bFloor = GetWorld()->LineTraceSingleByChannel(Hit, P, P - FVector(0.0, 0.0, HalfHeight + Up), ECC_Pawn, Query, Meets);
+		}
+		if (bFloor)
+		{
+			return true;
+		}
+	}
+	for (int32 Steps = 0; Left > 1.0 && Steps < 80; ++Steps)
+	{
+		const FVector High = At + FVector(0.0, 0.0, Sweep(At, At + FVector(0.0, 0.0, Up), Hit) ? Hit.Distance : Up);
+		double Gone = FMath::Min(Left, Stride);
+		if (Sweep(High, High + Way * Gone, Hit))
+		{
+			// (a slope that it can climb is no obstacle, if it gets on at all)
+			if (Hit.Distance < 5.f || Hit.ImpactNormal.Z < Mover.GetWalkableFloorZ())
+			{
+				return false;
+			}
+			Gone = Hit.Distance;
+		}
+		const FVector Over = High + Way * Gone;
+		if (!Sweep(Over, Over - FVector(0.0, 0.0, Up + Deepest), Hit))
+		{
+			return false; // (a pit)
+		}
+		At = Hit.Location;
+		Left -= Gone;
+	}
+	return FMath::Abs(At.Z - To.Z) < HalfHeight + ArenaTuning::CapsuleHalfHeight;
+}
+
+bool AArenaINV_MonsterController::CanReach(const AArenaINV_Monster& M, const AArenaCharacter& Other) const
+{
+	if (M.IsInAir())
+	{
+		return !GetWorld()->SweepTestByObjectType(M.GetPlace(), Other.GetPlace(), FQuat::Identity, FCollisionObjectQueryParams(ECC_WorldStatic),
+			FCollisionShape::MakeSphere(FMath::Min(M.GetCapsuleComponent()->GetScaledCapsuleRadius(), 40.f)), FCollisionQueryParams(SCENE_QUERY_STAT(INVMonsterReach), false, &M));
+	}
+	return IsFree(*GetWorld(), M.GetPlace(), Other.GetPlace()) && IsWalkableStraight(M, Other.GetActorLocation());
+}
+
+void AArenaINV_MonsterController::Repath(const AArenaINV_Monster& M, const FVector& Goal)
+{
+	const AArenaGameMode* GM = GetWorld()->GetAuthGameMode<AArenaGameMode>();
+	AArenaNavGraph* Nav = GM ? GM->GetNavGraph() : nullptr;
+	NextRepathTime = Now() + RepathInterval * FMath::FRandRange(0.8, 1.2);
+	PathGoal = Goal;
+	Path.Reset();
+	PathLinks.Reset();
+	// The graph lives at standard capsule height: query from our feet + that height.
+	bPathFailed = !Nav || Nav->NumNodes() == 0 || !Nav->FindPath(M.GetFeetLocation() + FVector(0.f, 0.f, NavNodeHeight), Goal, Path, PathLinks);
+}
+
+bool AArenaINV_MonsterController::FindWay(AArenaINV_Monster& M, bool bReachChecked)
+{
+	AArenaCharacter& Its = *Enemy;
+	bToEnemy = bJumpLink = false;
+	if (!bReachChecked && CanReach(M, Its))
+	{
+		Path.Reset();
+		PathLinks.Reset();
+		bToEnemy = true;
+		return true;
+	}
+	const FVector Goal = Its.GetActorLocation(), Own = M.GetActorLocation();
+	if (Path.Num() == 0 || bPathFailed || Now() >= NextRepathTime || FVector::DistSquared(Goal, PathGoal) > FMath::Square(400.0))
+	{
+		Repath(M, Goal);
+	}
+	const bool bFlies = M.IsInAir();
+	const double Feet = M.GetFeetLocation().Z + NavNodeHeight, Reach = FMath::Max(90.0, M.GetDef().CapsuleRadius + 50.0);
+	while (Path.Num() > 0)
+	{
+		const double Above = Feet - Path[0].Z;
+		if (FVector::Dist2D(Own, Path[0]) >= Reach || Above <= (bFlies ? -200.0 : -60.0) || Above >= (bFlies ? 500.0 : 160.0))
+		{
+			break;
+		}
+		Path.RemoveAt(0);
+		PathLinks.RemoveAt(0);
+	}
+	if (Path.Num() > 0)
+	{
+		MoveGoal = Path[0] + FVector(0.0, 0.0, bFlies ? FlyHeight : 0.0);
+		bJumpLink = PathLinks[0] == EArenaNavLinkType::Jump;
+		return true;
+	}
+	if (!bPathFailed)
+	{
+		bToEnemy = true; // (our network ends here: the rest of the way is straight)
+		return true;
+	}
+	FailedHuntTime = Now();
+	FailedHuntEnemy = Enemy;
+	return false;
+}
+
+AArenaCharacter* AArenaINV_MonsterController::GetFacing(double Strafing)
+{
+	// FaceActor
+	AArenaCharacter* const Its = Enemy.Get();
+	const AArenaINV_Monster* const M = GetMonster();
+	if (!Its || !M || bToEnemy)
+	{
+		return Its; // (also if it hasn't seen him for long: he is what it goes to)
+	}
+	if (Now() - LastSeenTime > 4.0 - Strafing)
+	{
+		return nullptr;
+	}
+	const double Along = FVector::DotProduct((Its->GetPlace() - M->GetPlace()).GetSafeNormal2D(), (MoveGoal - M->GetPlace()).GetSafeNormal2D());
+	if (Along > 0.85)
+	{
+		return Its;
+	}
+	return Skill < 2.0 + Rnd() || Along < 0.3 || Skill < (5.0 + Strafing) * Rnd() || 0.4 * Along + 0.8 < Rnd() ? nullptr : Its;
+}
+
+FVector AArenaINV_MonsterController::AvoidObstacles(const AArenaINV_Monster& M, const FVector& Way) const
+{
+	const FVector Own = M.GetActorLocation();
+	const FCollisionQueryParams Q(SCENE_QUERY_STAT(INVFlyerAvoid), false, &M);
+	FHitResult Hit;
+	if (!GetWorld()->SweepSingleByObjectType(Hit, Own, Own + Way * 200.0, FQuat::Identity, FCollisionObjectQueryParams(ECC_WorldStatic), FCollisionShape::MakeSphere(M.GetCapsuleComponent()->GetScaledCapsuleRadius()), Q)
+		|| Hit.bStartPenetrating)
+	{
+		return Way;
+	}
+	// Slide along the obstacle and climb a little
+	FVector Slide = FVector::VectorPlaneProject(Way, Hit.ImpactNormal);
+	if (Slide.IsNearlyZero())
+	{
+		Slide = FVector::CrossProduct(Hit.ImpactNormal, FVector::UpVector);
+	}
+	return (Slide.GetSafeNormal() + Hit.ImpactNormal * 0.5 + FVector(0.0, 0.0, Hit.ImpactNormal.Z < -0.5 ? 0.0 : 0.4)).GetSafeNormal();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Moving
+// ---------------------------------------------------------------------------------------------
+
+void AArenaINV_MonsterController::WalkTo(const FVector& Where, AArenaCharacter* Facing, int32 Next)
+{
+	const AArenaINV_Monster& M = *GetMonster();
+	MoveGoal = Where;
+	bToEnemy = bJumpLink = false;
+	Move = EMove::To;
+	LookTo(Facing, Where);
+	FVector Way = Where - M.GetPlace();
+	Way.Z = M.IsInAir() ? Way.Z : 0.0;
+	MoveUntil = Now() + 1.0 + 1.3 * Way.Size() / FMath::Max(M.GetCharacterMovement()->GetMaxSpeed(), 50.f);
+	Await(EWait::Move, Next);
+}
+
+void AArenaINV_MonsterController::WalkToward(double Strafing, int32 Next)
+{
+	const AArenaINV_Monster& M = *GetMonster();
+	Move = EMove::Toward;
+	LookTo(GetFacing(Strafing), MoveGoal);
+	MoveUntil = Now() + (bToEnemy ? 1.2 : 1.0 + 1.3 * FVector::Dist(MoveGoal, M.GetPlace()) / FMath::Max(M.GetCharacterMovement()->GetMaxSpeed(), 50.f));
+	Await(EWait::Move, Next);
+}
+
+void AArenaINV_MonsterController::EndMove(bool bThere)
+{
+	if (AArenaINV_Monster* const M = bThere ? GetMonster() : nullptr)
+	{
+		M->Drive = FVector::ZeroVector;
+	}
+	Wait = EWait::None;
+	Move = EMove::None;
+	AdjustUntil = 0.0;
+}
+
+void AArenaINV_MonsterController::TickMove(AArenaINV_Monster& M, float DeltaSeconds)
+{
+	if (Wait != EWait::Move)
+	{
+		return;
+	}
+	const AArenaCharacter* const Its = Enemy.Get();
+	const UCharacterMovementComponent& Mover = *M.GetCharacterMovement();
+	if ((bToEnemy && !Its) || (Now() >= MoveUntil && !Mover.IsFalling()))
+	{
+		EndMove(false);
+		return;
+	}
+	if (M.IsRooted() && Move == EMove::Toward)
+	{
+		// Measured: who follows somebody waits for the end of its attack, and doesn't ask meanwhile whether it has arrived; who goes to a place goes on
+		M.Drive = FVector::ZeroVector;
+		return;
+	}
+	const FVector Own = M.GetPlace();
+	const bool bFlies = M.IsInAir() || Mover.IsSwimming();
+	const bool bAside = Now() < AdjustUntil;
+	// (measured: who flies at somebody aims at 0.7 of the height above his middle)
+	const FVector Above(0.0, 0.0, bToEnemy && Mover.IsFlying() ? 0.7 * Its->GetHalfHeight() : 0.0);
+	FVector Way = (bAside ? AdjustLoc : bToEnemy ? Its->GetPlace() + Above : MoveGoal) - Own;
+	Way.Z = bFlies ? Way.Z : 0.0;
+	// Measured: it has arrived at a place that lies within its own body (who walks only looks at the ground plan), and at
+	// somebody when his body comes within its reach, or within one and a half times its own radius if it reaches farther
+	const double Side = Way.Size2D(), Radius = M.GetHalfWidth(), Height = M.GetHalfHeight();
+	const bool bThere = Side < Radius && (!bFlies || FMath::Abs(Way.Z) < Height);
+	if (bAside)
+	{
+		AdjustUntil = bThere ? 0.0 : AdjustUntil;
+	}
+	else if (bToEnemy ? Side < Radius + Its->GetHalfWidth() + FMath::Min(1.5 * Radius, M.GetDef().MeleeRange * Unit) && FMath::Abs(Its->GetPlace().Z - Own.Z) < Height + Its->GetHalfHeight()
+		: Move == EMove::To ? bThere
+		// (the points of our own network)
+		: FVector::Dist2D(MoveGoal, Own) < FMath::Max(90.0, M.GetDef().CapsuleRadius + 50.0) && FMath::Abs(MoveGoal.Z - Own.Z) < (bFlies ? 300.0 : 160.0))
+	{
+		EndMove(true);
+		return;
+	}
+	M.Drive = Way.GetSafeNormal();
+	if (bFlies && !bToEnemy)
+	{
+		M.Drive = AvoidObstacles(M, M.Drive);
+	}
+}
+
+void AArenaINV_MonsterController::MayFall(const AArenaINV_Monster& M)
+{
+	UArenaCharacterMovement* const Mover = Cast<UArenaCharacterMovement>(M.GetCharacterMovement());
+	const AArenaCharacter* const Its = Enemy.Get();
+	if (State != EState::Charging || !bToEnemy || !Its || !Mover || Mover->bStopAtLedges || !Mover->IsMovingOnGround() || Mover->Velocity.IsNearlyZero(20.0))
+	{
+		return;
+	}
+	const UCapsuleComponent& Body = *M.GetCapsuleComponent();
+	const FVector Ahead = M.GetActorLocation() + Mover->Velocity.GetSafeNormal2D() * (Body.GetScaledCapsuleRadius() + 0.1 * Mover->Velocity.Size2D());
+	const FVector Down(0.0, 0.0, Body.GetScaledCapsuleHalfHeight() + Mover->MaxStepHeight + 10.0);
+	if (!GetWorld()->LineTraceTestByObjectType(Ahead, Ahead - Down, FCollisionObjectQueryParams(ECC_WorldStatic), FCollisionQueryParams(SCENE_QUERY_STAT(INVMonsterLedge), false, &M)) && !CanReach(M, *Its))
+	{
+		Mover->bStopAtLedges = true; // (until it is about something else: EndState)
+		MoveUntil = 0.0;
+	}
+}
+
+void AArenaINV_MonsterController::TickJumps(AArenaINV_Monster& M, float DeltaSeconds)
+{
+	// Our network's jumps, and getting unstuck
+	const UCharacterMovementComponent& Mover = *M.GetCharacterMovement();
+	const bool bMayJump = State == EState::Charging || State == EState::Hunting;
+	const double Speed = M.GetVelocity().Size2D(), Full = Mover.MaxWalkSpeed;
+	if (Mover.IsMovingOnGround() && Wait == EWait::Move && !M.IsRooted() && !bTouches && !M.Drive.IsNearlyZero() && Speed < 0.15 * Full)
+	{
+		StuckTime += DeltaSeconds;
+	}
+	else if (Speed > 0.4 * Full)
+	{
+		StuckTime = FMath::Max(0.f, StuckTime - DeltaSeconds);
+	}
+	if (Mover.IsMovingOnGround() && bMayJump && Now() >= NextJumpTime && Wait == EWait::Move && !M.IsRooted())
+	{
+		if ((bJumpLink && Path.Num() > 0 && FVector::Dist2D(M.GetActorLocation(), Path[0]) < 350.0) || StuckTime > 0.8f)
+		{
+			M.Jump();
+			bJumpHeld = bWantDoubleJump = true;
+			NextJumpTime = Now() + 0.9;
+			if (StuckTime > 3.f)
+			{
+				// Really stuck: forget the path and try again
+				Path.Reset();
+				PathLinks.Reset();
+				NextRepathTime = 0.0;
+				StuckTime = 0.f;
+			}
+		}
+	}
+	else if (bWantDoubleJump && Mover.IsFalling() && M.GetVelocity().Z < 60.f)
+	{
+		bWantDoubleJump = false;
+		if ((Path.Num() > 0 && Path[0].Z > M.GetFeetLocation().Z + NavNodeHeight + 40.f) || StuckTime > 0.8f)
+		{
+			M.Jump();
+			bJumpHeld = true;
+		}
+	}
+}
+
+void AArenaINV_MonsterController::OnHitWall(const FVector& Normal)
+{
+	const AArenaINV_Monster* const M = GetMonster();
+	// (HitWall is told only of what one runs into: MinHitWall)
+	if (!M || State != EState::TacticalMove || Wait != EWait::Move || M->GetCharacterMovement()->IsFalling() || FVector::DotProduct(M->Drive, Normal) > -0.35 || Normal.Z > 0.7)
+	{
+		return;
+	}
+	if (!Enemy.IsValid())
+	{
+		Decide();
+	}
+	else if (bChangeDir || Rnd() < 0.5 || FVector::DotProduct(Enemy->GetPlace() - M->GetPlace(), Normal) < 0.0)
+	{
+		LookTo(Enemy.Get());
+		Decide();
+	}
+	else
+	{
+		bChangeDir = true;
+		MoveGoal = Destination = M->GetPlace() - Normal * (Rnd() * 500.0 * Unit);
+	}
+}
+
+void AArenaINV_MonsterController::MeetOthers(AArenaINV_Monster& M, float DeltaSeconds, FVector& Input)
+{
+	bTouches = false;
+	UCharacterMovementComponent& Mover = *M.GetCharacterMovement();
+	const FVector Own = M.GetPlace();
+	// (measured: a move ends 2 units before whom it runs into)
+	const double Radius = M.GetHalfWidth(), Height = M.GetHalfHeight(), Short = 2.0 * Unit, Slack = 0.2 * Unit;
+	const double Seconds = FMath::Max(double(DeltaSeconds), 1.e-4);
+	for (TActorIterator<AArenaCharacter> It(GetWorld()); It; ++It)
+	{
+		AArenaCharacter& Other = **It;
+		if (&Other == &M || Other.IsDead())
+		{
+			continue;
+		}
+		const FVector To = Other.GetPlace() - Own;
+		const double Side = To.Size2D() - Radius - Other.GetHalfWidth(), Above = FMath::Abs(To.Z) - Height - Other.GetHalfHeight();
+		if (const double Reach = Short + Slack + Mover.Velocity.Size() * Seconds; Side > Reach || Above > Reach)
+		{
+			continue;
+		}
+		// Its side, or its top or bottom: whichever lies farther off is what is met
+		const bool bSide = Side >= Above;
+		if (!bSide && !M.IsInAir())
+		{
+			continue; // (it stands on it, or is stood on: our capsules see to that)
+		}
+		const FVector Way = bSide ? To.GetSafeNormal2D() : FVector(0.0, 0.0, FMath::Sign(To.Z));
+		const double Gap = (bSide ? Side : Above) - Short, Speed = FVector::DotProduct(Mover.Velocity, Way);
+		if (Gap > FMath::Max(0.0, Speed) * Seconds + Slack)
+		{
+			continue;
+		}
+		bTouches = true;
+		if (FVector::DotProduct(M.Drive, Way) > 0.0 || Speed > 1.0 || FVector::DotProduct(Other.GetVelocity(), Way) < -1.0)
+		{
+			OnBump(M, Other);
+			if (!GetMonster() || M.IsDead())
+			{
+				return;
+			}
+			Input = M.Drive;
+		}
+		// It goes on pushing, but gets no farther than that; whom its blow pushes away it follows as fast as they fly (measured)
+		const double Most = FMath::Max(0.0, FMath::Max(0.0, Gap) / Seconds + FVector::DotProduct(Other.GetVelocity(), Way));
+		Mover.Velocity -= Way * FMath::Max(0.0, FVector::DotProduct(Mover.Velocity, Way) - Most);
+		Input -= Way * FMath::Max(0.0, FVector::DotProduct(Input, Way));
+	}
+}
+
+void AArenaINV_MonsterController::OnBump(AArenaINV_Monster& M, AArenaCharacter& Other)
+{
+	// NotifyBump, then Bump
+	if (bTellsBump && State != EState::RangedAttack && State != EState::WaitForAnim)
+	{
+		if (State == EState::Charging && &Other == Enemy.Get())
+		{
+			AttackFromAfar(&Other);
+		}
+		else
+		{
+			bTellsBump = false;
+			if (&Other != Enemy.Get() && Other.GetController())
+			{
+				if (SetEnemy(&Other))
+				{
+					Decide();
+				}
+				else if (const FVector Way = M.Drive.GetSafeNormal2D(), To = (Other.GetPlace() - M.GetPlace()).GetSafeNormal2D(); Wait == EWait::Move && FVector::DotProduct(Way, To) > 0.8)
+				{
+					// (AdjustAround)
+					FVector Side(Way.Y, -Way.X, 0.0);
+					Side *= FVector::DotProduct(Side, To) > 0.0 ? -1.0 : 1.0;
+					AdjustLoc = M.GetPlace() + (0.5 * Way + Side) * (1.5 * Other.GetHalfWidth());
+					AdjustUntil = Now() + 0.6;
+				}
+			}
+		}
+	}
+	M.Bump(Other);
 }

@@ -643,9 +643,11 @@ void AArenaGuidedWarhead::Tick(float DeltaSeconds)
 		PitchChange = DPitch * 65536.f / 360.f / (32.f * DeltaSeconds);
 	}
 	UpdateRocketAcceleration(DeltaSeconds, YawChange, PitchChange);
-	FlyVelocity(VelUU, AccelUU, DeltaSeconds);
+	// (on a server a move has its limit, see FUE2NetPlay::GetMoveLimit)
+	const float Step = bNetFlight ? FMath::Min(DeltaSeconds, 0.125f * World->GetWorldSettings()->TimeDilation) : DeltaSeconds;
+	FlyVelocity(VelUU, AccelUU, Step);
 	FHitResult Hit;
-	SetActorLocation(GetActorLocation() + VelUU * UU * DeltaSeconds, true, &Hit);
+	SetActorLocation(GetActorLocation() + VelUU * UU * Step, true, &Hit);
 	FRotator R = VelUU.Rotation();
 	R.Roll = GetBankingDeg();
 	SetActorRotation(R);

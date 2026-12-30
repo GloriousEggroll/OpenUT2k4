@@ -12,6 +12,7 @@ class APawn;
 class APlayerState;
 class AArenaGameMode;
 class AArenaCharacter;
+class AArenaPhysicsVolume;
 struct FArenaAnimNotify;
 
 /**
@@ -37,11 +38,15 @@ struct FUSEngineProps
 	// Pawn
 	FUSPropRef Health, HealthMax, SuperHealthMax, PawnController, PawnPRI, NextPawn, JumpZ, GroundSpeed, AirSpeed, WaterSpeed,
 		AirControl, MaxFallSpeed, bCanDoubleJump, MultiJumpRemaining, MaxMultiJump, MultiJumpBoost, HeadScale, RequiredEquipment,
-		ShieldStrength, DamageScaling, HeadVolume;
+		ShieldStrength, DamageScaling, HeadVolume, bIsCrouched, CrouchHeight, DrivenVehicle, bNoTeamBeacon, bScriptPostRender;
+	// Vehicle (VehicleBeacon: its TeamBeaconTexture)
+	FUSPropRef VehicleTeam, bDriving, bTeamLocked, VehicleBeacon, VehicleBeaconBorder, VehicleNoEntry;
 	// Controller
 	FUSPropRef ControllerPawn, ControllerPRI, NextController, bIsPlayer, bAdrenalineEnabled, Adrenaline, PlayerReplicationInfoClass;
 	// PlayerReplicationInfo
-	FUSPropRef PlayerName, Score, Deaths, PRITeam, PlayerID, bBot, Kills;
+	FUSPropRef PlayerName, Score, Deaths, PRITeam, PlayerID, bBot, Kills, bOnlySpectator;
+	// TeamInfo
+	FUSPropRef TeamIndex;
 	// PhysicsVolume
 	FUSPropRef Gravity;
 	// Inventory / Pickup / xWeaponBase
@@ -53,6 +58,8 @@ struct FUSEngineProps
 	/** Gives a level the distance fog of the zone the viewer is in (PlayerController.BeyondViewDistance). */
 	void SetFogAt(FUSObject* LevelInfo, const FVector& Eye) const;
 	FUSObject* PhysicsVolumeAt(FUSObject* LevelInfo, const FVector& Point) const;
+	/** The object of one of the map's volumes; null: the level's own. */
+	FUSObject* PhysicsVolumeOf(FUSObject* LevelInfo, const AArenaPhysicsVolume* Volume) const;
 	/** UE2 computes ownership from the top controller's player before reading a bunch. */
 	void UpdateNetOwner(FUSObject* Actor) const;
 	void SetActorOwner(FUSObject* Actor, FUSObject* NewOwner) const;
@@ -90,9 +97,13 @@ namespace USValues
 	void PutText(FUSObject* O, FName Name, const FString& Text);
 	/** The objects in one of its dynamic arrays. */
 	TArray<FUSObject*> ReadObjects(const FUSObject* O, FName Name);
+	void PutObjects(FUSObject* O, FName Name, TConstArrayView<FUSObject*> Objects);
 }
 
 FUSEngineProps& USProps();
+
+/** UT2004's class of game for one of our modes ("CTF": XGame.xCTFGame). Its defaults name its HUD, its scoreboard, its GameReplicationInfo ... */
+FString USGameClassOf(const FString& ModeId);
 
 /** Link between a VM actor and a game actor (FUSObject::Link). */
 struct FUSActorLink
@@ -139,6 +150,7 @@ public:
 	virtual UWorld* GetPresentationWorld() override { return World.Get(); }
 	virtual FUSObject* SpawnActor(FUSClass* Class, FUSObject* Owner, FName Tag, const FUSVector* Location, const FUSRotator* Rotation, FUSObject* Spawner) override;
 	virtual bool DestroyActor(FUSObject* Actor) override;
+	virtual bool HearsUpClose(const FUSObject& Actor, bool bAttenuate) const override;
 
 	// FTickableGameObject
 	virtual void Tick(float DeltaTime) override;
@@ -209,7 +221,6 @@ private:
 	bool bReady = false;
 	float LastWorldGravity = 0.f;
 	float LastTimeDilation = 0.f;
-	float DefaultTimeDilation = 1.1f;
 	float BaseWorldGravityZ = 0.f;
 };
 
@@ -227,23 +238,46 @@ namespace USActors
 {
 	/** Calls an event without parameters. False if there is none. */
 	bool CallEvent(FUSObject* Obj, const TCHAR* Name);
+	/** Calls the function that somebody has bound to one of its delegates. False if nobody has. */
+	bool CallBound(FUSObject* Obj, const TCHAR* Delegate, TFunctionRef<void(FUSParms&)> Fill);
 	/** The events of a new actor, until one of them destroys it. */
 	void BeginPlay(FUSObject* Actor);
-	/** One frame of its timer. */
-	void TickTimer(FUSObject* Actor, float DeltaSeconds);
-	/** One frame of its timer, of what glows on it, its Tick and its state code. */
-	void Tick(FUSObject* Actor, float DeltaSeconds);
+	/** One frame of its timer. True: it went off. */
+	bool TickTimer(FUSObject* Actor, float DeltaSeconds);
+	/**
+	 * One frame of its script, in UT2004's order (measured): Tick, state code, timer. So the code of a state that somebody
+	 * outside has sent it to runs before a timer that is still going from the state before. After that come the end of its life
+	 * (Age) and its movement. True: its timer went off.
+	 */
+	bool Tick(FUSObject* Actor, float DeltaSeconds);
+	/** One frame of its LifeSpan. False: that is over, and it is destroyed. */
+	bool Age(FUSObject* Actor, float DeltaSeconds);
+	/**
+	 * A frame of a world's actors. What one of them makes has its first turn in the same frame, as it comes to stand at the end
+	 * of the list that UT2004's level goes through.
+	 */
+	class FRound
+	{
+	public:
+		/** Does it to those in the list who are alive and have not had their turn. False: there were none (so ask until then). */
+		bool Run(const TArray<FUSObject*>& Of, TFunctionRef<void(FUSObject*)> Do);
+	private:
+		TArray<FUSObject*> Had;
+		int32 NumRuns = 0;
+	};
 	/** An animation of its mesh that doesn't loop has come to its end: it is told, or its controller if that has taken over (bControlAnimations). */
 	void AnimEnd(FUSObject* Actor);
 	/** An animation of its mesh has come to one of its events (AnimNotify): makes and ends effects, sounds, tells script. */
 	void AnimEvent(FUSObject* Actor, const FArenaAnimNotify& Event);
 	/**
 	 * Gives it copies of its own of the objects in one of its arrays (inline "Begin Object" defaults, e.g. an Emitter's
-	 * ParticleEmitters), with their saved properties: the class defaults hold shared shells.
+	 * ParticleEmitters), or of the one that one of its properties is, with their saved properties: the class defaults hold shared shells.
 	 */
-	void InstanceSubobjects(FUSObject* Actor, FName ArrayName);
+	void InstanceSubobjects(FUSObject* Actor, FName Name);
 	/** The object of its class that such a copy was made from, with its saved values. Null: it has none there. */
 	FUSObject* GetSavedSubobject(const FUSObject* Actor, FName ArrayName, int32 Index);
+	/** Actor.Base, and the list the base keeps of what is attached to it (Actor.Attached). Null when it ends, too: nobody finds it there then. */
+	void SetBase(FUSObject* Actor, FUSObject* NewBase);
 	/** The number under which its sounds have their slots (ArenaSounds::FVoice); no other actor ever has it. */
 	uint64 GetVoice(const FUSObject& Actor);
 }

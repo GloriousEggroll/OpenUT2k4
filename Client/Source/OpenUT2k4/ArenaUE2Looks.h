@@ -58,7 +58,7 @@ struct FArenaActorLook
 	 * count (UArenaWorldZoneSubsystem::GetLightsIn), which are generous.
 	 */
 	bool bLineChecks = true;
-	/** bDramaticLighting: players and vehicles. */
+	/** bDramaticLighting: players, and what drives and flies by Karma (not turrets, stationary guns, Assault's own vehicles). */
 	bool bDramatic = false;
 	/**
 	 * Water, cloth and mesh particles in relative coordinates: the centre and the size (cm) of what is seen in its own space,
@@ -128,6 +128,8 @@ namespace ArenaUE2Looks
 	void ForEachVehicle(UWorld* World, TFunctionRef<void(const AActor&)> Visit);
 	/** LevelInfo.bUseHeadlights of a converted map. */
 	bool HasHeadlights(const TSharedPtr<FJsonObject>& Map);
+	/** LevelInfo.DustColor, WaterDustColor: they stay what they are where the map does not have them. */
+	void ReadDustColors(const TSharedPtr<FJsonObject>& Map, FColor& OutDust, FColor& OutWater);
 	/** The body of a vehicle, without its guns: the mesh of the vehicle actor itself. */
 	const UMeshComponent* VehicleBodyOf(const AActor& Actor);
 	/** Where UE2 has the vehicle's Location and Rotation: the origin of its mesh, unscaled. */

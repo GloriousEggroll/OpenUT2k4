@@ -21,6 +21,7 @@
 #include "ArenaHudFonts.h"
 #include "ArenaLocalMessages.h"
 #include "ArenaMidGameMenu.h"
+#include "ArenaRuntimeContent.h"
 #include "Net/UE2NetModMenus.h"
 #include "Net/UE2NetJoin.h"
 #include "Net/UE2NetScriptHUD.h"
@@ -251,22 +252,7 @@ FVector2D FArenaDraw::TextSizeUT(int32 FontIndex, const FString& InTextRaw) cons
 		return InText.IsEmpty() ? FVector2D::ZeroVector : TextSize(InText, float(ArenaHudFonts::NominalHeight(FontIndex)) * K);
 	}
 	// UE2 Canvas metrics: glyph cell widths plus the font's kerning between glyphs, the font's cell height
-	float W = 0.f;
-	int32 N = 0;
-	for (const TCHAR C : InText)
-	{
-		const int32 Ch = int32(Font->RemapChar(C));
-		if (Font->Characters.IsValidIndex(Ch))
-		{
-			W += float(Font->Characters[Ch].USize);
-			++N;
-		}
-	}
-	if (N > 1)
-	{
-		W += float(Font->Kerning * (N - 1));
-	}
-	return FVector2D(W, Font->GetMaxCharHeight());
+	return FVector2D(ArenaRuntimeContent::GetTextWidth(*Font, InText), Font->GetMaxCharHeight());
 }
 
 float FArenaDraw::TextUT(int32 FontIndex, const FString& InText, float X, float Y, const FLinearColor& Color, EArenaAlign Align, bool bShadow) const
@@ -291,6 +277,8 @@ float FArenaDraw::TextUT(int32 FontIndex, const FString& InText, float X, float 
 	{
 		DrawX -= Size.X;
 	}
+	// UE2 cuts the place of a text to whole pixels
+	auto Pixel = [](float V) { return FMath::FloorToFloat(V + 0.001f); };
 	if (HasColourCodes(InText))
 	{
 		// colour runs: each part in its own colour (the caller's alpha), one after the other with the font's kerning
@@ -307,7 +295,7 @@ float FArenaDraw::TextUT(int32 FontIndex, const FString& InText, float X, float 
 			{
 				continue;
 			}
-			FCanvasTextItem RunItem(FVector2D(FMath::RoundToFloat(RunX), FMath::RoundToFloat(Y)), FText::FromString(Run.Text), Font, RunColor);
+			FCanvasTextItem RunItem(FVector2D(Pixel(RunX), Pixel(Y)), FText::FromString(Run.Text), Font, RunColor);
 			RunItem.Scale = FVector2D(1.f, 1.f);
 			RunItem.BlendMode = SE_BLEND_Translucent;
 			if (bShadow)
@@ -319,7 +307,7 @@ float FArenaDraw::TextUT(int32 FontIndex, const FString& InText, float X, float 
 		}
 		return Size.X;
 	}
-	FCanvasTextItem Item(FVector2D(FMath::RoundToFloat(DrawX), FMath::RoundToFloat(Y)), FText::FromString(InText), Font, Color);
+	FCanvasTextItem Item(FVector2D(Pixel(DrawX), Pixel(Y)), FText::FromString(InText), Font, Color);
 	Item.Scale = FVector2D(1.f, 1.f);
 	Item.BlendMode = SE_BLEND_Translucent;
 	if (bShadow)
@@ -713,12 +701,6 @@ void AArenaHUD::DrawHUD()
 	}
 	bAgreementShown = bAgreement;
 
-	// Flying a guided warhead: its scope (RedeemerWarhead.DrawHUD) under the rest of the HUD
-	if (const AArenaGuidedWarhead* Warhead = Cast<AArenaGuidedWarhead>(GetOwningPawn()))
-	{
-		ArenaHudUT::DrawWarheadScope(D, Warhead->GetBankingDeg(), Warhead->GetClimbRate(), Warhead->IsStaticScreen(), GetWorld()->GetTimeSeconds());
-	}
-
 	// Looking through a translocator beacon: its camera overlay (TransLauncher.RenderOverlays) under the HUD
 	ArenaTranslocator::DrawCameraOverlay(D, PC);
 	// What the weapon draws over the view (Weapon.RenderOverlays). A mod's own class does it by its script; UT2004's zoom like this:
@@ -756,7 +738,7 @@ void AArenaHUD::DrawHUD()
 	if (bUTHud)
 	{
 		DrawUTHud(Char, bAlive, bEnded, bScoreboard);
-		if (bEnded)
+		if (bEnded && !bScriptDrewHud)
 		{
 			DrawEndBanner();
 		}

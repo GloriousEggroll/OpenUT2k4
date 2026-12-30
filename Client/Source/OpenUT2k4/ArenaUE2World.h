@@ -170,10 +170,10 @@ namespace ArenaUE2World
 
 	/**
 	 * What blends with the picture behind it is drawn in this order (translucency sort priority), wherever it is, as in UE2:
-	 * surfaces of the level itself, meshes, xEmitters whose particles are meshes, all other particles. Meshes and emitters go
-	 * from far to near among each other.
+	 * surfaces of the level itself, meshes, the decorations of terrains (one terrain after the other), xEmitters whose particles
+	 * are meshes, all other particles. Meshes and emitters go from far to near among each other.
 	 */
-	constexpr int32 DrawLevel = -1, DrawMeshes = 0, DrawMeshParticles = 1, DrawParticles = 2;
+	constexpr int32 DrawLevel = -1, DrawMeshes = 0, DrawDecorations = 1, DrawMeshParticles = 40, DrawParticles = 41;
 	/** On levels with baked light surfaces of the level and meshes have priorities from here on, in the order UArenaDrawOrder finds. */
 	constexpr int32 DrawSorted = -8192;
 	/** Before them: the light of moving lights on the level, meshes and water with bDisableSorting (from here on), projectors. */

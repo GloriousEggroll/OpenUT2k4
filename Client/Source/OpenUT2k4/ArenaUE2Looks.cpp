@@ -223,6 +223,13 @@ FArenaActorLook ArenaUE2Looks::LookOf(const AActor& Actor, int32 Part)
 		Look.Glow = Character->IsA<AArenaINV_Monster>() || (Net && Net->bNetMonster) ? 60 : 40;
 		Look.MaxLights = 8;
 		Look.bDynamicLights = Look.bDramatic = true;
+		Look.bUnlit = Net && Net->IsUnlit();
+		if (Character->GetCorpse().IsDissolving())
+		{
+			Look.Glow = Character->GetCorpse().GetGlow();
+			Look.MaxLights = 0;
+			Look.bDynamicLights = Look.bProjectors = false;
+		}
 	}
 	else if (Actor.IsA<AArenaWeapon>())
 	{
@@ -292,6 +299,10 @@ FArenaActorLook ArenaUE2Looks::LookOf(const AActor& Actor, int32 Part)
 		Look.Glow = Turret->GetTurretDesc().Glow[FMath::Clamp(Part, 0, 2)];
 		Look.bDynamicLights = Part == 0;
 	}
+	else if (const AUE2NetVehicle* Vehicle = Cast<AUE2NetVehicle>(&Actor))
+	{
+		Look = Vehicle->GetLight();
+	}
 	else if (Actor.IsA<AArenaTransBeacon>())
 	{
 		Look.Glow = 64;
@@ -299,8 +310,8 @@ FArenaActorLook ArenaUE2Looks::LookOf(const AActor& Actor, int32 Part)
 	else
 	{
 		// pawns, movers and GameObjectives
-		Look.bDramatic = Actor.IsA<AArenaONS_Vehicle>() || Actor.IsA<AUE2NetVehicle>();
-		Look.bDynamicLights = Actor.IsA<APawn>() || Actor.IsA<AArenaMover>() || Actor.IsA<AArenaDOM_ControlPoint>() || Actor.IsA<AUE2NetVehicle>();
+		Look.bDramatic = Actor.IsA<AArenaONS_Vehicle>();
+		Look.bDynamicLights = Actor.IsA<APawn>() || Actor.IsA<AArenaMover>() || Actor.IsA<AArenaDOM_ControlPoint>();
 	}
 	return Look;
 }
@@ -356,9 +367,9 @@ bool ArenaUE2Looks::LightOf(const AActor& Actor, FArenaUE2Light& Out)
 	}
 	if (const AArenaCharacter* Character = Cast<AArenaCharacter>(&Actor))
 	{
-		// (xPawn.EnableUDamage)
+		// (xPawn.EnableUDamage: but a server doesn't tell its players of bDynamicLight)
 		Out = Make(FLight::EEffect::Point, 204.f, 0.f, 255.f, 3.f);
-		return Character->HasDoubleDamage();
+		return Character->HasDoubleDamage() && !ArenaUE2World::IsUE2NetWorld(Actor.GetWorld());
 	}
 	if (const UArenaProjectileLook* Look = ProjectileLookOf(Actor))
 	{
@@ -534,7 +545,8 @@ void ArenaUE2Looks::ForEachVehicle(UWorld* World, TFunctionRef<void(const AActor
 	}
 }
 
-bool ArenaUE2Looks::HasHeadlights(const TSharedPtr<FJsonObject>& Map)
+/** The properties that a map has saved of its LevelInfo, or null. */
+static TSharedPtr<FJsonObject> FindLevelInfo(const TSharedPtr<FJsonObject>& Map)
 {
 	const TArray<TSharedPtr<FJsonValue>>* Actors = nullptr;
 	if (Map.IsValid() && Map->TryGetArrayField(TEXT("actors"), Actors))
@@ -543,13 +555,36 @@ bool ArenaUE2Looks::HasHeadlights(const TSharedPtr<FJsonObject>& Map)
 		{
 			const TSharedPtr<FJsonObject> Record = V.IsValid() ? V->AsObject() : nullptr;
 			const TSharedPtr<FJsonObject>* Own = nullptr;
-			bool bUse = true;
 			if (Record.IsValid() && Record->GetStringField(TEXT("class")) == TEXT("LevelInfo") && Record->TryGetObjectField(TEXT("properties"), Own))
 			{
-				(*Own)->TryGetBoolField(TEXT("bUseHeadlights"), bUse);
-				return bUse;
+				return *Own;
 			}
 		}
 	}
-	return true;
+	return nullptr;
+}
+
+bool ArenaUE2Looks::HasHeadlights(const TSharedPtr<FJsonObject>& Map)
+{
+	bool bUse = true;
+	if (const TSharedPtr<FJsonObject> Level = FindLevelInfo(Map))
+	{
+		Level->TryGetBoolField(TEXT("bUseHeadlights"), bUse);
+	}
+	return bUse;
+}
+
+void ArenaUE2Looks::ReadDustColors(const TSharedPtr<FJsonObject>& Map, FColor& OutDust, FColor& OutWater)
+{
+	const TSharedPtr<FJsonObject> Level = FindLevelInfo(Map);
+	const auto Read = [&Level](const TCHAR* Name, FColor& Out)
+	{
+		const TSharedPtr<FJsonObject>* Color = nullptr;
+		if (Level && Level->TryGetObjectField(Name, Color))
+		{
+			Out = FColor(uint8((*Color)->GetIntegerField(TEXT("R"))), uint8((*Color)->GetIntegerField(TEXT("G"))), uint8((*Color)->GetIntegerField(TEXT("B"))));
+		}
+	};
+	Read(TEXT("DustColor"), OutDust);
+	Read(TEXT("WaterDustColor"), OutWater);
 }

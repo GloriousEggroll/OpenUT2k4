@@ -14,6 +14,7 @@ namespace UE2NetScriptMovementLocal
 	constexpr uint8 PHYS_None = 0;
 	constexpr uint8 PHYS_Walking = 1;
 	constexpr uint8 PHYS_Falling = 2;
+	constexpr uint8 PHYS_Flying = 4;
 	constexpr uint8 PHYS_Rotating = 5;
 	constexpr uint8 PHYS_Projectile = 6;
 	constexpr uint8 PHYS_MovingBrush = 8;
@@ -90,6 +91,21 @@ namespace UE2NetScriptMovementLocal
 		}
 	}
 
+	/** bCollideWorld: the level and its movers, but nobody who is in it. A dead body doesn't hold up what flies out of it. */
+	const FCollisionResponseParams& OfLevel()
+	{
+		static const FCollisionResponseParams Its = []
+		{
+			FCollisionResponseParams R(ECR_Block);
+			for (const ECollisionChannel Body : { ECC_Pawn, ECC_Vehicle, ECC_PhysicsBody })
+			{
+				R.CollisionResponse.SetResponse(Body, ECR_Ignore);
+			}
+			return R;
+		}();
+		return Its;
+	}
+
 	/** What is in its way in the level (cm), as far as it has a size. */
 	bool Trace(FUSObject* A, const UWorld& World, const FVector& From, const FVector& To, const FUSEngineProps& P, FHitResult& Hit)
 	{
@@ -98,13 +114,13 @@ namespace UE2NetScriptMovementLocal
 		if (Radius > 0.0 && Height > 0.0)
 		{
 			const FCollisionShape Box = FCollisionShape::MakeBox(FVector(Radius, Radius, Height) * ArenaUE2World::Scale);
-			const bool bHit = World.SweepSingleByChannel(Hit, From, To, FQuat::Identity, ECC_WorldStatic, Box, Query);
+			const bool bHit = World.SweepSingleByChannel(Hit, From, To, FQuat::Identity, ECC_WorldStatic, Box, Query, OfLevel());
 			if (!bHit || !Hit.bStartPenetrating)
 			{
 				return bHit;
 			}
 			// (it was made partly inside of something)
-			return World.LineTraceSingleByChannel(Hit, From, To, ECC_WorldStatic, Query);
+			return World.LineTraceSingleByChannel(Hit, From, To, ECC_WorldStatic, Query, OfLevel());
 		}
 		return ArenaDamage::TraceLevel(&World, From, To, Query, Hit);
 	}
@@ -140,6 +156,133 @@ namespace UE2NetScriptMovementLocal
 	}
 }
 
+namespace UE2NetScriptMovementLocal
+{
+	FUSVector ToScript(const FVector& V)
+	{
+		return FUSVector(float(V.X), float(V.Y), float(V.Z));
+	}
+}
+
+double UE2NetScriptMovement::Push(FFeel Feel, FVector& Place, const FVector& Way, FVector& OutNormal)
+{
+	constexpr double Ahead = 2.0;
+	const double Length = Way.Size();
+	if (Length < UE_KINDA_SMALL_NUMBER)
+	{
+		return 1.0;
+	}
+	const FVector Dir = Way / Length;
+	double Free = 0.0;
+	if (!Feel(Place, Place + Dir * (Length + Ahead), Free, OutNormal))
+	{
+		Place += Way;
+		return 1.0;
+	}
+	Free = FMath::Clamp(Free - Ahead, 0.0, Length);
+	Place += Dir * Free;
+	return Free / Length;
+}
+
+bool UE2NetScriptMovement::Slide(FFeel Feel, FVector& Place, const FVector& Way, TFunctionRef<bool(const FVector&)> Meets)
+{
+	FVector Wall, Other;
+	const double Gone = Push(Feel, Place, Way, Wall);
+	if (Gone >= 1.0 || !Meets(Wall))
+	{
+		return false;
+	}
+	FVector Rest = (Way - Wall * (Way | Wall)) * (1.0 - Gone);
+	if ((Rest | Way) < 0.0)
+	{
+		return true;
+	}
+	const double Slid = Push(Feel, Place, Rest, Other);
+	if (Slid >= 1.0)
+	{
+		return true;
+	}
+	if (!Meets(Other))
+	{
+		return false;
+	}
+	const FVector Edge = (Wall ^ Other).GetSafeNormal();
+	Rest = (Wall | Other) <= 0.0 ? Edge * (Rest | Edge) * (1.0 - Slid) : (Rest - Other * (Rest | Other)) * (1.0 - Slid);
+	if ((Rest | Way) > 0.0)
+	{
+		Push(Feel, Place, Rest, Other);
+	}
+	return true;
+}
+
+void UE2NetScriptMovement::HoldSpeed(FUSObject& Pawn)
+{
+	using namespace UE2NetScriptMovementLocal;
+	const FVector Speed = ToVector(USProps().Velocity.Get<FUSVector>(&Pawn));
+	if (const double Least = Read<float>(&Pawn, TEXT("MinFlySpeed")); Speed.SizeSquared() < FMath::Square(Least))
+	{
+		USProps().Velocity.Set<FUSVector>(&Pawn, ToScript(Speed.GetSafeNormal() * Least));
+	}
+}
+
+void UE2NetScriptMovement::Fly(FUSObject* A, float DeltaSeconds, const UWorld& World, FUSObject* Level)
+{
+	using namespace UE2NetScriptMovementLocal;
+	FUSEngineProps& P = USProps();
+	// (measured: it is rounded to what a client can tell its server, tenths of a unit, towards 0)
+	FVector Thrust = ToVector(P.Acceleration.Get<FUSVector>(A));
+	Thrust = FVector(FMath::TruncToDouble(Thrust.X * 10.0), FMath::TruncToDouble(Thrust.Y * 10.0), FMath::TruncToDouble(Thrust.Z * 10.0)) * 0.1;
+	P.Acceleration.Set<FUSVector>(A, ToScript(Thrust));
+
+	// calcVelocity as physFlying calls it: half of the volume's FluidFriction (UArenaCharacterMovement::CalcVelocity)
+	FUSObject* const Volume = P.PhysicsVolume.Get<FUSObject*>(A);
+	const double Drag = FMath::Min(DeltaSeconds * 0.5 * (Volume ? Read<float>(Volume, TEXT("FluidFriction"), 0.3f) : 0.3f), 1.0);
+	FVector Speed = ToVector(P.Velocity.Get<FUSVector>(A));
+	Speed -= (Speed - Thrust.GetSafeNormal() * Speed.Size()) * Drag;
+	Speed = (Speed * (1.0 - Drag) + Thrust * DeltaSeconds).GetClampedToMaxSize(Read<float>(A, TEXT("AirSpeed")));
+	P.Velocity.Set<FUSVector>(A, ToScript(Speed));
+	HoldSpeed(*A);
+	Speed = ToVector(P.Velocity.Get<FUSVector>(A));
+
+	const FVector From = ToVector(P.Location.Get<FUSVector>(A)), Way = Speed * DeltaSeconds;
+	const FVector Half(P.CollisionRadius.Get<float>(A), P.CollisionRadius.Get<float>(A), P.CollisionHeight.Get<float>(A));
+	if (Read<uint32>(A, TEXT("bCollideWorld"), 1u) == 0)
+	{
+		P.Location.Set<FUSVector>(A, ToScript(From + Way));
+		return;
+	}
+	FVector Place = From;
+	const auto Feels = [&](const FVector& Here, const FVector& There, double& OutFree, FVector& OutNormal)
+	{
+		constexpr double S = ArenaUE2World::Scale;
+		FHitResult Hit;
+		if (!ArenaDamage::TraceBox(&World, Here * S, There * S, Half * S, FCollisionQueryParams(SCENE_QUERY_STAT(UE2NetScriptPush), false), Hit, false, true))
+		{
+			return false;
+		}
+		OutFree = Hit.Distance / S;
+		OutNormal = Hit.ImpactNormal;
+		return true;
+	};
+	const bool bAlong = Slide(Feels, Place, Way, [&](const FVector& Normal)
+	{
+		P.Location.Set<FUSVector>(A, ToScript(Place));
+		if (FUSFunction* const HitWall = USVM::FindFunction(A, FName(TEXT("HitWall"))))
+		{
+			FUSParms(HitWall).Vector(ToScript(Normal)).Object(Level).Call(A);
+		}
+		return !A->IsPendingKill() && P.Physics.Get<uint8>(A) == PHYS_Flying;
+	});
+	if (!A->IsPendingKill() && P.Physics.Get<uint8>(A) == PHYS_Flying)
+	{
+		P.Location.Set<FUSVector>(A, ToScript(Place));
+		if (bAlong)
+		{
+			P.Velocity.Set<FUSVector>(A, ToScript((Place - From) / DeltaSeconds));
+		}
+	}
+}
+
 void UE2NetScriptMovement::Move(FUSObject* A, float DeltaSeconds, const UWorld* World, FUSObject* Level, bool bThrough)
 {
 	using namespace UE2NetScriptMovementLocal;
@@ -150,8 +293,15 @@ void UE2NetScriptMovement::Move(FUSObject* A, float DeltaSeconds, const UWorld* 
 		GoToKey(A, DeltaSeconds, P);
 		return;
 	}
-	if (!World || DeltaSeconds <= 0.f || (Physics != PHYS_Rotating && Physics != PHYS_Projectile && Physics != PHYS_Falling && Physics != PHYS_Walking))
+	const bool bFlies = Physics == PHYS_Flying && A->IsA(FName(TEXT("Pawn"))); // (nobody else does)
+	if (!World || DeltaSeconds <= 0.f || (!bFlies && Physics != PHYS_Rotating && Physics != PHYS_Projectile && Physics != PHYS_Falling && Physics != PHYS_Walking))
 	{
+		return;
+	}
+	if (bFlies)
+	{
+		// (measured in UT2004: a fighter that is shot down asks for a spin, but nothing turns a pawn without a controller)
+		Fly(A, DeltaSeconds, *World, Level);
 		return;
 	}
 	Turn(A, DeltaSeconds, P);

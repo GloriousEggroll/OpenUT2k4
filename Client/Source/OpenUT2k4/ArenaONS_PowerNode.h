@@ -15,6 +15,7 @@ class UCapsuleComponent;
 class UPointLightComponent;
 class UArenaRules_ONS;
 class AArenaMapPart;
+class AArenaCharacter;
 
 UENUM()
 enum class EArenaONS_NodeState : uint8
@@ -41,10 +42,10 @@ enum class EArenaONS_Stage : uint8
  * Onslaught power node or power core ("conduit" / "heart" in the HUD text). A pawn subclass only so every
  * weapon's direct hits count as damage (projectiles only damage pawns on direct impact); it is never possessed.
  *
- * Nodes start neutral; a player whose team owns a linked node or core touches the pad to start construction
- * (BuildTime seconds, faster with the Arc Linker beam). Active and constructing nodes take damage only from a
- * team that owns a linked node (the rules keep bAttackable[] up to date). Cores take damage when an adjacent node
- * is owned by the attacker.
+ * Nodes start neutral; a player whose team owns a linked node or core touches the pad to start construction, which goes on second by
+ * second (ConstructionTime) unless somebody has just shot at it. Link beams of its team mend it (FArenaLinkFire). Active and constructing
+ * nodes take damage only from a team that owns a linked node (the rules keep AttackableMask up to date). Cores take damage when an
+ * adjacent node is owned by the attacker, and nothing mends them. Health is in UT2004's points: 2000 and 4500, or what the map says.
  */
 UCLASS()
 class OPENUT2K4_API AArenaONS_PowerNode : public APawn
@@ -54,6 +55,8 @@ class OPENUT2K4_API AArenaONS_PowerNode : public APawn
 public:
 	AArenaONS_PowerNode();
 
+	/** The map's own DamageCapacity and ConstructionTime, before InitNode; 0: that of the class. */
+	void SetStrength(float Capacity, float Seconds) { OwnCapacity = Capacity; OwnSeconds = Seconds; }
 	/** Setup before / right after spawning. */
 	void InitNode(UArenaRules_ONS* InRules, int32 InIndex, bool bInCore, int32 InCoreTeam, const FString& InName);
 
@@ -70,10 +73,15 @@ public:
 	float GetHealth() const { return Health; }
 	float GetMaxHealth() const { return MaxHealth; }
 	float GetHealthFraction() const { return MaxHealth > 0.f ? FMath::Clamp(Health / MaxHealth, 0.f, 1.f) : 0.f; }
-	float GetBuildProgress() const { return BuildProgress; }
+	float GetBuildProgress() const { return IsActive() ? 1.f : IsConstructing() ? GetHealthFraction() : 0.f; }
 	bool IsAttackableBy(int32 InTeam) const { return (InTeam == 0 || InTeam == 1) && (AttackableMask & (1 << InTeam)) != 0; }
 	bool IsBuildableBy(int32 InTeam) const { return (InTeam == 0 || InTeam == 1) && (BuildableMask & (1 << InTeam)) != 0; }
 	void SetNetworkFlags(bool bAttackableByRed, bool bAttackableByBlue, bool bBuildableByRed, bool bBuildableByBlue);
+	/** Cut off from its team's core: it gives no power, isn't built any further and loses its health. True: it has just become so. */
+	bool SetSevered(bool bNow);
+	bool IsSevered() const { return bSevered; }
+	/** Server: health that it loses by nobody's hand. */
+	void Drain(float Amount);
 	/** Last time damage was taken (HUD flashing). */
 	float GetLastDamageTime() const { return LastDamageTime; }
 	/** Floor location of the node (actor location). */
@@ -101,8 +109,11 @@ public:
 	void ResetNode(int32 InCoreTeam);
 	/** Server, test harness only (-ONSTestCore): make the node active for a team at once. */
 	void ForceOwner(int32 InTeam);
-	/** Server: heal or speed up construction (friendly Arc Linker beam). */
-	void ReceiveLink(float Amount, AController* By);
+	/** A link beam of that team mends it; Mend: by so much, false: there is nothing to mend (ONSPowerCore.HealDamage). */
+	bool CanMend(int32 ByTeam) const { return !bIsCore && (ByTeam == 0 || ByTeam == 1) && State != EArenaONS_NodeState::Neutral && Team == ByTeam; }
+	bool Mend(int32 Amount, AController* Healer);
+	/** What each attacker has taken of its health, as shares of all of it: they are paid by that when it is lost (GameObjective.Scorers). */
+	const TArray<TPair<TWeakObjectPtr<AController>, float>>& GetShares() const { return Shares; }
 
 	/**
 	 * Watching a UT2004 server (Net/UE2NetWorld.h): the server's ONSPowerCore state. No local construction, touch or
@@ -154,6 +165,8 @@ protected:
 	void UpdateCollision();
 	void SetState(EArenaONS_NodeState NewState, int32 NewTeam);
 	void TickTouch();
+	/** Server: its health has gone. By may be null. */
+	void BreakDown(AController* By);
 
 	/** ONSPowerCore and ONSPowerNode: PowerCoreActive, PowerCoreDestroyed and so on, each when its CoreStage is new. */
 	void SetStage(EArenaONS_Stage New);
@@ -186,22 +199,30 @@ protected:
 	UPROPERTY(ReplicatedUsing = OnRep_Look) int32 Team = ArenaTeam::None;
 	UPROPERTY(ReplicatedUsing = OnRep_Look) EArenaONS_NodeState State = EArenaONS_NodeState::Neutral;
 	UPROPERTY(Replicated) float Health = 0.f;
-	UPROPERTY(Replicated) float MaxHealth = 1000.f;
-	UPROPERTY(Replicated) float BuildProgress = 0.f;
+	UPROPERTY(Replicated) float MaxHealth = 2000.f;
+	/** ConstructionTime. */
+	float BuildSeconds = 30.f;
+	float OwnCapacity = 0.f, OwnSeconds = 0.f;
+	TArray<TPair<TWeakObjectPtr<AController>, float>> Shares;
 	UPROPERTY(ReplicatedUsing = OnRep_Look) uint8 AttackableMask = 0;
 	UPROPERTY(Replicated) uint8 BuildableMask = 0;
+	UPROPERTY(Replicated) bool bSevered = false;
+	/** When the next second of building it, or of losing health, is over. */
+	float NextWorkTime = 0.f;
 	UPROPERTY(Replicated) bool bIsCore = false;
 	UPROPERTY(Replicated) int32 NodeIndex = 0;
 	UPROPERTY(Replicated) FString NodeName;
 	UPROPERTY(Replicated) TArray<TObjectPtr<AArenaONS_PowerNode>> Links;
 	UPROPERTY(Replicated) float LastDamageTime = -100.f;
+	/** When everybody was told of an attack on it (LastAttackMessageTime). */
+	float LastToldTime = -100.f;
+	/** Who stands at it and can't build it: told once each time. */
+	TSet<TWeakObjectPtr<const AArenaCharacter>> Refused;
 
 	TWeakObjectPtr<UArenaRules_ONS> Rules;
 	/** Driven by a UT2004 server's state (SetNetState). */
 	bool bNetDriven = false;
 	TWeakObjectPtr<AController> Builder;
-	float BuildRateBonusUntil = 0.f;
-	float BuildRateBonus = 0.f;
 	float NextTouchCheck = 0.f;
 	float NextCoreDamageLog = 0.f;
 	float AccumulatedLogDamage = 0.f;

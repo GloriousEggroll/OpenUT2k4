@@ -1,5 +1,6 @@
 #include "ArenaWeapons.h"
 #include "ArenaWeaponAnimInstance.h"
+#include "ArenaWeaponHand.h"
 #include "Animation/AnimSequence.h"
 #include "ArenaViewShake.h"
 #include "OpenUT2k4.h"
@@ -112,6 +113,10 @@ AWeap_Gauntlet::AWeap_Gauntlet()
 	A.AmmoPerShot = 1;
 	// UE2 bot aim error / warning (WeaponFire AimError, WarnTargetPct, bTossed, bRecommendSplashDamage)
 	FireModes[0].WarnTargetPct = 0.1f;
+	// StartBerserk, StartSuperBerserk of its fire modes
+	FireModes[0].bBerserkRate = FireModes[1].bBerserkRate = false;
+	FireModes[0].bBerserkCharge = true;
+	FireModes[0].SuperBerserk = FVector2f(1.f, 0.f);
 }
 
 void AWeap_Gauntlet::BuildViewModel()
@@ -215,6 +220,20 @@ void AWeap_Gauntlet::Tick(float DeltaSeconds)
 	{
 		ShieldPlate->SetVisibility(bShieldOn && bEquipped);
 	}
+	// ShieldFire.Timer, ShieldAltFire.DoFireEffect (that one only on a server, which tells us; StopFiring here too)
+	const bool bCharges = bEquipped && bAlive && (bFireHeld[0] || bNetFireHeld[0]) && GetWorldTime() >= ChargeStart[0] + 0.15f;
+	if (const int32 Now = bCharges ? 0 : bShieldOn ? 1 : INDEX_NONE; Now != HumMode)
+	{
+		HumMode = Now;
+		if (Now == INDEX_NONE && bEquipped)
+		{
+			Hum();
+		}
+		else if (Now == 0 || (Now == 1 && !NetState.bValid))
+		{
+			HumOf(uint8(Now));
+		}
+	}
 
 	// ShieldAltFire.Timer: shield energy comes back 1 per AmmoRegenTime (0.2 s) while the shield is down.
 	if (!bShieldOn)
@@ -240,7 +259,7 @@ void AWeap_Gauntlet::Tick(float DeltaSeconds)
 		NextAutoFireTest = GetWorldTime() + 0.15f;
 		FVector Eye, Dir;
 		GetAim(Eye, Dir);
-		const FVector Start = ArenaOwner->GetActorLocation();
+		const FVector Start = ArenaOwner->GetPlace();
 		FHitResult Hit;
 		FCollisionQueryParams QP(SCENE_QUERY_STAT(ArenaShieldAutoFire), false, this);
 		QP.AddIgnoredActor(ArenaOwner);
@@ -256,7 +275,7 @@ void AWeap_Gauntlet::Tick(float DeltaSeconds)
 		float Charge = 0.f;
 		if (bFireHeld[0] && FireModes[0].MaxChargeTime > 0.f)
 		{
-			Charge = FMath::Clamp((GetWorldTime() - ChargeStart[0]) / FireModes[0].MaxChargeTime, 0.f, 1.f);
+			Charge = FMath::Clamp((GetWorldTime() - ChargeStart[0]) / GetFullCharge(0), 0.f, 1.f);
 		}
 		const float S = 1.f + Charge * 0.6f;
 		ChargeGlow->SetRelativeScale3D(Tube(10.f * S, 1.5f));
@@ -292,7 +311,7 @@ bool AWeap_Gauntlet::CheckReflect(const FVector& HitLocation, FVector& OutRefNor
 		return false;
 	}
 	const FVector FaceDir = ArenaOwner->GetViewRotation().Vector();
-	const FVector HitDir = (ArenaOwner->GetActorLocation() - HitLocation + FVector(0.f, 0.f, 16.f)).GetSafeNormal();
+	const FVector HitDir = (ArenaOwner->GetPlace() - HitLocation + FVector(0.f, 0.f, 16.f)).GetSafeNormal();
 	OutRefNormal = FaceDir;
 	if (FVector::DotProduct(FaceDir, HitDir) >= -0.37f)
 	{
@@ -402,7 +421,7 @@ AWeap_Carbine::AWeap_Carbine()
 	P.Momentum = 0.f;
 	A.bUseAltAmmo = true;
 	A.AmmoPerShot = 1;
-	A.RefireTime = 1.f;
+	A.RefireTime = 0.5f + 1.f / (0.4f * 8.f); // PostBeginPlay: mWaitTime + 1 / (mDrumRotationsPerSec x mNumGrenades)
 	A.MaxChargeTime = 1.f;      // hold: 850 UU/s + 750 UU/s per second, up to 1600
 	A.Projectile.Kind = EArenaProjKind::Grenade;
 	A.Projectile.Speed = 1700.f;
@@ -421,6 +440,11 @@ AWeap_Carbine::AWeap_Carbine()
 	FireModes[1].WarnTargetPct = 0.5f;
 	FireModes[1].bTossed = true;
 	FireModes[1].bRecommendSplash = true;
+	// StartBerserk, StartSuperBerserk of its fire modes
+	FireModes[0].bBerserkRate = FireModes[1].bBerserkRate = false;
+	FireModes[0].bBerserkDamage = true;
+	FireModes[0].SuperBerserk = FVector2f(0.f, 1.5f);
+	FireModes[1].SuperBerserk = FVector2f(0.5f, 0.3125f) / 0.8125f;
 }
 
 void AWeap_Carbine::BuildViewModel()
@@ -436,22 +460,13 @@ void AWeap_Carbine::BuildViewModel()
 
 float AWeap_Carbine::GetModeRefireScale(uint8 Mode) const
 {
-	return Mode == 0 && bDualMode ? 0.55f : 1.f;
+	// AssaultRifle.HandlePickupQuery: the game's side sets it, a client of UT2004 goes on showing the shots of one
+	return Mode == 0 && bDualMode && !NetState.bValid ? 0.55f : 1.f;
 }
 
 float AWeap_Carbine::GetHitscanSpread(uint8 Mode) const
 {
-	return Mode == 0 ? CurrentSpread * (bDualMode ? 1.5f : 1.f) : Super::GetHitscanSpread(Mode);
-}
-
-float AWeap_Carbine::GetHitscanDamageScale(uint8 Mode) const
-{
-	// AssaultFire.StartBerserk: DamageMin / DamageMax x 1.33
-	if (Mode == 0 && ArenaOwner && ArenaOwner->GetActiveCombo() == EArenaCombo::Berserk && FireModes[0].Damage > 0.f)
-	{
-		return FMath::FloorToFloat(FireModes[0].Damage * 1.33f) / FireModes[0].Damage;
-	}
-	return 1.f;
+	return Mode == 0 ? CurrentSpread : Super::GetHitscanSpread(Mode);
 }
 
 void AWeap_Carbine::FireHitscan(uint8 Mode, float ChargeAlpha)
@@ -477,7 +492,7 @@ void AWeap_Carbine::FireProjectile(uint8 Mode, float ChargeAlpha)
 	// forward speed; berserk gains 1.5x faster.
 	const FArenaFireMode& FM = FireModes[1];
 	const float Hold = FMath::Clamp(ChargeAlpha, 0.f, 1.f) * FM.MaxChargeTime;
-	const float Gain = 750.f * (ArenaOwner->GetActiveCombo() == EArenaCombo::Berserk ? 1.5f : 1.f);
+	const float Gain = 750.f * (ArenaOwner->SuperBerserk > 1.f ? ArenaOwner->SuperBerserk : ArenaOwner->IsBerserk() ? 1.5f : 1.f);
 	float SpeedUU = ArenaOwner->IsPlayerControlled() ? FMath::Clamp(850.f + Hold * Gain, 850.f, 1600.f) : 1600.f;
 	FVector Eye, Dir;
 	GetAim(Eye, Dir);
@@ -487,6 +502,38 @@ void AWeap_Carbine::FireProjectile(uint8 Mode, float ChargeAlpha)
 	SpawnProjectiles(P, 1, 0.f);
 	// (AssaultGrenade.LoadNext, after mWaitTime)
 	LateSounds.Add({ GetWorldTime() + 0.5f, TEXT("WeaponSounds.BaseGunTech.BReload9"), 512.f });
+}
+
+void AWeap_Carbine::PlayFireEffects(uint8 Mode, float ChargeAlpha)
+{
+	Super::PlayFireEffects(Mode, ChargeAlpha);
+	if (Mode == 1)
+	{
+		// AssaultGrenade: one of its eight grenades, after mWaitTime
+		DrumGoal = DrumRoll - 360.f / 8.f;
+		DrumStart = GetWorldTime() + 0.5f;
+	}
+}
+
+void AWeap_Carbine::TurnDrum(float DeltaSeconds)
+{
+	UArenaWeaponAnimInstance* const Player = ViewMesh ? Cast<UArenaWeaponAnimInstance>(ViewMesh->GetSingleNodeInstance()) : nullptr;
+	if (!Player)
+	{
+		return;
+	}
+	Player->Turns.Reset();
+	if (!Classic)
+	{
+		DrumGoal = DrumRoll; // (AssaultGrenade.LoadNext: the newer model's doesn't turn)
+		return;
+	}
+	if (GetWorldTime() >= DrumStart)
+	{
+		DrumRoll = FMath::Max(DrumGoal, DrumRoll - 360.f * 0.4f * DeltaSeconds); // (mDrumRotationsPerSec)
+	}
+	// (SetBoneRotation turns backwards: UScriptNativesEngine.cpp)
+	Player->Turns.Emplace(TEXT("Bone_Drum"), FRotator(0.f, 0.f, FMath::Fmod(DrumRoll, 360.f)).Quaternion().Inverse());
 }
 
 bool AWeap_Carbine::GiveAmmoPickup()
@@ -514,6 +561,7 @@ void AWeap_Carbine::Tick(float DeltaSeconds)
 			ClickTime[Mode] = Now + 0.25f;
 		}
 	}
+	TurnDrum(DeltaSeconds);
 	if (!bDualMode)
 	{
 		return;
@@ -551,14 +599,24 @@ void AWeap_Carbine::Tick(float DeltaSeconds)
 	}
 	if (OffhandViewMesh && Art)
 	{
+		if (OffhandViewMesh->GetSkeletalMeshAsset() != ViewMesh->GetSkeletalMeshAsset())
+		{
+			OffhandViewMesh->SetSkeletalMeshAsset(ViewMesh->GetSkeletalMeshAsset());
+		}
 		// Hand = -Hand: DrawScale3D.Y, PlayerViewOffset.Y and the pivot's yaw / roll mirrored; for 0.5 s after the
 		// pickup the gun swings up from 90 degrees below the view (Pitch - 16384 - 32768 x (DualPickupTime - Now))
 		const float Flip = FMath::Clamp(Now - DualPickupTime, 0.f, 0.5f);
 		// the other hand of the main gun (which follows the player's weapon hand; a centred hand is drawn left handed
 		// with the second gun right handed, like AssaultRifle.RenderOverlays in dual mode)
-		const FVector L = ViewMesh->GetRelativeLocation();
+		FVector L = ViewMesh->GetRelativeLocation();
 		const FRotator R = ViewMesh->GetRelativeRotation();
 		const FVector S = ViewMesh->GetRelativeScale3D();
+		if (Classic && !ArenaWeaponHand::UseSmallWeapons(ArenaOwner ? ArenaOwner->GetController() : nullptr))
+		{
+			// (AssaultRifle.RenderDualOverlay holds also the classic model where the newer one has its place)
+			const ArenaWeaponHand::FViewParams& Newer = NetStandIn.View ? *NetStandIn.View : ArenaWeaponHand::GetViewParams(GetClass());
+			L = FVector(Newer.Offset.X, S.Y < 0.0 ? -Newer.Offset.Y : Newer.Offset.Y, Newer.Offset.Z) * (90.0 / Newer.DisplayFOV) * ArenaUE2World::Scale;
+		}
 		OffhandViewMesh->SetRelativeLocationAndRotation(FVector(L.X, -L.Y, L.Z), FRotator(R.Pitch - 90.f + 180.f * Flip, -R.Yaw, -R.Roll));
 		OffhandViewMesh->SetRelativeScale3D(FVector(S.X, -S.Y, S.Z));
 		OffhandViewMesh->SetVisibility(ViewMesh->IsVisible());
@@ -573,17 +631,37 @@ bool AWeap_Carbine::OnRepeatPickup(bool bWeaponStay)
 		return Super::OnRepeatPickup(bWeaponStay);
 	}
 	// A second assault rifle: dual mode (fire rate x0.55, spread x1.5, double ammo capacity) plus its ammo.
-	bDualMode = true;
-	MaxAmmo *= 2;
-	AltMaxAmmo *= 2;
+	SetDual(true);
 	AddAmmo(InitialAmmo);
 	AddAltAmmo(AltInitialAmmo);
+	return true;
+}
+
+void AWeap_Carbine::SetDual(bool bDual)
+{
+	if (bDualMode == bDual)
+	{
+		return;
+	}
+	bDualMode = bDual;
+	// AssaultRifle.MaxAmmo
+	MaxAmmo = bDual ? MaxAmmo * 2 : MaxAmmo / 2;
+	AltMaxAmmo = bDual ? AltMaxAmmo * 2 : AltMaxAmmo / 2;
+	if (bDual)
+	{
+		// (AssaultFire.ModeDoFire counts on from there while he keeps firing, and forgets it after a pause)
+		CurrentSpread = FireModes[0].UE2Spread * 1.5f;
+	}
+	if (!bDual && OffhandViewMesh)
+	{
+		OffhandViewMesh->DestroyComponent();
+		OffhandViewMesh = nullptr;
+	}
 	// AssaultRifle.HandlePickupQuery: AttachToPawn again (the second rifle appears in the left hand)
 	if (ArenaOwner)
 	{
 		ArenaOwner->RefreshThirdPersonWeapon();
 	}
-	return true;
 }
 
 // =================================================================================================
@@ -670,6 +748,9 @@ AWeap_GooLauncher::AWeap_GooLauncher()
 	FireModes[1].WarnTargetPct = 0.8f;
 	FireModes[1].bTossed = true;
 	FireModes[1].bRecommendSplash = true;
+	// StartBerserk, StartSuperBerserk of its fire modes
+	FireModes[1].bBerserkRate = false;
+	FireModes[1].SuperBerserk = FVector2f(1.f, 0.f);
 }
 
 void AWeap_GooLauncher::BuildViewModel()
@@ -696,8 +777,15 @@ void AWeap_GooLauncher::StartFire(uint8 Mode)
 		PlayItsSound(TEXT("WeaponSounds.Misc.biorifle_charge"), ArenaSounds::ESlot::Interact, 0.5f);
 		NextGoopTime = FMath::Max(GetWorldTime(), NextFireTime);
 		GoopLoad = 0;
+		bFull = false;
 		UpdateGoopLoad();
 	}
+}
+
+void AWeap_GooLauncher::Fill()
+{
+	bFull = true;
+	Hum(TEXT("NewWeaponSounds.BioGoopLoop"), 50, 50.f);
 }
 
 void AWeap_GooLauncher::NetFireHeldChanged(uint8 Mode, bool bHeld)
@@ -705,12 +793,28 @@ void AWeap_GooLauncher::NetFireHeldChanged(uint8 Mode, bool bHeld)
 	if (Mode == 1 && bHeld && Ammo > 0)
 	{
 		PlayItsSound(TEXT("WeaponSounds.Misc.biorifle_charge"), ArenaSounds::ESlot::Interact, 0.5f);
+		NetFullAt = GetWorldTime() + (FMath::Min(Ammo, 10) - 1) * 0.25f * GetRefireScale();
+		bFull = false;
 	}
 }
 
 void AWeap_GooLauncher::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+	if (bNetFireHeld[1] && !bFull && NetFullAt >= 0.f && GetWorldTime() >= NetFullAt)
+	{
+		Fill();
+	}
+	else if (bFull && !bFireHeld[1] && !bNetFireHeld[1])
+	{
+		// (BioChargedFire.Hold.EndState)
+		bFull = false;
+		NetFullAt = -1.f;
+		if (bEquipped)
+		{
+			Hum();
+		}
+	}
 	if (!bEquipped || !bFireHeld[1] || !ArenaOwner || ArenaOwner->IsDead())
 	{
 		return;
@@ -727,6 +831,10 @@ void AWeap_GooLauncher::UpdateGoopLoad()
 		++GoopLoad;
 		--Ammo;
 		NextGoopTime += 0.25f * GetRefireScale();
+	}
+	if (!bFull && GoopLoad > 0 && (GoopLoad >= 10 || Ammo <= 0))
+	{
+		Fill();
 	}
 }
 
@@ -951,6 +1059,7 @@ AWeap_ArcLinker::AWeap_ArcLinker()
 	// UE2 bot aim error / warning (WeaponFire AimError, WarnTargetPct, bTossed, bRecommendSplashDamage)
 	FireModes[0].WarnTargetPct = 0.1f;
 	FireModes[1].WarnTargetPct = 0.2f;
+	FireModes[1].bBerserkRate = false; // (LinkFire.StartBerserk: Damage x 1.33)
 }
 
 void AWeap_ArcLinker::BuildViewModel()
@@ -962,27 +1071,24 @@ void AWeap_ArcLinker::BuildViewModel()
 	AddViewPart(ArenaAssets::Cylinder(), FVector(36.f, 14.f, -14.f), AlongX, Tube(9.f, 1.5f), FireModes[1].Color, true);
 }
 
+uint8 AWeap_ArcLinker::GetBotFireMode(float DistanceToEnemy) const
+{
+	return DistanceToEnemy <= FireModes[1].Range ? 1 : 0;
+}
+
+float AWeap_ArcLinker::GetBotRating(float DistanceToEnemy) const
+{
+	return HasAmmo() ? Priority * (ArenaOwner ? FMath::Min(ArenaOwner->GetDamageScale(), 1.5f) : 1.f) : 0.f;
+}
+
 int32 AWeap_ArcLinker::GetLinks() const
 {
-	// LinkFire.AddLink: every team mate beam locked on us adds 1 + its own links
-	int32 Links = 0;
-	if (!ArenaOwner || !GetWorld())
-	{
-		return 0;
-	}
-	for (TActorIterator<AWeap_ArcLinker> It(GetWorld()); It; ++It)
-	{
-		if (*It != this && It->IsBeamFiring() && It->GetLinkedPawn() == ArenaOwner)
-		{
-			Links += 1 + FMath::Min(It->GetLinks(), 8);
-		}
-	}
-	return Links;
+	return ArenaOwner ? FArenaLinkFire::GetLinks(*ArenaOwner) : 0;
 }
 
 int32 AWeap_ArcLinker::GetLinkTeam() const
 {
-	return ArenaOwner && (NetState.bValid ? NetState.bLinking : LinkedPawn.IsValid()) ? ArenaOwner->GetTeam() : INDEX_NONE;
+	return ArenaOwner && (NetState.bValid ? NetState.bLinking : Link.bOfTeam) ? ArenaOwner->GetTeam() : INDEX_NONE;
 }
 
 FVector AWeap_ArcLinker::GetLiveBeamStart() const
@@ -1017,8 +1123,8 @@ float AWeap_ArcLinker::GetBeamRange(int32 Links, bool bLinked) const
 void AWeap_ArcLinker::GetHeldBeam(uint8 Mode, AArenaLinkBeam::FState& Out) const
 {
 	Super::GetHeldBeam(Mode, Out);
-	Out.Linked = NetState.bValid ? NetState.LinkedPawn.Get() : LinkedPawn.Get();
-	Out.bLockedOn = NetState.bValid ? NetState.bLinkLockedOn : bBeamLockedOn;
+	Out.Linked = NetState.bValid ? NetState.LinkedPawn.Get() : Link.GetLinked();
+	Out.bLockedOn = NetState.bValid ? NetState.bLinkLockedOn : Link.bLockedOn;
 	Out.Color = NetState.bValid ? NetState.LinkColor.Get(Out.Color) : Out.Color;
 	FVector Start, Dir;
 	GetAim(Start, Dir);
@@ -1028,69 +1134,111 @@ void AWeap_ArcLinker::GetHeldBeam(uint8 Mode, AArenaLinkBeam::FState& Out) const
 	Out.End = Out.bHitSomething ? FVector(Hit.ImpactPoint) : End;
 }
 
+bool AWeap_ArcLinker::WorkBeam(uint8 Mode, float DeltaSeconds, bool bShot)
+{
+	UWorld* const World = GetWorld();
+	if (!World || Mode > 1 || !ArenaOwner)
+	{
+		return true;
+	}
+	const FArenaFireMode& FM = FireModes[Mode];
+	FVector Eye, Way;
+	GetAim(Eye, Way);
+	FArenaLinkFire::FHolder Holder;
+	Holder.Pawn = ArenaOwner;
+	Holder.Controller = GetOwnerController();
+	Holder.Team = ArenaOwner->GetTeam();
+	Holder.Start = Eye + Way * ArenaOwner->GetSimpleCollisionRadius(); // (LinkFire.GetFireStart)
+	Holder.Looks = Holder.Aim = Way;
+	Holder.Range = FM.Range;
+	Holder.Damage = FMath::FloorToInt32(FM.Damage * (ArenaOwner->IsBerserk() ? 1.33f : 1.f));
+	Holder.Times = FMath::Max(1, FMath::RoundToInt32(GetDamageScale()));
+	const bool bCosts = Link.Tick(Holder, DeltaSeconds, bShot, [this, &Eye, &Holder](const FVector& End, FHitResult& Out)
+	{
+		// (a wall can be nearer than where it starts)
+		return WeaponTrace(Eye, Holder.Start, Out) || WeaponTrace(Holder.Start, End, Out);
+	}, [this, Mode, &Holder](const FHitResult& Hit, const FVector& Along, float Damage)
+	{
+		ProcessHitscanHit(Mode, Hit, Along, Damage * float(Holder.Times));
+		if (!HeldBeam.IsValid())
+		{
+			ArenaFX::SpawnImpact(GetWorld(), Hit.ImpactPoint, Hit.ImpactNormal, FireModes[Mode].Color, 6.f + FireModes[Mode].BeamWidth * 2.f, GetArtImpactStyle(Mode));
+		}
+	});
+	// (hosting for UT2004's clients: LinkBeamEffect.StartEffect, EndEffect)
+	NetShotStart = Holder.Start;
+	NetShotEnd = Link.End;
+	NetShotNormal = Link.Normal;
+	NetBeamTime = World->GetTimeSeconds();
+	return bCosts;
+}
+
+void AWeap_ArcLinker::HoldBeam(uint8 Mode, float DeltaSeconds)
+{
+	WorkBeam(Mode, DeltaSeconds, false);
+}
+
 void AWeap_ArcLinker::FireBeamTick(uint8 Mode, float DeltaSeconds)
 {
-	UWorld* World = GetWorld();
-	if (!World || Mode > 1 || !ArenaOwner)
+	bFreeShot = !WorkBeam(Mode, 0.f, true);
+	AddRecoil(0.4f);
+}
+
+void AWeap_ArcLinker::Tick(float DeltaSeconds)
+{
+	Super::Tick(DeltaSeconds);
+	if (!bBeamActive)
+	{
+		Link.LetGo(); // (LinkFire.StopFiring)
+	}
+	if (const int32 Now = bBeamActive ? FMath::Clamp(GetLinkCount(), 0, 3) : INDEX_NONE; Now != HumLinks)
+	{
+		// (LinkFire.ModeTick, on a server only that; StopFiring here too)
+		HumLinks = Now;
+		if (Now == INDEX_NONE && bEquipped)
+		{
+			Hum();
+		}
+		else if (Now != INDEX_NONE && !NetState.bValid)
+		{
+			HumOf(1, Now);
+		}
+	}
+	ShowColor();
+}
+
+void AWeap_ArcLinker::ShowColor()
+{
+	if (Classic)
+	{
+		Colored = nullptr; // (LinkGun.UpdateLinkColor: "no support for old mesh")
+		return;
+	}
+	if (!ViewMesh || !bEquipped || !ArenaOwner || !ArenaOwner->IsViewedInFirstPerson() || ViewMesh->GetNumMaterials() < 2)
 	{
 		return;
 	}
-	const FArenaFireMode& FM = FireModes[Mode];
-	const int32 Links = GetLinks();
-	// LinkFire.ModeTick: damage x (1 + 1.5 x Links), berserk x1.33
-	const float Range = GetBeamRange(Links, LinkedPawn.IsValid());
-	float Damage = FM.Damage;
-	if (ArenaOwner->GetActiveCombo() == EArenaCombo::Berserk)
+	if (Colored != ViewMesh)
 	{
-		Damage = FMath::FloorToFloat(Damage * 1.33f);
+		Colored = ViewMesh;
+		ShownColor = 0; // (the mesh's own look)
 	}
-	Damage = FMath::FloorToFloat(Damage * (1.5f * float(Links) + 1.f)) * GetDamageScale();
-
-	FVector Start, Dir;
-	GetAim(Start, Dir);
-	FHitResult Hit;
-	AArenaCharacter* Mate = nullptr;
-	if (WeaponTrace(Start, Start + Dir * Range, Hit))
+	// Green, gold while others feed it, its team's as long as the beam links or mends something
+	const int32 Team = IsBeamFiring() ? GetLinkTeam() : INDEX_NONE;
+	const int32 Color = Team >= 0 ? (Team == 0 ? 1 : 2) : GetLinkCount() > 0 ? 3 : 0;
+	if (Color != ShownColor)
 	{
-		// a team mate with a link gun takes the link instead of damage
-		if (AArenaCharacter* C = Cast<AArenaCharacter>(Hit.GetActor()))
+		ShownColor = Color;
+		static const TCHAR* const Names[] = { TEXT(""), TEXT("Red"), TEXT("Blue"), TEXT("Yellow") };
+		const FString Skins[] = { FString::Printf(TEXT("UT2004Weapons.Shaders.LinkGun%sShader"), Names[Color]), FString::Printf(TEXT("UT2004Weapons.Shaders.PowerPulseShader%s"), Names[Color]) };
+		for (int32 i = 0; i < 2; ++i)
 		{
-			const AArenaGameMode* GM = World->GetAuthGameMode<AArenaGameMode>();
-			if (GM && GM->IsTeamGame() && GM->AreOnSameTeam(ArenaOwner->GetController(), C->GetController()) && Cast<AWeap_ArcLinker>(C->GetCurrentWeapon()))
+			if (UMaterialInterface* const Skin = ArenaRuntimeContent::LoadMaterialByObjectPath(Skins[i]))
 			{
-				Mate = C;
-			}
-		}
-		if (Mate)
-		{
-			if (LinkedPawn != Mate)
-			{
-				// (LinkFire.SetLinkTo)
-				ArenaSounds::Play(World, ArenaRuntimeContent::LoadSoundByObjectPath(TEXT("WeaponSounds.LinkGun.LinkActivated")), Mate->GetActorLocation(), ArenaSounds::DefaultVolume);
-			}
-			LinkedPawn = Mate;
-			LinkBreakTime = 0.5f;
-		}
-		else
-		{
-			bBeamLockedOn = Hit.GetActor() && !Hit.GetActor()->IsRootComponentStatic() && !Hit.GetActor()->IsA<AArenaMover>();
-			ProcessHitscanHit(Mode, Hit, Dir, Damage);
-			if (!HeldBeam.IsValid())
-			{
-				ArenaFX::SpawnImpact(World, Hit.ImpactPoint, Hit.ImpactNormal, FM.Color, 6.f + FM.BeamWidth * 2.f, GetArtImpactStyle(Mode));
+				ViewMesh->SetMaterial(i, Skin);
 			}
 		}
 	}
-	if (!Mate && LinkedPawn.IsValid())
-	{
-		// LinkBreakDelay 0.5 s
-		LinkBreakTime -= FM.RefireTime;
-		if (LinkBreakTime <= 0.f)
-		{
-			LinkedPawn.Reset();
-		}
-	}
-	AddRecoil(0.4f);
 }
 
 // =================================================================================================
@@ -1156,6 +1304,8 @@ AWeap_RotaryGun::AWeap_RotaryGun()
 	// UE2 bot aim error / warning (WeaponFire AimError, WarnTargetPct, bTossed, bRecommendSplashDamage)
 	FireModes[0].BotAimError = 900.f;
 	FireModes[1].BotAimError = 900.f;
+	FireModes[0].bBerserkRate = FireModes[1].bBerserkRate = false; // (MinigunFire.StartBerserk)
+	FireModes[0].bBerserkDamage = FireModes[1].bBerserkDamage = true;
 }
 
 void AWeap_RotaryGun::BuildViewModel()
@@ -1188,49 +1338,124 @@ void AWeap_RotaryGun::BuildViewModel()
 	}
 }
 
-void AWeap_RotaryGun::Tick(float DeltaSeconds)
+float AWeap_RotaryGun::GetWindUp(uint8 Mode) const
 {
-	Super::Tick(DeltaSeconds);
-	// The authored FireLoop animates the gun body. UT2004 rolls the barrel cluster and gear separately.
-	if (auto* Anim = ViewMesh ? Cast<UArenaWeaponAnimInstance>(ViewMesh->GetAnimInstance()) : nullptr)
+	const ArenaWeaponEffects::FRules* const Rules = ArenaWeaponEffects::FindRules(*this);
+	return Rules && Rules->Modes[Mode].Chain.Num() > 0 ? Rules->Modes[Mode].WindUp : FireModes[Mode].PreFireTime;
+}
+
+void AWeap_RotaryGun::Enter(uint8 Mode, EState Next)
+{
+	const EState Before = States[Mode];
+	States[Mode] = Next;
+	if (Before == EState::FireLoop && HoldAnimMode == Mode)
 	{
-		const bool Primary = bFireHeld[0] || bNetFireHeld[0];
-		const bool Secondary = bFireHeld[1] || bNetFireHeld[1];
-		const bool Active = bEquipped && HasAmmo() && (Primary || Secondary);
-		if (Active) SpinMode = Primary ? 0 : 1;
-		const float FullSpeed = SpinMode == 0 ? 1080.f : 360.f;
-		const float Acceleration = FullSpeed / FireModes[SpinMode].PreFireTime;
-		const float OldSpeed = ViewSpinSpeed;
-		ViewSpinSpeed = FMath::FInterpConstantTo(OldSpeed, Active ? FullSpeed : 0.f, DeltaSeconds, Acceleration);
-		const float Step = 0.5f * (OldSpeed + ViewSpinSpeed) * DeltaSeconds;
-		BarrelRoll = FMath::Fmod(BarrelRoll + Step, 360.f);
-		GearRoll = FMath::Fmod(GearRoll - 2.37f * Step, 360.f);
-		Anim->bMinigun = true;
-		Anim->BarrelRoll = BarrelRoll;
-		Anim->GearRoll = GearRoll;
-		FireLoop = Active && ViewSpinSpeed >= FullSpeed ? SpinMode : INDEX_NONE;
-		if (FireLoop != INDEX_NONE && HoldAnimMode != SpinMode)
+		HoldAnimMode = 255;
+		ViewAnimEndTime = GetWorldTime();
+	}
+	if (GetWindUp(Mode) <= 0.f)
+	{
+		return;
+	}
+	// (MinigunFire.PlayAmbientSound, in the states' EndState and BeginState)
+	if (Before == EState::Idle || Before == EState::FireLoop)
+	{
+		CurrentMode = Mode;
+		if (const ArenaWeaponEffects::FRules* const Rules = ArenaWeaponEffects::FindRules(*this))
 		{
-			StartViewHold(SpinMode);
+			Hum(Rules->Modes[Mode].Winding, Rules->Modes[Mode].HumVolume);
 		}
 	}
-	const bool bSpinning = bEquipped && (bFireHeld[0] || bFireHeld[1]) && HasAmmo();
-	const float Target = bSpinning ? (bFireHeld[0] ? 1500.f : 800.f) : 0.f;
-	SpinSpeed = FMath::FInterpTo(SpinSpeed, Target, DeltaSeconds, bSpinning ? 6.f : 2.f);
-	if (Barrels && SpinSpeed > 1.f)
+	if (Next == EState::FireLoop)
 	{
-		Barrels->AddLocalRotation(FRotator(0.f, 0.f, SpinSpeed * DeltaSeconds));
+		NextFireTime = GetWorldTime() - 0.1f; // ("fire now!")
+		HumOf(Mode);
+	}
+	else if (Next == EState::Idle && Mode == CurrentMode)
+	{
+		Hum();
 	}
 }
 
-void AWeap_RotaryGun::StartFire(uint8 Mode)
+void AWeap_RotaryGun::Turn(const bool (&bFires)[2], float DeltaSeconds)
 {
-	// MinigunFire wind-up: the barrels must spin up (WindUpTime) unless they are still turning from the other mode
-	if (Mode < 2 && SpinSpeed > 600.f)
+	for (uint8 Mode = 0; Mode < 2; ++Mode)
 	{
-		NextFireTime = FMath::Min(NextFireTime, GetWorldTime());
+		if (bFires[Mode] && !bRuns[Mode] && MayStart())
+		{
+			bRuns[Mode] = true;
+			FireTime[Mode] = 0.f;
+			Enter(Mode, GetWindUp(Mode) > 0.f ? EState::WindUp : EState::FireLoop);
+		}
+		else if (!bFires[Mode] && bRuns[Mode])
+		{
+			bRuns[Mode] = false;
+			Enter(Mode, GetWindUp(Mode) > 0.f ? EState::WindDown : EState::Idle);
+		}
 	}
-	Super::StartFire(Mode);
+	for (uint8 Mode = 0; Mode < 2; ++Mode)
+	{
+		// (ModeTick)
+		const float Full = GetWindUp(Mode);
+		const EState Now = States[Mode];
+		if (Now == EState::Idle || Full <= 0.f)
+		{
+			continue;
+		}
+		FireTime[Mode] = Now == EState::FireLoop ? Full : FMath::Clamp(FireTime[Mode] + (Now == EState::WindUp ? DeltaSeconds : -DeltaSeconds), 0.f, Full);
+		if (Mode == CurrentMode)
+		{
+			// (five shots for each turn of the barrels)
+			BarrelRoll = FMath::Fmod(BarrelRoll + DeltaSeconds * FireTime[Mode] / Full * 72.f / FMath::Max(GetFireRate(Mode), 0.01f), 360.f);
+		}
+		if (Now == EState::WindUp && FireTime[Mode] >= Full)
+		{
+			Enter(Mode, EState::FireLoop);
+		}
+		else if (Now == EState::WindDown && FireTime[Mode] <= 0.f)
+		{
+			Enter(Mode, EState::Idle);
+		}
+	}
+}
+
+void AWeap_RotaryGun::Tick(float DeltaSeconds)
+{
+	if (!NetState.bValid)
+	{
+		const bool bUp = bEquipped && ArenaOwner && !ArenaOwner->IsDead() && !ArenaOwner->IsRiding() && GetWorldTime() >= UpTime;
+		Turn({ bUp && bFireHeld[0] && HasAmmoFor(0), bUp && bFireHeld[1] && HasAmmoFor(1) }, DeltaSeconds);
+	}
+	Super::Tick(DeltaSeconds);
+	if (const int32 Loop = GetFireLoop(); Loop != INDEX_NONE && HoldAnimMode != Loop)
+	{
+		StartViewHold(uint8(Loop));
+	}
+	// Minigun.UpdateRoll: the barrels and the gear are turned apart from what the animations do
+	if (auto* Anim = ViewMesh ? Cast<UArenaWeaponAnimInstance>(ViewMesh->GetAnimInstance()) : nullptr)
+	{
+		Anim->bMinigun = true;
+		Anim->BarrelRoll = BarrelRoll;
+		Anim->GearRoll = -2.37f * BarrelRoll;
+	}
+	if (Barrels)
+	{
+		Barrels->SetRelativeRotation(FRotator(0.f, 0.f, BarrelRoll));
+	}
+}
+
+void AWeap_RotaryGun::Unequip()
+{
+	Super::Unequip();
+	// (ReturnToIdle)
+	for (uint8 Mode = 0; Mode < 2; ++Mode)
+	{
+		bRuns[Mode] = false;
+		if (States[Mode] != EState::Idle)
+		{
+			Enter(Mode, EState::Idle);
+		}
+	}
 }
 
 // =================================================================================================
@@ -1533,7 +1758,7 @@ void AWeap_RocketLauncher::NetFireHeldChanged(uint8 Mode, bool bHeld)
 		if (bHeld && Ammo > 0)
 		{
 			StartLoaderCycle();
-			NetSecondLoad = GetWorldTime() + FireModes[1].RefireTime * GetRefireScale();
+			NetSecondLoad = GetWorldTime() + FireModes[1].RefireTime * GetRefireScale(1);
 		}
 	}
 }
@@ -1547,7 +1772,7 @@ void AWeap_RocketLauncher::PlayFireEffects(uint8 Mode, float ChargeAlpha)
 {
 	if (NetState.bValid && Mode == 1)
 	{
-		const float PerRocket = FMath::Max(0.01f, FireModes[1].RefireTime * GetRefireScale());
+		const float PerRocket = FMath::Max(0.01f, FireModes[1].RefireTime * GetRefireScale(1));
 		VolleySize = FMath::Clamp(1 + FMath::FloorToInt(ChargeAlpha * FireModes[1].MaxChargeTime / PerRocket), 1, 3);
 	}
 	Super::PlayFireEffects(Mode, ChargeAlpha);
@@ -1575,7 +1800,7 @@ void AWeap_RocketLauncher::Tick(float DeltaSeconds)
 		// RocketMultiFire.ModeTick: a 2nd rocket after FireRate (0.95 s), a 3rd after 2 x FireRate; fires itself at
 		// MaxHoldTime (2.3 s) or when no more ammo can be loaded
 		const float Hold = Now - LoadStart;
-		const float Rate = FireModes[1].RefireTime * GetRefireScale();
+		const float Rate = FireModes[1].RefireTime * GetRefireScale(1);
 		if (Load == 1 && Hold >= Rate && Ammo >= 2)
 		{
 			Load = 2;
@@ -1806,7 +2031,7 @@ void AWeap_RailRifle::PlayFireEffects(uint8 Mode, float ChargeAlpha)
 
 float AWeap_RailRifle::GetScopeCharge() const
 {
-	const float Refire = FMath::Max(0.001f, FireModes[0].RefireTime * GetRefireScale());
+	const float Refire = FMath::Max(0.001f, FireModes[0].RefireTime * GetRefireScale(0));
 	return FMath::Clamp((GetWorldTime() - ScopeShotTime) / Refire, 0.f, 1.f);
 }
 
@@ -1818,7 +2043,7 @@ void AWeap_ZoomInstaRifle::PlayFireEffects(uint8 Mode, float ChargeAlpha)
 
 float AWeap_ZoomInstaRifle::GetScopeCharge() const
 {
-	const float Refire = FMath::Max(0.001f, FireModes[0].RefireTime * GetRefireScale());
+	const float Refire = FMath::Max(0.001f, FireModes[0].RefireTime * GetRefireScale(0));
 	return FMath::Clamp((GetWorldTime() - ScopeShotTime) / Refire, 0.f, 1.f);
 }
 
@@ -1918,7 +2143,6 @@ AWeap_InstaRifle::AWeap_InstaRifle()
 {
 	WeaponName = TEXT("Insta Rifle");
 	Slot = 0;
-	bSharedFireMode = true; // SuperShockRifle: FireModeClass(0) = FireModeClass(1) = SuperShockBeamFire
 	MaxAmmo = 1;
 	InitialAmmo = 1;
 	AmmoPickupAmount = 0;
@@ -1957,7 +2181,6 @@ AWeap_InstaRifle::AWeap_InstaRifle()
 
 AWeap_ZoomInstaRifle::AWeap_ZoomInstaRifle()
 {
-	bSharedFireMode = false;
 	FArenaFireMode& A = FireModes[1];
 	A = FArenaFireMode();
 	A.FireType = EArenaFireType::Zoom;

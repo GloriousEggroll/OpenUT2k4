@@ -7,6 +7,9 @@
 class AArenaAS_Turret;
 class ACharacter;
 class USceneComponent;
+class FUSParms;
+struct FArenaAnimNotify;
+struct FArenaDrive;
 struct FHitResult;
 struct FUSObject;
 
@@ -224,6 +227,15 @@ public:
 	/** It was damaged: what glows on it (ASVehicle.TakeDamage), and where a link turret's shield was hit, if it was (DoShieldEffect). */
 	void HitTurret(const AArenaAS_Turret& Turret, const FString& DamageType, const FVector* Shield);
 
+	/**
+	 * How a vehicle is driven, told in every frame: the code of its class shows its dust, its exhaust and its trails, and lets a Manta jump
+	 * (Vehicle.DrivingStatusChanged, Tick; ArenaVehicleDrive.h). Not for one whose code runs in another script world (a mod's, on a server).
+	 * False: nobody drives it, or its class cannot be run.
+	 */
+	bool Drive(const AActor& Vehicle, const FArenaDrive& Now);
+	/** The bones that this code has turned (Actor.SetBoneRotation: a Cicada's engines), each in its own frame. Null: none. */
+	const TMap<FName, FQuat>* GetTurns(const AActor& Vehicle) const;
+
 	/** How much of its health a vehicle has left (1: all, 0 for a wreck): it smokes below a half, and burns below a quarter (ONSVehicle.DamagedEffect). */
 	void SetHealth(const AActor& Vehicle, float Share);
 	/** What the fire on a vehicle takes from its health in a second (0: it does not burn). */
@@ -258,6 +270,10 @@ public:
 	bool GetWreckRules(const AActor& Vehicle, FWreckRules& Out);
 	/** By which class of UT2004 the scripts know a pawn or a vehicle of ours. */
 	static FString GetClassOf(const AActor& Pawn);
+	/** Where it is for UT2004, and which way it points. */
+	static void GetPlaceOf(const AActor& Pawn, FVector& OutLocation, FRotator& OutRotation);
+	/** The missile that somebody steers, as RedeemerWarhead.UpdateRocketAcceleration leaves it: its place and way, how it leans, and with that its scope. */
+	static void PlaceWarhead(FUSObject& Object, const class AArenaGuidedWarhead& Warhead);
 	/** What UT2004 calls a class of vehicles, or the pawn of a gunner's seat (VehicleNameString). Empty: it is not there. */
 	FString GetVehicleName(const FString& Class);
 
@@ -283,7 +299,7 @@ public:
 	/**
 	 * Shows what a hit does to a body (xPawn.PlayHit): blood that splashes on the walls, and smoke, flames or sparks on the bone it
 	 * struck, which stay there. The one that kills may tear off a leg, an arm, the head or all above the legs: those bones are gone then,
-	 * and pieces of flesh fly. OutGlow is for the caller to show; so is how the victim cries. False: it cannot be run.
+	 * and pieces of flesh fly. He cries, and flinches if that is to be seen. OutGlow is for the caller to show. False: it cannot be run.
 	 */
 	bool Wound(const ACharacter& Victim, const FWound& Wound, FGlow& OutGlow);
 	/** The same as a server tells of it (xPawn.HitFX): there the blood is an actor of its own. */
@@ -300,12 +316,53 @@ public:
 	void HandOver(const AActor& From, const AActor& To);
 	/** A hit has torn him apart, and that is shown. */
 	bool IsTorn(const AActor& Body) const;
+	/** Its own code has made it disappear (bHidden), as a blow does that leaves only pieces of a monster. */
+	bool IsHidden(const AActor& Body) const;
+	/** How long a dead body of that kind is there at most, and how many of those seconds it dissolves (xPawn.RagdollLifeSpan, DeResTime). */
+	struct FBodyTimes
+	{
+		float Life = 13.f, Dissolve = 6.f;
+	};
+	FBodyTimes GetBodyTimes(const ACharacter& Body);
+	/**
+	 * It begins to dissolve (StartDeRes): one that is limp is lifted (ArenaRagdoll::Lift), and sparks come from its bones. OutSkins: the
+	 * materials it has from now on. False: its code cannot be run.
+	 */
+	bool Dissolve(const ACharacter& Body, TArray<FString>& OutSkins);
+	/** In every frame from then on (TickDeRes), with the seconds it still has: how much it glows (Actor.AmbientGlow). Hum: what is heard of it. */
+	uint8 Fade(const ACharacter& Body, float Life, float DeltaSeconds, TWeakObjectPtr<class AArenaAmbientSound>& Hum);
+	/** Nothing is left of it: no more sparks come. */
+	void EndDissolving(const ACharacter& Body);
 	/** Nothing is left of him but gibs, a cloud of blood and a sound (xPawn.SpawnGibs). False: it cannot be run. */
 	bool Burst(const ACharacter& Victim, const FString& DamageType, const FString& GibGroup);
 	/** What glows on a body from the moment that kind of damage has killed it (xPawn.PlayDying). */
 	FGlow GetDeathGlow(const FString& DamageType);
 	/** How it throws the body. */
 	ArenaRagdoll::FThrow GetDeathThrow(const FString& DamageType);
+
+	/**
+	 * What stands for a pawn in the scripts, an object of its class: what it does with its body runs there (ArenaPawnAnim.h), and what is
+	 * heard of it comes from there. Null: its class cannot be run.
+	 */
+	FUSObject* GetPawn(const ACharacter& Pawn);
+	/** Runs a function of that class. False: it cannot be run. */
+	bool RunPawn(const ACharacter& Pawn, FName Function, TFunctionRef<void(FUSParms&)> Fill);
+	bool RunPawn(const ACharacter& Pawn, FName Function);
+	/** One that the game itself runs, not the picture of a server's pawn (it is not simulated). */
+	bool RunPawnAsGame(const ACharacter& Pawn, FName Function);
+	bool RunPawnAsGame(const ACharacter& Pawn, FName Function, TFunctionRef<void(FUSParms&)> Fill);
+	/** One of its animations comes to that event (Engine.AnimNotify): that is what makes a step. bAsGame: as above. */
+	void TellPawn(const ACharacter& Pawn, const FArenaAnimNotify& Event, bool bAsGame = false);
+	/** A step that its player hears of himself (xPawn.FootStepping): which sound it is depends on the ground, and on water. */
+	void Step(const ACharacter& Pawn);
+	/** xPawnSoundGroup.ESoundType. */
+	enum class ECry : uint8 { Land, CorpseLanded, HitUnderWater, Jump, LandGrunt, Gasp, Drown, BreatheAgain, Dodge, DoubleJump };
+	/** Plays what his kind sounds like then (xPawn.GetSound). Volume: of a landing, the others have their own. False: it cannot be run. */
+	bool Cry(const ACharacter& Pawn, ECry What, float Volume = 0.f);
+	/** His dead body strikes something there, at that speed (cm per second): Actor.KImpact, when it is faster than its KParams say. */
+	void Strike(const ACharacter& Body, const FVector& At, const FVector& Speed, const FVector& Normal);
+	/** His head comes out of the water, with breath for so many seconds left. */
+	void Gasp(const ACharacter& Pawn, float Breath);
 
 	/** Script actors that still run, and those run so far (for tests). */
 	FString Describe() const;

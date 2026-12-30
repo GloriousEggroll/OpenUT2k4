@@ -26,7 +26,7 @@ namespace ArenaHitBoxesLocal
 		C.SetCanEverAffectNavigation(false);
 	}
 
-	/** A mesh that is there for shots only. */
+	/** A mesh that is there to be met and not to be seen. */
 	UStaticMeshComponent* MakePart(UStaticMesh* Mesh, USceneComponent& At, AActor& Owner)
 	{
 		UStaticMeshComponent* C = NewObject<UStaticMeshComponent>(&Owner);
@@ -102,6 +102,12 @@ UStaticMeshComponent* ArenaHitBoxes::AttachCylinder(USceneComponent& At, const F
 	return C;
 }
 
+void ArenaHitBoxes::BlockPlayers(UPrimitiveComponent& Part)
+{
+	Part.SetCollisionResponseToChannel(ECC_Pawn, ECR_Block);
+	Part.CanCharacterStepUpOn = ECB_Yes;
+}
+
 bool ArenaHitBoxes::IsPart(const UPrimitiveComponent& Component)
 {
 	return Component.GetCollisionResponseToChannel(ECC_Weapon) == ECR_Block && Component.GetCollisionResponseToChannel(ECC_Visibility) == ECR_Ignore
@@ -115,6 +121,17 @@ bool ArenaHitBoxes::IsWall(const AActor* Other)
 }
 
 bool ArenaHitBoxes::Find(TConstArrayView<UPrimitiveComponent*> Parts, const FVector& From, const FVector& To, const FVector& Extent, double& OutTime, FVector& OutNormal)
+{
+	double Way = 0.0;
+	if (!Touch(Parts, From, To, Extent, Way, OutNormal))
+	{
+		return false;
+	}
+	OutTime = FMath::Max(0.0, Way - (Extent.IsZero() ? 0.5 : 4.0) * ArenaUE2World::Scale) / FVector::Dist(From, To);
+	return true;
+}
+
+bool ArenaHitBoxes::Touch(TConstArrayView<UPrimitiveComponent*> Parts, const FVector& From, const FVector& To, const FVector& Extent, double& OutWay, FVector& OutNormal)
 {
 	const double Length = FVector::Dist(From, To);
 	bool bHit = false;
@@ -133,11 +150,10 @@ bool ArenaHitBoxes::Find(TConstArrayView<UPrimitiveComponent*> Parts, const FVec
 		{
 			continue;
 		}
-		const double Time = FMath::Max(0.0, Hit.Time - (Extent.IsZero() ? 0.5 : 4.0) * ArenaUE2World::Scale / Length);
-		if (!bHit || Time < OutTime)
+		if (!bHit || Hit.Time * Length < OutWay)
 		{
 			bHit = true;
-			OutTime = Time;
+			OutWay = Hit.Time * Length;
 			OutNormal = Hit.ImpactNormal;
 		}
 	}

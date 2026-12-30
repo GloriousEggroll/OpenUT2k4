@@ -162,30 +162,6 @@ namespace ArenaArtHUDPrivate
 		return nullptr;
 	}
 
-	// ---- crosshairs: texture name, label ----
-	struct FCrosshair
-	{
-		const TCHAR* Texture;
-		const TCHAR* Label;
-	};
-	const FCrosshair Crosshairs[] = {
-		{ nullptr,                                         TEXT("Default") },
-		{ TEXT("Textures/Crosshairs/HUD_Crosshair_Cross1"),   TEXT("Cross") },
-		{ TEXT("Textures/Crosshairs/HUD_Crosshair_Cross2"),   TEXT("Dotted Cross") },
-		{ TEXT("Textures/Crosshairs/HUD_Crosshair_Cross3"),   TEXT("Small Cross") },
-		{ TEXT("Textures/Crosshairs/HUD_Crosshair_Cross4"),   TEXT("Diagonal") },
-		{ TEXT("Textures/Crosshairs/HUD_Crosshair_Cross5"),   TEXT("Long Cross") },
-		{ TEXT("Textures/Crosshairs/HUD_Crosshair_Dot"),      TEXT("Dot") },
-		{ TEXT("Textures/Crosshairs/HUD_Crosshair_Pointer"),  TEXT("Pointers") },
-		{ TEXT("Textures/Crosshairs/HUD_Crosshair_Bracket1"), TEXT("Brackets") },
-		{ TEXT("Textures/Crosshairs/HUD_Crosshair_Bracket2"), TEXT("Wide Brackets") },
-		{ TEXT("Textures/Crosshairs/HUD_Crosshair_Circle1"),  TEXT("Circle") },
-		{ TEXT("Textures/Crosshairs/HUD_Crosshair_Circle2"),  TEXT("Split Circle") },
-		{ TEXT("Textures/Crosshairs/HUD_Crosshair_Triad1"),   TEXT("Triangle") },
-		{ TEXT("Textures/Crosshairs/HUD_Crosshair_Triad2"),   TEXT("Tri-Blade") },
-		{ TEXT("Textures/Crosshairs/HUD_Crosshair_Triad3"),   TEXT("Tri-Tech") },
-	};
-
 	// ---- menus ----
 	const TCHAR* ButtonTexture(ArenaArtHUD::EButtonState State)
 	{
@@ -489,44 +465,6 @@ const ArenaArtHUD::FHudSprite* ArenaArtHUD::FindWeaponIconByName(const FString& 
 	}
 	const FHudSprite* const* Found = ByName.Find(WeaponName.ToLower());
 	return Found ? *Found : nullptr;
-}
-
-// =================================================================================================
-// Crosshairs
-// =================================================================================================
-
-int32 ArenaArtHUD::NumCrosshairs()
-{
-	return UE_ARRAY_COUNT(Crosshairs);
-}
-
-FString ArenaArtHUD::GetCrosshairTexture(int32 Index)
-{
-	return (Index > 0 && Index < NumCrosshairs() && Crosshairs[Index].Texture) ? FString(Crosshairs[Index].Texture) : FString();
-}
-
-FString ArenaArtHUD::GetCrosshairName(int32 Index)
-{
-	return (Index >= 0 && Index < NumCrosshairs()) ? FString(Crosshairs[Index].Label) : FString(Crosshairs[0].Label);
-}
-
-bool ArenaArtHUD::DrawCrosshair(const FArenaDraw& D, int32 Index, float CX, float CY, float Size, const FLinearColor& Color, bool bPixelSnap)
-{
-	if (Index <= 0 || Index >= NumCrosshairs())
-	{
-		return false;
-	}
-	const TCHAR* Path = Crosshairs[Index].Texture;
-	if (!ResourceOf(GetTexture(Path)))
-	{
-		return false;
-	}
-	// Whole multiples of the texture size keep the thin lines crisp (no minification blur)
-	const float Px = bPixelSnap ? FMath::Max(1.f, FMath::FloorToFloat(Size / 64.f + 0.25f)) * 64.f : Size;
-	const float X = FMath::RoundToFloat(CX - Px * 0.5f);
-	const float Y = FMath::RoundToFloat(CY - Px * 0.5f);
-	DrawTexture(D, Path, X + 1.f, Y + 1.f, Px, Px, FLinearColor(0.f, 0.f, 0.f, 0.35f * Color.A));
-	return DrawTexture(D, Path, X, Y, Px, Px, Color);
 }
 
 // =================================================================================================

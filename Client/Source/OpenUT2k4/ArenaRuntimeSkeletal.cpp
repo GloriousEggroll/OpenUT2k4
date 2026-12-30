@@ -44,11 +44,12 @@
 // Animation sequence
 // =================================================================================================
 
-void UArenaRuntimeAnimSequence::InitRuntime(USkeleton* InSkeleton, float InLength, float InFrameRate, TArray<TArray<float>>&& InTimes, TArray<FTrack>&& InTracks)
+void UArenaRuntimeAnimSequence::InitRuntime(USkeleton* InSkeleton, float InLength, float InFrameRate, int32 InNumFrames, TArray<TArray<float>>&& InTimes, TArray<FTrack>&& InTracks)
 {
 	SetSkeleton(InSkeleton);
 	Length = InLength;
 	FrameRate = InFrameRate > 0.f ? InFrameRate : 30.f;
+	NumFrames = FMath::Max(InNumFrames, 1);
 	Times = MoveTemp(InTimes);
 	Tracks = MoveTemp(InTracks);
 	bEnableRootMotion = false;
@@ -129,14 +130,13 @@ void UArenaRuntimeAnimSequence::GetAnimationPose(FAnimationPoseData& OutAnimatio
 	{
 		return;
 	}
-	float T = float(ExtractionContext.CurrentTime);
-	if (ExtractionContext.bLooping && Length > 0.f && (T < 0.f || T > Length))
+	float T = float(ExtractionContext.CurrentTime), Back = 0.f;
+	if (ExtractionContext.bLooping && (T < 0.f || T > Length))
 	{
-		T = FMath::Fmod(T, Length);
-		if (T < 0.f)
-		{
-			T += Length;
-		}
+		const float Loop = FMath::Max(NumFrames / FrameRate, Length);
+		T = FMath::Fmod(T, Loop);
+		T = T < 0.f ? T + Loop : T;
+		Back = T > Length ? (T - Length) / (Loop - Length) : 0.f; // (from the last frame to the first)
 	}
 	T = FMath::Clamp(T, 0.f, Length);
 
@@ -158,12 +158,12 @@ void UArenaRuntimeAnimSequence::GetAnimationPose(FAnimationPoseData& OutAnimatio
 		FVector3f P;
 		if (SampleLinear(Times.IsValidIndex(Track.PosTimes) ? &Times[Track.PosTimes] : nullptr, Track.Pos, T, P))
 		{
-			Bone.SetTranslation(FVector(P));
+			Bone.SetTranslation(FVector(Back > 0.f ? FMath::Lerp(P, Track.Pos[0], Back) : P));
 		}
 		FQuat4f R;
 		if (SampleRotation(Times.IsValidIndex(Track.RotTimes) ? &Times[Track.RotTimes] : nullptr, Track.Rot, T, R))
 		{
-			Bone.SetRotation(FQuat(R));
+			Bone.SetRotation(FQuat(Back > 0.f ? FQuat4f::FastLerp(R, Track.Rot[0], Back).GetNormalized() : R));
 		}
 		FVector3f S;
 		if (SampleLinear(Times.IsValidIndex(Track.ScaleTimes) ? &Times[Track.ScaleTimes] : nullptr, Track.Scale, T, S))
@@ -464,6 +464,7 @@ namespace ArenaRuntimeSkeletalPrivate
 		TMap<const USkinnedAsset*, double> RenderRadius;         // of Meshes, UE2 units
 		TMap<const USkinnedAsset*, FVector> RenderCenter;        // of Meshes, cm
 		TMap<const USkinnedAsset*, double> MeshScale;            // of Meshes
+		TMap<const USkinnedAsset*, FQuat> OwnRotation;           // of those of them that have one
 		TMap<const USkinnedAsset*, TArray<ArenaRuntimeSkeletal::FHitBox>> HitBoxes; // of Meshes
 		TMap<const USkinnedAsset*, TArray<FBox3f>> BoneParts; // of Meshes: what each bone moves, in its frame
 		TMap<FString, TStrongObjectPtr<USkeleton>> Skeletons;    // group key
@@ -1018,6 +1019,11 @@ namespace ArenaRuntimeSkeletalPrivate
 			if (Meta.IsValid() && Meta->TryGetObjectField(TEXT("mesh_transform"), Transform) && (*Transform)->TryGetNumberField(TEXT("bone_scale"), BoneScale) && BoneScale > 0.0)
 			{
 				S.MeshScale.Add(Mesh, BoneScale / ArenaUE2World::Scale);
+				const TArray<double> Turn = Numbers(*Transform, TEXT("rot_origin"));
+				if (Turn.Num() == 3 && (Turn[0] != 0.0 || Turn[1] != 0.0 || Turn[2] != 0.0))
+				{
+					S.OwnRotation.Add(Mesh, (FRotator(Turn[0], Turn[1], Turn[2]) * (360.0 / 65536.0)).Quaternion());
+				}
 			}
 			const TSharedPtr<FJsonObject>* Collision = nullptr;
 			if (Meta.IsValid() && Meta->TryGetObjectField(TEXT("collision"), Collision))
@@ -1350,11 +1356,19 @@ namespace ArenaRuntimeSkeletalPrivate
 
 			const FName ObjName = MakeUniqueObjectName(GetTransientPackage(), UArenaRuntimeAnimSequence::StaticClass(), FName(*(SetName + TEXT("_") + AssetName(SeqName))));
 			UArenaRuntimeAnimSequence* Seq = NewObject<UArenaRuntimeAnimSequence>(GetTransientPackage(), ObjName, RF_Transient);
-			Seq->InitRuntime(Skeleton, Length, FrameRate, MoveTemp(Times), MoveTemp(Tracks));
+			Seq->InitRuntime(Skeleton, Length, FrameRate, IntField(SeqMeta, TEXT("num_frames"), FMath::RoundToInt32(MaxTime * FrameRate) + 1), MoveTemp(Times), MoveTemp(Tracks));
 			for (const TSharedPtr<FJsonValue>& NV : Arr(SeqMeta, TEXT("notifies")))
 			{
 				const TSharedPtr<FJsonObject> Entry = NV.IsValid() ? NV->AsObject() : nullptr;
-				const FString Class = StrField(Entry, TEXT("object_class"));
+				FString Class = StrField(Entry, TEXT("object_class"));
+				TSharedPtr<FJsonObject> Named;
+				if (const FString Function = StrField(Entry, TEXT("function")); Class.IsEmpty() && !Function.IsEmpty() && Function != TEXT("None"))
+				{
+					// (vertex meshes don't have notify objects: they name the script's function itself)
+					Class = TEXT("AnimNotify_Script");
+					Named = MakeShared<FJsonObject>();
+					Named->SetStringField(TEXT("NotifyName"), Function);
+				}
 				if (!Class.IsEmpty())
 				{
 					// (its time is a share of all frames, the last of which only a loop plays to its end)
@@ -1363,7 +1377,7 @@ namespace ArenaRuntimeSkeletalPrivate
 					Notify.Class = FName(Class);
 					const TSharedPtr<FJsonObject>* Props = nullptr;
 					Entry->TryGetObjectField(TEXT("object_properties"), Props);
-					Notify.Props = FArenaUE2Props::Merge(Props ? *Props : nullptr, nullptr);
+					Notify.Props = FArenaUE2Props::Merge(Props ? *Props : Named, nullptr);
 				}
 			}
 			Algo::StableSortBy(Seq->UE2Notifies, &FArenaAnimNotify::Time);
@@ -1518,16 +1532,32 @@ double ArenaRuntimeSkeletal::GetMeshScale(const USkinnedAsset* Mesh)
 	return Found ? *Found : 1.0;
 }
 
+FQuat ArenaRuntimeSkeletal::GetOwnRotation(const USkinnedAsset* Mesh)
+{
+	const FQuat* Found = ArenaRuntimeSkeletalPrivate::State().OwnRotation.Find(Mesh);
+	return Found ? *Found : FQuat::Identity;
+}
+
 FVector ArenaRuntimeSkeletal::GetAttachOffset(const FVector& RelativeLocation, const USceneComponent& Carrier, bool bOnBone)
 {
 	const USkinnedMeshComponent* Skinned = bOnBone ? Cast<USkinnedMeshComponent>(&Carrier) : nullptr;
 	return RelativeLocation * ArenaUE2World::Scale * (Skinned ? GetMeshScale(Skinned->GetSkinnedAsset()) : 1.0);
 }
 
+FName ArenaRuntimeSkeletal::FindBone(const USceneComponent& Carrier, FName UE2Name)
+{
+	if (UE2Name.IsNone() || Carrier.DoesSocketExist(UE2Name))
+	{
+		return UE2Name;
+	}
+	const FName Here = ArenaRuntimeSkeletalPrivate::BoneName(UE2Name.ToString());
+	return Carrier.DoesSocketExist(Here) ? Here : NAME_None;
+}
+
 FTransform ArenaRuntimeSkeletal::GetBoneFrame(const USceneComponent& Carrier, FName Bone)
 {
 	const USkinnedMeshComponent* Skinned = Cast<USkinnedMeshComponent>(&Carrier);
-	FTransform Out = Carrier.GetSocketTransform(Bone);
+	FTransform Out = Carrier.GetSocketTransform(FindBone(Carrier, Bone));
 	Out.SetScale3D(Carrier.GetComponentScale() * (Skinned ? GetMeshScale(Skinned->GetSkinnedAsset()) : 1.0));
 	return Out;
 }

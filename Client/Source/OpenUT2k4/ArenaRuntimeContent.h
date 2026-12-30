@@ -69,10 +69,15 @@ namespace ArenaRuntimeContent
 	OPENUT2K4_API void SetMaterialTexture(class UMaterialInstanceDynamic& Material, FName Parameter, class UTexture* Texture);
 	/** The bMaterialTexture version of a cache texture; any other texture itself. */
 	OPENUT2K4_API class UTexture* GetMaterialTexture(class UTexture* Texture, bool bFullSize = false);
+	/**
+	 * How UT2004's renderer filters what its canvas draws (HUD and menus): blending between the two nearest of a texture's
+	 * smaller versions, half a level sharper than the size asks for (its DefaultTexMipBias, UseTrilinear).
+	 */
+	OPENUT2K4_API struct FSamplerStateInitializerRHI GetCanvasFilter(const class UTexture* Texture);
 
 	// ---- materials -----------------------------------------------------------------------------
 
-	enum class EMaterialVariant : uint8
+	enum class EMaterialVariant : uint16
 	{
 		None = 0,
 		/** Force two-sided rendering (BSP TwoSided polys, mesh actors with bTwoSided...). */
@@ -89,6 +94,10 @@ namespace ArenaRuntimeContent
 		Particle = 1 << 5,
 		/** On an actor that is no fixed part of the level: all its textures with the same UV set (see ArenaMaterialProgram.cpp, TexCoordSource). */
 		Movable = 1 << 6,
+		/** On what grows and lies on a terrain (ArenaDecorations.h): blended, whatever it is, with the light of the terrain. */
+		Decoration = 1 << 7,
+		/** What such a thing covers, for the custom depth (only of materials that write their depth). */
+		DecorationCover = 1 << 8,
 	};
 	ENUM_CLASS_FLAGS(EMaterialVariant)
 
@@ -101,6 +110,13 @@ namespace ArenaRuntimeContent
 	OPENUT2K4_API UMaterialInterface* LoadMaterial(const FString& RelativePath, EMaterialVariant Variant = EMaterialVariant::None);
 	/** "Pkg.Group.Name" of a material or texture; "None"/empty -> the default material. */
 	OPENUT2K4_API UMaterialInterface* LoadMaterialByObjectPath(const FString& ObjectPath, EMaterialVariant Variant = EMaterialVariant::None);
+	/**
+	 * A material that is in no package but made by a script: from now on Path (made up by the caller, without '|' and '?') leads to it.
+	 * Record: as the converter writes them ("class", "class_chain", "properties").
+	 */
+	OPENUT2K4_API void AddMaterial(const FString& Path, const TSharedRef<FJsonObject>& Record);
+	/** Path leads to a material or a texture of the content, or to one of those (others are shown as a plain white one). */
+	OPENUT2K4_API bool HasMaterial(const FString& Path);
 	/**
 	 * The material Path (relative) with Input (a relative texture path) as the "Material" of the modifier Node (object path)
 	 * inside it, which is how UT2004's scripts put a team's symbol on flags and banners. Null when anything is missing.
@@ -153,6 +169,8 @@ namespace ArenaRuntimeContent
 	OPENUT2K4_API TArray<FArenaMaterialAnim::FStep> GetTextureSteps(const FString& ObjectPath);
 	/** USize and VSize of a material or texture: those of the texture it is made of. Zero when the cache has none. */
 	OPENUT2K4_API FIntPoint GetMaterialSize(const FString& ObjectPath);
+	/** Material.SurfaceType of a texture, a shader ... itself (ESurfaceTypes; 0: the default). */
+	OPENUT2K4_API int32 GetSurfaceType(const FString& ObjectPath);
 
 	/** LoadMaterialByObjectPath's material with a baked lightmap (UV 1), shared by the surfaces that use the same two. */
 	OPENUT2K4_API UMaterialInterface* LoadLightMappedMaterial(const FString& ObjectPath, EMaterialVariant Variant, UTexture2D* LightMap);
@@ -304,6 +322,8 @@ namespace ArenaRuntimeContent
 	 * per (font, height); the least recently used ones are dropped beyond a few dozen. nullptr when missing. Game thread.
 	 */
 	OPENUT2K4_API UFont* LoadFontAtHeight(const FString& ObjectPath, int32 PixelHeight);
+	/** Width of one line of text in such a font, as it is drawn: its letters' cells and the font's kerning between them. */
+	OPENUT2K4_API float GetTextWidth(const UFont& Font, const FString& Text);
 
 	// ---- path helpers --------------------------------------------------------------------------
 

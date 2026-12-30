@@ -1,10 +1,12 @@
 #include "ArenaProjectile.h"
 #include "OpenUT2k4.h"
+#include "ArenaAS_Turret.h"
 #include "ArenaAssets.h"
 #include "ArenaCharacter.h"
 #include "ArenaDamage.h"
 #include "ArenaFX.h"
 #include "ArenaHitBoxes.h"
+#include "ArenaONS_Vehicle.h"
 #include "ArenaArt.h"
 #include "ArenaArtFX.h"
 #include "ArenaProjectileLook.h"
@@ -229,11 +231,12 @@ bool AArenaProjectile::Show(UArenaScriptEffects::EHappens What, const FVector& P
 	It.Rotation = GetActorRotation();
 	It.Velocity = Movement ? Movement->Velocity : FVector::ZeroVector;
 	It.Instigator = GetInstigator();
+	if (Params.Links > 0)
+	{
+		It.Values.Emplace(TEXT("Links"), FString::FromInt(Params.Links));
+	}
 	switch (Params.Kind)
 	{
-	case EArenaProjKind::LinkBolt:
-		It.Values.Emplace(TEXT("Links"), FString::FromInt(Params.Links));
-		break;
 	case EArenaProjKind::BioGlob:
 		It.Values.Emplace(TEXT("GoopLevel"), FString::FromInt(Params.GoopLevel));
 		break;
@@ -953,11 +956,7 @@ void AArenaProjectile::Explode(const FVector& HitLocation, const FVector& HitNor
 	const float Dmg = Params.Damage * DamageScale;
 	const bool bShown = Show(bWall ? UArenaScriptEffects::EHappens::Wall : DirectHitActor ? UArenaScriptEffects::EHappens::Touch : UArenaScriptEffects::EHappens::Explode, Loc, N, DirectHitActor);
 
-	if (Params.DamageRadius > 0.f)
-	{
-		HurtRadiusAt(Loc, N, Dmg, Params.DamageRadius, Params.Momentum, Params.WeaponName, !bShown);
-	}
-	else
+	if (Params.DamageRadius <= 0.f || Params.BlastShare > 0.f)
 	{
 		if (IsValid(DirectHitActor))
 		{
@@ -971,14 +970,20 @@ void AArenaProjectile::Explode(const FVector& HitLocation, const FVector& HitNor
 			Info.Momentum = Dir * Params.Momentum;
 			Info.bRadial = false;
 			Info.HitLocation = HitLocation;
-			ArenaDamage::ApplyDamage(DirectHitActor, Dmg, Ctrl, this, Info);
+			const bool bVehicle = DirectHitActor->IsA<AArenaONS_Vehicle>() || DirectHitActor->IsA<AArenaAS_Turret>();
+			ArenaDamage::ApplyDamage(DirectHitActor, Dmg * (bVehicle ? Params.OnVehicles : 1.f), Ctrl, this, Info);
 		}
-		if (!bShown)
+		if (!bShown && Params.DamageRadius <= 0.f)
 		{
 			ArenaFX::SpawnImpact(World, Loc, N, Params.Color, FMath::Max(10.f, Params.Size * 2.5f), GetArtEffect(false));
 			const FName Snd = Params.ExplosionSound.IsNone() ? FName(TEXT("S_Impact")) : Params.ExplosionSound;
 			ArenaAssets::PlaySoundAt(this, Snd, Loc, 0.6f, FMath::FRandRange(0.9f, 1.15f));
 		}
+	}
+	if (Params.DamageRadius > 0.f)
+	{
+		HurtRadiusAt(Loc, N, Params.BlastShare > 0.f ? Dmg * Params.BlastShare : Dmg, Params.DamageRadius, Params.Momentum * (1.f + (Params.BlastShare > 0.f ? 0.15f * float(Params.Links) : 0.f)),
+			Params.WeaponName, !bShown);
 	}
 
 	Destroy();
@@ -991,7 +996,7 @@ void AArenaProjectile::HurtRadiusAt(const FVector& Loc, const FVector& N, float 
 	{
 		return;
 	}
-	ArenaDamage::ApplyRadialDamage(World, Loc, Damage, Radius, Momentum, InstigatorController.Get(), this, Name);
+	ArenaDamage::ApplyRadialDamage(World, Loc, Damage, Radius, Momentum, InstigatorController.Get(), this, Name, 1.f, nullptr, FString(), Params.OnVehicles);
 	if (!bShow)
 	{
 		return;

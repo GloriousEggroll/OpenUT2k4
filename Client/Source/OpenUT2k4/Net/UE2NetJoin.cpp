@@ -883,7 +883,7 @@ namespace ArenaNet
 		return FString();
 	}
 
-	FString GetSpectatorBarText(const UWorld* World)
+	FString GetSpectatorBarText(const UWorld* World, bool bOnlyNews)
 	{
 		using namespace UE2NetJoinLocal;
 		if (!World || !World->URL.HasOption(TEXT("UE2Net")))
@@ -923,6 +923,10 @@ namespace ArenaNet
 				// the server made us a spectator (bOnlySpectator) and has not let us in yet
 				return FString(TEXT("The server keeps you spectating for now - Fire joins once it lets you play")) + NoticeLine;
 			}
+			if (bOnlyNews)
+			{
+				return Notice;
+			}
 			const AArenaGameState* GS = World->GetGameState<AArenaGameState>();
 			if (GS && GS->Phase == EArenaMatchPhase::Countdown && GNetPlay->HasRequestedRestart())
 			{
@@ -935,6 +939,10 @@ namespace ArenaNet
 		}
 		if (GConnection && GConnection->GetState() == FUE2NetConnection::EState::Joined)
 		{
+			if (bOnlyNews)
+			{
+				return Notice;
+			}
 			// a plain dash: the UT2004 HUD fonts have no em dash. Following a player, the HUD shows "Now viewing" instead.
 			const FString Server = GNetWorld && !GNetWorld->GetServerName().IsEmpty() ? GNetWorld->GetServerName() : GConnection->GetAddressString();
 			return FString::Printf(TEXT("Spectating %s - Fire: view a player, Alt-Fire: free camera"), *Server) + NoticeLine;

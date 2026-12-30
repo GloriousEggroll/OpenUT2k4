@@ -247,8 +247,10 @@ void ArenaEffectPreload::Load(UWorld& World, const TArray<FString>& Roots)
 	{
 		for (int32 i = 0; i < int32(EArenaINVMonsterType::Count); ++i)
 		{
+			Walk.Begin(ArenaINV::GetMonsterDef(EArenaINVMonsterType(i)).UE2Class);
 			Walk.Begin(ArenaINV::GetMonsterDef(EArenaINVMonsterType(i)).Shot.UE2Class);
 		}
+		ArenaINV::Preload(World);
 	}
 	Walk.Run();
 	const double Found = FPlatformTime::Seconds();
@@ -302,8 +304,11 @@ void ArenaEffectPreload::Load(UWorld& World, const TArray<FString>& Roots)
 	Weapons.Append(ArenaWeaponList::ExtraWeapons());
 	for (const TSubclassOf<AArenaWeapon>& Weapon : Weapons)
 	{
+		const FString Class = ArenaWeaponHand::UE2WeaponClass(Weapon);
 		const ArenaArt::FWeaponArt* Art = ArenaArt::FindWeaponArt(Weapon);
-		if (Art && Art->FirstPersonMesh && Walk.Has(ArenaWeaponHand::UE2WeaponClass(Weapon)) && ArenaArt::Load<USkeletalMesh>(Art->FirstPersonMesh) && Art->AnimPrefix)
+		const ArenaWeaponHand::FClassic* Classic = Art && Walk.Has(Class) ? ArenaWeaponHand::FindClassic(Class, *Art, ArenaWeaponHand::GetViewParams(Weapon)) : nullptr;
+		Art = Classic ? &Classic->Art : Art;
+		if (Art && Art->FirstPersonMesh && Walk.Has(Class) && ArenaArt::Load<USkeletalMesh>(Art->FirstPersonMesh) && Art->AnimPrefix)
 		{
 			ArenaArt::Load<UAnimSequence>(FString(Art->AnimPrefix) + TEXT("Idle")); // (that loads all of them)
 		}

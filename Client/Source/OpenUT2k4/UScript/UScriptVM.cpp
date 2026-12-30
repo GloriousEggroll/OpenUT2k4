@@ -3,6 +3,7 @@
 #include "UScriptCore.h"
 #if OPENUT2K4_USCRIPT_ENABLED
 #include "UScriptPresentation.h"
+#include "UScriptRotation.h"
 #include "UScriptRuntime.h"
 #include "UScriptWorld.h"
 
@@ -1392,8 +1393,7 @@ namespace USExec
 		case 0x39: // RotatorToVector
 		{
 			USP_GET_ROTATOR(R);
-			const float P = R.Pitch * (PI / 32768.f), Y = R.Yaw * (PI / 32768.f);
-			if (Result) { *static_cast<FUSVector*>(Result) = FUSVector(FMath::Cos(P) * FMath::Cos(Y), FMath::Cos(P) * FMath::Sin(Y), FMath::Sin(P)); }
+			if (Result) { *static_cast<FUSVector*>(Result) = USRotation::GetAxes(R).X; }
 			return;
 		}
 		case 0x3A: { USP_GET_BYTE(B); if (Result) { *static_cast<int32*>(Result) = B; } return; }
@@ -1405,8 +1405,8 @@ namespace USExec
 		case 0x40: { USP_GET_UBOOL(B); if (Result) { *static_cast<uint8*>(Result) = B ? 1 : 0; } return; }
 		case 0x41: { USP_GET_UBOOL(B); if (Result) { *static_cast<int32*>(Result) = B ? 1 : 0; } return; }
 		case 0x42: { USP_GET_UBOOL(B); if (Result) { *static_cast<float*>(Result) = B ? 1.f : 0.f; } return; }
-		case 0x43: { USP_GET_FLOAT(F); if (Result) { *static_cast<uint8*>(Result) = uint8(int32(F)); } return; }
-		case 0x44: { USP_GET_FLOAT(F); if (Result) { *static_cast<int32*>(Result) = FMath::IsFinite(F) ? int32(FMath::Clamp<double>(F, -2147483648.0, 2147483647.0)) : 0; } return; }
+		case 0x43: { USP_GET_FLOAT(F); if (Result) { *static_cast<uint8*>(Result) = uint8(USToInt(F)); } return; }
+		case 0x44: { USP_GET_FLOAT(F); if (Result) { *static_cast<int32*>(Result) = USToInt(F); } return; }
 		case 0x45: { USP_GET_FLOAT(F); if (Result) { *static_cast<uint32*>(Result) = F != 0.f ? 1u : 0u; } return; }
 		case 0x46: case 0x47: { USP_GET_OBJECT(O); if (Result) { *static_cast<uint32*>(Result) = LiveObject(O) ? 1u : 0u; } return; }
 		case 0x48: { USP_GET_NAME(N); if (Result) { *static_cast<uint32*>(Result) = N != NAME_None ? 1u : 0u; } return; }
@@ -1451,11 +1451,7 @@ namespace USExec
 		case 0x50:
 		{
 			USP_GET_VECTOR(V);
-			FUSRotator R;
-			R.Yaw = int32(FMath::Atan2(V.Y, V.X) * 32768.f / PI) & 0xFFFF;
-			R.Pitch = int32(FMath::Atan2(V.Z, FMath::Sqrt(V.X * V.X + V.Y * V.Y)) * 32768.f / PI) & 0xFFFF;
-			R.Roll = 0;
-			if (Result) { *static_cast<FUSRotator*>(Result) = R; }
+			if (Result) { *static_cast<FUSRotator*>(Result) = USRotation::OfDirection(V); }
 			return;
 		}
 		case 0x51: { USP_GET_ROTATOR(R); if (Result) { *static_cast<uint32*>(Result) = (R.Pitch || R.Yaw || R.Roll) ? 1u : 0u; } return; }
@@ -1615,8 +1611,22 @@ bool USVM::IsProxy(const FUSObject* Self)
 	return RoleProp && Self->Data[RoleProp->Offset] < 3; // < ROLE_AutonomousProxy
 }
 
+/** What runs when Function is called on Self: in our own games C++ of ours stands for a few script functions. */
+static FUSFunction* USForWorldOf(const FUSObject* Self, FUSFunction* Function)
+{
+	return Function && Function->InOwnGames && Self && Self->World && Self->World->AsGameWorld() ? Function->InOwnGames.Get() : Function;
+}
+
+static void USRunScript(const FUSFunction* Function, FUSObject* Self, FUSFrame& Stack, void* Result)
+{
+	if (Function->Around) Function->Around(true);
+	USProcessInternal(Self, Stack, Result);
+	if (Function->Around) Function->Around(false);
+}
+
 void USVM::CallFunction(FUSObject* Self, FUSFrame& Stack, void* Result, FUSFunction* Function)
 {
+	Function = USForWorldOf(Self, Function);
 	++GStatCalls;
 	FDiscardedReturn Discard;
 	if (Result && Result == Stack.DiscardResult && !Discard.Prepare(Stack, Function, Result)) return;
@@ -1712,7 +1722,7 @@ void USVM::CallFunction(FUSObject* Self, FUSFrame& Stack, void* Result, FUSFunct
 		GPropAddr = nullptr;
 		GProperty = nullptr;
 		++GCallDepth;
-		USProcessInternal(Self, NewStack, Result);
+		USRunScript(Function, Self, NewStack, Result);
 		--GCallDepth;
 		// Only a live field inside this instance can be borrowed for the
 		// immediate array read. A local or other temporary always uses the copy.
@@ -1744,6 +1754,7 @@ void USVM::CallFunction(FUSObject* Self, FUSFrame& Stack, void* Result, FUSFunct
 
 void USVM::ProcessEvent(FUSObject* Self, FUSFunction* Function, void* Parms)
 {
+	Function = USForWorldOf(Self, Function);
 	TGuardValue<FUSProperty*> SavedProperty(GProperty, nullptr);
 	TGuardValue<uint8*> SavedAddress(GPropAddr, nullptr);
 	if (!Self || !Function || Self->IsPendingKill() || !IsProbing(Self, Function->Name))
@@ -1801,7 +1812,7 @@ void USVM::ProcessEvent(FUSObject* Self, FUSFunction* Function, void* Parms)
 				P->CopyComplete(Locals + P->Offset, ParmBytes + P->Offset);
 			}
 		}
-		USProcessInternal(Self, Stack, ResultAddr);
+		USRunScript(Function, Self, Stack, ResultAddr);
 		if (ParmBytes)
 		{
 			for (FUSProperty* P : Function->Parms)
@@ -1884,6 +1895,24 @@ bool USGotoLabel(FUSObject* Obj, FName Label)
 		SF->ActiveFrame->Code = nullptr;
 	}
 	return false;
+}
+
+void USVM::PutState(FUSObject* Self, FName State)
+{
+	if (!Self || !Self->StateFrame)
+	{
+		return;
+	}
+	FUSStateFrame& SF = *Self->StateFrame;
+	FUSState* Node = State.IsNone() ? nullptr : Self->Class->FindState(State);
+	Node = Node ? Node : Self->Class;
+	if (SF.StateNode != Node)
+	{
+		SF.StateNode = Node;
+		SF.CodeNode = Node;
+		SF.Code = nullptr;
+		SF.LatentAction = USLatent::None;
+	}
 }
 
 bool USVM::GotoState(FUSObject* Self, FName NewState, FName Label)
@@ -1996,6 +2025,13 @@ void USVM::ProcessState(FUSObject* Self, float DeltaSeconds)
 			}
 			break;
 		case USLatent::Sleep:
+			// (measured in UT2004: it ends in the frame that comes nearest to its time)
+			SF->LatentFloat -= DeltaSeconds;
+			if (SF->LatentFloat < 0.5f * DeltaSeconds)
+			{
+				SF->LatentAction = 0;
+			}
+			break;
 		case USLatent::Generic:
 		case USLatent::MoveTo:
 			SF->LatentFloat -= DeltaSeconds;

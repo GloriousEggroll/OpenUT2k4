@@ -8,6 +8,7 @@
 #include "Engine/Texture2D.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "OpenUT2k4.h"
+#include "UObject/Package.h"
 
 namespace ArenaTerrainLocal
 {
@@ -88,6 +89,68 @@ namespace ArenaTerrainLocal
 		return Out;
 	}
 
+	/**
+	 * The layer of each square, by UT2004's own arithmetic (measured in it with alpha maps made for that; right for every square
+	 * of eight maps). Each layer lowers the weight of those below it by its alpha, but as whole numbers from 0 to 255 and not
+	 * from 0 to 1: they are multiplied by 1 - alpha, and what doesn't fit into a byte is lost. So the lowest layer also gets
+	 * squares it can't be seen on. The heaviest sum of the four corners wins, the lower layer if two are the same; the lowest
+	 * one starts with a weight of 1 whatever its own alpha map says.
+	 */
+	UArenaTerrainFloor* MakeFloor(const TSharedPtr<FJsonObject>& Terrain, const TArray<FLayer>& Layers, int32 Width, int32 Height)
+	{
+		const int32 Num = Layers.Num();
+		UArenaTerrainFloor* Floor = NewObject<UArenaTerrainFloor>(GetTransientPackage());
+		FVector Grid(1.0), Middle(0.0);
+		AArenaLevelBuilder::ReadJsonVector(Terrain, TEXT("terrain_scale"), Grid);
+		AArenaLevelBuilder::ReadJsonVector(Terrain, TEXT("location"), Middle);
+		Floor->Side = FVector2D(Grid.X, Grid.Y);
+		Floor->Corner = FVector2D(Middle.X - Width * 0.5 * Grid.X, Middle.Y - Height * 0.5 * Grid.Y);
+		Floor->Size = FIntPoint(Width - 1, Height - 1);
+		for (const FLayer& L : Layers)
+		{
+			Floor->Materials.Add(L.Material);
+		}
+		TArray<uint8> Weights;
+		Weights.SetNumZeroed(Width * Height * Num);
+		ParallelFor(Height, [&](int32 Y)
+		{
+			for (int32 X = 0; X < Width; ++X)
+			{
+				uint8* Own = &Weights[(Y * Width + X) * Num];
+				Own[0] = 1;
+				for (int32 i = 1; i < Num; ++i)
+				{
+					const FLayer& L = Layers[i];
+					const uint8 Alpha = L.Alpha.Num() ? L.Alpha[Y * L.Height / Height * L.Width + X * L.Width / Width] : 0;
+					for (int32 Below = 0; Below < i; ++Below)
+					{
+						Own[Below] = uint8(Own[Below] * (1 - Alpha));
+					}
+					Own[i] = Alpha;
+				}
+			}
+		});
+		Floor->Squares.SetNumZeroed(Floor->Size.X * Floor->Size.Y);
+		ParallelFor(Floor->Size.Y, [&](int32 Y)
+		{
+			for (int32 X = 0; X < Floor->Size.X; ++X)
+			{
+				const uint8* Corners[4] = { &Weights[(Y * Width + X) * Num], &Weights[(Y * Width + X + 1) * Num], &Weights[((Y + 1) * Width + X) * Num], &Weights[((Y + 1) * Width + X + 1) * Num] };
+				int32 Most = -1;
+				for (int32 i = 0; i < Num; ++i)
+				{
+					const int32 Sum = Corners[0][i] + Corners[1][i] + Corners[2][i] + Corners[3][i];
+					if (Sum > Most)
+					{
+						Most = Sum;
+						Floor->Squares[Y * Floor->Size.X + X] = uint8(i);
+					}
+				}
+			}
+		});
+		return Floor;
+	}
+
 	/** Four alpha maps in the channels of one texture. */
 	UTexture2D* MakeWeights(const TArray<FLayer>& Layers, int32 First, int32 Width, int32 Height)
 	{
@@ -126,6 +189,12 @@ namespace ArenaTerrainLocal
 	}
 }
 
+FString UArenaTerrainFloor::GetMaterialAt(const FVector& Location) const
+{
+	const int32 X = FMath::FloorToInt32((Location.X - Corner.X) / Side.X), Y = FMath::FloorToInt32((Location.Y - Corner.Y) / Side.Y);
+	return X >= 0 && Y >= 0 && X < Size.X && Y < Size.Y ? Materials[Squares[Y * Size.X + X]] : FString();
+}
+
 void ArenaTerrain::AppendMaterials(const TSharedPtr<FJsonObject>& Terrain, TArray<FString>& Out)
 {
 	for (const ArenaTerrainLocal::FLayer& L : ArenaTerrainLocal::ReadLayers(Terrain))
@@ -134,10 +203,11 @@ void ArenaTerrain::AppendMaterials(const TSharedPtr<FJsonObject>& Terrain, TArra
 	}
 }
 
-UMaterialInterface* ArenaTerrain::CreateMaterial(const TSharedPtr<FJsonObject>& Terrain, int32 Width, int32 Height)
+UMaterialInterface* ArenaTerrain::CreateMaterial(const TSharedPtr<FJsonObject>& Terrain, int32 Width, int32 Height, UArenaTerrainFloor*& OutFloor)
 {
 	using namespace ArenaTerrainLocal;
 	check(IsInGameThread());
+	OutFloor = nullptr;
 	TArray<FLayer> Layers = ReadLayers(Terrain);
 	if (Layers.Num() == 0 || Width <= 0 || Height <= 0)
 	{
@@ -156,6 +226,7 @@ UMaterialInterface* ArenaTerrain::CreateMaterial(const TSharedPtr<FJsonObject>& 
 			}
 		}
 	});
+	OutFloor = Width > 1 && Height > 1 ? MakeFloor(Terrain, Layers, Width, Height) : nullptr;
 	// a layer that is empty everywhere is not worth drawing, neither is what a solid one covers
 	for (int32 i = Layers.Num() - 1; i > 0; --i)
 	{

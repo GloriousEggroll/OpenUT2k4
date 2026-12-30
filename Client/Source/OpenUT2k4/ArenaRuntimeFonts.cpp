@@ -95,6 +95,20 @@ namespace ArenaRuntimeFontsLocal
 		return Hit ? *Hit : FString();
 	}
 
+	/** The engine leaves out the font's kerning in front of white space when it draws, UT2004 doesn't: white space gets it. */
+	void WidenSpaces(UFont& Font)
+	{
+		for (const TCHAR Space : { TCHAR(32), TCHAR(160) })
+		{
+			const int32 Index = int32(Font.RemapChar(Space));
+			if (Index != int32(UFont::NULLCHARACTER) && Font.Characters.IsValidIndex(Index))
+			{
+				Font.Characters[Index].USize += Font.Kerning;
+				Font.Characters[Index].VSize = 1; // (nothing of the letter behind it in the picture)
+			}
+		}
+	}
+
 	UFont* BuildFont(const FString& ObjectPath)
 	{
 		using namespace ArenaRuntimePrivate;
@@ -180,6 +194,7 @@ namespace ArenaRuntimeFontsLocal
 			Font->Textures.Add(Tex);
 		}
 		Font->CacheCharacterCountAndMaxCharHeight();
+		WidenSpaces(*Font);
 		ArenaRuntimeContent::KeepAlive(Font, true);
 		UE_LOG(LogOpenUT2k4, Log, TEXT("RuntimeContent: font %s (%d characters, %d pages, height %.0f)"), *ObjectPath, Font->Characters.Num(),
 			Font->Textures.Num(), Font->GetMaxCharHeight());
@@ -552,10 +567,25 @@ namespace ArenaRuntimeFontsLocal
 			Font->Textures.Add(Tex);
 		}
 		Font->CacheCharacterCountAndMaxCharHeight();
+		WidenSpaces(*Font);
 		UE_LOG(LogOpenUT2k4, Log, TEXT("RuntimeContent: font %s at %d px (x%.3f of %d px, %d pages)"), *ObjectPath, PixelHeight, Q,
 			FJ->CellHeight, Textures.Num());
 		return Font;
 	}
+}
+
+float ArenaRuntimeContent::GetTextWidth(const UFont& Font, const FString& Text)
+{
+	int32 Width = 0;
+	for (int32 i = 0; i < Text.Len(); ++i)
+	{
+		const int32 Ch = int32(Font.RemapChar(Text[i]));
+		if (Font.Characters.IsValidIndex(Ch))
+		{
+			Width += Font.Characters[Ch].USize + (i + 1 < Text.Len() && !FChar::IsWhitespace(Text[i + 1]) ? Font.Kerning : 0);
+		}
+	}
+	return float(Width);
 }
 
 int32 ArenaRuntimeContent::GetFontCellHeight(const FString& ObjectPath)

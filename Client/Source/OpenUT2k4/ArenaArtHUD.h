@@ -156,18 +156,6 @@ namespace ArenaArtHUD
 	/** Weapon icon by the weapon's display name (kill feed), nullptr if unknown. */
 	OPENUT2K4_API const FHudSprite* FindWeaponIconByName(const FString& WeaponName);
 
-	// ---- crosshairs ----
-	/** Number of crosshair choices: 0 is the built-in procedural crosshair, 1.. are textures. */
-	OPENUT2K4_API int32 NumCrosshairs();
-	OPENUT2K4_API FString GetCrosshairName(int32 Index);
-	/** Texture path of crosshair Index (>= 1), empty for 0. */
-	OPENUT2K4_API FString GetCrosshairTexture(int32 Index);
-	/**
-	 * Draws crosshair Index (>= 1) centred on (CX, CY). False for 0 or when its texture is missing.
-	 * bPixelSnap rounds the size to whole multiples of the 64 px texture (crisp thin lines; at least 64 px).
-	 */
-	OPENUT2K4_API bool DrawCrosshair(const FArenaDraw& D, int32 Index, float CX, float CY, float Size, const FLinearColor& Color, bool bPixelSnap = true);
-
 	// ---- menus ----
 	enum class EButtonState : uint8
 	{

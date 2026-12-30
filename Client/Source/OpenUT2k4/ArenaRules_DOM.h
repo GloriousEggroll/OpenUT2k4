@@ -19,6 +19,7 @@ public:
 	// identity / defaults
 	virtual bool IsTeamGame() const override { return true; }
 	virtual float GetKillAdrenaline() const override { return 2.f; }
+	virtual void OnKilled(AController* Killer, AController* Victim, AArenaCharacter* VictimPawn, const FString& WeaponName, bool bHeadshot) override;
 	virtual int32 GetDefaultGoalScore() const override { return 3; }
 	virtual int32 GetDefaultNumBots() const override { return 7; }
 	virtual FString GetDefaultLayout() const override { return TEXT("Imported:DOM-SunTemple"); }
@@ -46,8 +47,9 @@ public:
 
 	AArenaDOM_ControlPoint* GetPoint(int32 Index) const;
 
+	/** xDoubleDom's TimeToScore and TimeDisabled, in seconds of the game's clock. */
 	static constexpr float HoldTime = 10.f;
-	static constexpr float LockTime = 5.f;
+	static constexpr float LockTime = 10.f;
 
 	enum EObjectiveTag : int32
 	{
@@ -58,6 +60,8 @@ public:
 protected:
 	void ProcessTouches();
 	void ScorePoint(int32 Team);
+	/** The announcer on a team that has lost its second point so many seconds after it took it. */
+	void TellAverted(int32 Seconds) const;
 	/** OutPlaces: where the map has the points themselves (not on the floor below), if it does. */
 	bool FindPositions(AArenaLevelBuilder* Builder, FVector OutPos[2], TOptional<FTransform> OutPlaces[2]) const;
 	AArenaDOM_ControlPoint* SpawnPoint(const FVector& Floor, const FString& InLabel, const TOptional<FTransform>& MapPlace);
@@ -69,5 +73,5 @@ protected:
 	int32 HoldTeam = -1;
 	float HoldStart = 0.f;
 	bool bLocked = false;
-	float LastAnnouncedSecond = -1.f;
+	int32 SecondsLeft = 0;
 };

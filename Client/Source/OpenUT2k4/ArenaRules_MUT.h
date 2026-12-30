@@ -62,7 +62,9 @@ protected:
 	void MakeMutant(AController* Controller);
 	/** Nobody is the Mutant any more. */
 	void ClearMutant();
-	/** Recompute the Bottom Feeder (lowest score among non-mutants). */
+	/** Tells everybody who the Mutant is (xMutantGame.SendAllCurrentMutantMessage). */
+	void TellMutant() const;
+	/** Who does worst of those that aren't the Mutant (xMutantGame.UpdateBottomFeeder). */
 	void UpdateBottomFeeder();
 	void ApplyMutantBuffs(AArenaCharacter* Pawn, bool bInitial);
 
@@ -70,4 +72,6 @@ protected:
 	TWeakObjectPtr<AArenaMUT_Aura> Aura;
 	float RegenAccum = 0.f;
 	float FeederCheckAccum = 0.f;
+	/** When the match began: who was there before joined at the same time. */
+	int32 StartedAt = 0;
 };

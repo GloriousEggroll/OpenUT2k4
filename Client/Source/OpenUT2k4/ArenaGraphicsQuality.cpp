@@ -1,5 +1,6 @@
 #include "ArenaGraphicsQuality.h"
 
+#include "ArenaDecorations.h"
 #include "ArenaRayTracing.h"
 #include "ArenaUserSettings.h"
 #include "Components/StaticMeshComponent.h"
@@ -139,6 +140,7 @@ void ArenaGraphicsQuality::Apply()
 	const int32 PostGroup = SetInt(TEXT("sg.PostProcessQuality"), ScalabilityLevels[Effects]);
 
 	ArenaRayTracing::Apply();
+	UArenaDecorationsComponent::ApplySettings();
 	if (GEngine)
 	{
 		for (const FWorldContext& Context : GEngine->GetWorldContexts())

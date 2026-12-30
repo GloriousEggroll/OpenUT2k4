@@ -21,6 +21,7 @@ No engine source code of UT2004 was used. The details stand as comments where th
 | Projectors, shadows of players and vehicles | `ArenaProjectors.*`, `ArenaSilhouette.*` |
 | Coronas, headlights | `ArenaCoronas.*` |
 | Terrain layers | `ArenaTerrain.*` |
+| Grass, bushes and stones on terrain | `ArenaDecorations.*` |
 | Fog, sky box, zones | `ArenaZoneFog.*`, `ArenaSkybox.*`, `ArenaWorldZones.*` |
 | Particles | `ArenaEmitters.*`, `ArenaUE2Effects.*` (effect classes from the packages) |
 | Muzzle flashes and the other effects of weapons | `ArenaWeaponEffects.*`, `ArenaBeams.*`, `ArenaProjectileLook.*`, for mods `Net/UE2NetScriptVisuals.*` |
@@ -28,7 +29,14 @@ No engine source code of UT2004 was used. The details stand as comments where th
 | Scorch marks, bullet holes, blood on walls | `ArenaMarks.*` |
 | What shots meet of a vehicle | `ArenaHitBoxes.*`, `ArenaHits.*` |
 | What glows on a body for a while | `ArenaOverlay.*` |
-| Dead bodies | `ArenaRagdoll.*` |
+| How players' bodies move | `ArenaPawnAnim.*` (which animation), `ArenaCharacterAnim.*` (the pose) |
+| Names, team marks and health bars in the picture | `ArenaPawnMarks.*` |
+| HUD, scoreboard and messages: UT2004's own classes at work | `ArenaScriptHUD.*` (own games), `Net/UE2NetScriptHUD.*` (servers), `ArenaScriptPlayer.*`, `ArenaScriptCanvas.*`, `ArenaMessages.*` |
+| Views after a death and at the end, from behind, of a map's cameras | `ArenaPlaceView.*`, `ArenaPlayerController.*` |
+| The weapon in the player's hands, its classic model, Settings, Weapons | `ArenaWeaponHand.*`, `ArenaWeaponPrefs.*`, `ArenaWeaponSettingsTab.*` |
+| The link gun's beam on players, vehicles and nodes | `ArenaLinkFire.*` |
+| Dead bodies | `ArenaRagdoll.*`, `ArenaCorpse.*` |
+| What driving stirs up | `ArenaVehicleDrive.*` |
 | Zoom and scopes | `ArenaZoom.h`, `ArenaCanvasBlend.*` |
 | Loading what a match will show | `ArenaEffectPreload.*` |
 | How loud sounds are, and from where | `ArenaSounds.*`, `ArenaAudioPanner.*` |
@@ -105,8 +113,9 @@ Players, pickups, weapons, vehicles, movers and meshes without stored light are 
 - **Strength**: UE2 fits 1 / (a + b x distance) to the smooth curve above, at the near and the far end of the actor.
   So a large actor is lit differently from a small one at the same place. Strength 4.094 x colour (suns 3.6875), per
   vertex.
-- **bDramaticLighting** (players, vehicles): brightness and reach of an actor's lights are scaled so that the brightest
-  one always gives it a certain light, the level's own lights before those of shots.
+- **bDramaticLighting** (players, and what drives and flies by Karma, together with the guns on it; not turrets, stationary
+  guns and Assault's own vehicles): brightness and reach of an actor's lights are scaled so that the brightest one always
+  gives it a certain light, the level's own lights before those of shots.
 - A light that comes into reach grows within 0.36 s of real time.
 - **AmbientGlow**: 128 = the full light, 255 pulses. Weapons have 20, pickups their class's. `ScaleGlow` does nothing to
   a mesh.
@@ -174,8 +183,10 @@ group that belongs together. The order becomes the translucency priority, and a 
 | Number | |
 |--------|---|
 | 0 | none: solid surfaces, what is in the player's hands |
-| 1 .. 63 | the sky |
-| 64 .. 239 | the level: first step 1, then step 2, a new number after everything that writes depth |
+| 1 .. 62 | the sky |
+| 63 | what grows on terrain in the sky |
+| 64 .. 238 | the level: first step 1, then step 2, a new number after everything that writes depth |
+| 239 | what grows on the terrain of the level |
 | 240 .. 255 | solid mesh particles |
 | 256 + n | all other particles, n = how many of the solid ones come before |
 
@@ -188,6 +199,9 @@ there are two steps apart.
 
 `arena.UE2Order` logs the order of the next picture.
 
+UT2004 draws nothing that is nearer to the camera than 5 units (of depth, at any field of view). The materials of what is
+see-through or has holes cut that off themselves, except on the weapon in the hand: UE5's own limit has to stay closer.
+
 ## Projectors
 
 `ArenaProjectors.*`. What a projector covers of the level is picked when the level loads and drawn once more with
@@ -197,29 +211,39 @@ there are two steps apart.
   `bClipStaticMesh` cut them at its sides. Outside of the square the texture goes on, repeated or clamped as it is
   set.
 - Texture and picture are combined as FrameBufferBlendingOp says (modulate, blend, add), MaterialBlendingOp brings in
-  the surface's own texture. The strength follows the angle: the cosine at each corner, never below 0, linear in
-  between. On BSP and terrain it is that of the surface. Meshes that move have a curve of their own that depends on
-  the view (`UE2_FACING`), and so have all meshes under a projector with `bDynamicAttach` or a `DynamicProjector`.
+  the surface's own texture. The strength follows the angle: on BSP, on terrain and on the level's static meshes it is the
+  cosine, never below 0, for meshes and terrain taken at the corners and linear in between.
+- Meshes that move, all meshes under a projector that can move, and with `bDynamicAttach` (headlights, shadows of players and
+  vehicles) terrain as well get their strength in another way: UT2004 looks it up for a direction, X / sqrt(X^2 + s^2 + t^2),
+  where X is that cosine and s and t are how far the normal, put on the direction of the view, leans to the projector's right
+  and up (`UE2_FACING`). It depends on the view, therefore, and is brighter than the cosine.
+- **Fading** (`bGradient`): with the cosine in a straight line over MaxTraceDistance, otherwise by the alpha of the
+  projector's GradientTexture (`Engine.GRADIENT_Fade` sinks in 15 steps, `GRADIENT_Clip` does not).
 - With FOV 0 the picture is as large as the texture x DrawScale and centred on the projector. Static meshes then take
   part only with `bDynamicAttach`, are covered as a whole, and their texture starts at the origin of the world.
 - `bLevelStatic` projectors are drawn twice.
 - On a see-through mesh the projection is drawn right after it, and multiplies all that is seen there.
 - **Shadows** of players and vehicles are projectors whose texture is the actor as the light sees it: 128 x 128
-  texels, drawn on the CPU (`ArenaSilhouette.*`) and blurred with the weights 1 1 2 1 1.
+  texels, drawn on the CPU (`ArenaSilhouette.*`) and blurred with the weights 1 1 2 1 1. They pale with the square of the
+  camera's distance, in 14 steps, and are gone at their CullDistance.
 
 ## Coronas
 
 `ArenaCoronas.*`: `bCorona` actors show Skins[0], tinted by their light, with the same size on screen from everywhere
 (between MinCoronaSize and MaxCoronaSize). They fade in and out as something, a vehicle too, comes between them and the
-camera, lie on
-top of the picture and are gone when the light itself is off the screen. A corona whose DrawScale3D is not the same in
-X and Y lies flat. Vehicles have headlights and brake lights of their own.
+camera, but not for what one looks out of (one's own body, a vehicle seen from inside). They lie on top of the picture and
+are gone when the light itself is off the screen. A corona whose DrawScale3D is not the same in X and Y lies flat. Vehicles
+have headlights and brake lights of their own.
 
 ## Fog, sky, distance
 
 - **Fog** is linear between DistanceFogStart and DistanceFogEnd in the depth of the pixel, calculated in the
   materials, with the values of the camera's zone. What adds or darkens is fogged to black and what modulates to
   middle grey, so both vanish.
+- **From zone to zone** colour, start and end of the fog change in a straight line, within the `DistanceFogBlendTime` of the
+  zone that the view enters, starting from the last fog that was reached in full: who goes back before that has the old one at
+  once. Clear air counts as fog from 65,536 units on, in the colour of the other side. A volume's own fog (water, lava) is there
+  and gone at once (`UArenaZoneFogSubsystem`).
 - The **sky zone** is part of the normal picture: turned back around the camera, very large and without parallax. It
   has the fog of its own zone.
 - **CullDistance**: a mesh, item or emitter is gone when the nearest point of its box is farther away than
@@ -242,12 +266,52 @@ are easily missed:
 - A mesh particle with coordinates of its own hardly ever gets the light of a lamp, because UT2004 takes these for places in
   the world.
 
+**Small particles and the upscaler.** UE5's TSR puts a picture together from several, and smears what is small and moves by
+itself: sparks came out half as bright as they are. So particles that move and are narrower than a 60th of the picture's height
+tell it that they come from far outside of the picture, and so do the places they have just left. For these pixels it has no
+earlier picture then, and shows the present one. The marks are made in `ArenaEmitters.cpp` (`SmallShare`, `Step`), the material
+turns them into a velocity (`ue2_small_particles` in the generator). Only TSR gets them; with FSR and without an upscaler
+nothing changes.
+
 As in UT2004, the emitters of a map stand still while they are out of view, and then go on from there
 (`SecondsBeforeInactive`, `bSuspendWhenNotVisible`). Out of view means outside the sides of the picture. UT2004 also
 asks whether their zone can be seen through the zone portals; ours does not, so behind walls they run more often here.
 
+## Grass and stones
+
+The decoration layers of a terrain (`TerrainInfo.DecoLayers`) name a mesh and say how densely it grows where
+(`DensityMap`), how large it gets, whether it leans with the ground and how far it is seen. UT2004 strews the pieces by
+chance, but with the same random numbers every time, so OpenUT2k4 puts each blade of grass where the mapper saw it. The rules are
+in `FArenaDecorations::Strew`; on all 33 maps that have such layers every one of the 97,743 pieces is in its place. The
+converter reads the maps of the layers (`"decorations"` of a terrain in map.json, their bytes in lighting.bin).
+
+- **Light**: a piece has the terrain's light at the corner of its quad, all of it the same. With `LitDirectional` the sun
+  shines on it as well (at most 2.575 times the texture), if it reaches that sector of the terrain. Lamps, explosions
+  and shadows never do.
+- **Fading**: all of it is blended, stones too, with an alpha that sinks from 1 to 0 between the two ends of `FadeoutRadius`. The
+  alpha test of a material looks at the product, so grass gets thinner and thinner with the distance.
+- **Order**: after everything else in the level that is see-through and before all particles; one terrain after the other; their
+  sectors by the distance of the middle of the box around the ground, the farthest first (the nearest, if the first layer's
+  `DrawOrder` is 2); in a sector the layers in their order; and in a layer the pieces as they were strewn, or the farthest or the
+  nearest first, by its `DrawOrder`.
+
+Most of these materials write their depth, even where a leaf is nearly transparent. What is drawn later and lies behind that is
+missing there, and what was drawn before shows through: this gives grass in UT2004 its look, with the ground in the rims of the
+blades in front. UE5 blends without writing depth. So the plants are also drawn into the custom depth, with a material that
+hides a second value below the first 8 bits of the depth: which sector, which piece and which blade it is
+(`build_decoration_cover` in the generator). A pixel compares itself with the nearest one there, and is left out if that
+came earlier. Which sectors came before its own is told by a table in its custom primitive data: the camera can stand in one that
+comes before its neighbour, when a cliff belongs to it.
+
+"Foliage" in the settings (Graphics) switches them off, and "Effects Detail" is the detail of the world that a layer's
+`DetailMode` asks for. They cost up to half a millisecond at 3072 x 1728.
+
 ## The weapon in the player's hands
 
+- Its place, its angle and its size are those of its class for the right and the left hand and the middle (`PlayerViewOffset`,
+  `SmallViewOffset`, `PlayerViewPivot`, `CenteredOffsetY`, `DrawScale`, `DisplayFOV`; `ArenaWeaponHand.*`). The pivot takes the
+  place of a rotation that the mesh has of its own (`SkeletalMesh.RotOrigin`, `ArenaRuntimeSkeletal::GetOwnRotation`). UT2004
+  comes with "Small Weapons" switched on, OpenUT2k4 without.
 - It is lit like an actor at its light point (see above), with AmbientGlow 20 and ScaleGlow 1.5.
 - It is drawn after the world and its coronas and never cut by a wall: each weapon is drawn so much smaller and nearer
   (`FirstPersonScale`) that it fits into the player's own collision, which does not change the picture.
@@ -259,15 +323,52 @@ asks whether their zone can be seen through the zone portals; ours does not, so 
   still shines on the level. The HUD draws its crosshair over the scope. The assault rifle, the shock rifle, the link gun,
   the rocket launcher and the minigun have no such rule.
 
+**Settings, Weapons** is UT2004's own page: a crosshair for each weapon, its priority, swapped fire buttons, and the classic
+model of the assault rifle, the link gun and the shock rifle. The values lie where UT2004 keeps them, as `config` values of the
+weapon's class, of `Engine.HUD` and of `XInterface.HudBase`, so scripts see the same ones (`ArenaWeaponPrefs`). Whoever had chosen
+one of the crosshairs that OpenUT2k4 used to have keeps it as the common one.
+
+**A classic model** (`bUseOldWeaponMesh`) is `OldMesh` with the `Old...` values of the class (`ArenaWeaponHand::FindClassic`). It is
+exchanged at once, in the middle of an animation. The classic link gun does not take on the colour of a link, and the drum of the
+classic assault rifle turns on by an eighth half a second after a grenade.
+
+**Two assault rifles**: the second one is the first in a mirror and swings up within half a second. It always stands where the
+newer model does, beside a classic one too. The others see it in the player's left hand, with that arm stretched out the way
+the body faces during the shots; afterwards it sinks aside by up to 25 degrees (`AArenaCharacter::HoldSecond`,
+`GetArmRotation`).
+
 **The zoom** belongs to the player, not to the weapon (`ArenaZoom.h`): the button zooms as long as it is held, at most to
 what the weapon allows, and the next press goes back. Lightning gun, both sniper rifles, the Ion Painter, the zooming
 instagib rifle, the tank and the gunners of tank, PRV and stationary turret can do it; the AVRiL's follows what it is locked
 on to. On a server its own class of player controller does all this, so a mod that zooms faster, farther or with the mouse
 wheel does so here too. Changing the weapon and dying end it.
 
-**Scopes** are pictures that multiply the screen by up to 2, so their glass brightens. UE5's canvas cannot do that, and it
-mixes neighbouring texels as light instead of as bytes, which makes fine dark lines a third too bright. `ArenaCanvasBlend`
-draws such a tile with its own blending from the raw bytes of the texture (in the editor only nearly).
+**Pictures and letters on the screen** (HUDs, scopes, menus of scripts) are mixed into the picture by the rules of UT2004's
+canvas, measured tile by tile on the original. With s = texture x `DrawColor`, a = the texture's alpha x `DrawColor`'s alpha and
+B = what is there already, all of it in bytes and not in light:
+
+| `Canvas.Style` of a plain texture | what comes out |
+| --- | --- |
+| 0 `STY_None` | nothing |
+| 1 `STY_Normal` | as the texture says: s a + B (1 - a) with `bAlphaTexture`; s where a is above 127 of 255 with `bMasked`; with neither s, whatever the alpha |
+| 2 `STY_Masked` | s where a is above 127 of 255 |
+| 3 `STY_Translucent` | s + B (1 - s); the alpha doesn't count |
+| 4 `STY_Modulated` | 2 s B |
+| 5 `STY_Alpha`, 8, 9 | s a + B (1 - a) |
+| 6 `STY_Additive` | s a + B |
+| 7 `STY_Subtractive` | B (1 - s) |
+
+A material with a blending of its own keeps it, whatever the style:
+
+| Material | what comes out |
+| --- | --- |
+| `FinalBlend` (`FrameBufferBlending`) | 0 covers; 1: 2 s B; 2: s a + B (1 - a); 4: s + B (1 - s); 5: B (1 - s); 6: s a + B; 7 nothing. With `AlphaTest` only where a is above `AlphaRef` |
+| `Shader` (`OutputBlending`) | 0 covers, with an `Opacity` s a + B (1 - a); 1 masked; 2: 2 s B; 3: s + B; 4 nothing; 5: s + B (1 - s); 6: B (1 - s) |
+| `ColorModifier` | s a + B (1 - a) with `AlphaBlend`, else it covers |
+
+Letters follow the same rules, with the page of their font as the texture. UE5's canvas knows only some of these, and it
+multiplies and mixes as light: dark colours come out too dark and fine dark lines a third too bright. So `ArenaCanvasBlend`
+draws every tile and letter with blendings of its own from the raw bytes of the texture (in the editor only nearly).
 
 **The guns and cockpits of turrets and vehicles** that are seen from inside are up to 400 units long. UT2004 draws them after
 the world with an empty depth buffer; here they are drawn at a scale of 0.02, with a near plane that is as much closer.
@@ -364,18 +465,108 @@ effects of `ArenaArtFX` come instead (`arena.ScriptEffects 0`).
 - **Vehicles** (`GetWreckRules`): smoke below half of the health, fire below a quarter, which then burns down by itself; an
   explosion, a wreck that flies and burns for some seconds, and nothing but the explosion after a very hard hit. Karma's time
   runs at 0.9 of the game's. A new vehicle appears 2 s after its build effect began.
+- **What driving stirs up** (`ArenaVehicleDrive`): dust and water under hovercraft, dirt from wheels, exhausts, streamers on wings
+  and headlights come from the vehicles' own `DrivingStatusChanged` and `Tick`. They need what UT2004's physics would tell
+  them (engine and wheel speeds, slip, the ground's surface), which is worked out from how the vehicle moves here.
 - **Glows** (`Actor.OverlayMaterial`: hits, armour, spawn protection, double damage, the team glow of a vehicle): one at a
   time, in place of the mesh's own materials, and gone in the last half second (`ArenaOverlay.h`).
 - **Bodies**: `xPawn.PlayDyingAnimation` says how the dead are thrown: 200 units per second along the shot and 150 upwards, or
   what the kind of damage says, spinning about where they were hit. Blood jets hang on them. What is torn off is up to
   `xPawn.DoDamageFX`: hard hits, headshots and explosions take the head, limbs or the upper half (`ArenaRagdoll::TearOff`), and
   the rest goes on falling; a telefrag leaves nothing but gibs.
+- **Dead bodies dissolve** (`ArenaCorpse`, `xPawn.StartDeRes`): a body lives for `RagdollLifeSpan` (13 s), or 9.5 s once it has
+  come to rest. After 2 s and then every second it is taken away if nobody looks at it; one's own stays as long as one watches
+  it. In its last 6 s it turns into green light, sheds sparks, is lifted by its spine and fades. No more than four bodies are
+  limp at a time (`LevelInfo.MaxRagdolls`): the oldest stiffens then and later dissolves where it lies. Monsters turn green after
+  7 s and neither rise nor spark.
 - **Assault's turrets and sentinels** open, turn, fire, charge and are destroyed by their own classes too
   (`UArenaScriptEffects::RunTurret`).
 - **Loading**: before a match starts, everything that the classes of its weapons, players, vehicles and turrets name is loaded
   (`ArenaEffectPreload`, `arena.PreloadEffects`), so that the first explosion takes no longer than the next.
 
 `arena.UE2Hit`, `UE2Wound` and `UE2Kill` make single hits and deaths for comparisons.
+
+## How players move
+
+UT2004's engine chooses the animation of a body, and `xPawn`'s script the one that is laid over its upper half.
+`FArenaPawnAnim` is both channels: the rules below were measured for the first, for the second the player's class runs
+(`StartFiring`, `StopFiring`, `AnimEnd`, `SetAnimAction`, `PlayDirectionalHit`, `PlayDoubleJump`), so taunts, flinches and
+the way a weapon is held come from UT2004's own code, and from a mod's.
+
+- One animation at a time, never a mixture of directions. Forwards or backwards within 34.9 degrees of the way the body faces, else
+  left or right. Slower than 50 units per second it stands.
+- Every change starts the new animation from its beginning, which is blended in: 0.1 s, 0.25 s when a player comes to stand.
+- It runs as fast as the player does: its own rate times speed / (1.1 * `GroundSpeed` of the class, 0.4 of that for walking and
+  crouching).
+- Standing players do something else (`IdleRestAnim`) when nothing has happened for 5 s; that is decided at the end of each pass.
+- In the air: `TakeoffAnims` on the way up, `AirAnims` on the way down, the still ones when slower than about 141 units per second
+  sideways, `DodgeAnims` for whoever left the ground faster than 1.25 times `GroundSpeed`. On landing 0.1 s of `LandAnims`.
+- Players who have not been drawn for a second go on with their last movement, steps included.
+- Others whom one first sees while they swim on a server show the poses of a jump, as in UT2004.
+- **Looking around** (`FArenaPawnAnim::Turn`): the body follows the view, by 15 of the difference per second sideways and 5 up and
+  down. The feet of players who stand stay where they are, while hips, spine and head turn by a third each and bend by a quarter.
+  From 60 degrees on they step round (`TurnL`, `TurnR`, crouching `Crouch_TurnL`, `Crouch_TurnR`) until 11 are left. Swimmers and
+  flyers lie along their view as a whole, monsters (`bDoTorsoTwist` False) turn as a whole.
+- **How high they stand**: UT2004's cylinder of 25 x 44 units rests on the floor like a box, so its middle is 49.9 units above a flat
+  floor and higher above a ramp, but 46.5 above terrain. Our capsule lies elsewhere; `AArenaCharacter::UpdateRise` puts everything that
+  counts from UT2004's place there: the eye (38 above the middle), the figure, its shadow, what shots meet and what scripts see.
+
+**Other players on a server** are moved here between two words of the server: `Docs/UE2Net.md`, "Other players".
+
+## Names and health bars
+
+UT2004's engine draws them, beneath the HUD but in front of everything in the level; its scripts only say how far they are seen
+(`PlayerController.TeamBeaconMaxDist` 6000, `TeamBeaconPlayerInfoMaxDist` 1800) and with which textures. `ArenaPawnMarks` does it
+from the script objects, on servers and in own games alike:
+
+- All sizes are pixels, whatever the size of the screen. They shrink with the distance d = (depth - 10) x tan(half the field of
+  view, at most 85 degrees).
+- **On foot** team mates have the triangle (`TeamBeaconTexture`) in their team's colour, and nearer than 1800 name, call sign and
+  health. Over those who hold a link gun it is a green flash of lightning (`LinkBeaconTexture`), whatever one holds oneself.
+- **A vehicle of one's own team** has a bar, from green to red, with or without a driver. People who can be seen sitting in it have
+  their own triangles; for a driver who cannot (tank, Raptor) the vehicle has a big one with the name, for the tank's gunner the seat.
+- **A locked vehicle of the other team** has a "no entry" sign up to 3600 units away.
+- There are no marks over what one sits in, except those of the people who sit there, too. Spectators see both teams' (unless
+  `bHideSpectatorBeacons`), players without a team none. Monsters have none, nor have the dead.
+- **What hides them** is only the level: a player is seen if a line from the eye to the middle or the head is free, or, nearer than 2000
+  units, to one of the two outer corners (`ArenaDamage::SeesPawn`). `Controller.LineOfSightTo` is the same for scripts.
+- A pawn with `bScriptPostRender` draws its own mark instead (`Pawn.PostRender2D`, at its middle + CollisionHeight): the snowflake
+  over the frozen of Freeze Tag, the arrow over the last in Mutant. So do AVRiL rockets for the gunner of a Cicada.
+
+Not copied: these marks write depth in UT2004, so smoke and sky behind them have holes; and in its own games a driver
+who is killed inside a closed vehicle keeps a triangle with "(0)". Ours lie over the weapon in one's own hands, UT2004's beneath it.
+
+## The HUD, and what the game says
+
+UT2004's own HUD and scoreboard classes draw here, with its fonts and textures, and its message classes say what is written, spoken and
+played: on servers from a mirror of the server's actors (`Docs/UE2Net.md`, "HUDs and scoreboards"), in own games from script objects
+that follow our game (`UArenaScriptHUD`: player, pawn, weapons, vehicle, flags, nodes, objectives, scores; `ArenaMessages`: who hears of
+what). `FArenaScriptCanvas` is their `Canvas`: a widget's size goes by min(width / 640, height / 480), and its texture is filtered half
+a level sharper than its size asks for. Without the packages, and on arenas without a map of UT2004, the HUD is our own.
+
+## Deaths, ends and vehicles
+
+What follows is the same in own games and on servers, except where it says otherwise; servers say more of it themselves
+(`Docs/UE2Net.md`, "Dying, and the end of a match").
+
+- **One's own death**: the view goes down to a pitch of 56000, behind the body by 9 times its radius, stands still for a second and can then be
+  turned. In own games it turns towards the middle of the map first (`PawnDied`), on servers only for gunners. The scoreboard comes after
+  4 s in own games, never by itself on servers. Fire or Jump bring one back; it happens by itself only where the game wants it
+  (`bForceRespawn`, lives, Invasion; `?ForceRespawn=1|0`). Those who are out watch the others, the next one with Fire.
+- **In a vehicle** the camera stays with the wreck until that is gone, and then where it is. Drivers who can be seen fall out of their seat,
+  the others (tank, Raptor) lie where they would have got out. The gunner of a link or ball turret gets away alive. Assault's vehicles throw
+  their crew out before they blow up (`bEjectDriver`), without a kill for anybody.
+- **At the end** everybody stands still, and the winner, the flag's base, the lost core or the objective is seen; Assault's maps have closing
+  scenes of their own (`UArenaViews`).
+- **Getting out** (`ArenaONS::FindExitLocation`): at the first of the class's `ExitPositions` where there is room, from a moving vehicle to the
+  side of its way. Where there is none, one stays in. The view stays as it is, getting in as well as out.
+- **Vehicles are solid** as their boxes are (`ArenaHitBoxes`), the ones that shots meet too; one can stand on most of them and ride along.
+- **Vehicles' cameras** have the distances and heights of their classes; the mouse wheel moves them.
+
+Our own games also take UT2004's values for what counts: speed 1.1 (the match clock runs in real seconds), damage by the kind of weapon and what
+is hit (`VehicleDamageScaling`, who sits in a vehicle, bots at the easy levels), armour that stops what `bArmorStops` says, heads as large as the
+model's, nodes that take 30 s to build, the link gun that mends vehicles, turrets and nodes, Assault's vehicles and turrets as each map sets them
+up (health, locks, points), monsters that move and fight by their classes and come in UT2004's waves. `Docs/GameModes.md` has the modes.
 
 ## Sounds
 
@@ -385,9 +576,31 @@ same slot ends the one before (or is not heard itself after one with `bNoOverrid
 `SoundGroup` plays any of its sounds, a `ProceduralSound` changes the pitch from play to play; both are converted as such.
 The overall level is twice that of UT2004's own settings.
 
-One's own weapon is heard right in the middle, everybody else's from where they are. The sounds between the shots come from
-the weapons' classes too: the rocket launcher's loader, the click half a second after a rifle grenade, the bio rifle charging,
-the empty assault rifle, link guns that find each other, the AVRiL's reloading.
+**In the middle**, at full volume, one hears what the player whom one looks through, or the gun this player sits at, plays with `Attenuate`
+False: shots, reloading and selecting a weapon, jumps and landings; from inside and from behind. All else comes from its place, one's own
+steps and cries as well.
+
+**What hums** (`AmbientSound`: the minigun, the link beam, the shield, the bio rifle's charge, engines, a warhead in flight) goes on without a
+break, one hum for each actor, and begins with the beginning of its sound; out of earshot it runs on unheard (`AArenaAmbientSound`). That of the
+player whom one looks through, and of the gun there, is in the middle. Against a single sound of volume 1 its loudness is SoundVolume / 255 times 0.5, for
+a pawn 0.635 and for a vehicle's gun 1, both times `AmbientSoundScaling`. The minigun only starts when its barrels have come to rest.
+
+The sounds between the shots come from the weapons' classes too: the rocket launcher's loader, the click half a second after a rifle grenade, the
+empty assault rifle, link guns that find each other, the AVRiL's reloading.
+
+**Steps** come from the animations: their events (`AnimNotify_Script`) call `xPawn.PlayFootStep`, which looks at what the player
+walks on (`SurfaceType` of the texture or material, water) and plays one of the eleven kinds. In first person they come from
+the bobbing of the view instead (`UnrealPawn.CheckBob`), and nobody who walks or crouches is heard. On **terrain** a step sounds
+like the layer that covers most of the square, by UT2004's own reckoning, in bytes (`UArenaTerrainFloor`): at each corner the
+first layer has 1, and each further one, of the alpha `a`, takes `w = byte(w * (1 - a))` of those before it, with `a` from 0
+to 255 and not from 0 to 1, so that it wraps around. The largest sum over the four corners wins, the first of equal ones.
+
+**Voices** (jump, dodge, landing, pain, death, coming up for air) are those of the player's species and sex (`xPawnSoundGroup`), chosen
+by its script. One cries out 0.2 s after one's death, or at once when torn to pieces, and at most every 0.35 s when hurt. On a server
+others' voices come from there; the steps of all and one's own jumps and landings are made here. A dead body that strikes something
+faster than 500 units per second makes a sound of its own (`xPawn.KImpact`), at most every half second.
+
+What one picks up sounds as its class says (`Pickup.PickupSound`), in our own games as on servers.
 
 ## The opening
 
@@ -436,6 +649,8 @@ arena.UE2Mark, arena.UE2Sound, arena.UE2Event     a mark, a sound, an event of t
 arena.UE2Flash, arena.UE2Beam, arena.UE2Shield     effects on the guns of test players
 arena.UE2Slow <factor>                       slow motion, for things that last a tenth of a second
 arena.UE2ViewEffects                         the effects on the weapon in the player's hands
+arena.UE2Pref <class> classic|swap|priority <n>     what Settings, Weapons has for a weapon, without saving it
+arena.UE2Game place|look|take|enter|leave|hit|veh|mon|win ...     the player's place, view, weapon, vehicle and fate in own games
 arena.UE2Lights                              which lights shine on the actors nearby
 arena.UE2Order                               the order of the next picture
 arena.UE2Projectors 0|1                      without / with the map's projectors
@@ -452,18 +667,15 @@ be brighter than the picture on the screen, for both clients alike; compare scre
 themselves.
 
 Over 132 maps (mostly 4 views each) the mean difference is 2.4 of 255 per colour channel; half of the views are below
-1.7. What remains is mostly what moves (pickups, particles, scrolling textures), grass and the filtering of textures.
+1.7. What remains is mostly what moves (pickups, particles, scrolling textures) and the filtering of textures.
 
 ## Known differences
 
-- Not there yet: the decoration layers of terrain (grass, ferns), weather, animated decorations other than flags and
-  banners; what vehicles stir up and blow out while they drive (dust under the Manta, dirt from wheels, exhausts, the
-  streamers on the wings of the Raptor) and scrolling tank treads; footsteps and UT2004's own jump and pain sounds.
-- Dead bodies vanish; in UT2004 they dissolve in green sparks first (`xPawn.StartDeRes`).
-- What hums as long as it fires in UT2004 (minigun, link beam, shield, the bio rifle's charge) is a series of short sounds.
-- There is one crosshair for all weapons, the one of the settings; UT2004 has one for each.
-- The HUD leaves out the assault rifle's row of grenades and the list of objectives in Assault.
-- Very small sparks and drops of blood are softer than in UT2004, because UE5's upscaler (TSR) works over several pictures.
+- Not there yet: weather, animated decorations other than flags and banners.
+- Dead bodies cannot be shot around (`xPawn.Dying.TakeDamage`).
+- The glow of the Mutant is missing on servers: its particles sit on the bones of the body (`PTSU_Location`). Own games have one of ours.
+- The big map that UT2004 opens after a death in Onslaught, and the wisp that shows the way to the base, are missing.
+- A body that is shot out of a minigun turret is not pushed back.
 - A see-through part of a gun that hides what lies behind it hides less here: three pipes behind the arc of the
   translocator, the posts behind the windscreen of the minigun turret.
 - Mesh particles that fade out do not write their depth while they do, sprites with `ZWrite` never do.
@@ -473,8 +685,10 @@ Over 132 maps (mostly 4 views each) the mean difference is 2.4 of 255 per colour
 - Static mesh batching in UT2004 (`UseStaticMeshBatching`) now and then shows the back faces of a mesh. That depends
   on the view and is not imitated.
 - UT2004's OpenGL renderer draws the first texture of a mesh with a light map texture (`UV2Texture`) with the wrong
-  coordinates; OpenUT2k4 uses the right ones (BR-DE-ElecFields, DM-Gestalt, DM-Flux2, DM-TokaraForest).
-- UT2004 cuts off what is closer to the camera than 5 to 6 units, OpenUT2k4 what is closer than 2.
+  coordinates; OpenUT2k4 uses the right ones (BR-DE-ElecFields, DM-Gestalt, DM-Flux2, DM-TokaraForest, the sky of ONS-Torlan).
+- Solid surfaces are cut off closer to the camera than in UT2004: at 2 units instead of 5.
+- UT2004 never shows a completely flat mesh that lies exactly in the plane of a BSP surface (a spider's web in
+  DM-1on1-Albatross). OpenUT2k4 does.
 - One material of the stock content needs more layers than a program has; no map uses it.
-- Turrets and vehicles of our own game modes keep numbers of ours where they are part of the balance (health, damage), and
-  assault turrets are seen from behind there.
+- Vehicles of our own game modes drive and shoot by numbers of ours and are not pushed by hits, and turrets and vehicles are only
+  seen from behind there. The manned guns that stand on 14 Onslaught maps (`ONSManualGunPawn`) are only there on servers.

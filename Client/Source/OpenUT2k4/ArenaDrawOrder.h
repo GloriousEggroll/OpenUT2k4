@@ -24,7 +24,8 @@ class UPrimitiveComponent;
  *    tree is walked from back to front. An actor has been passed at the last of its leaves (Actor.Leaves) that is in view.
  *    At every see-through polygon in view the actors passed by then that lie behind its plane are drawn, those with the
  *    farthest middle first, then the polygon. All the others wait for a later one, or for the end.
- * 3. The particles: first the xEmitters whose particles are meshes, wherever they are, then all others. Among each other the
+ * 3. The decorations of the terrains (ArenaDecorations.h), wherever they are.
+ * 4. The particles: first the xEmitters whose particles are meshes, wherever they are, then all others. Among each other the
  *    emitters with the farthest middle (of the box around their particles) come first, and the parts of an Emitter in the order
  *    of its list, sprites and meshes alike. A solid mesh covers the sprites that were drawn before it, even those in front of it:
  *    a splinter is not seen through the fire around it.
@@ -39,7 +40,7 @@ class UPrimitiveComponent;
  * grating. And of a mesh that comes later the solid sections cover what is see-through before them, unless that wrote its depth.
  *
  * On levels with baked light every picture gets this order: UE5 sorts what is see-through by a priority, and the materials of a
- * component can read a number that grows with the order (1 to 63 in the sky, from 64 in the level): custom primitive data 7 is
+ * component can read a number that grows with the order (1 to 63 in the sky, from 64 to 239 in the level): custom primitive data 7 is
  * the kind of surface (EArenaSurfaceKind) + 16 * the number + 0.25 for a skeletal mesh whose solid sections come after see-through
  * ones (if only some do, their materials know it: AfterThrough).
  * What writes depth is drawn into the custom depth, its number is the custom stencil value. Solid surfaces of meshes leave theirs
@@ -52,6 +53,9 @@ class OPENUT2K4_API UArenaDrawOrder : public UWorldSubsystem
 	GENERATED_BODY()
 
 public:
+	/** The numbers of the decorations of terrains. */
+	static constexpr int32 LastInLevel = 239, LastInSky = 63;
+
 	/** Null on levels without baked light, where UE5 sorts alone. */
 	static UArenaDrawOrder* Get(const UObject* WorldContext);
 

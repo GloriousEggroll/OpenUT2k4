@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/CharacterMovementComponent.h"
+#include "ArenaTypes.h"
 #include "ArenaCharacterMovement.generated.h"
 
 /**
@@ -34,6 +35,10 @@ public:
 
 	/** UE2 Pawn.bIsWalking (the walk key): WalkingPct speed, no walking off ledges, jumps use the default JumpZ. */
 	bool bUE2Walking = false;
+	/** Pawn.WalkingPct. */
+	float WalkingPct = ArenaTuning::WalkingPct;
+	/** It gains and loses speed in the air as UE2 has it (PHYS_Flying: a monster of Invasion). */
+	bool bUE2Flying = false;
 	/** UE2 Pawn.bStopAtLedges (set by bot AI): a walking pawn stops at ledges instead of walking off them. */
 	bool bStopAtLedges = false;
 	/**
@@ -63,6 +68,8 @@ public:
 	FVector GetBaseVelocityUE2() const { return BaseVelocity; }
 
 	virtual void TickComponent(float DeltaTime, enum ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
+	/** A frame moves the pawn for no longer than this, in game seconds (0: for as long as the frame lasted). */
+	float MaxMoveTime = 0.f;
 	virtual float GetMaxSpeed() const override;
 	/**
 	 * UE2 APawn::stepUp: a walking pawn that runs into any barrier it cannot walk on (walls, slanted door frames, 47
@@ -83,6 +90,8 @@ public:
 	virtual FVector NewFallVelocity(const FVector& InitialVelocity, const FVector& Gravity, float DeltaTime) const override;
 	/** UE2 processLanded: in a bBounceVelocity volume the pawn bounces off with ZoneVelocity instead of landing. */
 	virtual void ProcessLanded(const FHitResult& Hit, float remainingTime, int32 Iterations) override;
+	/** Pawn.BaseChange, JumpOffPawn: who comes down on somebody's head hurts them by their weight and speed, and hops off. */
+	virtual void JumpOff(AActor* MovementBaseActor) override;
 	/**
 	 * Net play's box collision (Net/UE2NetPlay.h UUE2NetBoxCollision: UE2's pawn against the world is an axis-aligned
 	 * box of half size (R, R, H)): floors are found with that box, and a contact anywhere under its bottom face counts
@@ -121,8 +130,13 @@ private:
 	 */
 	void UpdateTerrainCollision();
 	TArray<TWeakObjectPtr<UPrimitiveComponent>> IgnoredTerrain;
+	/** On a server: a vehicle that has come over us doesn't hold us, what starts inside of it is on its way out. */
+	void UpdateVehicleCollision();
+	TArray<TWeakObjectPtr<UPrimitiveComponent>> IgnoredVehicles;
 
 	FVector BaseVelocity = FVector::ZeroVector;
+	/** The speed it lands with (cm/s). */
+	FVector LandingVelocity = FVector::ZeroVector;
 	TWeakObjectPtr<UPrimitiveComponent> TrackedBase;
 	FVector TrackedBaseLocation = FVector::ZeroVector;
 };

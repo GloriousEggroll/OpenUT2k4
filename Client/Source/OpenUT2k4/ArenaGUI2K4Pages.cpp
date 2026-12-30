@@ -1,6 +1,6 @@
 #include "ArenaGUI2K4Pages.h"
 #include "OpenUT2k4.h"
-#include "ArenaArtHUD.h"
+#include "ArenaCacheRecords.h"
 #include "ArenaContent.h"
 #include "ArenaRuntimeMap.h"
 #include "ArenaDisplay.h"
@@ -13,6 +13,7 @@
 #include "ArenaUserSettings.h"
 #include "UScript/ArenaUScript.h"
 #include "ArenaPlayerSettingsTab.h"
+#include "ArenaWeaponSettingsTab.h"
 #include "ArenaPlayerController.h"
 
 #include "Engine/Engine.h"
@@ -25,83 +26,10 @@
 
 using namespace ArenaGUI2K4;
 using namespace ArenaGUI2K4Pages;
+using namespace ArenaCacheRecords;
 
 namespace ArenaGUI2K4PagesLocal
 {
-	/** Splits a UE2 struct / array text ("(A=1,B="x,y")" or "("a","b")") at top-level commas; quotes are kept. */
-	TArray<FString> SplitTopLevel(const FString& In)
-	{
-		TArray<FString> Out;
-		FString S = In.TrimStartAndEnd();
-		if (S.StartsWith(TEXT("(")) && S.EndsWith(TEXT(")")))
-		{
-			S = S.Mid(1, S.Len() - 2);
-		}
-		FString Cur;
-		bool bQuote = false;
-		int32 Depth = 0;
-		for (const TCHAR C : S)
-		{
-			if (C == TEXT('"')) bQuote = !bQuote;
-			if (!bQuote && C == TEXT('(')) ++Depth;
-			if (!bQuote && C == TEXT(')')) --Depth;
-			if (!bQuote && Depth == 0 && C == TEXT(','))
-			{
-				Out.Add(Cur.TrimStartAndEnd());
-				Cur.Reset();
-				continue;
-			}
-			Cur.AppendChar(C);
-		}
-		if (!Cur.IsEmpty())
-		{
-			Out.Add(Cur.TrimStartAndEnd());
-		}
-		return Out;
-	}
-
-	FString Unquote(const FString& In)
-	{
-		FString S = In.TrimStartAndEnd();
-		if (S.Len() >= 2 && S.StartsWith(TEXT("\"")) && S.EndsWith(TEXT("\"")))
-		{
-			S = S.Mid(1, S.Len() - 2);
-		}
-		return S;
-	}
-
-	/** Key=Value pairs of a UE2 struct text; repeated keys keep the first value. */
-	TMap<FString, FString> ParseStruct(const FString& In)
-	{
-		TMap<FString, FString> M;
-		for (const FString& Part : SplitTopLevel(In))
-		{
-			FString K, V;
-			if (Part.Split(TEXT("="), &K, &V))
-			{
-				K = K.TrimStartAndEnd();
-				if (!M.Contains(K))
-				{
-					M.Add(K, Unquote(V));
-				}
-			}
-		}
-		return M;
-	}
-
-	/** "Pkg.Class.Key" -> Pkg.int [Class] Key */
-	FString LocRef(const FString& Ref, const FString& Fallback)
-	{
-		TArray<FString> P;
-		Ref.ParseIntoArray(P, TEXT("."));
-		FString V;
-		if (P.Num() == 3 && ArenaLocalMessages::Localize(P[0], P[1], P[2], V) && !V.IsEmpty())
-		{
-			return V;
-		}
-		return Fallback;
-	}
-
 	FString InstallSystemDir()
 	{
 		const FString Install = ArenaContent::FindUT2004Install();
@@ -110,7 +38,7 @@ namespace ArenaGUI2K4PagesLocal
 
 	// ---- settings model: our UArenaUserSettings rows in the UT2K4SettingsPage tabs ----
 	enum class EKind : uint8 { Check, Combo, Slider, Spinner, FPSLimit, Name, StatsName, StatsPassword };
-	enum ETab : int32 { TabDisplay, TabAudio, TabPlayer, TabGame, TabInput, TabHUD, TabGraphics, NumTabs };
+	enum ETab : int32 { TabDisplay, TabAudio, TabPlayer, TabGame, TabInput, TabWeapons, TabHUD, TabGraphics, NumTabs };
 
 	struct FRow
 	{
@@ -144,6 +72,7 @@ namespace ArenaGUI2K4PagesLocal
 			else if (S == TEXT("DodgeTapTime")) { R.Tab = TabInput; R.Section = 1; R.Kind = EKind::Spinner; }
 			else if (S == TEXT("WeaponViewShake")) { R.Tab = TabGame; R.Section = 1; R.Kind = EKind::Check; }
 			else if (S == TEXT("PerformanceOverlay")) { R.Tab = TabHUD; R.Section = 0; R.Kind = EKind::Check; }
+			else if (S == TEXT("Foliage"))        { R.Tab = TabGraphics; R.Kind = EKind::Check; R.Order = 1; R.LocSection = TEXT("UT2K4Tab_DetailSettings"); R.LocKey = TEXT("DetailDecoLayers.Caption"); }
 			else if (S.StartsWith(TEXT("HDR")))   { R.Tab = TabDisplay; R.Section = 3; R.Kind = EKind::Spinner; }
 			else if (S == TEXT("Brightness"))     { R.Tab = TabDisplay; R.Section = 0; R.Kind = EKind::Slider; R.Order = 10; R.LocSection = TEXT("UT2K4Tab_DetailSettings"); R.LocKey = TEXT("BrightnessSlider.Caption"); }
 			else if (S == TEXT("RayTracing"))     { R.Tab = TabDisplay; R.Section = 1; R.Kind = EKind::Combo; }
@@ -157,7 +86,6 @@ namespace ArenaGUI2K4PagesLocal
 			else if (S == TEXT("FOV"))            { R.Tab = TabPlayer; R.Section = 1; R.Kind = EKind::Slider; R.LocSection = TEXT("UT2K4Tab_PlayerSettings"); R.LocKey = TEXT("PlayerFOV.Caption"); }
 			else if (S == TEXT("Sensitivity"))    { R.Tab = TabInput; R.Section = 0; R.Kind = EKind::Spinner; R.LocSection = TEXT("UT2K4Tab_IForceSettings"); R.LocKey = TEXT("InputMouseSensitivity.Caption"); }
 			else if (S == TEXT("InvertY"))        { R.Tab = TabInput; R.Section = 0; R.Kind = EKind::Check; R.LocSection = TEXT("UT2K4Tab_IForceSettings"); R.LocKey = TEXT("InputInvertMouse.Caption"); }
-			else if (S == TEXT("Crosshair"))      { R.Tab = TabHUD; R.Section = 0; R.Kind = EKind::Combo; R.Order = 5; }
 			else if (S.StartsWith(TEXT("HUD")))   { R.Tab = TabHUD; R.Section = 0; R.Kind = EKind::Spinner; } // HUD Scale, HUD Width (hud agent)
 			else                                  { R.Tab = TabDisplay; R.Section = 1; R.Kind = EKind::Spinner; }
 			Rows.Add(R);
@@ -245,7 +173,7 @@ namespace ArenaGUI2K4PagesLocal
 		if (S == TEXT("DodgeTapTime")) return TEXT("Maximum time between directional taps");
 		if (S == TEXT("WeaponViewShake")) return TEXT("Allow the weapon to shake the view when firing");
 		if (S == TEXT("PerformanceOverlay")) return TEXT("Show FPS, 1% low, CPU and GPU load, and the game's RAM use");
-		if (S == TEXT("Crosshair")) return TEXT("The crosshair drawn in the middle of the screen");
+		if (S == TEXT("Foliage")) return Loc(TEXT("GUI2K4"), TEXT("UT2K4Tab_DetailSettings"), TEXT("DetailDecoLayers.Hint"), TEXT("Enables grass and other decorative foliage."));
 		if (S == TEXT("WindowMode")) return TEXT("Full screen, borderless or windowed");
 		if (S == TEXT("Resolution")) return TEXT("Screen resolution of the game");
 		if (S.StartsWith(TEXT("HDR"))) return TEXT("High dynamic range output for HDR displays");
@@ -260,7 +188,6 @@ namespace ArenaGUI2K4PagesLocal
 		if (S == TEXT("RayTracing")) return ArenaRayTracing::NumChoices;
 		if (S == TEXT("Upscaler")) return ArenaUpscalerSettings::NumUpscalers;
 		if (S == TEXT("UpscalerQuality")) return ArenaUpscalerSettings::NumQualities;
-		if (S == TEXT("Crosshair")) return ArenaArtHUD::NumCrosshairs();
 		return 0;
 	}
 
@@ -272,7 +199,6 @@ namespace ArenaGUI2K4PagesLocal
 		if (S == TEXT("RayTracing")) return ArenaRayTracing::GetChoiceText(I);
 		if (S == TEXT("Upscaler")) return ArenaUpscalerSettings::GetUpscalerText(I);
 		if (S == TEXT("UpscalerQuality")) return ArenaUpscalerSettings::GetQualityText(I);
-		if (S == TEXT("Crosshair")) return ArenaArtHUD::GetCrosshairName(I);
 		return FString();
 	}
 
@@ -288,7 +214,6 @@ namespace ArenaGUI2K4PagesLocal
 		if (S == TEXT("RayTracing")) return U->RayTracing;
 		if (S == TEXT("Upscaler")) return U->Upscaler;
 		if (S == TEXT("UpscalerQuality")) return U->UpscalerQuality;
-		if (S == TEXT("Crosshair")) return U->Crosshair;
 		return 0;
 	}
 
@@ -312,7 +237,6 @@ namespace ArenaGUI2K4PagesLocal
 		else if (S == TEXT("RayTracing")) { U->RayTracing = I; U->Save(); ArenaRayTracing::Apply(); }
 		else if (S == TEXT("Upscaler")) { U->Upscaler = I; U->Save(); ArenaUpscalerSettings::Apply(); }
 		else if (S == TEXT("UpscalerQuality")) { U->UpscalerQuality = I; U->Save(); ArenaUpscalerSettings::Apply(); }
-		else if (S == TEXT("Crosshair")) { U->Crosshair = I; U->Save(); }
 	}
 
 	bool GetCheck(FName Id)
@@ -324,6 +248,7 @@ namespace ArenaGUI2K4PagesLocal
 		if (S == TEXT("DoubleTapDodge")) return U->bDoubleTapDodge;
 		if (S == TEXT("WeaponViewShake")) return U->bWeaponViewShake;
 		if (S == TEXT("PerformanceOverlay")) return U->bShowPerformanceOverlay;
+		if (S == TEXT("Foliage")) return U->bFoliage;
 		if (S == TEXT("TrackStats")) return U->bTrackStats;
 		if (S == TEXT("FullRayTracing")) return U->FullRayTracing != 0;
 		if (S == TEXT("LowLatency")) return U->LowLatency != 0;
@@ -383,8 +308,8 @@ namespace ArenaGUI2K4PagesLocal
 		else if (S == TEXT("DodgeTapTime")) U->DodgeTapTime = 0.25f;
 		else if (S == TEXT("WeaponViewShake")) U->bWeaponViewShake = true;
 		else if (S == TEXT("PerformanceOverlay")) U->bShowPerformanceOverlay = false;
+		else if (S == TEXT("Foliage")) { if (!U->bFoliage) U->ChangeSetting(R.Id, 1); return; }
 		else if (S == TEXT("FOV")) U->FOV = 100.f;
-		else if (S == TEXT("Crosshair")) U->Crosshair = 0;
 		else if (S == TEXT("Brightness")) U->Brightness = 0.f;
 		else if (S == TEXT("Volume")) { U->Volume = 1.f; U->ApplyAudio(); }
 		else if (S == TEXT("MusicVolume")) U->MusicVolume = 0.6f;
@@ -439,9 +364,8 @@ namespace ArenaGUI2K4PagesLocal
 			{ nullptr, nullptr, TEXT("Mouse and Keyboard"), 0.015f, 0.025f, 0.48f, 0.42f },
 			{ nullptr, nullptr, TEXT("Dodge"), 0.51f, 0.025f, 0.475f, 0.34f } };
 		case TabHUD: return {
-			// GameBK "Options", GameBK1 "Visuals" (UT2K4Tab_HudSettings)
-			{ TEXT("UT2K4Tab_HudSettings"), TEXT("GameBK.Caption"), TEXT("Options"), 0.031797f, 0.057604f, 0.448633f, 0.901485f },
-			{ TEXT("UT2K4Tab_HudSettings"), TEXT("GameBK1.Caption"), TEXT("Visuals"), 0.517578f, 0.060208f, 0.448633f, 0.901485f } };
+			// GameBK "Options" (UT2K4Tab_HudSettings; its "Visuals" have no settings of ours yet)
+			{ TEXT("UT2K4Tab_HudSettings"), TEXT("GameBK.Caption"), TEXT("Options"), 0.031797f, 0.057604f, 0.448633f, 0.901485f } };
 		default: return {};
 		}
 	}
@@ -474,7 +398,7 @@ FTabbedFrame ArenaGUI2K4Pages::TabbedPage(FGUI& G, uint32 Id, const FString& Pag
 	const FRect Header = G.Header(TabCaption.IsEmpty() ? PageCaption : PageCaption + TEXT(" | ") + TabCaption);
 	const FRect Page = G.Page();
 	// PageTabs: WinLeft 0.01, WinWidth 0.98, TabHeight 0.04, docked under the header
-	const FRect TabsR(Page.X + Page.W * 0.01f, Header.B() + G.L(2.f), Page.W * 0.98f, FMath::RoundToFloat(Page.H * 0.04f));
+	const FRect TabsR(Page.X + Page.W * 0.01f, Header.B(), Page.W * 0.98f, Page.H * 0.04f);
 	if (G.Tabs(Id, TabsR, Tabs, Hints, Active))
 	{
 		F.bTabChanged = true;
@@ -483,13 +407,14 @@ FTabbedFrame ArenaGUI2K4Pages::TabbedPage(FGUI& G, uint32 Id, const FString& Pag
 	// ButtonFooter at the bottom (WinHeight 0.04); the tab's hint shows in it for a while after a change
 	const FString FooterText = (G.Time() - TabChangedAt < 4.0 && Hints.IsValidIndex(Active)) ? Hints[Active] : FString();
 	F.Footer = G.Footer(FooterText);
-	F.Panel = FRect(Page.X + Page.W * 0.01f, TabsR.B() + G.L(4.f), Page.W * 0.98f, F.Footer.Y - TabsR.B() - G.L(10.f));
+	// (54.0 to 692.2 of 720 lines)
+	F.Panel = FRect(TabsR.X, TabsR.B() + G.L(0.2f), TabsR.W, Page.H * 0.96f - TabsR.B() + G.L(0.8f));
 	return F;
 }
 
 int32 ArenaGUI2K4Pages::FooterButtons(FGUI& G, const FRect& Footer, const TArray<FString>& Captions, const TArray<FString>& Hints, const TArray<bool>& Enabled)
 {
-	// ButtonFooter: bFixedWidth (longest caption), Padding 0.14, Margin 0.005, Alignment right, bFullHeight.
+	// ButtonFooter: bFixedWidth (longest caption), Padding 0.14, Margin 0.005, Alignment right, bFullHeight, in their TabOrder.
 	// The buttons always stay inside the 4:3 page: when the fixed width does not fit (long captions such as REMOVE
 	// FAVORITE), each button takes its own caption's width (ButtonFooter without bFixedWidth), then the small font,
 	// and as a last resort the widths are scaled down to the page.
@@ -510,14 +435,14 @@ int32 ArenaGUI2K4Pages::FooterButtons(FGUI& G, const FRect& Footer, const TArray
 		float Longest = 0.f;
 		for (const FString& C : Captions)
 		{
-			const float W = G.TextSize(F, C).X * 1.14f + G.L(24.f);
+			const float W = G.TextSize(F, C).X * 1.14f;
 			Widths.Add(W);
 			Longest = FMath::Max(Longest, W);
 		}
 		float Total = 0.f;
 		for (float& W : Widths)
 		{
-			W = bFixed ? FMath::Max(Longest, Page.W * 0.12f) : FMath::Max(W, Page.W * 0.08f);
+			W = bFixed ? Longest : W;
 			Total += W;
 		}
 		return Total;
@@ -620,7 +545,7 @@ void FSettingsPage::DrawBindings(FGUI& G)
 		Item.Cells = { ActionLabel(Definition), KeyLabel(Binding.Primary), KeyLabel(Binding.Secondary) };
 	}
 	const TArray<FListColumn> Columns = {
-		{0.52f, EAlign::Left}, {0.24f, EAlign::Left}, {0.24f, EAlign::Left} };
+		{0.42f, EAlign::Left}, {0.3f, EAlign::Left}, {0.28f, EAlign::Left} };
 	bool bActivate = false;
 	if (G.List(FGUI::Id(TEXT("BindingActions")), List, Rows, SelectedBinding, bActivate, TEXT("Choose an action to edit."),
 		TEXT("UT2SmallFont"), false, &Columns))
@@ -646,9 +571,9 @@ void FSettingsPage::DrawBindings(FGUI& G)
 		}
 	}
 
-	const int32 Clicked = FooterButtons(G, Footer, { TEXT("BACK"), TEXT("RESET BINDINGS") },
-		{ TEXT("Return to Input settings"), TEXT("Restore default keyboard and mouse controls") }, { !bCapturing, !bCapturing });
-	if (Clicked == 1)
+	const int32 Clicked = FooterButtons(G, Footer, { TEXT("RESET BINDINGS"), TEXT("BACK") },
+		{ TEXT("Restore default keyboard and mouse controls"), TEXT("Return to Input settings") }, { !bCapturing, !bCapturing });
+	if (Clicked == 0)
 	{
 		Settings->ResetKeyboardBindings();
 		BindingMessage = TEXT("Default bindings restored.");
@@ -657,7 +582,7 @@ void FSettingsPage::DrawBindings(FGUI& G)
 			Player->RefreshKeyboardBindings();
 		}
 	}
-	if (Clicked == 0 || (!bCapturing && G.BackPressed()))
+	if (Clicked == 1 || (!bCapturing && G.BackPressed()))
 	{
 		bBindingsOpen = false;
 		BindingSlot = INDEX_NONE;
@@ -674,7 +599,12 @@ bool FSettingsPage::Draw(FGUI& G)
 		return false;
 	}
 	static const TArray<FRow> AllRows = BuildRows();
-	// tabs that have rows (UT2K4SettingsPage.PanelCaption: Display, Audio, Player, Game, Input, Weapons, HUD)
+	if (G.Time() - DrawnAt > 0.5)
+	{
+		ArenaWeaponSettingsTab::Open(); // (the page wasn't there before)
+	}
+	DrawnAt = G.Time();
+	// tabs that have rows (UT2K4SettingsPage.PanelCaption: Display, Audio, Player, Game, Input, Weapons, HUD), and the weapons
 	struct FTabDef { int32 Tab; int32 LocIndex; const TCHAR* Fallback; const TCHAR* HintFallback; };
 	static const FTabDef TabDefs[] = {
 		{ TabDisplay, 0, TEXT("Display"), TEXT("Display, lighting and upscaling options") },
@@ -682,14 +612,15 @@ bool FSettingsPage::Draw(FGUI& G)
 		{ TabPlayer, 2, TEXT("Player"), TEXT("Your name and view") },
 		{ TabGame, 3, TEXT("Game"), TEXT("Gameplay and stats options") },
 		{ TabInput, 4, TEXT("Input"), TEXT("Mouse, keyboard and dodge options") },
-		{ TabHUD, 6, TEXT("HUD"), TEXT("Crosshair") },
+		{ TabWeapons, 5, TEXT("Weapons"), TEXT("Weapon priorities, fire modes and crosshairs") },
+		{ TabHUD, 6, TEXT("HUD"), TEXT("Size of the HUD") },
 		{ TabGraphics, INDEX_NONE, TEXT("Graphics"), TEXT("Texture, lighting, shadow, mesh and effects detail") },
 	};
 	TArray<int32> TabIds;
 	TArray<FString> Captions, Hints;
 	for (const FTabDef& T : TabDefs)
 	{
-		if (AllRows.ContainsByPredicate([&T](const FRow& R) { return R.Tab == T.Tab; }))
+		if (T.Tab == TabWeapons || AllRows.ContainsByPredicate([&T](const FRow& R) { return R.Tab == T.Tab; }))
 		{
 			TabIds.Add(T.Tab);
 			Captions.Add(T.LocIndex == INDEX_NONE ? FString(T.Fallback)
@@ -718,6 +649,10 @@ bool FSettingsPage::Draw(FGUI& G)
 	if (TabId == TabPlayer)
 	{
 		ArenaPlayerSettingsTab::Draw(G, Frame.Panel);
+	}
+	else if (TabId == TabWeapons)
+	{
+		ArenaWeaponSettingsTab::Draw(G, Frame.Panel);
 	}
 
 	// section backgrounds, then the rows each section manages (AutoPosition: stacked from the top of the client area)
@@ -852,7 +787,7 @@ bool FSettingsPage::Draw(FGUI& G)
 		case EKind::Spinner:
 		default:
 		{
-			const int32 Dir = G.Spinner(Id, Box, Label, U->GetSettingValueText(R.Id), HintText, 0.5f);
+			const int32 Dir = G.Spinner(Id, Box, Label, U->GetSettingValueText(R.Id), HintText, R.Id == TEXT("Resolution") ? 0.36f : 0.5f); // ("Desktop 3072x1728")
 			if (Dir != 0)
 			{
 				U->ChangeSetting(R.Id, Dir);
@@ -919,32 +854,23 @@ bool FSettingsPage::Draw(FGUI& G)
 		const FBox2f Shot(FVector2f(230.f, 0.f), FVector2f(900.f, 1024.f));
 		G.Image(TEXT("2K4Menus.MainMenu.Char01"), C.Inset(G.L(8.f), G.L(8.f), G.L(8.f), G.L(8.f)), EImgStyle::Justified, FLinearColor::White, &Shot);
 	}
-	if (TabId == TabHUD && Clients.IsValidIndex(1))
-	{
-		// crosshair preview in "Visuals"
-		const FRect C = Clients[1];
-		const float Size = FMath::Min(C.W, C.H) * 0.35f;
-		G.Draw().Rect(C.X + (C.W - Size * 1.6f) * 0.5f, C.Y + (C.H - Size * 1.6f) * 0.3f, Size * 1.6f, Size * 1.6f, FLinearColor(0.f, 0.f, 0.f, 0.45f));
-		if (!ArenaArtHUD::DrawCrosshair(G.Draw(), U->Crosshair, C.X + C.W * 0.5f, C.Y + (C.H - Size * 1.6f) * 0.3f + Size * 0.8f, Size,
-			FLinearColor(0.9f, 1.f, 0.95f, 1.f), false))
-		{
-			const float CX = C.X + C.W * 0.5f, CY = C.Y + (C.H - Size * 1.6f) * 0.3f + Size * 0.8f;
-			G.Draw().Rect(CX - Size * 0.4f, CY - 1.f, Size * 0.8f, 2.f, FLinearColor::White);
-			G.Draw().Rect(CX - 1.f, CY - Size * 0.4f, 2.f, Size * 0.8f, FLinearColor::White);
-		}
-	}
-
-	// footer: BACK, DEFAULTS (UT2K4Settings_Footer)
+	// footer: DEFAULTS, BACK (UT2K4Settings_Footer)
 	const TArray<FString> Btns = {
-		Loc(TEXT("GUI2K4"), TEXT("UT2K4Settings_Footer"), TEXT("BackB.Caption"), TEXT("BACK")),
-		Loc(TEXT("GUI2K4"), TEXT("UT2K4Settings_Footer"), TEXT("DefaultB.Caption"), TEXT("DEFAULTS")) };
-	const TArray<FString> BtnHints = { TEXT("Return to the previous menu"), TEXT("Reset the settings of this tab to their default values") };
+		Loc(TEXT("GUI2K4"), TEXT("UT2K4Settings_Footer"), TEXT("DefaultB.Caption"), TEXT("DEFAULTS")),
+		Loc(TEXT("GUI2K4"), TEXT("UT2K4Settings_Footer"), TEXT("BackB.Caption"), TEXT("BACK")) };
+	const TArray<FString> BtnHints = {
+		Loc(TEXT("GUI2K4"), TEXT("UT2K4Settings_Footer"), TEXT("DefaultB.Hint"), TEXT("Reset all settings on this page to their default values")),
+		Loc(TEXT("GUI2K4"), TEXT("UT2K4Settings_Footer"), TEXT("BackB.Hint"), TEXT("Return to the previous menu")) };
 	const int32 Clicked = FooterButtons(G, Frame.Footer, Btns, BtnHints, {});
-	if (Clicked == 1)
+	if (Clicked == 0)
 	{
 		if (TabId == TabPlayer)
 		{
 			ArenaPlayerSettingsTab::ResetDefaults();
+		}
+		else if (TabId == TabWeapons)
+		{
+			ArenaWeaponSettingsTab::ResetDefaults();
 		}
 		for (const FRow& R : AllRows)
 		{
@@ -954,7 +880,7 @@ bool FSettingsPage::Draw(FGUI& G)
 			}
 		}
 	}
-	if (Clicked == 0 || (G.BackPressed() && !bPlayerModal))
+	if (Clicked == 1 || (G.BackPressed() && !bPlayerModal))
 	{
 		U->Save();
 		return true;
@@ -1067,9 +993,8 @@ const TArray<FMutatorInfo>& ArenaGUI2K4Pages::GetMutators()
 	}
 	bBuilt = true;
 	const FString System = InstallSystemDir();
-	// the content cache's copies first (ArenaConvScripts: <cache>/scripts/System; ArenaConvLocalization: <cache>/localization)
+	// the content cache's copies first (ArenaConvScripts: <cache>/scripts/System)
 	const FString CacheScripts = ArenaContent::GetCacheDir() / TEXT("scripts") / TEXT("System");
-	const FString CacheLoc = ArenaContent::GetCacheDir() / TEXT("localization");
 	TSet<FString> Seen;
 	auto PackageExists = [&System, &CacheScripts](const FString& Pkg)
 	{
@@ -1120,18 +1045,6 @@ const TArray<FMutatorInfo>& ArenaGUI2K4Pages::GetMutators()
 		if (ArenaLocalMessages::Localize(Pkg, Name, TEXT("Description"), V) && !V.IsEmpty()) M.Description = V;
 		List.Add(M);
 	};
-	auto ScanUcl = [&](const FString& File)
-	{
-		TArray<FString> Lines;
-		FFileHelper::LoadFileToStringArray(Lines, *File);
-		for (const FString& L : Lines)
-		{
-			if (L.StartsWith(TEXT("Mutator=")))
-			{
-				AddRecord(ParseStruct(L.Mid(8)));
-			}
-		}
-	};
 	auto ScanInt = [&](const FString& File)
 	{
 		TArray<FString> Lines;
@@ -1148,28 +1061,14 @@ const TArray<FMutatorInfo>& ArenaGUI2K4Pages::GetMutators()
 			}
 		}
 	};
+	for (const FRecord& R : ArenaCacheRecords::Read(TEXT("Mutator")))
 	{
-		TArray<FString> Files;
-		FString UclDir = CacheLoc;
-		IFileManager::Get().FindFiles(Files, *(UclDir / TEXT("*.ucl")), true, false);
-		if (Files.Num() == 0 && !System.IsEmpty())
-		{
-			UclDir = System;
-			IFileManager::Get().FindFiles(Files, *(UclDir / TEXT("*.ucl")), true, false);
-		}
-		Files.Sort();
-		for (const FString& F : Files)
-		{
-			ScanUcl(UclDir / F);
-		}
+		AddRecord(R);
 	}
 	const FString UC = ArenaContent::GetUserContentDir();
 	if (!UC.IsEmpty() && IFileManager::Get().DirectoryExists(*UC))
 	{
 		TArray<FString> Files;
-		IFileManager::Get().FindFilesRecursive(Files, *UC, TEXT("*.ucl"), true, false);
-		for (const FString& F : Files) ScanUcl(F);
-		Files.Reset();
 		IFileManager::Get().FindFilesRecursive(Files, *UC, TEXT("*.int"), true, false);
 		for (const FString& F : Files) ScanInt(F);
 	}
@@ -1263,6 +1162,26 @@ TArray<TPair<FString, FString>> FAutomation::Tick(FGUI& G, double Now, UWorld* W
 			{
 				G.InjectClick(FCString::Atof(*X), FCString::Atof(*Y));
 			}
+		}
+		else if (C.Name == TEXT("Mouse"))
+		{
+			FString X, Y;
+			if (C.Value.Split(TEXT(","), &X, &Y))
+			{
+				G.InjectMouse(FCString::Atof(*X), FCString::Atof(*Y));
+			}
+		}
+		else if (C.Name == TEXT("Down") || C.Name == TEXT("Up"))
+		{
+			FGUI::InjectButton(C.Name == TEXT("Down"));
+		}
+		else if (C.Name == TEXT("WeaponYaw"))
+		{
+			ArenaWeaponSettingsTab::HoldAt(FCString::Atof(*C.Value));
+		}
+		else if (C.Name == TEXT("Weapon"))
+		{
+			ArenaWeaponSettingsTab::Select(FCString::Atoi(*C.Value));
 		}
 		else if (C.Name == TEXT("Type"))
 		{

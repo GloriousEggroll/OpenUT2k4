@@ -1,5 +1,7 @@
 // In-game chat: the UT2004 typing line, Say / TeamSay routing and chat lines (see ArenaChat.h).
 #include "ArenaChat.h"
+#include "ArenaCharacter.h"
+#include "ArenaMessages.h"
 #include "ArenaGameState.h"
 #include "ArenaPlayerController.h"
 #include "ArenaPlayerState.h"
@@ -118,6 +120,19 @@ namespace ArenaChatLocal
 		S.SinkHolder.Reset();
 	}
 
+	/** PlayerController.Typing: one who writes stands there with a hand at his ear. */
+	void TellTyping(const AArenaPlayerController* PC, bool bTyping)
+	{
+		if (AArenaCharacter* Body = PC ? Cast<AArenaCharacter>(PC->GetPawn()) : nullptr)
+		{
+			Body->bIsTyping = bTyping;
+		}
+		if (FUE2NetPlay* Net = FUE2NetPlay::Get())
+		{
+			Net->SetTyping(bTyping);
+		}
+	}
+
 	/** GameInfo.StripColor: removes the colour codes (chr(27) and three colour bytes). */
 	FString StripColor(const FString& In)
 	{
@@ -227,6 +242,13 @@ void ArenaChat::ShowChat(AArenaPlayerController* PC, const APlayerState* From, c
 	{
 		return;
 	}
+	if (ArenaMessages::IsUsed(PC->GetWorld()))
+	{
+		using ArenaMessages::FValue;
+		ArenaMessages::Call(PC->GetWorld(), ArenaMessages::FTo::One(PC), TEXT("TeamMessage"),
+			{ FValue::Actor(From), FValue::Text(Text), FValue::Name(bTeam ? TEXT("TeamSay") : TEXT("Say")) });
+		return;
+	}
 	// HudBase.Message: 'Say' -> SayMessagePlus "Name: text", 'TeamSay' -> TeamSayMessagePlus "Name(location): text";
 	// console colours SayMessagePlus.GetConsoleColor (DrawColor yellow, RedTeamColor / BlueTeamColor for team
 	// members) and TeamSayMessagePlus.DrawColor (light green), as the 3374 client shows them
@@ -327,6 +349,7 @@ void ArenaChat::OpenTyping(AArenaPlayerController* PC, bool bTeam)
 	S.TypedStrPos = S.TypedStr.Len();
 	S.HistoryCur = S.History.Num();
 	S.bIgnoreChars = true;
+	TellTyping(PC, true);
 	// keys held when the line opens would stay down for the game (their release goes to the typing line)
 	PC->FlushPressedKeys();
 	AddSink();
@@ -342,6 +365,7 @@ void ArenaChat::CloseTyping()
 	S.bTyping = false;
 	S.TypedStr.Reset();
 	S.TypedStrPos = 0;
+	TellTyping(S.PC.Get(), false);
 	RemoveSink();
 }
 
@@ -350,12 +374,11 @@ bool ArenaChat::IsTyping()
 	return State().bTyping;
 }
 
-FString ArenaChat::GetPrompt()
+FString ArenaChat::GetTyped(int32& OutPos)
 {
 	const FState& S = State();
-	// HUD.DrawTypingPrompt: "(>" @ Left(Text, Pos) $ chr(4) $ (Pos < Len ? Mid(Text, Pos) : "_"); chr(4) has no glyph
-	const int32 Pos = FMath::Clamp(S.TypedStrPos, 0, S.TypedStr.Len());
-	return TEXT("(> ") + S.TypedStr.Left(Pos) + (Pos < S.TypedStr.Len() ? S.TypedStr.Mid(Pos) : FString(TEXT("_")));
+	OutPos = FMath::Clamp(S.TypedStrPos, 0, S.TypedStr.Len());
+	return S.TypedStr;
 }
 
 void ArenaChat::HandleChar(TCHAR Char)
@@ -383,16 +406,7 @@ bool ArenaChat::HandleKey(const FKey& Key)
 	S.bIgnoreChars = false;
 	if (Key == EKeys::Escape)
 	{
-		if (!S.TypedStr.IsEmpty())
-		{
-			S.TypedStr.Reset();
-			S.TypedStrPos = 0;
-			S.HistoryCur = S.History.Num();
-		}
-		else
-		{
-			CloseTyping();
-		}
+		CloseTyping(); // (Console.Typing.KeyEvent clears the line when the key goes down, and closes the empty one when it comes up)
 	}
 	else if (Key == EKeys::Enter || Key == EKeys::Gamepad_FaceButton_Bottom)
 	{
@@ -401,7 +415,10 @@ bool ArenaChat::HandleKey(const FKey& Key)
 		CloseTyping();
 		if (!Line.IsEmpty())
 		{
-			S.History.Add(Line);
+			if (S.History.IsEmpty() || S.History.Last() != Line)
+			{
+				S.History.Add(Line);
+			}
 			if (S.History.Num() > HistorySize)
 			{
 				S.History.RemoveAt(0);
@@ -430,7 +447,8 @@ bool ArenaChat::HandleKey(const FKey& Key)
 	{
 		if (S.History.Num() > 0)
 		{
-			S.HistoryCur = Key == EKeys::Up ? FMath::Max(0, S.HistoryCur - 1) : FMath::Min(S.History.Num(), S.HistoryCur + 1);
+			// (after the oldest line comes the empty one again)
+			S.HistoryCur = (S.HistoryCur + (Key == EKeys::Up ? S.History.Num() : 1)) % (S.History.Num() + 1);
 			S.TypedStr = S.History.IsValidIndex(S.HistoryCur) ? S.History[S.HistoryCur] : FString();
 			S.TypedStrPos = S.TypedStr.Len();
 		}

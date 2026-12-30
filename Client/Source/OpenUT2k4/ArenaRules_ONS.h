@@ -25,6 +25,7 @@ public:
 	// ---- identity ----
 	virtual bool IsTeamGame() const override { return true; }
 	virtual float GetKillAdrenaline() const override { return 2.f; }
+	virtual bool HasAdrenaline() const override { return false; }
 	virtual int32 GetDefaultGoalScore() const override { return 3; }
 	virtual int32 GetDefaultNumBots() const override { return 9; }
 	virtual int32 GetDefaultTimeLimit() const override { return 20; }
@@ -70,8 +71,17 @@ public:
 	// ---- network events (from the node actors, server) ----
 	void NotifyConstructionStarted(AArenaONS_PowerNode* Node, AController* By);
 	void NotifyNodeBuilt(AArenaONS_PowerNode* Node, AController* By);
-	void NotifyNodeDestroyed(AArenaONS_PowerNode* Node, int32 OldTeam, AController* By);
+	/** bCounts: it was more than touched. */
+	void NotifyNodeDestroyed(AArenaONS_PowerNode* Node, int32 OldTeam, AController* By, bool bCounts);
+	/** Someone has mended a node by that share of all its health (ONSPlayerReplicationInfo.AddHealBonus). */
+	void NotifyHealed(AController* By, float Share);
 	void NotifyCoreDamaged(AArenaONS_PowerNode* Core, float Damage, AController* By);
+	/** ONSOnslaughtMessage: about a node (a second one follows for the blue team), or to a single player. */
+	void Tell(int32 Switch, const AArenaONS_PowerNode* Node = nullptr, const AController* By = nullptr) const;
+	void TellOne(int32 Switch, const AController* Player) const;
+	/** A node or core that has lost health: what the message says goes by how much is left. */
+	void TellAttacked(const AArenaONS_PowerNode& Node) const;
+	virtual void AnnounceNextRound(int32 Seconds) const override;
 	void NotifyCoreDestroyed(AArenaONS_PowerNode* Core, AController* By);
 	/** Recompute attackable / buildable flags of every node. */
 	void RefreshNetwork();
@@ -89,8 +99,11 @@ public:
 	// ---- queries ----
 	const TArray<TObjectPtr<AArenaONS_PowerNode>>& GetNodes() const { return Nodes; }
 	AArenaONS_PowerNode* GetCore(int32 Team) const;
+	virtual const AActor* GetEndFocus(int32 WinTeam, const APlayerState* WinPlayer) const override;
 	bool IsNodeAttackableBy(const AArenaONS_PowerNode* Node, int32 Team) const;
 	bool IsNodeBuildableBy(const AArenaONS_PowerNode* Node, int32 Team) const;
+	/** Whether a node or core beside it gives the team its power: a finished one that isn't cut off from its core. */
+	static bool IsPoweredBy(const AArenaONS_PowerNode& Node, int32 Team);
 	/** Hops from the node to the nearest node not owned by Team (0 = the node itself is not owned). */
 	int32 GetFrontDistance(const AArenaONS_PowerNode* Node, int32 Team) const;
 
@@ -116,6 +129,8 @@ protected:
 		TOptional<FTransform> MapPlace;
 		/** Its own SoundVolume and SoundRadius, if it has any. */
 		float HumVolume = -1.f, HumRadius = -1.f;
+		/** Its own DamageCapacity and ConstructionTime, if it has any. */
+		float Capacity = 0.f, Seconds = 0.f;
 		bool bCore = false;
 		int32 Team = -1;
 	};
@@ -135,6 +150,12 @@ protected:
 	void ComputeNodePoints();
 	void SpawnFactories();
 	void ResetNetwork();
+	/** Everybody who took some of its health gets that share of the points (GameObjective.ShareScore). */
+	static void SharePoints(const AArenaONS_PowerNode& Node, float Points);
+	/** PendingHealBonus. */
+	TMap<TWeakObjectPtr<class AArenaPlayerState>, float> HealBonus;
+	/** Each second of the overtime. */
+	void DrainCores();
 	void UpdateStatus();
 	void ProcessVehicleEntries();
 	void TickBotSiege();
@@ -174,6 +195,7 @@ protected:
 	TMap<TWeakObjectPtr<AArenaBotController>, float> SiegeBots;
 	float NextStatusTime = 0.f;
 	float NextNetworkLog = 0.f;
+	float NextDrainTime = 0.f;
 	float NextDebugViewTime = 0.f;
 	TWeakObjectPtr<AActor> DebugViewTarget;
 	bool bCoreDestroyedThisRound = false;

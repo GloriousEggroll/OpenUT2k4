@@ -57,4 +57,6 @@ namespace ArenaHits
 	/** Actor.SurfaceType (ESurfaceTypes), which an actor of the map has as a tag when it isn't the default. */
 	OPENUT2K4_API void SetSurface(AActor& Actor, int32 Surface);
 	OPENUT2K4_API int32 GetSurface(const AActor* Actor);
+	/** Material.SurfaceType of what a line has hit there (its query must have asked for the index of the face); 0 for whatever has none. */
+	OPENUT2K4_API int32 GetSurfaceAt(const FHitResult& Hit);
 }

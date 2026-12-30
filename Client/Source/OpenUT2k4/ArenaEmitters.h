@@ -4,6 +4,7 @@
 #include "Components/PrimitiveComponent.h"
 #include "GameFramework/Actor.h"
 #include "ArenaMaterialAnim.h"
+#include "ArenaSounds.h"
 #include "ArenaUE2World.h"
 #include "ArenaEmitters.generated.h"
 
@@ -89,6 +90,12 @@ struct OPENUT2K4_API FArenaParticleParams
 	ESpace Space = ESpace::Independent;
 	ETurn Turn = ETurn::None;
 	EAim Aim = EAim::None;
+	/**
+	 * UseSkeletalLocationAs PTSU_SpawnOffset: each particle starts on one of the bones of what the emitter shows with (SetSkeleton), any of
+	 * the part of their list that RelativeBoneIndexRange says, and is on its own from then on.
+	 */
+	bool bOnBones = false;
+	FVector2D BoneRange = FVector2D(0.0, 1.0);
 	FString TexturePath;
 	FString MeshPath;
 
@@ -313,6 +320,8 @@ struct FArenaParticle
 	FVector Velocity = FVector::ZeroVector;
 	/** How it really moved last (cm per second), with VelocityScale and the way around its centre. */
 	FVector Way = FVector::ZeroVector;
+	/** Where it was drawn last (world). */
+	TOptional<FVector3f> Drawn;
 	FVector VelocityLoss = FVector::ZeroVector;
 	FVector Acceleration = FVector::ZeroVector;
 	/** Radians per second about each axis, and the point it circles. */
@@ -397,6 +406,8 @@ public:
 		/** The same of the frame that follows, which already shows with this share. */
 		FVector4f NextUV = FVector4f(0.f, 1.f, 1.f, 0.f);
 		float Next = 0.f;
+		/** How far it came since the last frame; not set: it is new. */
+		TOptional<FVector3f> Step = FVector3f::ZeroVector;
 	};
 
 	/** A beam. */
@@ -519,6 +530,9 @@ public:
 	void ChangeEmitter(int32 Index, const FArenaParticleParams& Params);
 	/** Script switches an emitter off or on while it plays (ParticleEmitter.Disabled). */
 	void SetEmitterDisabled(int32 Index, bool bDisabled);
+	/** ParticleEmitter.AllParticlesDead: nothing new starts, and none is left. Then it stands still until script says that this is not so. */
+	bool IsEmitterDead(int32 Index) const { return Emitters.IsValidIndex(Index) && Emitters[Index].bFinished; }
+	void WakeEmitter(int32 Index) { if (Emitters.IsValidIndex(Index)) { Emitters[Index].bFinished = false; } }
 	bool HasMeshParticles() const { return MeshParticleComps.Num() > 0; }
 	int32 NumLiveParticles() const;
 	/** Its emitters' state in words (arena.UE2Emitters). */
@@ -534,6 +548,8 @@ public:
 	/** ParticleEmitter.Trigger and Reset: of one of its emitters ("Switches" at the top of ArenaEmitters.cpp). */
 	void TriggerEmitter(int32 Index);
 	void ResetEmitter(int32 Index);
+	/** TrailEmitter.ResetTrail: what its particles have drawn so far is gone, they go on from where they are. */
+	void ResetTrail(int32 Index);
 	/** xEmitter.mStartParticles set at run time: that many more particles start now, as far as there is room for them. */
 	void Burst(int32 Num);
 	/** xEmitter.mRegenPause set at run time: no new particles for now. */
@@ -571,6 +587,9 @@ public:
 	void SetEnd(const FVector& InEnd) { EndPlace = InEnd; }
 	/** xEmitter.mRegenRange set at run time: particles per second. */
 	void SetRate(double PerSecond);
+	/** ParticleEmitter.SkeletalMeshActor: on whose bones the particles of one of its emitters start, if they do. */
+	bool StartsOnBones(int32 Index) const { return Emitters.IsValidIndex(Index) && Emitters[Index].P.bOnBones; }
+	void SetSkeleton(int32 Index, const USkeletalMeshComponent* Mesh) { if (Emitters.IsValidIndex(Index)) { Emitters[Index].Skeleton = Mesh; } }
 	/** How fast the one it belongs to is (Actor.Owner), for those whose particles start with a share of that. */
 	void SetOwnerVelocity(const FVector& Velocity) { OwnerVelocity = Velocity; }
 	/** Emitter.SpawnParticle: so many new particles of each of its emitters now, or of one of them (ParticleEmitter.SpawnParticle). */
@@ -638,6 +657,8 @@ protected:
 		/** The mesh its particles start on (MeshSpawning): places (cm) and normals, and which one is next. */
 		TSharedPtr<const TArray<TPair<FVector3f, FVector3f>>> MeshPoints;
 		int32 NextMeshPoint = 0;
+		/** On whose bones they start (bOnBones). */
+		TWeakObjectPtr<const USkeletalMeshComponent> Skeleton;
 		/** How many of its particles took their start from another emitter's. */
 		uint32 Followed = 0;
 		/** What is due of the next particle. */
@@ -755,6 +776,7 @@ protected:
 	/** Where a ribbon's particle is, with the emitter at Place. */
 	FVector GetTrailHead(const FEmitterState& E, const FArenaParticle& Pt, const FVector& Place) const;
 	/** Lays the points that are due, and takes away the old ones. False: nothing of it is left to see, nor will there be. */
+	void BeginTrail(const FEmitterState& E, FArenaParticle& Pt, const FVector& Place);
 	bool LayTrail(const FEmitterState& E, FArenaParticle& Pt);
 	void DrawTrail(const FEmitterState& E, const FArenaParticle& Pt, TArray<UArenaParticleComponent::FDrawTrail>& Trails, FBox& Bounds) const;
 	/** Draws the particles of a sprite emitter with its texture. */
@@ -788,7 +810,7 @@ public:
 	UPROPERTY(VisibleAnywhere, Category = UE2) TObjectPtr<USoundBase> AmbientSound;
 	/** UE2 units: audible radius = 25 * (SoundRadius + 1) UE2 units. */
 	UPROPERTY(VisibleAnywhere, Category = UE2) float SoundRadius = 64.f;
-	/** 0..255 (128 = full UE2 ambient volume). */
+	/** 0..255 (ArenaSounds::LoopVolume). */
 	UPROPERTY(VisibleAnywhere, Category = UE2) uint8 SoundVolume = 128;
 	/** 64 = normal pitch. */
 	UPROPERTY(VisibleAnywhere, Category = UE2) uint8 SoundPitch = 64;
@@ -796,33 +818,31 @@ public:
 
 	/** Configure and start (Sound may be null: nothing plays). */
 	void Setup(USoundBase* Sound, float InRadius, uint8 InVolume, uint8 InPitch, float Gain = 1.f);
-	/** Actor.AmbientSound, SoundRadius, SoundVolume and SoundPitch of an actor. */
-	struct FHum
-	{
-		FString Sound;
-		float Radius = 64.f;
-		uint8 Volume = 128;
-		uint8 Pitch = 64;
-		/** ONSWeapon.AmbientSoundScaling. */
-		float Gain = 1.f;
-
-		bool operator==(const FHum& Other) const { return Sound == Other.Sound && Radius == Other.Radius && Volume == Other.Volume && Pitch == Other.Pitch && Gain == Other.Gain; }
-	};
+	using FHum = ArenaSounds::FHum;
 	/** What an actor hums from now on, where that component is. Hum: the sound it has, or gets. */
 	static void Play(TWeakObjectPtr<AArenaAmbientSound>& Hum, USceneComponent& At, const FHum& Now);
 	virtual void InitFromUE2(const FArenaUE2ActorDesc& Desc) override;
 	virtual FName GetUE2Tag() const override { return Tag; }
 	/** A wall that comes between it and the listener, and the end of what it is attached to. */
 	virtual void Tick(float DeltaSeconds) override;
+	virtual void EndPlay(const EEndPlayReason::Type Reason) override;
 
 private:
 	FHum Playing;
 	bool bHum = false;
+	/** It is heard in the middle, as loud as it can be: it is that of the one we look through (ArenaSounds.h). */
+	bool bOurs = false;
+	bool IsOurs() const;
 	/** What is between it and the listener, and where it is itself (ArenaSounds.h). */
 	bool bBehindWall = false;
 	bool bInGround = false;
 	/** ONSWeapon.AmbientSoundScaling. */
 	float Scaling = 1.f;
+	/** Until then (UWorld::GetAudioTimeSeconds) ArenaSounds knows how far it has run. */
+	double LoopTime = 0.0;
 
 	void UpdateLoudness();
+	void RunLoop();
+	/** Lets it be heard from now on, from where in its sample it is. */
+	void Begin();
 };

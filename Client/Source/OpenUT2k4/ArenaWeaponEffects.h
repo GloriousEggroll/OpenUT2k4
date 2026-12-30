@@ -53,12 +53,25 @@ namespace ArenaWeaponEffects
 		bool bFirstModes = false;
 		/** FireSound, if a shot of it plays that (empty: it hums, or has none), and what a link gun plays instead while others are linked to it. */
 		FString Sound, LinkedSound;
+		/**
+		 * What its owner hums meanwhile (Pawn.AmbientSound), and how loud (SoundVolume): a minigun that shoots, and while its barrels only turn; a link
+		 * gun's beam with 0 to 3 others that feed it; a shield that charges, or is up.
+		 */
+		TArray<FString> Hums;
+		FString Winding;
+		uint8 HumVolume = 0;
+		/** MinigunFire.WindUpTime: so long its barrels take to their full speed, and back. */
+		float WindUp = 0.f;
 		/** TransientSoundVolume, TransientSoundRadius: those of WeaponFire. */
 		float SoundVolume = 0.5f, SoundRadius = 400.f;
 		/** A shot is followed by the sound of the gun that charges again (SniperFire.PlayFiring). */
 		bool bCharges = false;
 		/** bFireOnRelease: the gun cannot be put down while its button is held. */
 		bool bOnRelease = false;
+		/** bModeExclusive: while it is firing the other mode doesn't start, and that shoots after this one's reload. */
+		bool bExclusive = true;
+		/** So long before the end of its reload it can be started, and so long after that it shoots (a minigun winds up). */
+		float PreFireTime = 0.f;
 		int32 AmmoPerFire = 1;
 
 		bool IsA(const TCHAR* Class) const { return Chain.Contains(FName(Class)); }
@@ -74,6 +87,8 @@ namespace ArenaWeaponEffects
 		bool bLit[2] = { false, false };
 		/** A mod's that has a ThirdPersonEffects of its own: that shows the rest where it runs (Net/UE2NetScriptHUD). */
 		bool bOwnCode = false;
+		/** It is held as a big gun, and which of its modes shoot so fast that the body shakes all the time (xWeaponAttachment.bHeavy, bRapidFire, bAltRapidFire). */
+		bool bHeavy = false, bRapid[2] = { false, false };
 
 		bool IsA(const TCHAR* Name) const { return Chain.Contains(FName(Name)); }
 	};

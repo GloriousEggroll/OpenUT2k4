@@ -180,6 +180,13 @@ FUE2 U;
 # UE2's picture ends at 1 after each thing that is drawn: ten flames over each other are as bright as one that is white, and the
 # smoke before them darkens that. So the scene of such a level has a format that ends at 1, too (UArenaBakedLightSubsystem).
 
+# True where UE2 cuts away what is too near: its near plane is 5 units away (measured), ours nearer, for the weapon in the hand. Solid
+# surfaces don't look at it: nobody comes that near to them, but players walk through grass. (An orthographic view has w = 1.)
+# (The flag: what the node IsFirstPerson asks for, which the code of UE5's custom outputs can't use.)
+UE2_TOO_NEAR = """(Parameters.ScreenPosition.w > 1.5 && Parameters.ScreenPosition.w < 10.0
+	&& (GetPrimitiveData(Parameters).Flags & PRIMITIVE_SCENE_DATA_FLAG_IS_FIRST_PERSON) == 0u)"""
+
+
 def before_dof(mat):
     mat.set_editor_property("translucency_pass", unreal.MaterialTranslucencyPass.MTP_BEFORE_DOF)
 
@@ -468,7 +475,85 @@ return float4(Color.rgb, Color.a * saturate((Depth - Range.x) * Range.y));""", 4
                    ("SkyRange", ue2_global(mat, "SkyFogRange", x - 300, y + 500), "")] + particle, x, y)
 
 
-def ue2_covered(mat, x, y, particles=False):
+# The decorations of a terrain (grass, bushes, stones; ArenaDecorations.cpp) and the order in which UT2004 draws them. Pins:
+# "Grown", "Own", "Blade" are what their vertices tell (ue2_decoration; the place of the piece on the terrain, texture coordinate 2;
+# the number of the blade among those of all layers of all terrains, vertex alpha), "R", "Grid" and "B" floats 8 to 19 of the custom
+# primitive data (FArenaDecorationsProxy::Describe), which each layer has for itself in each sector:
+#   R: distances where the layer begins to fade and where it is gone; how its pieces are ordered (0 as listed: quad by quad, 1 far
+#      ones first, 2 near ones first) + 4 * its first blade + 1024 * the number of its blades; 1 / how much larger it is drawn (in
+#      the sky)
+#   Grid: the terrain's first corner and the size of its sectors
+#   B: how many bits of the order are for the blade + 8 * the first blade on this terrain + 1024 * the number of those; quads along a
+#      sector; order 0: how many quads away from a fragment its piece can stand, else the distance one step of "Piece" is; what the
+#      table is about: its first column + 128 * its first row + 16384 * the number of its columns
+# "Before0" to "Before3" (floats 20 to 35) are that table: a bit for each sector, row by row, 24 in each number: 1 if it was drawn
+# before this one. (UE2 sorts them by the middles of their boxes. One with a cliff can come before others that are farther away.)
+UE2_GROWN = """const uint Mode = uint(R.z + 0.5) & 3u, First = uint(R.z + 0.5) >> 2 & 255u, Num = uint(R.z + 0.5) >> 10;
+const uint BladeBits = uint(B.x + 0.5) & 7u, PieceMask = (1024u >> BladeBits) - 1u, OwnBlade = uint(Blade * 255.0 + 0.5);
+const float Middle = float((PieceMask + 1u) >> 1), Span = 2.0 * B.z + 1.0;
+const float3 Here = Pix * R.w, Place = Grown.xyz * R.w; // (from the camera: this fragment, and its piece)
+const float2 Quad = Grid.zw / B.y, OwnQuad = floor((Own - Grid.xy) / Quad), Sector = floor(OwnQuad / B.y);
+const uint Parity = uint(abs(Sector.x + Sector.y) + 0.5) & 1u;
+const uint OwnDepth = (asuint(Parameters.SvPosition.z) >> 15) - 1u;
+"""
+
+
+def ue2_decoration(mat, x, y):
+    """The place of a decoration's piece from the camera (xyz) and the light of the suns on it (w), from texture coordinates 2 and 3
+    of its vertices: float4."""
+    at, rest = (expr(mat, unreal.MaterialExpressionTextureCoordinate, x - 1100, y + 100 * i, coordinate_index=2 + i) for i in range(2))
+    place = expr(mat, unreal.MaterialExpressionTransformPosition, x - 700, y,
+                 transform_source_type=unreal.MaterialPositionTransformSource.TRANSFORMPOSSOURCE_LOCAL,
+                 transform_type=unreal.MaterialPositionTransformSource.TRANSFORMPOSSOURCE_TRANSLATED_WORLD)
+    link(custom(mat, "UE2 place", "return float3(At, Rest.x);", 3, [("At", at, ""), ("Rest", rest, "")], x - 900, y), place)
+    vertex = custom(mat, "UE2 decoration", "return float4(Place, Rest.y);", 4, [("Rest", rest, ""), ("Place", place, "")], x - 400, y)
+    interpolated = expr(mat, unreal.MaterialExpressionVertexInterpolator, x, y)
+    link(vertex, interpolated)
+    return interpolated
+
+
+def ue2_grown_pins(mat, grown, x, y):
+    """The pins of UE2_GROWN."""
+    return [("Grown", grown, ""), ("Own", expr(mat, unreal.MaterialExpressionTextureCoordinate, x, y, coordinate_index=2), ""),
+            ("Blade", expr(mat, unreal.MaterialExpressionVertexColor, x, y + 100), "A"),
+            ("Pix", expr(mat, unreal.MaterialExpressionWorldPosition, x, y + 200,
+                         world_position_shader_offset=unreal.WorldPositionIncludedOffsets.WPT_CAMERA_RELATIVE_NO_OFFSETS), "")] + [
+        (name, ue2_data(mat, 2 + i, x, y + 300 + 100 * i), "RGBA") for i, name in enumerate(("R", "Grid", "B"))]
+
+
+def build_decoration_cover(name, layered):
+    """What the decorations of terrains cover: the pass that draws the custom depth uses this material for them. UT2004 draws them
+    one after the other, and what one of them has written its depth for hides what comes later behind it, however transparent it is
+    there; what came earlier shows through. So the depth tells when it was written: below its highest 8 bits (of the mantissa)
+    are 11 for the order, the last 4 are lost in the calculation. The order: 1 bit that differs between neighbouring sectors, the
+    piece (how much farther away it is than the fragment, or how many quads beside it), the blade. See ue2_covered."""
+    mat = get_or_create_material(name, UT2004_MATERIAL_DIR)
+    mat.set_editor_property("blend_mode", unreal.BlendMode.BLEND_MASKED)
+    mat.set_editor_property("shading_model", unreal.MaterialShadingModel.MSM_UNLIT)
+    mat.set_editor_property("two_sided", True)
+    mat.set_editor_property("opacity_mask_clip_value", 0.5)
+    # (the other mode multiplies the offset by the cosine between the ray and the view)
+    mat.set_editor_property("pixel_depth_offset_mode", unreal.PixelDepthOffsetMode.PDOM_LEGACY)
+    # (Python can't reach the pin "Pixel Depth Offset" of the material itself)
+    mat.set_editor_property("use_material_attributes", True)
+    out = expr(mat, unreal.MaterialExpressionMakeMaterialAttributes, 0, 400)
+    set_usages(mat)
+    tex, grown, _, program = ue2_decoration_program(mat, layered)
+    pins = ue2_grown_pins(mat, grown, -900, 1300)
+    link(custom(mat, "UE2 alpha test", """const float Fade = saturate((R.y - length(Grown.xyz) * R.w) / max(R.y - R.x, 0.01));
+return Parameters.ScreenPosition.w * R.w > 10.0 && (MaskRef <= 0.0 || lerp(T.a, P.a, Baked) * Fade >= MaskRef) ? 1.0 : 0.0;""", 1,
+                [("T", tex, ""), ("P", program, ""), ("Baked", ue2_global(mat, "Baked", -700, 1000), ""), ("Grown", grown, ""), pins[4],
+                 ("MaskRef", scalar_param(mat, "MaskRef", 0.0, -700, 600), "")], -300, 300), out, "OpacityMask")
+    link(custom(mat, "UE2 depth and order", UE2_GROWN + """const float Farther = Parameters.SvPosition.z / asfloat(OwnDepth << 15 | 0x4000u);
+const float2 Beside = clamp(OwnQuad - floor((Own + Here.xy * Farther - Place.xy - Grid.xy) / Quad) + B.z, 0.0, 2.0 * B.z);
+const float Piece = Mode == 0u ? Beside.y * Span + Beside.x : floor((length(Place) - length(Here) * Farther) / B.z + 0.5) + Middle;
+const uint Order = Parity << 10 | uint(clamp(Piece, 0.0, float(PieceMask))) << BladeBits | OwnBlade;
+return Parameters.ScreenPosition.z / asfloat(OwnDepth << 15 | Order << 4 | 8u) - Parameters.ScreenPosition.w;""", 1, pins, -300, 500), out, "PixelDepthOffset")
+    to_prop(out, unreal.MaterialProperty.MP_MATERIAL_ATTRIBUTES)
+    finish_material(mat)
+
+
+def ue2_covered(mat, x, y, particles=False, grown=None):
     """1 where UE2 does not draw a see-through surface, because something that was drawn before is in front of it, or something
     that was drawn after it has covered it again.
 
@@ -477,7 +562,9 @@ def ue2_covered(mat, x, y, particles=False):
     are looked at. What is solid tells in the G-buffer whether it is BSP (specular) and else its number (metallic): it covers
     those with lower numbers in front of it, unless they wrote their depth. Particles come last, but for those on a bone, which
     have the number of what carries them. Solid mesh particles have the numbers from 240, the others 256 + how many of these
-    were drawn before them."""
+    were drawn before them. The decorations of terrains have the last number of the level and of the sky (239, 63) and are in every
+    pixel where they cover something. grown: this is one of them (ue2_grown_pins), the depth tells which others came before it
+    (build_decoration_cover). What is too near is not drawn either (UE2_TOO_NEAR)."""
     pair = custom(mat, "UE2 other pixel", """const float2 At = GetViewportUV(Parameters);
 return At + float2((uint(Parameters.SvPosition.x) & 1u) != 0u ? -1.0 : 1.0, 0.0) * View.ViewSizeAndInvSize.zw;""", 2, [], x - 600, y)
     depth, stencil, depth2, stencil2 = (scene_texture(mat, which, x - 300, y + 100 * i) for i, which in enumerate(
@@ -498,11 +585,64 @@ return At + float2((uint(Parameters.SvPosition.x) & 1u) != 0u ? -1.0 : 1.0, 0.0)
         code = """uint Own = %s;
 if (Own == 0u) Own = %s == 5u ? 64u : 256u;
 """ % (ue2_order("P"), ue2_kind("P"))
+    if grown:
+        # ("Own" is another pin there; the last four: which sectors were drawn before this one)
+        pins += grown + [("Before%d" % i, ue2_data(mat, 5 + i, x - 300, y + 1700 + 100 * i), "RGBA") for i in range(4)]
+        code = code.replace("Own", "Number0") + """#if !SCENE_TEXTURES_DISABLED
+const uint Stored = asuint(SceneTexturesStruct.CustomDepthTexture.Load(int3(Parameters.SvPosition.xy, 0)).r), Nearest = uint(StencilA.r + 0.5);
+""" + UE2_GROWN + """if ((Nearest == 239u || Nearest == 63u) && Stored >> 15 > OwnDepth)
+{
+	// (another decoration is nearer: was it there before?)
+	const uint Order = Stored >> 4 & 2047u, Blade0 = Order & ((1u << BladeBits) - 1u);
+	const float Piece0 = float(Order >> BladeBits & PieceMask), Farther = Parameters.SvPosition.z / asfloat((Stored >> 15) << 15 | 0x4000u);
+	const float2 There = (Own + Here.xy * Farther - Place.xy - Grid.xy) / Grid.zw, In = frac(There); // (on the terrain, in sectors)
+	float2 Sector0 = floor(There);
+	if ((uint(abs(Sector0.x + Sector0.y) + 0.5) & 1u) != Order >> 10)
+	{
+		// (it leans across the border of its own)
+		const float2 Border = (0.5 - abs(In - 0.5)) * abs(Grid.zw);
+		Sector0 += Border.x < Border.y ? float2(In.x < 0.5 ? -1.0 : 1.0, 0.0) : float2(0.0, In.y < 0.5 ? -1.0 : 1.0);
+	}
+	const uint Ground = uint(B.x + 0.5) >> 3 & 127u, Table = uint(B.w + 0.5), Columns = Table >> 14;
+	// (nobody knows which triangle of the same blade came first: what is nearer covers it, but not itself)
+	const bool Later = Blade0 < OwnBlade || Blade0 == OwnBlade && Stored >> 15 > OwnDepth + 1u;
+	bool Hidden;
+	if (Blade0 < Ground || Blade0 >= Ground + (uint(B.x + 0.5) >> 10)) Hidden = Blade0 < Ground; // (on another terrain)
+	else if (any(Sector0 != Sector))
+	{
+		const float2 Cell = Sector0 - float2(Table & 127u, Table >> 7 & 127u);
+		const uint Bit = uint(max(Cell.y * float(Columns) + Cell.x, 0.0) + 0.5);
+		Hidden = all(Cell >= 0.0) && Cell.x < float(Columns) && Bit < 384u
+			&& (uint(float4x4(Before0, Before1, Before2, Before3)[Bit / 96u][Bit / 24u & 3u]) >> Bit % 24u & 1u) != 0u;
+	}
+	else if (Blade0 < First || Blade0 >= First + Num) Hidden = Blade0 < First; // (another layer)
+	else if (Mode == 0u)
+	{
+		const float2 Quads = floor((Own + Here.xy * Farther - Place.xy - Grid.xy) / Quad) + float2(fmod(Piece0, Span), floor(Piece0 / Span)) - B.z - OwnQuad;
+		Hidden = Quads.y != 0.0 ? Quads.y < 0.0 : Quads.x != 0.0 ? Quads.x < 0.0 : Later;
+	}
+	else
+	{
+		const float Behind = length(Here) * Farther + (Piece0 - Middle) * B.z - length(Place);
+		Hidden = abs(Behind) < 0.75 * B.z ? Later : (Behind > 0.0) == (Mode == 1u);
+	}
+	if (Hidden) return 1.0;
+}
+#endif
+"""
+    code = ("if (%s) return 1.0;\n" % ("Parameters.ScreenPosition.w * R.w < 10.0" if grown else UE2_TOO_NEAR)) + code
     code += """if (Baked < 0.5) return 0.0;
 for (uint i = 0u; i < 2u; ++i)
 {
 	const uint Before = uint((i == 0u ? StencilA.r : StencilB.r) + 0.5);
-	if (Before > 0u && Before < Own && (i == 0u ? NearestA.r : NearestB.r) < Depth * 0.99999 - 0.1) return 1.0;
+	const bool Grown = Before == 239u || Before == 63u;
+	if (Before > 0u && (Grown ? Before <= Own && i == 0u : Before < Own) && (i == 0u ? NearestA.r : NearestB.r) < Depth * 0.99999 - 0.1) return 1.0;
+}
+""" if not grown else """if (Baked < 0.5) return 0.0;
+for (uint i = 0u; i < 2u; ++i)
+{
+	const uint Before = uint((i == 0u ? StencilA.r : StencilB.r) + 0.5);
+	if (Before > 0u && Before < Number0 && Before != 63u && (i == 0u ? NearestA.r : NearestB.r) < Depth * 0.99999 - 0.1) return 1.0;
 }
 """
     if particles and mat.get_name().startswith("M_ArenaParticle"):
@@ -516,9 +656,9 @@ if (Splinter >= 240u && Splinter + 16u >= Own) return 1.0;
 	// (the level itself, kinds 1 and 3, comes before all others; 5: the sky)
 	const float Code = %s, Surface = Code > 7.5 ? Code - 8.0 : Code;
 	const uint Solid = uint(Number.r * 255.0 + 0.5);
-	if (Code > -0.5 && Code < 15.5 && Surface != 1.0 && Surface != 3.0 && (Solid > 0u || Surface == 5.0 ? Solid : uint(SolidOrder + 0.5)) > Own) return 1.0;
+	if (Code > -0.5 && Code < 15.5 && Surface != 1.0 && Surface != 3.0 && (Solid > 0u || Surface == 5.0 ? Solid : uint(SolidOrder + 0.5)) > %s) return 1.0;
 }
-""" % ue2_stored_kind("Kind.r")
+""" % (ue2_stored_kind("Kind.r"), "Number0" if grown else "Own")
     return custom(mat, "UE2 covered", code + "return 0.0;", 1, pins, x, y)
 
 
@@ -551,6 +691,10 @@ def ue2_dual_output(mat, code, pins, opacity=None):
     link(expr(mat, unreal.MaterialExpressionConstant, -100, 650, r=1.0), out, "SurfaceCoverage")
 
 
+# (STEREO_MOTION_VECTORS: only the shaders that write velocities know the word; what covers a pixel doesn't matter there)
+UE2_CLIP_COVERED = "#ifndef STEREO_MOTION_VECTORS\nclip(0.5 - Covered);\n#endif\n"
+
+
 def ue2_modulate_output(mat, code, pins, opacity=None):
     """Multiplies the scene with "F", which code defines, up to 2 like FB_Modulate ("Classic": the linear factor without baked
     light). A target that ends at 1 lets no factor above 1 blend into it, so what F has above 1 is added: that share of the solid
@@ -564,7 +708,7 @@ def ue2_additive_output(mat, code, pins, fogged=True):
     """An additive, unlit effect. code defines "Classic" (linear) and "S" (gamma values), which UE2 adds with FB_Translucent:
     S + scene * (1 - S), or if code sets Weight to -1 plainly: S + scene. UE2 does not fog light coronas (fogged=False), and
     nothing covers them."""
-    opacity = custom(mat, "UE2 not covered", "clip(0.5 - Covered);\nreturn 0.5;", 1, [("Covered", ue2_covered(mat, -700, 1700, True), "")], -300, 150) if fogged else None
+    opacity = custom(mat, "UE2 not covered", UE2_CLIP_COVERED + "return 0.5;", 1, [("Covered", ue2_covered(mat, -700, 1700, True), "")], -300, 150) if fogged else None
     ue2_dual_output(mat, UE2_GAMMA + "float Weight = 1.0;\n" + code + ("\nS *= 1.0 - Fog.a;" if fogged else "") + """
 float3 Add = lerp(Classic, S, Baked);
 float3 Mul = Weight < 0.0 ? 1.0 : 1.0 - S * Baked;""",
@@ -577,7 +721,7 @@ def ue2_translucent_output(mat, code, pins):
     and "S" (gamma values), and may set Premultiplied to 1 (S + scene * (1 - opacity))."""
     mat.set_editor_property("blend_mode", unreal.BlendMode.BLEND_ALPHA_COMPOSITE)
     before_dof(mat)
-    out = custom(mat, "UE2 blend", UE2_GAMMA + "clip(0.5 - Covered);\nfloat Premultiplied = 0.0;\n" + code + """
+    out = custom(mat, "UE2 blend", UE2_GAMMA + UE2_CLIP_COVERED + "float Premultiplied = 0.0;\n" + code + """
 float a = saturate(Classic.a);
 S = Premultiplied > 0.5 ? S * (1.0 - Fog.a) : lerp(S, Fog.rgb, Fog.a) * a;
 return float4(lerp(Classic.rgb * a, S, Baked), a);""", 4,
@@ -1373,9 +1517,27 @@ def build_audio():
 # Masters for UT2004 content (our own material graphs, no UT2004 data)
 # =============================================================================
 
+def ue2_small_particles(mat, share):
+    """TSR works over several frames and smears what is small on the screen and moves. ArenaEmitters marks such particles (share: UV 2,
+    whose y is 1), and once more where they were a frame ago (y is 2, those show nothing): where the velocities of translucent things
+    are written they say that they come from far outside the picture, so TSR has nothing older for these pixels. What is not to be
+    drawn shrinks to a point at the eye."""
+    mat.set_editor_property("output_translucent_velocity", True)
+    mat.set_editor_property("always_evaluate_world_position_offset", True)
+    switch = expr(mat, unreal.MaterialExpressionPreviousFrameSwitch, -500, 2000)
+    for pin, offset, y in (("Current Frame", "Share.y > 0.5 ? float3(0, 0, 0) : -GetTranslatedWorldPosition(Parameters)", 1900),
+                           ("Previous Frame", "ResolvedView.ViewRight * (-20.0 * max(dot(GetTranslatedWorldPosition(Parameters), "
+                                              "ResolvedView.ViewForward), 1.0))", 2100)):
+        link(custom(mat, "UE2 small, " + pin.lower(), "#ifdef STEREO_MOTION_VECTORS\nreturn %s;\n#else\n"
+                    "return Share.y < 1.5 ? float3(0, 0, 0) : -GetTranslatedWorldPosition(Parameters);\n#endif" % offset,
+                    3, [("Share", share, "")], -800, y), switch, pin)
+    to_prop(switch, unreal.MaterialProperty.MP_WORLD_POSITION_OFFSET)
+
+
 def build_particle_material(name, blend, on_top=False, two_sided=True):
     """UE2 particle material for Source/OpenUT2k4/ArenaEmitters.* (sprites and, with two_sided False, meshes), unlit: S = texture
-    "Base" (UV 0) x vertex colour x "Tint". With "Frames" 1 the picture at UV 1 fades in, UV 2 x is its share.
+    "Base" (UV 0) x vertex colour x "Tint". With "Frames" 1 the picture at UV 1 fades in, UV 2 x is its share; UV 2 y: see
+    ue2_small_particles.
 
     "add": S + scene, with "Screen" 1 (PTDS_Brighten) and on_top (light coronas: drawn over everything but the own weapon, their
     visibility is traced) S + scene x (1 - S), with "ByAlpha" 1 (STY_Additive) S x the texture's alpha + scene. "alpha": alpha = that of the
@@ -1397,6 +1559,10 @@ def build_particle_material(name, blend, on_top=False, two_sided=True):
     vc = expr(mat, unreal.MaterialExpressionVertexColor, -1400, 300)
     pins = [("First", texture_param(mat, "Base", -1400, 0, coordinate(0, 0)), "RGBA"), ("Colour", vc, ""), ("Alpha", vc, "A"),
             ("Tint", vec_param(mat, "Tint", (1.0, 1.0, 1.0, 1.0), -1400, 500), "RGBA"), ue2_srgb(mat, -1400, 650)]
+    mat.set_editor_property("output_translucent_velocity", False)
+    mat.set_editor_property("always_evaluate_world_position_offset", False)
+    if two_sided and not on_top:
+        ue2_small_particles(mat, coordinate(2, 2000))
     if not on_top:
         pins += [("Following", texture_param(mat, "Base", -1400, 150, coordinate(1, 150)), "RGBA"), ("Share", coordinate(2, 300), ""),
                  ("Frames", scalar_param(mat, "Frames", 0.0, -1400, 450), "")]
@@ -1409,9 +1575,9 @@ def build_particle_material(name, blend, on_top=False, two_sided=True):
         code = UE2_GAMMA + source + "float3 F = %s;\nfloat3 Classic = U.L(saturate(F));\n" % (
             "2.0 * lerp(0.5, lerp(Tone.rgb, TexG, Tone.a), 1.0 - Fog.a)" if blend == "mod" else "1.0 - S * Tone.a * (1.0 - Fog.a)")
         if blend == "mod":
-            ue2_modulate_output(mat, code, pins, custom(mat, "UE2 not covered", "clip(0.5 - Covered);\nreturn 0.5;", 1, [covered], -300, 150))
+            ue2_modulate_output(mat, code, pins, custom(mat, "UE2 not covered", UE2_CLIP_COVERED + "return 0.5;", 1, [covered], -300, 150))
         else:
-            to_prop(custom(mat, "UE2 darken", code + "clip(0.5 - Covered);\nreturn lerp(Classic, F, Baked);", 3, pins + [covered], -800, 0),
+            to_prop(custom(mat, "UE2 darken", code + UE2_CLIP_COVERED + "return lerp(Classic, F, Baked);", 3, pins + [covered], -800, 0),
                     unreal.MaterialProperty.MP_EMISSIVE_COLOR)
     else:
         pins.append(("Intensity", scalar_param(mat, "Intensity", 1.0, -1400, 750), ""))
@@ -1665,7 +1831,32 @@ for (int i = 0; i < 8; ++i)
     return program
 
 
-def build_ut2004_master(name, blend, two_sided, layered):
+def ue2_base_uv(mat):
+    """The texture coordinates of the texture "Base"."""
+    # "BaseUV" 1: the texture uses the mesh's second UV set (the second texture of a UE2 actor), 2: one corner everywhere
+    return ue2_uv(mat, custom(mat, "UE2 UV set", "return BaseUV > 1.5 ? 0.0 : BaseUV > 0.5 ? TC1 : TC;", 2,
+                            [("BaseUV", scalar_param(mat, "BaseUV", 0.0, -2600, -100), ""),
+                             ("TC", expr(mat, unreal.MaterialExpressionTextureCoordinate, -2600, 0), ""),
+                             ("TC1", expr(mat, unreal.MaterialExpressionTextureCoordinate, -2600, 100, coordinate_index=1), "")], -2350, 0))
+
+
+def ue2_decoration_light(mat, grown, x, y):
+    """The light of the suns on a decoration (the colour of the terrain comes on top)."""
+    return custom(mat, "UE2 light", "return float4(Grown.www, 1.0);", 4, [("Grown", grown, "")], x, y)
+
+
+def ue2_decoration_program(mat, layered):
+    """The texture of a decoration, what its vertices tell (ue2_decoration), its light, and its colour and alpha."""
+    uv = ue2_base_uv(mat)
+    tex, _ = ue2_texture(mat, uv, -700, 0, split=True)
+    grown = ue2_decoration(mat, -1100, 1300)
+    light = ue2_decoration_light(mat, grown, -900, 900)
+    one = expr(mat, unreal.MaterialExpressionConstant, -900, 1700, r=1.0)
+    program = ue2_program(mat, tex, light, ue2_detail(mat, uv, -900, -900), -800, 2500, alpha=one, unlit=scalar_param(mat, "UnlitSurface", 0.0, -900, 300)) if layered else tex
+    return tex, grown, light, program
+
+
+def build_ut2004_master(name, blend, two_sided, layered, decoration=False):
     """A UE2 material: one texture with UE2 modifiers, or with layered several (ue2_program), UE2 light (ue2_light) and fog,
     and the parameters the runtime content provider sets (Source/OpenUT2k4/ArenaRuntimeMaterials.cpp). blend: "opaque",
     "masked" (alpha up to "MaskRef" is cut out, like in "translucent" and "additive"), "translucent" (alpha blending; scalar
@@ -1678,12 +1869,14 @@ def build_ut2004_master(name, blend, two_sided, layered):
     on baked levels UE2's "UnlitSurface" and "GlowAlpha" (full brightness where the texture's alpha is set) apply. "SeqLit" 1: the
     next item of a MaterialSequence is lit while it fades in (inside a Shader; UE2 does not light it on a bare surface).
     "ParticleColor": the colour of a mesh particle, 2 x is multiplied with the finished material, and its alpha.
-    "WritesDepth" 1: a see-through material that covers what UE2 draws after it (ue2_covered)."""
+    "WritesDepth" 1: a see-through material that covers what UE2 draws after it (ue2_covered).
+    decoration: on what grows or lies on a terrain ("translucent": UE2 blends all of it, ue2_decoration); what it covers has a
+    material of its own (build_decoration_cover)."""
     mat = get_or_create_material(name, UT2004_MATERIAL_DIR)
     modes = {"opaque": unreal.BlendMode.BLEND_OPAQUE, "masked": unreal.BlendMode.BLEND_MASKED,
              "translucent": unreal.BlendMode.BLEND_ALPHA_COMPOSITE, "additive": unreal.BlendMode.BLEND_TRANSLUCENT,
              "modulate": unreal.BlendMode.BLEND_MODULATE}
-    lit = blend in ("opaque", "masked", "translucent")
+    lit = blend in ("opaque", "masked", "translucent") and not decoration
     mat.set_editor_property("blend_mode", modes[blend])
     if blend not in ("opaque", "masked"):
         before_dof(mat)
@@ -1693,33 +1886,34 @@ def build_ut2004_master(name, blend, two_sided, layered):
     if blend == "masked":
         mat.set_editor_property("opacity_mask_clip_value", 0.5)
     elif blend != "opaque":
-        # (into the custom depth all of it is drawn, however transparent, see ue2_covered)
-        mat.set_editor_property("allow_translucent_custom_depth_writes", True)
+        # (into the custom depth all of it is drawn, however transparent, see ue2_covered; decorations have build_decoration_cover)
+        mat.set_editor_property("allow_translucent_custom_depth_writes", not decoration)
         mat.set_editor_property("opacity_mask_clip_value", 0.0)
     set_usages(mat)
 
-    # "BaseUV" 1: the texture uses the mesh's second UV set (the second texture of a UE2 actor), 2: one corner everywhere
-    uv = ue2_uv(mat, custom(mat, "UE2 UV set", "return BaseUV > 1.5 ? 0.0 : BaseUV > 0.5 ? TC1 : TC;", 2,
-                            [("BaseUV", scalar_param(mat, "BaseUV", 0.0, -2600, -100), ""),
-                             ("TC", expr(mat, unreal.MaterialExpressionTextureCoordinate, -2600, 0), ""),
-                             ("TC1", expr(mat, unreal.MaterialExpressionTextureCoordinate, -2600, 100, coordinate_index=1), "")], -2350, 0))
+    uv = ue2_base_uv(mat)
     tex, following = ue2_texture(mat, uv, -700, 0, split=True)
     detail = ue2_detail(mat, uv, -900, -900)
-    light = ue2_light(mat, -900, 900)
+    grown = ue2_decoration(mat, -1100, 1300) if decoration else None
+    light = ue2_decoration_light(mat, grown, -900, 900) if decoration else ue2_light(mat, -900, 900)
     unlit = scalar_param(mat, "UnlitSurface", 0.0, -900, 300)
+    vertex_alpha = expr(mat, unreal.MaterialExpressionConstant, -900, 1700, r=1.0) if decoration else ue2_vertex_alpha(mat, -900, 1700)
     program = tex
     if layered:
         full = custom(mat, "UE2 light or unlit", "return float4(lerp(Light.rgb, 1.0, UnlitSurface), Light.a);", 4,
                       [("Light", light, ""), ("UnlitSurface", unlit, "")], -800, 900)
         full_bright = custom(mat, "UE2 unlit", "return max(UnlitSurface, P0.x > 1.5 && P0.x < 2.5 ? 1.0 : 0.0);", 1,
                              [("UnlitSurface", unlit, ""), ("P0", ue2_data(mat, 0, -1100, 1800), "RGBA")], -900, 1800)
-        program = ue2_program(mat, tex, full, detail, -800, 2500, alpha=ue2_vertex_alpha(mat, -900, 1700), unlit=full_bright,
+        program = ue2_program(mat, tex, full, detail, -800, 2500, alpha=vertex_alpha, unlit=full_bright,
                               behind=blend == "additive")
     else:
         # (the texture's own alpha, multiplied by the light's where there is light)
         program = custom(mat, "UE2 texture alpha", "return float4(T.rgb, T.a * lerp(VA, 1.0, saturate(UnlitSurface)));", 4,
-                         [("T", tex, ""), ("VA", ue2_vertex_alpha(mat, -900, 1700), ""), ("UnlitSurface", unlit, "")], -800, 900)
-    particle = ("ParticleColor", vec_param(mat, "ParticleColor", (0.5, 0.5, 0.5, 1.0), -700, 2000), "RGBA")
+                         [("T", tex, ""), ("VA", vertex_alpha, ""), ("UnlitSurface", unlit, "")], -800, 900)
+    # (the colour of a decoration is that of the terrain below it)
+    particle = ("ParticleColor", custom(mat, "UE2 terrain colour", "return float4(Ground, saturate((R.y - length(Grown.xyz) * R.w) / max(R.y - R.x, 0.01)));", 4, [
+        ("Ground", expr(mat, unreal.MaterialExpressionVertexColor, -900, 2000), ""), ("Grown", grown, ""), ("R", ue2_data(mat, 2, -900, 2100), "RGBA")],
+        -700, 2000), "") if decoration else ("ParticleColor", vec_param(mat, "ParticleColor", (0.5, 0.5, 0.5, 1.0), -700, 2000), "RGBA")
     pins = [("T", tex, ""), ("P", program, ""), ("Light", light, ""), ("UnlitSurface", unlit, ""),
             ("GlowAlpha", scalar_param(mat, "GlowAlpha", 0.0, -700, 420), ""), ("Fog", ue2_fog(mat, -700, 1900), ""), particle]
     # S: UE2's colour before fog and blending, Alpha: its alpha
@@ -1730,10 +1924,10 @@ def build_ut2004_master(name, blend, two_sided, layered):
     if not layered:
         pins += [("Next", following, ""), ("Detail", detail, "")]
     if blend not in ("opaque", "masked"):
-        pins += [("Covered", ue2_covered(mat, -700, 2400), ""), ("WritesDepth", scalar_param(mat, "WritesDepth", 0.0, -700, 2300), "")]
+        pins += [("Covered", ue2_covered(mat, -700, 2400, grown=ue2_grown_pins(mat, grown, -1300, 2400) if decoration else None), ""), ("WritesDepth", scalar_param(mat, "WritesDepth", 0.0, -700, 2300), "")]
     # (the pass that draws the custom depth is the one without scene textures; what is clearly see-through leaves every second
     # pixel to what lies behind it, ue2_covered)
-    not_covered = """#if SCENE_TEXTURES_DISABLED
+    not_covered = "clip(0.5 - Covered);\n" if decoration else """#if SCENE_TEXTURES_DISABLED
 clip(WritesDepth - 0.5);
 if (%s && ((uint(Parameters.SvPosition.x) + uint(Parameters.SvPosition.y)) & 1u) != 0u) clip(-1.0);
 #endif
@@ -1796,7 +1990,7 @@ return lerp(Specular, %s, Light.a);""" % ue2_store_kind("float%s + 8.0 * Unlit" 
 return lerp(U.L(T.rgb) * Glow, """ + ue2_kind("P1") + """ == 8u ? U.L(S) : lerp(S, Fog.rgb, Fog.a), Baked);""", 3, pins, -300, 400)
         to_prop(out, unreal.MaterialProperty.MP_EMISSIVE_COLOR)
         if blend == "masked":
-            alpha = custom(mat, "UE2 alpha test", "return lerp(T.a, P.a - MaskRef + 0.5, Light.a) * Opacity;", 1,
+            alpha = custom(mat, "UE2 alpha test", "return %s ? 0.0 : lerp(T.a, P.a - MaskRef + 0.5, Light.a) * Opacity;" % UE2_TOO_NEAR, 1,
                            [("T", tex, ""), ("P", program, ""), ("Light", light, ""), ("MaskRef", scalar_param(mat, "MaskRef", 0.5, -700, 600), ""),
                             ("Opacity", scalar_param(mat, "Opacity", 1.0, -700, 550), "")], -300, 600)
             to_prop(alpha, unreal.MaterialProperty.MP_OPACITY_MASK)
@@ -1810,7 +2004,9 @@ clip(Baked > 0.5 && MaskRef > 0.0 ? Alpha - MaskRef : 1.0);
 // can't be made up for by a division)
 S = Premultiplied > 1.5 ? S * (1.0 - Fog.a) + Fog.rgb * (Fog.a * a) : Premultiplied > 0.5 ? S * (1.0 - Fog.a) : lerp(S, Fog.rgb, Fog.a) * a;
 float Seen = saturate(T.a * Opacity);
-return lerp(float4(U.L(T.rgb) * Glow * Seen, Seen), float4(S, a), Baked);""", 4, pins, -300, 400)
+""" + ("return float4(Level > 0.5 ? S : U.L(S / max(a, 0.001)) * a, a);" if decoration else
+       "return lerp(float4(U.L(T.rgb) * Glow * Seen, Seen), float4(S, a), Baked);"), 4,
+                     pins + ([("Level", ue2_global(mat, "Baked", -700, 1000), "")] if decoration else []), -300, 400)
         to_prop(mask(mat, out, "rgb", -100, 400), unreal.MaterialProperty.MP_EMISSIVE_COLOR)
         to_prop(mask(mat, out, "a", -100, 550), unreal.MaterialProperty.MP_OPACITY)
     else:
@@ -1918,6 +2114,15 @@ def build_ut2004_masters():
             build_ut2004_master(name, blend, False, layered)
             build_ut2004_master(name + "_2S", blend, True, layered)
 
+
+def build_decoration_masters():
+    if not EAL.does_directory_exist(UT2004_MATERIAL_DIR):
+        EAL.make_directory(UT2004_MATERIAL_DIR)
+    for layers in ("", "Layers"):
+        build_ut2004_master("M_ImportedDecoration" + layers, "translucent", True, bool(layers), decoration=True)
+        build_decoration_cover("M_ImportedDecorationCover" + layers, bool(layers))
+
+
 # Where a projector's rays meet the scene, in the space of the mesh that encloses its volume. Pix / PixDepth: this pixel of
 # that mesh, camera relative.
 def projected_position(mat, x, y):
@@ -1941,45 +2146,68 @@ def scene_texture(mat, which, x, y):
     return expr(mat, unreal.MaterialExpressionSceneTexture, x, y, scene_texture_id=which)
 
 
-def projector_direction(mat, x, y):
-    """The direction a projector shines in: the x axis of its component."""
-    axis = expr(mat, unreal.MaterialExpressionTransform, x, y,
-                transform_source_type=unreal.MaterialVectorCoordTransformSource.TRANSFORMSOURCE_LOCAL,
-                transform_type=unreal.MaterialVectorCoordTransform.TRANSFORM_WORLD)
-    link(expr(mat, unreal.MaterialExpressionConstant3Vector, x - 200, y, constant=unreal.LinearColor(1, 0, 0, 0)), axis)
-    return axis
+def projector_direction(mat, x, y, axis=(1, 0, 0)):
+    """An axis of a projector's component in the world: x is the direction it shines in, y its right, z its up."""
+    out = expr(mat, unreal.MaterialExpressionTransform, x, y,
+               transform_source_type=unreal.MaterialVectorCoordTransformSource.TRANSFORMSOURCE_LOCAL,
+               transform_type=unreal.MaterialVectorCoordTransform.TRANSFORM_WORLD)
+    link(expr(mat, unreal.MaterialExpressionConstant3Vector, x - 200, y, constant=unreal.LinearColor(*axis, 0)), out)
+    return out
 
 
-# How much a surface that faces the projector gets, "Facing" (1 with bProjectOnBackfaces): the cosine on BSP and terrain (on
-# static meshes, too, but at the corners of the triangles: ArenaProjectors.cpp). On meshes that move UE2 looks vectors up in a
-# cube map that also depend on where the camera looks.
+def projector_axes(mat, size, x, y):
+    """What UE2_FACING needs of a projector: size is its "ProjSize"."""
+    return [("Dir", projector_direction(mat, x, y), ""), ("Right", projector_direction(mat, x, y + 60, (0, 1, 0)), ""),
+            ("Up", projector_direction(mat, x, y + 120, (0, 0, 1)), ""), ("Frustum", size, "RGBA")]
+
+
+def projector_gradient(mat, pos, span, x, y):
+    """The alpha of a projector's GradientTexture. It runs along the projection, without the first and the last of its 64
+    rows; only the first of its 8 columns is filled."""
+    along = custom(mat, "Gradient UV", "return float3(0.0625, clamp(0.0147 + 0.9675 * Pos.x / Range.x, 0.0078, 0.9922), 0.0);", 3,
+                   [("Pos", pos, ""), ("Range", span, "RGBA")], x - 400, y)
+    return texture_param(mat, "Gradient", x, y, mask(mat, along, "rg", x - 200, y), expr(mat, unreal.MaterialExpressionConstant, x - 200, y + 100, r=0.0))
+
+
+# How much a surface that faces the projector gets, "Facing" (1 with bProjectOnBackfaces): the cosine. Where bLookedUp (what
+# moves, and under a projector that moves meshes and terrain, too) UE2 looks a vector up in a cube map of unit vectors that also
+# depends on where the camera looks: the normal + the camera's direction in the projector's texture space, which leans the
+# more the wider the projector opens. (Measured from 48 directions: within 0.02, seen from its left 0.03.)
+# UE2_FACING_NARROW: for a projector that hardly opens.
 UE2_FACING = """float3 N = normalize(Normal), D = normalize(Dir);
 float Facing = -dot(N, D);
 if (Backfaces > 0.5) Facing = bMesh || Facing > 0.0 ? 1.0 : 0.0;
-else if (bMesh && Facing > 0.0)
+else if (bLookedUp && Facing > 0.0)
 {
 	float3 V = N + ResolvedView.ViewForward;
 	float Along = dot(V, D);
-	Facing /= sqrt(max(Facing * Facing + dot(V, V) - Along * Along, 1e-6));
+	float2 Off = float2(dot(V, normalize(Right)) + Frustum.z * Along, dot(V, normalize(Up)) - Frustum.z * Along);
+	Facing /= sqrt(max(Facing * Facing + dot(Off, Off), 1e-6));
 }
 Facing = saturate(Facing);
 """
+UE2_FACING_NARROW = UE2_FACING.replace("""	float2 Off = float2(dot(V, normalize(Right)) + Frustum.z * Along, dot(V, normalize(Up)) - Frustum.z * Along);
+""", "").replace("dot(Off, Off)", "dot(V, V) - Along * Along")
+
+# What the fading along the projection leaves: "ProjRange".z is 0 for none, 1 linear, 2 by the alpha of "Gradient" ("Grad"), 3 by
+# it where UE2 looks the strength up, else linear.
+UE2_FADED = "(Range.z < 0.5 ? 1.0 : Range.z < 1.5 || (Range.z > 2.5 && !bLookedUp) ? saturate(1.0 - Pos.x / Range.x) : Grad)"
 
 # Whether the surface at the pixel takes the projector ("Takes"; kinds of surfaces: see build_ut2004_master)
 UE2_RECEIVES = """float Code = %s;
 if (Code < 0.0 || Code > 15.0) Code = 0.0;
 bool bUnlit = Code >= 8.0;
 if (bUnlit) Code -= 8.0;
-bool bMesh = Code < 0.5 || Code == 2.0 || Code == 6.0;
+bool bMesh = Code < 0.5 || Code == 2.0 || Code == 6.0, bLookedUp = bMesh || Code == 3.0;
 float Takes = Code < 0.5 ? Receivers.r : Code == 1.0 ? Receivers.g : Code == 2.0 || Code == 6.0 ? Receivers.b : Code == 3.0 ? Receivers.a : 0.0;
 if (bUnlit && !bMesh && OnUnlit < 0.5) Takes = 0.0;
 """ % ue2_stored_kind("Spec.r") + UE2_FACING + "Takes *= Facing;\n"
 
 
-def projector_receiver(mat, x, y):
-    return [("Spec", scene_texture(mat, unreal.SceneTextureId.PPI_STORED_SPECULAR, x - 600, y), ""),
+def projector_receiver(mat, size, x, y):
+    return projector_axes(mat, size, x - 400, y + 300) + [
+            ("Spec", scene_texture(mat, unreal.SceneTextureId.PPI_STORED_SPECULAR, x - 600, y), ""),
             ("Normal", mask(mat, scene_texture(mat, unreal.SceneTextureId.PPI_WORLD_NORMAL, x - 600, y + 200), "rgb", x - 400, y + 200), ""),
-            ("Dir", projector_direction(mat, x - 400, y + 300), ""),
             ("Receivers", vec_param(mat, "Receivers", (1.0, 1.0, 1.0, 1.0), x - 600, y + 400), "RGBA"),
             ("Backfaces", scalar_param(mat, "Backfaces", 0.0, x - 600, y + 600), ""),
             ("OnUnlit", scalar_param(mat, "OnUnlit", 0.0, x - 600, y + 700), "")]
@@ -1988,7 +2216,7 @@ def projector_receiver(mat, x, y):
 def build_projector_material(name, blend, geometry, layered=False, marks=False):
     """A UE2 Projector (Source/OpenUT2k4/ArenaProjectors.*). geometry: drawn on a copy of the level's surfaces it hits, in the
     projector's own space (x along the projection, centimetres); UV 0 = how much the surface gets, 1: calculate that from the
-    normal, UV 1 = (1 for terrain, which UE2 takes for white; 1 for a surface that blends and so is not in the depth buffer,
+    normal (-1: UE2 looks it up as well, but it gets all), UV 1 = (1 for terrain, which UE2 takes for white; 1 for a surface that blends and so is not in the depth buffer,
     but has a place in the drawing order).
     marks: the same for many projectors at once (UArenaMarksComponent). The triangles are in the world, with the direction of
     their projector as the colour (-1..1 as 0..1). UV 0 = how much the surface gets, when the mark came (real time); UV 1 = 1 for terrain
@@ -1998,8 +2226,7 @@ def build_projector_material(name, blend, geometry, layered=False, marks=False):
     half size 1 with the projector's rotation, scaled; "BoxExtent", "BoxCentre" place it in the projector's space.
 
     "ProjSize" = (half width, half height at the projector, their growth per centimetre); "ProjRange" = (length, texels per
-    centimetre at the projector, fading along the projection: 0 none, 1 linear like Engine.GRADIENT_Fade, 2 by the alpha of
-    "Gradient"; 1: only within the texture's square and the length); "ProjShift" = what is added to u, v. "MaterialOp": how the texture is combined with the
+    centimetre at the projector, fading along the projection: see UE2_FADED; 1: only within the texture's square and the length); "ProjShift" = what is added to u, v. "MaterialOp": how the texture is combined with the
     surface's own: 0 it is not, 1 modulate, 2 alpha blend, 3 add, which UE2 shows as the texture alone. blend: how the result
     goes into the picture. All measured in UT2004."""
     mat = get_or_create_material(name, UT2004_MATERIAL_DIR)
@@ -2044,12 +2271,7 @@ return float4(UV, Inside, log2(max(Pixel * Range.y * Size.x / Half.x, 1.0)));"""
         ones = expr(mat, unreal.MaterialExpressionConstant4Vector, -1000, 2300, constant=unreal.LinearColor(1, 1, 1, 1))
         half = expr(mat, unreal.MaterialExpressionConstant3Vector, -1000, 2400, constant=unreal.LinearColor(0.5, 0.5, 0.5, 0))
         tex = ue2_program(mat, tex, ones, half, -800, 2500, flat)
-    # the gradient texture runs along the projection
-    along = custom(mat, "Gradient UV", "return float3(0.0, saturate(Pos.x / Range.x), 0.0);", 3,
-                   [("Pos", pos, ""), ("Range", span, "RGBA")], -2700, 900)
-    gradient = texture_param(mat, "Gradient", -2300, 900, mask(mat, along, "rg", -2500, 900),
-                             expr(mat, unreal.MaterialExpressionConstant, -2500, 1000, r=0.0))
-    pins = [("T", tex, ""), ("P", proj, ""), ("Pos", pos, ""), ("Grad", gradient, "A"), ("Range", span, "RGBA"),
+    pins = [("T", tex, ""), ("P", proj, ""), ("Pos", pos, ""), ("Grad", projector_gradient(mat, pos, span, -2300, 900), "A"), ("Range", span, "RGBA"),
             ("MaterialOp", scalar_param(mat, "MaterialOp", 0.0, -700, 500), ""),
             ("Surface", scene_texture(mat, unreal.SceneTextureId.PPI_STORED_BASE_COLOR, -700, 600), ""),
             ("Fog", ue2_fog(mat, -700, 1700, not geometry), "")]
@@ -2057,15 +2279,16 @@ return float4(UV, Inside, log2(max(Pixel * Range.y * Size.x / Half.x, 1.0)));"""
         pins += [("UV0", expr(mat, unreal.MaterialExpressionTextureCoordinate, -1000, 1100), ""),
                  ("UV1", expr(mat, unreal.MaterialExpressionTextureCoordinate, -1000, 1200, coordinate_index=1), ""),
                  ("Normal", expr(mat, unreal.MaterialExpressionVertexNormalWS, -1000, 1300), ""),
-                 ("Dir", custom(mat, "Its direction", "return normalize(C * 2.0 - 1.0);", 3,
-                                [("C", expr(mat, unreal.MaterialExpressionVertexColor, -1200, 1400), "")], -1000, 1400) if marks
-                  else projector_direction(mat, -1000, 1400), ""),
                  ("Pix", pix, ""), ("Depth", scene_depth, ""), ("Covered", ue2_covered(mat, -700, 2700), "")]
-        code = """bool bMesh = true;
+        pins += [("Dir", custom(mat, "Its direction", "return normalize(C * 2.0 - 1.0);", 3,
+                                [("C", expr(mat, unreal.MaterialExpressionVertexColor, -1200, 1400), "")], -1000, 1400), "")] if marks \
+            else projector_axes(mat, size, -1000, 1400)
+        code = """bool bMesh = true, bLookedUp = true;
 float Backfaces = 0.0;
-""" + UE2_FACING + ("""uint Flags = uint(UV1.x + 0.5);
+""" + (UE2_FACING_NARROW if marks else UE2_FACING) + ("""uint Flags = uint(UV1.x + 0.5);
 float2 Got = float2(UV0.x, (Flags >> 2) & 1u), White = float2(Flags & 1u, (Flags >> 1) & 1u);
 """ if marks else "float2 Got = UV0, White = UV1;\n") + """float Takes = Got.y > 0.5 ? Facing : saturate(Got.x);
+bLookedUp = abs(Got.y) > 0.5;
 // only where this surface is what the picture shows (not what stands in front of it or shows through its holes)
 float Own = dot(Pix, ResolvedView.ViewForward);
 if (White.y < 0.5 ? abs(Depth - Own) > 0.5 + 0.001 * Own : Covered > 0.5) Takes = 0.0;
@@ -2076,7 +2299,7 @@ float Op = MaterialOp;
             pins.append(("UV3", coords(3), ""))
             code += "Takes *= saturate((ResolvedView.RealTime - UV0.y) * UV1.y) * saturate(UV3.y - ResolvedView.GameTime);\n"
     else:
-        pins += projector_receiver(mat, -700, 900) + [("Box", box, "")]
+        pins += projector_receiver(mat, size, -700, 900) + [("Box", box, "")]
         pins += [("Corner" + c, scene_texture(mat, which, -700, 1500), "") for c, which in (
             ("R", unreal.SceneTextureId.PPI_METALLIC), ("G", unreal.SceneTextureId.PPI_ROUGHNESS), ("B", unreal.SceneTextureId.PPI_MATERIAL_AO))]
         # (a projector that moves: of a BSP surface it has the texture's corner, terrain gets its texture as it is)
@@ -2089,8 +2312,7 @@ float3 S = T.rgb;
 if (Op > 1.5 && Op < 2.5) S = lerp(M, S, Alpha);
 else if (Op > 0.5 && Op < 1.5) S = saturate(2.0 * M * S);
 if (Op > 0.5) Alpha = 1.0;
-Takes *= P.z * (Range.z > 1.5 ? Grad : Range.z > 0.5 ? saturate(1.0 - Pos.x / Range.x) : 1.0);
-"""
+Takes *= P.z * """ + UE2_FADED + ";\n"
     if blend == "modulate":
         ue2_modulate_output(mat, code + "float3 F = 2.0 * lerp(0.5, S, Takes * (1.0 - Fog.a)), Classic = F;\nfloat Baked = 1.0;", pins)
     elif blend == "add":
@@ -2116,7 +2338,7 @@ def build_projector_materials():
 
 def build_pawn_shadow_material():
     """UE2's ShadowProjector (Source/OpenUT2k4/ArenaProjectors.*): what is in the depth buffer inside a box around it gets the
-    shadow of a player or vehicle, black, fading out linearly along the projection. "Shape": the actor as the light sees it,
+    shadow of a player or vehicle, black, fading out along the projection. "Shape": the actor as the light sees it,
     white on black (FArenaSilhouette draws it). The other parameters like build_projector_material's."""
     mat = get_or_create_material("M_ArenaPawnShadow", UT2004_MATERIAL_DIR)
     mat.set_editor_property("blend_mode", unreal.BlendMode.BLEND_MODULATE)
@@ -2128,19 +2350,19 @@ def build_pawn_shadow_material():
     pos = custom(mat, "Projector space", "return Pos * Extent.xyz + Centre.xyz;", 3,
                  [("Pos", box, ""), ("Extent", vec_param(mat, "BoxExtent", (1.0, 1.0, 1.0, 0.0), -3400, 300), ""),
                   ("Centre", vec_param(mat, "BoxCentre", (0.0, 0.0, 0.0, 0.0), -3400, 500), "")], -3000, 0)
+    size = vec_param(mat, "ProjSize", (100.0, 100.0, 0.0, 0.0), -3000, 300)
     span = vec_param(mat, "ProjRange", (1000.0, 1.0, 0.0, 0.0), -3000, 500)
-    # u, v: 0..1 over the texture; z: how much of the shadow is left here
+    # u, v: 0..1 over the texture; z: 1 inside the projector
     proj = custom(mat, "Project", """float2 Half = max(Size.xy + Size.zw * max(Pos.x, 0.0), 0.01);
 float2 UV = float2(0.5, 0.5) + float2(Pos.y, -Pos.z) * 0.5 / Half;
 float Inside = Pos.x >= 0.0 && all(UV >= 0.0) && all(UV <= 1.0) && all(abs(Box) <= 1.0) ? 1.0 : 0.0;
-return float3(UV, Inside * saturate(1.0 - Pos.x / Range.x));""", 3,
-                  [("Pos", pos, ""), ("Size", vec_param(mat, "ProjSize", (100.0, 100.0, 0.0, 0.0), -3000, 300), "RGBA"),
-                   ("Range", span, "RGBA"), ("Box", box, "")], -2700, 0)
+return float3(UV, Inside);""", 3, [("Pos", pos, ""), ("Size", size, "RGBA"), ("Box", box, "")], -2700, 0)
     shape = texture_param(mat, "Shape", -2300, 0, mask(mat, proj, "rg", -2500, 0), expr(mat, unreal.MaterialExpressionConstant, -2500, 200, r=0.0))
     pins = [("P", proj, ""), ("Shape", shape, "R"), ("Darkness", scalar_param(mat, "Darkness", 1.0, -700, 500), ""),
+            ("Pos", pos, ""), ("Range", span, "RGBA"), ("Grad", projector_gradient(mat, pos, span, -2300, 900), "A"),
             ("Fog", ue2_fog(mat, -700, 1700, True), "")]
-    pins += projector_receiver(mat, -700, 900)
-    code = UE2_RECEIVES + "return 1.0 - Shape * P.z * Takes * Darkness * (1.0 - Fog.a);"
+    pins += projector_receiver(mat, size, -700, 900)
+    code = UE2_RECEIVES + "return 1.0 - Shape * P.z * " + UE2_FADED + " * Takes * Darkness * (1.0 - Fog.a);"
     to_prop(custom(mat, "UE2 shadow", code, 3, pins, -300, 0), unreal.MaterialProperty.MP_EMISSIVE_COLOR)
     finish_material(mat)
 
@@ -2237,6 +2459,7 @@ def main():
         ("projector materials", build_projector_materials),
         ("sky face material", build_sky_face_material),
         ("ut2004 masters", build_ut2004_masters),
+        ("ut2004 decoration masters", build_decoration_masters),
         ("audio", build_audio),
         ("MainMenu map", lambda: build_map("MainMenu", "/Script/OpenUT2k4.ArenaMenuGameMode")),
         ("Arena map", lambda: build_map("Arena", "/Script/OpenUT2k4.ArenaGameMode")),

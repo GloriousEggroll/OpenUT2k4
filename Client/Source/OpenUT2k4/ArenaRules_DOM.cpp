@@ -9,9 +9,11 @@
 #include "ArenaHUD.h"
 #include "ArenaArtHUD.h"
 #include "ArenaLevelBuilder.h"
+#include "ArenaMessages.h"
 #include "ArenaNavGraph.h"
 #include "ArenaPickup.h"
 #include "ArenaDOM_ControlPoint.h"
+#include "ArenaSPData.h"
 #include "ArenaUE2World.h"
 #include "Engine/World.h"
 #include "Engine/Canvas.h"
@@ -541,6 +543,7 @@ void UArenaRules_DOM::Tick(float DeltaSeconds)
 		return;
 	}
 	const float Now = ServerTime();
+	const float Hold = HoldTime * GetSecond();
 
 	if (bLocked)
 	{
@@ -559,6 +562,17 @@ void UArenaRules_DOM::Tick(float DeltaSeconds)
 				}
 			}
 		}
+		else if (CountsDown(Points[0]->EnableTime, SecondsLeft))
+		{
+			if (SecondsLeft == 7)
+			{
+				ArenaMessages::Announce(GetWorld(), TEXT("NewRoundIn"));
+			}
+			else if (SecondsLeft <= 5)
+			{
+				ArenaMessages::CountDown(GetWorld(), SecondsLeft);
+			}
+		}
 		return;
 	}
 
@@ -572,26 +586,58 @@ void UArenaRules_DOM::Tick(float DeltaSeconds)
 		{
 			HoldTeam = OwnerA;
 			HoldStart = Now;
-			Points[0]->ScoreTime = Points[1]->ScoreTime = Now + HoldTime;
+			Points[0]->ScoreTime = Points[1]->ScoreTime = Now + Hold;
 			UE_LOG(LogOpenUT2k4, Log, TEXT("DOM: %s holds both points"), *ArenaTeam::Name(HoldTeam));
+			ArenaMessages::Announce(GetWorld(), *ArenaMessages::GetGameValue(GetWorld(), TEXT("ControlSoundNames"), HoldTeam));
 			GameMode->BroadcastCenterMessage(FString::Printf(TEXT("%s controls both points!"), *ArenaTeam::Name(HoldTeam).ToUpper()), ArenaTeam::Color(HoldTeam), 2.f, TEXT("S_Countdown"));
 		}
-		else if (Now - HoldStart >= HoldTime)
+		else if (Now - HoldStart >= Hold)
 		{
 			ScorePoint(HoldTeam);
+		}
+		else if (CountsDown(HoldStart + Hold, SecondsLeft) && SecondsLeft <= 8)
+		{
+			ArenaMessages::CountDown(GetWorld(), SecondsLeft);
 		}
 	}
 	else if (HoldTeam >= 0)
 	{
 		UE_LOG(LogOpenUT2k4, Log, TEXT("DOM: %s lost the double hold after %.1f s"), *ArenaTeam::Name(HoldTeam), Now - HoldStart);
+		TellAverted(1 + FMath::FloorToInt32((Now - HoldStart) / GetSecond()));
 		HoldTeam = -1;
 		Points[0]->ScoreTime = Points[1]->ScoreTime = 0.f;
+	}
+}
+
+void UArenaRules_DOM::TellAverted(int32 Seconds) const
+{
+	// xDoubleDom.ResetCount
+	if (Seconds < 2)
+	{
+		using ArenaMessages::FValue;
+		ArenaMessages::Call(GetWorld(), ArenaMessages::FTo(), TEXT("PlayAnnouncement"), { FValue::Asset(TEXT("GameSounds.DDAverted")), FValue::Byte(2), FValue::Bool(true) });
+		return;
+	}
+	const int32 Total = FMath::RoundToInt32(HoldTime);
+	const int32 Word = Seconds <= Total / 2 ? 1 : Seconds < Total - 1 ? 2 : 3;
+	ArenaMessages::Announce(GetWorld(), *ArenaMessages::GetGameValue(GetWorld(), TEXT("AvertedSoundNames"), Word), ArenaMessages::FTo(), 2);
+}
+
+void UArenaRules_DOM::OnKilled(AController* Killer, AController* Victim, AArenaCharacter* VictimPawn, const FString& WeaponName, bool bHeadshot)
+{
+	Super::OnKilled(Killer, Victim, VictimPawn, WeaponName, bHeadshot);
+	// xDoubleDom.Killed: a little more adrenaline while the points are closed
+	if (bLocked && Killer && Victim && Killer != Victim && GetTeamOf(Killer) != GetTeamOf(Victim))
+	{
+		AArenaCharacter::AwardAdrenaline(Killer, 5.f);
 	}
 }
 
 void UArenaRules_DOM::ScorePoint(int32 Team)
 {
 	const float Now = ServerTime();
+	ArenaMessages::Announce(GetWorld(), *ArenaMessages::GetGameValue(GetWorld(), TEXT("ScoreSoundNames"), Team));
+	ArenaMessages::PlaySound(GetWorld(), ArenaSP::GetStockValue(TEXT("UnrealGame.CTFMessage"), TEXT("Riffs"), FMath::RandRange(0, 2)));
 	GameMode->AddTeamScore(Team, 1);
 	for (AArenaDOM_ControlPoint* P : Points)
 	{
@@ -600,10 +646,11 @@ void UArenaRules_DOM::ScorePoint(int32 Team)
 			PS->ObjectiveScore++;
 			PS->Captures++;
 			PS->AddScore(3.f);
+			AArenaCharacter::AwardAdrenaline(P->LastToucher.Get(), 25.f);
 		}
 		if (P)
 		{
-			P->SetDisabled(Now + LockTime);
+			P->SetDisabled(Now + LockTime * GetSecond());
 		}
 	}
 	HoldTeam = -1;

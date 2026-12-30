@@ -3,23 +3,41 @@
 #include "CoreMinimal.h"
 
 class FCanvasTileItem;
+class FCanvasTriangleItem;
 class UTexture;
 
 /**
- * How UT2004 lays a picture over the screen where UE5's canvas knows no such way: a FinalBlend's FrameBufferBlending and the
- * canvas' STY_Modulated. S is the tile's colour (texture x DrawColor), a its alpha, D the screen; all as they are shown (gamma values):
- *
- *   Modulate   2 S D       half grey leaves the screen as it is, more than that BRIGHTENS it: the glass of the scopes
- *   Darken     D (1 - S)
- *   Brighten   S a + D
- *
- * What lies between two texels is a mixture of their bytes in UT2004, not of the light they stand for: the scopes are drawn with fine
- * dark lines, and would be a third too bright otherwise.
+ * How UT2004 lays a picture over the screen. It counts with the bytes of the picture, the colour of the tile and the screen, UE5's
+ * canvas with the light they stand for: there a dark tint gets too dark, and what lies between two texels too bright (the fine dark
+ * lines of the scopes by a third).
  */
 namespace ArenaCanvasBlend
 {
-	enum class EBlend : uint8 { Modulate, Darken, Brighten };
+	/** s: the colour of the picture times that of the tile, a: its alpha times the tile's, D: what is there. All measured. */
+	enum class EBlend : uint8
+	{
+		/** s a + D (1 - a) */
+		Alpha,
+		/** s */
+		Opaque,
+		/** 2 s D */
+		Modulate,
+		/** s + D (1 - s) */
+		Screen,
+		/** s + D */
+		Add,
+		/** s a + D */
+		Brighten,
+		/** D (1 - s) */
+		Darken,
+		/** s + D (1 - a) */
+		Premultiplied
+	};
 
-	/** Item, a tile with Texture in that DrawColor, is drawn this way. In the editor, whose modules can't reach the canvas' own shader, only nearly. */
-	void Set(FCanvasTileItem& Item, EBlend Blend, UTexture* Texture, const FColor& Color = FColor::White);
+	/**
+	 * Item, a tile with Texture in that DrawColor, is drawn this way; AlphaRef: only where a (0 to 255) is above it, -1: everywhere.
+	 * In the editor, whose modules can't reach the canvas' own shader, only nearly.
+	 */
+	void Set(FCanvasTileItem& Item, EBlend Blend, UTexture* Texture, const FColor& Color = FColor::White, int32 AlphaRef = -1);
+	void Set(FCanvasTriangleItem& Item, EBlend Blend, UTexture* Texture, const FColor& Color = FColor::White, int32 AlphaRef = -1);
 }

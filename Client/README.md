@@ -258,8 +258,11 @@ protocol is described in `Docs/UE2Net.md`.
   moves.
   - Fire and Alt-Fire shoot; the shots, hits and kills come from the server.
   - The weapon keys, the mouse wheel and the weapon bar switch weapons. Pickups are the server's.
-  - The HUD shows your health, shield, adrenaline, weapons, ammo and the direction of hits.
-  - After a death the camera stays behind your body; Fire respawns.
+  - The HUD and the scoreboard are UT2004's own, drawn by its scripts from your install (or the mod's).
+  - Vehicles, gunners' seats, stationary guns, Assault's turrets and space fighters are driven, aimed and flown as in UT2004,
+    with its views from inside and from behind. Vehicles are solid; you can stand on them.
+  - After a death the camera stays behind your body, or with the wreck; Fire respawns. If you are out of lives, Fire shows the
+    next player.
   - Use, suicide, combos (adrenaline key sequences) work as in UT2004.
   - Console commands: `Say <text>`, `TeamSay <text>`, `SwitchTeam [0|1]`, `Ready`.
   - Your character, sex, preferred team and voice (Settings > Player) are sent in the login URL like UT2004 does.
@@ -276,12 +279,10 @@ protocol is described in `Docs/UE2Net.md`.
   the server (active, completed, health) with the round time; the bombing run ball is carried, thrown, dropped and
   returned as on the server. The messages of these modes (ONS node and core messages, bombing run, Assault) and of
   mods are shown with the message class's own text and look (the class's UnrealScript `GetString` is run).
-- Following a player shows their health in the bar next to their score (what the server sends a spectator; ammo,
-  weapons and adrenaline go to that player only).
 - **Spectator controls**: Fire views the next player (the server's `ServerViewNextPlayer`, the camera behind them as in
-  UT2004), Alt-Fire switches to the free camera and back. The bar at the bottom shows "Now viewing <name>" and their
-  score, or in the free camera "Spectating <server> - Fire: view a player, Alt-Fire: free camera". The free camera's
-  position is sent to the server (it moves the server's spectator), so players near the camera are replicated.
+  UT2004, `behindview 0` looks through their eyes), on foot, in vehicles and in gunners' seats; Alt-Fire always goes back to the
+  free camera. The bar at the bottom is UT2004's. The server sends ammo, weapons and adrenaline only to the player they belong to.
+  The free camera's position is sent to the server (it moves the server's spectator), so players near the camera are replicated.
 - Packages: the server's packages are matched with your UT2004 install by GUID. Missing ones (mods such as 3SPN /
   UTComp, custom maps and their textures) are **downloaded while joining**. The server's HTTP redirect (`.uz2` files)
   is tried first, then the server itself (the UE2 file channel). The server browser shows the progress over the server
@@ -1341,9 +1342,10 @@ mutator `.int`s) with our own fallback wording.
   whose LevelSummary.Description is empty, most of them, show their `TextName` DecoText from the cache records,
   e.g. `[DecoText] Face3=` of XMaps.int, as UT2004 does; `Found N map(s) ..., M without a description`) and an "only
   official maps" filter, Game Rules, Mutators, Bot Config; PLAY / SPECTATE (not available) / BACK); Settings
-  (UT2K4SettingsPage tabs Display, Audio, Player, Input, HUD; our rows mapped in: Display = monitor, window mode,
+  (UT2K4SettingsPage tabs Display, Audio, Player, Game, Input, Weapons, HUD, and one more, Graphics; our rows mapped in: Display = monitor, window mode,
   resolution, brightness + the Gamma Test image, ray tracing, full ray tracing, upscaler rows and an HDR group; Audio =
-  volume, music; Player = UT2K4Tab_PlayerSettings, see below; Input = sensitivity, invert mouse; HUD = crosshair (with preview) and
+  volume, music; Player = UT2K4Tab_PlayerSettings, see below; Input = sensitivity, invert mouse; Weapons = UT2K4Tab_WeaponPref
+  (`ArenaWeaponSettingsTab.*`: order, crosshair, swapped fire buttons and classic model of each weapon, turning preview); HUD =
   the HUD rows; rows added later appear automatically; BACK / DEFAULTS); in-game menu (UT2K4PlayerLoginMenu: player
   lists per team, Resume / Restart Match / Leave Match / Settings / Exit Game, Rules tab, close box); UT2004 Content
   screen (page background, header with the state, section frames, round buttons; extension blocks draw with the

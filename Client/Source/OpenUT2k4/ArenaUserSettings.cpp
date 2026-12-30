@@ -1,7 +1,6 @@
 #include "ArenaUserSettings.h"
 #include "Engine/Engine.h"
 #include "AudioDevice.h"
-#include "ArenaArtHUD.h"
 #include "ArenaDisplay.h"
 #include "ArenaHDR.h"
 #include "ArenaGraphicsQuality.h"
@@ -45,7 +44,6 @@ void UArenaUserSettings::Save()
 	Brightness = FMath::Clamp(Brightness, MinBrightness, MaxBrightness);
 	Volume = FMath::Clamp(Volume, 0.f, 1.f);
 	MusicVolume = FMath::Clamp(MusicVolume, 0.f, 1.f);
-	Crosshair = FMath::Clamp(Crosshair, 0, ArenaArtHUD::NumCrosshairs() - 1);
 	HudScale = FMath::Clamp(HudScale, MinHudScale, MaxHudScale);
 	HudWidth = FMath::Clamp(HudWidth, 0, 3);
 	HudWidthPercent = FMath::Clamp(HudWidthPercent, 50.f, 100.f);
@@ -196,7 +194,7 @@ void UArenaUserSettings::ResetKeyboardBindings()
 
 const TArray<FName>& UArenaUserSettings::GetAdjustableSettingIds()
 {
-	static const TArray<FName> Ids = { FName(TEXT("Sensitivity")), FName(TEXT("InvertY")), FName(TEXT("DoubleTapDodge")), FName(TEXT("DodgeTapTime")), FName(TEXT("WeaponViewShake")), FName(TEXT("VSync")), FName(TEXT("MenuFPSLimit")), FName(TEXT("OfflineFPSLimit")), FName(TEXT("OnlineFPSLimit")), FName(TEXT("PerformanceOverlay")), FName(TEXT("FOV")), FName(TEXT("Crosshair")), FName(TEXT("HudScale")), FName(TEXT("HudWidth")), FName(TEXT("HudWidthPercent")), FName(TEXT("Brightness")), FName(TEXT("RayTracing")), FName(TEXT("FullRayTracing")), FName(TEXT("Upscaler")), FName(TEXT("UpscalerQuality")), FName(TEXT("FSRSharpness")), FName(TEXT("LowLatency")), FName(TEXT("Volume")), FName(TEXT("MusicVolume")), FName(TEXT("Monitor")), FName(TEXT("WindowMode")), FName(TEXT("Resolution")), FName(TEXT("HDR")), FName(TEXT("HDRPeak")), FName(TEXT("HDRPaperWhite")) };
+	static const TArray<FName> Ids = { FName(TEXT("Sensitivity")), FName(TEXT("InvertY")), FName(TEXT("DoubleTapDodge")), FName(TEXT("DodgeTapTime")), FName(TEXT("WeaponViewShake")), FName(TEXT("Foliage")), FName(TEXT("VSync")), FName(TEXT("MenuFPSLimit")), FName(TEXT("OfflineFPSLimit")), FName(TEXT("OnlineFPSLimit")), FName(TEXT("PerformanceOverlay")), FName(TEXT("FOV")), FName(TEXT("HudScale")), FName(TEXT("HudWidth")), FName(TEXT("HudWidthPercent")), FName(TEXT("Brightness")), FName(TEXT("RayTracing")), FName(TEXT("FullRayTracing")), FName(TEXT("Upscaler")), FName(TEXT("UpscalerQuality")), FName(TEXT("FSRSharpness")), FName(TEXT("LowLatency")), FName(TEXT("Volume")), FName(TEXT("MusicVolume")), FName(TEXT("Monitor")), FName(TEXT("WindowMode")), FName(TEXT("Resolution")), FName(TEXT("HDR")), FName(TEXT("HDRPeak")), FName(TEXT("HDRPaperWhite")) };
 	return Ids;
 }
 
@@ -211,9 +209,9 @@ FString UArenaUserSettings::GetSettingLabel(FName Id)
 	if (Id == TEXT("DoubleTapDodge")) { return TEXT("Double-tap Dodge"); }
 	if (Id == TEXT("DodgeTapTime")) { return TEXT("Dodge Tap Interval"); }
 	if (Id == TEXT("WeaponViewShake")) { return TEXT("Weapon View Shake"); }
+	if (Id == TEXT("Foliage")) { return TEXT("Foliage"); }
 	if (Id == TEXT("PerformanceOverlay")) { return TEXT("Performance Overlay"); }
 	if (Id == TEXT("FOV"))         { return TEXT("Field of View"); }
-	if (Id == TEXT("Crosshair"))   { return TEXT("Crosshair"); }
 	if (Id == TEXT("HudScale"))    { return TEXT("HUD Scale"); }
 	if (Id == TEXT("HudWidth"))    { return TEXT("HUD Width"); }
 	if (Id == TEXT("HudWidthPercent")) { return TEXT("HUD Width (Custom)"); }
@@ -248,6 +246,7 @@ FString UArenaUserSettings::GetSettingValueText(FName Id) const
 	if (Id == TEXT("DoubleTapDodge")) { return bDoubleTapDodge ? TEXT("On") : TEXT("Off"); }
 	if (Id == TEXT("DodgeTapTime")) { return FString::Printf(TEXT("%.2f s"), DodgeTapTime); }
 	if (Id == TEXT("WeaponViewShake")) { return bWeaponViewShake ? TEXT("On") : TEXT("Off"); }
+	if (Id == TEXT("Foliage")) { return bFoliage ? TEXT("On") : TEXT("Off"); }
 	if (Id == TEXT("PerformanceOverlay")) { return bShowPerformanceOverlay ? TEXT("On") : TEXT("Off"); }
 	if (Id == TEXT("FOV"))
 	{
@@ -255,7 +254,6 @@ FString UArenaUserSettings::GetSettingValueText(FName Id) const
 		const float Horizontal = ArenaDisplay::GetHorizontalFOV(FOV, ArenaDisplay::GetViewAspect());
 		return FString::Printf(TEXT("%d (%d wide)"), FMath::RoundToInt(FOV), FMath::RoundToInt(Horizontal));
 	}
-	if (Id == TEXT("Crosshair"))   { return ArenaArtHUD::GetCrosshairName(Crosshair); }
 	if (Id == TEXT("HudScale"))    { return FString::Printf(TEXT("%d%%"), FMath::RoundToInt(HudScale * 100.f)); }
 	if (Id == TEXT("HudWidth"))
 	{
@@ -359,6 +357,13 @@ bool UArenaUserSettings::ChangeSetting(FName Id, int32 Dir)
 		Save();
 		return true;
 	}
+	if (Id == TEXT("Foliage"))
+	{
+		bFoliage = !bFoliage;
+		Save();
+		ArenaGraphicsQuality::RequestApply();
+		return true;
+	}
 	if (Id == TEXT("PerformanceOverlay"))
 	{
 		bShowPerformanceOverlay = !bShowPerformanceOverlay;
@@ -377,12 +382,6 @@ bool UArenaUserSettings::ChangeSetting(FName Id, int32 Dir)
 	else if (Id == TEXT("FOV"))
 	{
 		FOV = FMath::Clamp(FMath::RoundToFloat(FOV / 5.f) * 5.f + D * 5.f, MinFOV, MaxFOV);
-	}
-	else if (Id == TEXT("Crosshair"))
-	{
-		// wraps around; choices whose texture is missing fall back to the built-in crosshair when drawn
-		const int32 Num = FMath::Max(1, ArenaArtHUD::NumCrosshairs());
-		Crosshair = ((FMath::Clamp(Crosshair, 0, Num - 1) + D) % Num + Num) % Num;
 	}
 	else if (Id == TEXT("HudWidth"))
 	{

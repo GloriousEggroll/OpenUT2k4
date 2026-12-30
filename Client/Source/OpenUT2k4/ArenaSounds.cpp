@@ -86,6 +86,23 @@ namespace ArenaSoundsLocal
 		Slots().Add(Slot, Now);
 	}
 
+	/** Where in its sample a loop was at some moment (seconds), and how fast it goes on. */
+	struct FLoop
+	{
+		double Place = 0.0, Since = 0.0, Rate = 1.0;
+		/** The engine has not begun to play it yet. */
+		bool bNew = true;
+	};
+	/** So long the engine may take to begin with a new one, which starts with its sample all the same (seconds). */
+	constexpr double LoopStarts = 0.25;
+	FCriticalSection LoopsLock;
+
+	TMap<uint64, FLoop>& Loops()
+	{
+		static TMap<uint64, FLoop> All;
+		return All;
+	}
+
 	/** Radius and End in units of UE2. */
 	FSoundAttenuationSettings MakeFalloff(double Radius, double End)
 	{
@@ -162,6 +179,47 @@ bool ArenaSounds::IsInGround(const UWorld* World, const FVector& At)
 {
 	const UArenaWorldZoneSubsystem* Zones = UArenaWorldZoneSubsystem::Get(World);
 	return Zones && Zones->HasBspTree() && Zones->IsInSolid(FBox::BuildAABB(At, FVector(4.0 * ArenaUE2World::Scale)));
+}
+
+void ArenaSounds::StartLoop(uint64 Component, double Rate)
+{
+	const FScopeLock Lock(&ArenaSoundsLocal::LoopsLock);
+	ArenaSoundsLocal::Loops().Add(Component, { 0.0, FPlatformTime::Seconds(), Rate, true });
+}
+
+void ArenaSounds::RunLoop(uint64 Component, double Seconds, double Rate)
+{
+	const FScopeLock Lock(&ArenaSoundsLocal::LoopsLock);
+	if (ArenaSoundsLocal::FLoop* const Its = ArenaSoundsLocal::Loops().Find(Component))
+	{
+		Its->Place += Seconds * Its->Rate;
+		Its->Since = FPlatformTime::Seconds();
+		Its->Rate = Rate;
+	}
+}
+
+void ArenaSounds::EndLoop(uint64 Component)
+{
+	const FScopeLock Lock(&ArenaSoundsLocal::LoopsLock);
+	ArenaSoundsLocal::Loops().Remove(Component);
+}
+
+double ArenaSounds::TakeLoop(uint64 Component)
+{
+	const FScopeLock Lock(&ArenaSoundsLocal::LoopsLock);
+	ArenaSoundsLocal::FLoop* const Its = ArenaSoundsLocal::Loops().Find(Component);
+	if (!Its)
+	{
+		return 0.0;
+	}
+	double At = Its->Place + (FPlatformTime::Seconds() - Its->Since) * Its->Rate;
+	if (Its->bNew && At < ArenaSoundsLocal::LoopStarts)
+	{
+		Its->Place -= At;
+		At = 0.0;
+	}
+	Its->bNew = false;
+	return FMath::Max(At, 0.0);
 }
 
 ArenaSounds::FVoice::FVoice(const UObject* InActor, ESlot InSlot, bool bInNoOverride) : Slot(InSlot), bNoOverride(bInNoOverride)

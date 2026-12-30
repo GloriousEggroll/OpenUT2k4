@@ -1471,6 +1471,18 @@ bool FUSLinker::LoadInstanceProperties(int32 Ei, FUSObject* Obj, const TMap<int3
 	return DR.ReadTagged(Obj->Class, Obj->Data);
 }
 
+bool FUSLinker::ReadOwnDefaults(const FUSClass* C, uint8* Data)
+{
+	if (!C || C->DefaultsAt < 0 || !Pkg || !Pkg->Exports.IsValidIndex(C->ExportIndex))
+	{
+		return false;
+	}
+	FConvReader R = Pkg->ExportReader(C->ExportIndex);
+	R.Pos = C->DefaultsAt;
+	FDefaultsReader DR{ this, R };
+	return DR.ReadTagged(const_cast<FUSClass*>(C), Data);
+}
+
 bool FUSLinker::LoadClassBody(FUSClass* C)
 {
 	FConvReader R = Pkg->ExportReader(C->ExportIndex);
@@ -1607,24 +1619,41 @@ bool FUSLinker::LoadClassBody(FUSClass* C)
 			FUSFunction* Fn = static_cast<FUSFunction*>(F);
 			if (!(Fn->FunctionFlags & USFlags::FUNC_Native))
 			{
-				// script functions the bridge replaces with C++ (e.g. Actor.TriggerEvent -> the game's event system)
+				// script functions the bridge replaces with C++ in our own games (PlayerController.ClientMessage -> our HUD)
 				if (Scope == C)
 				{
 					if (FUSNativeFunc Override = USNatives::Find(C->Name, Fn->Name))
 					{
-						Fn->Func = Override;
-						Fn->FunctionFlags |= USFlags::FUNC_Native;
+						Fn->InOwnGames = MakeUnique<FUSFunction>();
+						FUSFunction& Ours = *Fn->InOwnGames;
+						Ours.Class = Fn->Class;
+						Ours.Name = Fn->Name;
+						Ours.Outer = Fn->Outer;
+						Ours.SuperField = Fn->SuperField;
+						Ours.PropertiesSize = Fn->PropertiesSize;
+						Ours.MinAlignment = Fn->MinAlignment;
+						Ours.FriendlyName = Fn->FriendlyName;
+						Ours.AllProps = Fn->AllProps;
+						Ours.CtorProps = Fn->CtorProps;
+						Ours.RefProps = Fn->RefProps;
+						Ours.PropertyMap = Fn->PropertyMap;
+						Ours.FunctionFlags = Fn->FunctionFlags | USFlags::FUNC_Native;
+						Ours.RepOffset = Fn->RepOffset;
+						Ours.NumParms = Fn->NumParms;
+						Ours.ParmsSize = Fn->ParmsSize;
+						Ours.ReturnValueOffset = Fn->ReturnValueOffset;
+						Ours.ReturnProperty = Fn->ReturnProperty;
+						Ours.Parms = Fn->Parms;
+						Ours.Func = Override;
 						// natives called from C++ read their parameters from a NativeParm script
-						Fn->Script.Reset();
-						Fn->FirstScriptRef = Fn->EndScriptRef = 0;
 						for (FUSProperty* Parm : Fn->Parms)
 						{
-							Fn->Script.Add(USToken::NativeParm);
+							Ours.Script.Add(USToken::NativeParm);
 							const uint32 Ref = uint32(Runtime->AddRefObject(Parm));
-							Fn->Script.Append(reinterpret_cast<const uint8*>(&Ref), 4);
+							Ours.Script.Append(reinterpret_cast<const uint8*>(&Ref), 4);
 						}
-						Fn->Script.Add(USToken::Nothing);
-						Fn->Script.Add(USToken::EndOfScript);
+						Ours.Script.Add(USToken::Nothing);
+						Ours.Script.Add(USToken::EndOfScript);
 					}
 				}
 				continue;
@@ -1663,6 +1692,7 @@ bool FUSLinker::LoadClassBody(FUSClass* C)
 		}
 	}
 	{
+		C->DefaultsAt = R.Pos;
 		FDefaultsReader DR{ this, R };
 		if (!DR.ReadTagged(C, C->Defaults.GetData()))
 		{
@@ -1671,59 +1701,11 @@ bool FUSLinker::LoadClassBody(FUSClass* C)
 	}
 
 	// config (player's ini, read only) and localized text (.int)
-	const FString ClassPath = C->GetPathName();
 	for (FUSProperty* P : C->AllProps)
 	{
 		if (P->PropertyFlags & USFlags::CPF_Config)
 		{
-			FString Section = ClassPath;
-			if (P->PropertyFlags & USFlags::CPF_GlobalConfig)
-			{
-				for (FUSObject* O = P->Outer; O; O = O->Outer)
-				{
-					if (O->Class && O->Class->Name == TEXT("Class"))
-					{
-						Section = O->GetPathName();
-						break;
-					}
-				}
-			}
-			TArray<FString> Values;
-			if (P->ArrayDim > 1)
-			{
-				for (int32 i = 0; i < P->ArrayDim; ++i)
-				{
-					TArray<FString> V;
-					if (Runtime->GetConfigValue(Section, FString::Printf(TEXT("%s[%d]"), *P->GetName(), i), V) && V.Num())
-					{
-						const TCHAR* In = *V.Last();
-						P->ImportText(In, C->Defaults.GetData() + P->Offset + i * P->ElementSize);
-					}
-				}
-			}
-			else if (Runtime->GetConfigValue(Section, P->GetName(), Values) && Values.Num())
-			{
-				uint8* Addr = C->Defaults.GetData() + P->Offset;
-				if (P->Type == EUSType::Array)
-				{
-					P->DestroySingle(Addr);
-					FUSScriptArray* A = reinterpret_cast<FUSScriptArray*>(Addr);
-					const int32 ES = P->Inner->ElementSize;
-					A->Data = static_cast<uint8*>(FMemory::Malloc(int64(Values.Num()) * ES, 16));
-					FMemory::Memzero(A->Data, int64(Values.Num()) * ES);
-					A->Num = A->Max = Values.Num();
-					for (int32 i = 0; i < Values.Num(); ++i)
-					{
-						const TCHAR* In = *Values[i];
-						P->Inner->ImportText(In, A->Data + int64(i) * ES);
-					}
-				}
-				else
-				{
-					const TCHAR* In = *Values.Last();
-					P->ImportText(In, Addr);
-				}
-			}
+			Runtime->ImportConfig(P, FUSRuntime::GetConfigSection(C, P), C->Defaults.GetData());
 		}
 		if (P->PropertyFlags & USFlags::CPF_Localized)
 		{
@@ -2743,6 +2725,102 @@ void FUSLinker::VisitLoadedClasses(TFunctionRef<void(FUSClass*)> Visit) const
 	}
 }
 
+FString FUSRuntime::GetConfigSection(const FUSClass* Class, const FUSProperty* P)
+{
+	if (P->PropertyFlags & USFlags::CPF_GlobalConfig)
+	{
+		for (const FUSObject* O = P->Outer; O; O = O->Outer)
+		{
+			if (O->Class && O->Class->Name == TEXT("Class"))
+			{
+				return O->GetPathName();
+			}
+		}
+	}
+	return Class->GetPathName();
+}
+
+bool FUSRuntime::ImportConfig(const FUSProperty* P, const FString& Section, uint8* Data, EConfigSource Source)
+{
+	uint8* Addr = Data + P->Offset;
+	TArray<FString> Values;
+	if (P->ArrayDim > 1)
+	{
+		bool bAny = false;
+		for (int32 i = 0; i < P->ArrayDim; ++i)
+		{
+			if (GetConfigValue(Section, FString::Printf(TEXT("%s[%d]"), *P->GetName(), i), Values, Source) && Values.Num())
+			{
+				const TCHAR* In = *Values.Last();
+				P->ImportText(In, Addr + i * P->ElementSize);
+				bAny = true;
+			}
+		}
+		return bAny;
+	}
+	if (!GetConfigValue(Section, P->GetName(), Values, Source) || Values.IsEmpty())
+	{
+		return false;
+	}
+	if (P->Type != EUSType::Array)
+	{
+		const TCHAR* In = *Values.Last();
+		P->ImportText(In, Addr);
+		return true;
+	}
+	P->DestroySingle(Addr);
+	FUSScriptArray* A = reinterpret_cast<FUSScriptArray*>(Addr);
+	const int32 ES = P->Inner->ElementSize;
+	A->Data = static_cast<uint8*>(FMemory::Malloc(int64(Values.Num()) * ES, 16));
+	FMemory::Memzero(A->Data, int64(Values.Num()) * ES);
+	A->Num = A->Max = Values.Num();
+	for (int32 i = 0; i < Values.Num(); ++i)
+	{
+		const TCHAR* In = *Values[i];
+		P->Inner->ImportText(In, A->Data + int64(i) * ES);
+	}
+	return true;
+}
+
+namespace UScriptConfigLocal
+{
+	/** A property's value as the keys and values of an ini section. */
+	void Export(const FUSProperty* P, const uint8* Data, TMap<FString, TArray<FString>>& Section)
+	{
+		const uint8* Addr = Data + P->Offset;
+		if (P->Type == EUSType::Array && P->Inner)
+		{
+			const FUSScriptArray& A = *reinterpret_cast<const FUSScriptArray*>(Addr);
+			TArray<FString>& V = Section.FindOrAdd(P->GetName().ToLower());
+			V.Reset();
+			for (int32 i = 0; i < A.Num && A.Data; ++i)
+			{
+				P->Inner->ExportText(V.AddDefaulted_GetRef(), A.Data + i * P->Inner->ElementSize, true);
+			}
+			return;
+		}
+		for (int32 i = 0; i < P->ArrayDim; ++i)
+		{
+			FString T;
+			P->ExportText(T, Addr + i * P->ElementSize, true);
+			const FString Key = P->ArrayDim > 1 ? FString::Printf(TEXT("%s[%d]"), *P->GetName(), i) : P->GetName();
+			Section.FindOrAdd(Key.ToLower()) = { T };
+		}
+	}
+
+	/** Whether a property has a value in an ini section; bRemove: not any more. */
+	bool Has(const FUSProperty* P, TMap<FString, TArray<FString>>& Section, bool bRemove)
+	{
+		bool bAny = false;
+		for (int32 i = 0; i < P->ArrayDim; ++i)
+		{
+			const FString Key = (P->ArrayDim > 1 ? FString::Printf(TEXT("%s[%d]"), *P->GetName(), i) : P->GetName()).ToLower();
+			bAny |= bRemove ? Section.Remove(Key) > 0 : Section.Contains(Key);
+		}
+		return bAny;
+	}
+}
+
 void FUSRuntime::SaveConfig(FUSClass* Class, const uint8* Data)
 {
 	if (!Class || !Data)
@@ -2756,77 +2834,121 @@ void FUSRuntime::SaveConfig(FUSClass* Class, const uint8* Data)
 		F = &IniFiles.FindOrAdd(UserConfigFile()); // the first save makes it
 		F->bLoaded = true;
 	}
-	const FString ClassPath = Class->GetPathName();
 	for (FUSProperty* P : Class->AllProps)
 	{
 		if (!(P->PropertyFlags & USFlags::CPF_Config))
 		{
 			continue;
 		}
-		FString Section = ClassPath;
 		if (P->PropertyFlags & USFlags::CPF_GlobalConfig)
 		{
 			Shared.Add(P);
-			for (FUSObject* O = P->Outer; O; O = O->Outer)
-			{
-				if (O->Class && O->Class->Name == TEXT("Class"))
-				{
-					Section = O->GetPathName();
-					break;
-				}
-			}
 		}
-		TMap<FString, TArray<FString>>& S = F->Sections.FindOrAdd(Section.ToLower());
-		const uint8* Addr = Data + P->Offset;
 		if (Class->Defaults.Num() >= Class->PropertiesSize && Class->Defaults.GetData() != Data)
 		{
-			P->CopyComplete(Class->Defaults.GetData() + P->Offset, Addr);
+			P->CopyComplete(Class->Defaults.GetData() + P->Offset, Data + P->Offset);
 		}
-		if (P->Type == EUSType::Array && P->Inner)
-		{
-			const FUSScriptArray& A = *reinterpret_cast<const FUSScriptArray*>(Addr);
-			TArray<FString>& V = S.FindOrAdd(P->GetName().ToLower());
-			V.Reset();
-			for (int32 i = 0; i < A.Num && A.Data; ++i)
-			{
-				FString T;
-				P->Inner->ExportText(T, A.Data + i * P->Inner->ElementSize, true);
-				V.Add(T);
-			}
-		}
-		else
-		{
-			for (int32 i = 0; i < P->ArrayDim; ++i)
-			{
-				FString T;
-				P->ExportText(T, Addr + i * P->ElementSize, true);
-				const FString Key = P->ArrayDim > 1 ? FString::Printf(TEXT("%s[%d]"), *P->GetName(), i) : P->GetName();
-				S.FindOrAdd(Key.ToLower()) = { T };
-			}
-		}
+		UScriptConfigLocal::Export(P, Data, F->Sections.FindOrAdd(GetConfigSection(Class, P).ToLower()));
 	}
-	if (Shared.Num())
-	{
-		for (const TPair<FName, FUSLinker*>& KV : Linkers)
-		{
-			if (!KV.Value)
-			{
-				continue; // (there is no such package)
-			}
-			KV.Value->VisitLoadedClasses([&](FUSClass* C)
-			{
-				for (FUSProperty* P : Shared)
-				{
-					const FUSClass* Declares = static_cast<const FUSClass*>(P->Outer);
-					if (C->Defaults.Num() >= C->PropertiesSize && C->Defaults.GetData() != Data && C->IsChildOf(Declares))
-					{
-						P->CopyComplete(C->Defaults.GetData() + P->Offset, Data + P->Offset);
-					}
-				}
-			});
-		}
-	}
+	ShareConfig(Shared, Data);
 	WriteUserConfig(F);
+}
+
+void FUSRuntime::ShareConfig(TConstArrayView<FUSProperty*> Properties, const uint8* Data)
+{
+	if (Properties.IsEmpty())
+	{
+		return;
+	}
+	for (const TPair<FName, FUSLinker*>& KV : Linkers)
+	{
+		if (!KV.Value)
+		{
+			continue; // (there is no such package)
+		}
+		KV.Value->VisitLoadedClasses([&](FUSClass* C)
+		{
+			for (FUSProperty* P : Properties)
+			{
+				const FUSClass* Declares = static_cast<const FUSClass*>(P->Outer);
+				if (C->Defaults.Num() >= C->PropertiesSize && C->Defaults.GetData() != Data && C->IsChildOf(Declares))
+				{
+					P->CopyComplete(C->Defaults.GetData() + P->Offset, Data + P->Offset);
+				}
+			}
+		});
+	}
+}
+
+void FUSRuntime::ResetConfig(FUSClass* Class, const FString& Name)
+{
+	if (!Class || !Class->EnsureLoaded() || Class->Defaults.Num() < Class->PropertiesSize)
+	{
+		return;
+	}
+	// what is compiled into the packages, from the first class on
+	TArray<FUSClass*> Chain;
+	for (FUSClass* C = Class; C; C = C->GetSuperClass())
+	{
+		Chain.Add(C);
+	}
+	TArray<uint8> Values;
+	Values.SetNumZeroed(FMath::Max(Class->PropertiesSize, 1));
+	for (int32 i = Chain.Num() - 1; i >= 0; --i)
+	{
+		if (Chain[i]->Linker)
+		{
+			Chain[i]->Linker->ReadOwnDefaults(Chain[i], Values.GetData());
+		}
+	}
+	// (all of the files first: the table must not move any more)
+	const FString System = GameDir / TEXT("System");
+	for (const FString& File : { System / TEXT("Default.ini"), System / TEXT("DefUser.ini"), System / TEXT("UT2004.ini"), System / TEXT("User.ini"), UserConfigFile() })
+	{
+		LoadIni(File);
+	}
+	FIniFile& Own = IniFiles.FindOrAdd(UserConfigFile());
+	FIniFile* Played[] = { LoadIni(System / TEXT("UT2004.ini")), LoadIni(System / TEXT("User.ini")) };
+	TArray<FUSProperty*> Shared;
+	bool bWrite = false;
+	for (FUSProperty* P : Class->AllProps)
+	{
+		if (!(P->PropertyFlags & USFlags::CPF_Config) || (!Name.IsEmpty() && !P->GetName().Equals(Name, ESearchCase::IgnoreCase)))
+		{
+			continue;
+		}
+		const FString Section = GetConfigSection(Class, P);
+		ImportConfig(P, Section, Values.GetData(), EConfigSource::Defaults);
+		if (TMap<FString, TArray<FString>>* S = Own.Sections.Find(Section.ToLower()))
+		{
+			bWrite |= UScriptConfigLocal::Has(P, *S, true);
+		}
+		for (FIniFile* F : Played)
+		{
+			// (what a player's own UT2004 has saved is still there: ours must say otherwise)
+			TMap<FString, TArray<FString>>* S = F ? F->Sections.Find(Section.ToLower()) : nullptr;
+			if (S && UScriptConfigLocal::Has(P, *S, false))
+			{
+				UScriptConfigLocal::Export(P, Values.GetData(), Own.Sections.FindOrAdd(Section.ToLower()));
+				bWrite = true;
+			}
+		}
+		P->CopyComplete(Class->Defaults.GetData() + P->Offset, Values.GetData() + P->Offset);
+		if (P->PropertyFlags & USFlags::CPF_GlobalConfig)
+		{
+			Shared.Add(P);
+		}
+	}
+	ShareConfig(Shared, Values.GetData());
+	for (const FUSProperty* P : Class->AllProps)
+	{
+		P->DestroyComplete(Values.GetData() + P->Offset);
+	}
+	if (bWrite)
+	{
+		Own.bLoaded = true;
+		WriteUserConfig(&Own);
+	}
 }
 
 void FUSRuntime::SetUserConfigValue(const FString& Section, const FString& Key, const FString& Value)
@@ -2927,6 +3049,10 @@ bool FUSRuntime::GetConfigValue(const FString& Section, const FString& Key, TArr
 		return false;
 	};
 	const FString System = GameDir / TEXT("System");
+	if (Source == EConfigSource::Defaults)
+	{
+		return Read(System / TEXT("Default.ini")) || Read(System / TEXT("DefUser.ini"));
+	}
 	return (Source != EConfigSource::System && Read(UserConfigFile()))
 		|| (Source != EConfigSource::User && (Read(System / TEXT("UT2004.ini")) || Read(System / TEXT("Default.ini"))))
 		|| (Source != EConfigSource::System && (Read(System / TEXT("User.ini")) || Read(System / TEXT("DefUser.ini"))));

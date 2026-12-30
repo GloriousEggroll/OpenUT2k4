@@ -374,7 +374,11 @@ bool UArenaMoveTestSubsystem::TickWeaponTest(const FString& T, float DeltaTime)
 			if (Case.bRelease) W->StopFire(Case.Mode);
 			NextSub();
 		}
-		else if (SubPhase == 3 && SubTime >= 0.13f) // (the first 0.1 s the gun goes over to the first frame: WeaponFire.TweenTime)
+		else if (SubPhase == 3 && SubTime < 0.13f) // (the first 0.1 s the gun goes over to the first frame: WeaponFire.TweenTime)
+		{
+			MarkF = SubTime <= DeltaTime ? 0.f : FMath::Max(MarkF, Mesh ? Mesh->GetPosition() : 0.f);
+		}
+		else if (SubPhase == 3)
 		{
 			auto* Instance = Mesh ? Mesh->GetSingleNodeInstance() : nullptr;
 			auto* Asset = Instance ? Instance->GetCurrentAsset() : nullptr;
@@ -383,7 +387,7 @@ bool UArenaMoveTestSubsystem::TickWeaponTest(const FString& T, float DeltaTime)
 			Note(Label + TEXT(" asset=") + Name);
 			Result(*(Label + TEXT("_clip")), 1, Asset && Name.Contains(FString(TEXT("_")) + Case.Clip), TEXT("flag"));
 			Result(*(Label + TEXT("_rate")), Case.Rate, Mesh ? Mesh->GetPlayRate() : 0.f, TEXT("x"), 0.001);
-			Result(*(Label + TEXT("_advances")), 1, Mesh && Mesh->GetPosition() > 0.f, TEXT("flag"));
+			Result(*(Label + TEXT("_advances")), 1, Mesh && FMath::Max(MarkF, Mesh->GetPosition()) > 0.f, TEXT("flag")); // (the next shot starts it again)
 			Shot(Label);
 			if (Mesh && (Case.Class == AWeap_RotaryGun::StaticClass() ||
 				(Case.Class == AWeap_RocketLauncher::StaticClass() && Case.Mode == 0)))
@@ -418,7 +422,7 @@ bool UArenaMoveTestSubsystem::TickWeaponTest(const FString& T, float DeltaTime)
 	{
 		return TickGapsTest(T, DeltaTime);
 	}
-	const int32 FireCount = C->GetAnimEvents().FireCount;
+	const int32 FireCount = C->GetShotCount();
 	const bool bShot = FireCount != LastFireCount;
 	LastFireCount = FireCount;
 
@@ -651,7 +655,7 @@ bool UArenaMoveTestSubsystem::TickWeaponTest(const FString& T, float DeltaTime)
 						// the velocity read here is after the projectile's own first steps (link plasma accelerates 3000 UU/s^2
 						// for its flight time; game time, so the frame rate does not matter)
 						const float Expected = R.Name == FString(TEXT("link_plasma")) ? R.Speed + 6000.f * It->GetFlightTime() : R.Speed;
-						Result(*FString::Printf(TEXT("%s_launch_speed"), R.Name), Expected, V.Size(), TEXT("cm/s"), FMath::Max(10.0, R.Speed * 0.03));
+						Result(*FString::Printf(TEXT("%s_launch_speed"), R.Name), Expected, V.Size(), TEXT("cm/s"), FMath::Max3(10.0, R.Speed * 0.03, 3.0 * 1500.0 * DeltaTime)); // (what is thrown gains speed as long as the button is down: a click takes two frames)
 						MarkF = V.Z;
 						MarkF2 = It->GetFlightTime();
 						Mark = V;

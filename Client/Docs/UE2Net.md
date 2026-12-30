@@ -33,7 +33,7 @@ Package downloads (custom maps and mod packages: HTTP redirect, file channel, ne
 | `Net/UE2NetNewNet.h/.cpp` | NewNet (UTComp's lag compensated weapons, all forks): the server's time stamp (`NewNet_TimeStamp` / `TimeStamp_Pawn`), `NewNet_ServerStartFire` / `NewNet_OldServerStartFire` with the parameters each weapon class declares, `NewNet_PRI` ping |
 | `Net/UE2NetModClient.h/.cpp` | Client-side parts of common mods: UTPlus and UTComp hit sounds, UTComp ready-up and warmup |
 | `Net/UE2NetModContent.h/.cpp` | On-demand conversion of single resources (sounds, textures, materials, fonts) from mod packages into the content cache |
-| `Net/UE2NetScriptHUD.h/.cpp` | A modded server's own HUD and scoreboard classes run by the script VM: the client-side script mirror of the replicated actors, `ClientSetHUD`, the canvas backend (see "Mod HUDs and scoreboards") |
+| `Net/UE2NetScriptHUD.h/.cpp` | The server's HUD and scoreboard classes, UT2004's own or a mod's, run by the script VM: the client-side script mirror of the replicated actors, `ClientSetHUD` (see "HUDs and scoreboards"; `ArenaScriptCanvas.h/.cpp` puts on the screen what they draw) |
 | `Net/UE2NetModMenus.h/.cpp` | Mods' in-game menus on our side: drawing over the HUD, the input pre-processor (mouse, keys, typed characters as UE2 `EInputKey` / `KeyType`), mod key binds (`set input F5 MyMenu`, `ModBind`), test hooks (see "Mod menus") |
 | `Net/UE2NetPlay.h/.cpp` | Step 4, `FUE2NetPlay`: playing. Our pawn (`AUE2NetLocalPawn`, an `AArenaCharacter` with the UE2 movement), saved moves, `ServerMove` / `DualServerMove` / `ShortServerMove`, corrections and replay, firing, weapons, respawn, owner-only HUD values, chat / team / ready / combo commands, the spectator's `ServerMove`; the `-UE2NetPlayScript` test hook |
 | `Net/UE2NetBits.h/.cpp` | Bit reader / writer in the UE2 layout |
@@ -100,6 +100,7 @@ Command line (development and test hooks):
 | `-UE2NetNoSlopeOffsets` | no learned height offsets on floors (per surface and steepness) (A/B test hook, see "Step 4") |
 | `-UE2NetCapsuleCollision` | our pawn collides as the engine's capsule instead of UE2's box (A/B test hook) |
 | `-UE2NetNoBackoff` | no UE2 `MoveActor` 2 UU back-off from what our pawn hits (A/B test hook) |
+| `-UE2NetNoVehicleBlocks` | the server's vehicles don't stop our pawn on our side, only by corrections (A/B test hook) |
 | `-UE2NetSpectateScript="<s>:<cmd>;..."` | step 3 test hook: at <s> seconds after the world layer started, `next` (fire: ServerViewNextPlayer), `alt` / `self` (alt fire: free camera and back), `scores` / `noscores` (shows / hides the scoreboard and logs every PRI's score, deaths and team as `UE2NetWorld: score ...`) |
 
 Example (local test server from `Scripts/ut2004-test-server.sh -p 7787 -b 3 <dir>`):
@@ -773,7 +774,9 @@ the player does not have.
   the chassis's). Our art rig stands in for a stock mesh only when the class looks like its nearest stock ancestor; a
   mod's Manta or Raptor with its own skins or scale is drawn with the UE2 mesh. `bHidden` hides the body (a stationary
   turret's base is hidden behind its gun until it is destroyed, then its dead base shows) and a weapon. The wreck has
-  the chassis's scale. `PrePivot` offsets the body, a gun and a decoration along the world axes (UE2 draws an actor at
+  the chassis's scale. Players and shots still meet the boxes of the whole vehicle, which turn with the wreck
+  (`HideBody(true)`), not the mesh that is seen: that is what the server does (a shot passes under a tank's wreck where it
+  has no box). `PrePivot` offsets the body, a gun and a decoration along the world axes (UE2 draws an actor at
   `Location + PrePivot`). What a weapon's client-side code spawns and attaches to its bones is found without running
   the code (`UE2NetModWeapons::FindClientAttachments`): an instance variable whose type is a client-only (`RemoteRole`
   `ROLE_None`) actor class with a mesh, passed to `AttachToBone` with a bone name (a `name` variable or constant) in the
@@ -901,11 +904,11 @@ RezQ scoreboard, bright skins, 15 bots, `-UE2NetLag=100`, 190 s): 802 NewNet sta
 262 of 262 UTPlus hit sounds played (`HitSounds.HitSound`, converted on the first hit, 17 ms), 0 bunch errors,
 185 corrections in 25219 moves (0.7 %), the NewNet weapons with our view models.
 
-### Mod HUDs and scoreboards
+### HUDs and scoreboards
 
-A modded server's HUD and scoreboard are the mod's own UnrealScript (`PlayerController.ClientSetHUD(HUD class,
-scoreboard class)`, e.g. `WS3SPN_V6.TAM_HUD` / `TAM_Scoreboard`, `WSUTComp_V6.UTComp_HudCTeamDeathmatch` /
-`UTComp_ScoreBoard`, the RezQ scoreboard on stock VCTF). `Net/UE2NetScriptHUD` runs them in the script VM and draws
+The HUD and scoreboard on a server are UnrealScript: UT2004's own classes or a mod's (`PlayerController.ClientSetHUD(HUD
+class, scoreboard class)`, e.g. `Onslaught.ONSHUDOnslaught`, `WS3SPN_V6.TAM_HUD` / `TAM_Scoreboard`,
+`WSUTComp_V6.UTComp_HudCTeamDeathmatch` / `UTComp_ScoreBoard`). `Net/UE2NetScriptHUD` runs them in the script VM and draws
 them on our canvas, like the real client draws them:
 
 - **Client mirror**: every replicated actor whose class the script runtime has (stock or downloaded) gets an object of
@@ -920,12 +923,15 @@ them on our canvas, like the real client draws them:
   include saved static and `bNoDelete` map actors. Their channels update the same objects that other scripts
   may already reference. Closing such a channel preserves the map object.
 - **The HUD**: `ClientSetHUD` from the server runs on the mirrored controller, which spawns the HUD and scoreboard in
-  the script world (their spawn events, timers, `Tick` and state code run there). Each frame `HUD.PostRender` draws on
-  a script `Canvas` (the scoreboard when the scoreboard key is held: `bShowScoreBoard`), then the viewport's
-  interactions (`InteractionMaster.Process_PostRender`). Interactions a mod's client code adds for the local player and
+  the script world (their spawn events, `Tick`, state code and timers run there). Each frame `HUD.PostRender` draws on
+  a script `Canvas` (the scoreboard when the player has it shown: `bShowScoreBoard`), then the viewport's
+  interactions (`InteractionMaster.Process_PostRender`). What it asks of the player is ours: health, ammo and charge of the
+  weapon in the hands (`TellCharge`), the state of the controller (Dead, Spectating, GameEnded: set without its code), the view
+  target, who is at the crosshair, the links of Onslaught's nodes and the order of Assault's objectives.
+  A scoreboard never comes up by itself on a server, neither after death nor at the end of a match (measured). Interactions a mod's client code adds for the local player and
   keeps in a controller property (UTComp's team overlay, `BS_xPlayer.Overlay`) are added through the stock
   `InteractionMaster.AddInteraction`.
-- **Canvas bridge** (`UScript/UScriptCanvas.h`, `UScriptNativesCanvas.cpp`): UE2's Canvas natives (`DrawText` with
+- **Canvas bridge** (`ArenaScriptCanvas.h`, `UScript/UScriptCanvas.h`, `UScriptNativesCanvas.cpp`): UE2's Canvas natives (`DrawText` with
   UE2's word wrapping and cursor, `DrawTextClipped`, `StrLen`, `TextSize`, `DrawTextJustified`, `WrapStringToArray`,
   `WrapText`, `DrawTile`, `DrawTileClipped`, `DrawTileStretched`, `DrawTileScaled`, `DrawTileJustified`,
   `DrawTilePartialStretched`, `WorldToScreen`, `GetCameraLocation`), `HudBase.DrawSpriteWidget` / `DrawNumericWidget`,
@@ -933,15 +939,20 @@ them on our canvas, like the real client draws them:
   `CacheManager.GetCrosshairList` (the install's `.ucl` records), `GUIFont.GetFont`, `Interaction.Initialize`; the
   script-side helpers (`SetPos`, `SetDrawColor`, `DrawIcon`, `DrawRect`, `Reset` ...) are the stock script. The
   canvas state (Font, Style, DrawColor, ColorModulate, Org, Clip, Cur, SpaceX/Y, bCenter, FontScale) lives in the
-  script Canvas object. Styles: Normal / Masked / Alpha alpha blended, Translucent / Additive additive, Modulated
-  multiplied; a FinalBlend's own blending wins. `DrawActor`, `DrawPortal`, `DrawScreenActor`, `Clear` and the screen
-  lights do nothing (our renderer draws the world and the first person weapon).
+  script Canvas object. How pictures and letters are mixed into the screen (styles, `FinalBlend`, `Shader`): "Pictures and
+  letters on the screen" in `UE2Look.md`. A picture is filtered between its smaller versions at log2(texels per pixel) - 0.5.
+  `DrawActor` draws its actor with a pass of its
+  own (`ArenaActorView`: Assault's arrow, the turning models of menus); `DrawPortal`, `DrawScreenActor`, `Clear` and the screen
+  lights do nothing (our renderer draws the world and the first person weapon). Numbers that are not finite draw nothing.
+- **Narrower and smaller HUDs**: "HUD Width" and "HUD Scale" of our settings work on the script HUD as well: the canvas is then
+  the middle part of the screen (`FArenaScriptCanvas::Begin`, `bNarrow`), but for what covers the screen in any case
+  (`CoverScreen`: `CanvasDrawActors`, `ZoomFadeOut`, `DrawCinematicHUD`, a vehicle's `DrawHUD`).
 - **Widgets**: the widget natives keep their aspect ratio like OldUnreal's 3374 HUD (`ResScaleX = ResScaleY =
   Min(SizeX / 640, SizeY / 480)`); the retail 3369 scripts in the player's install would stretch them over a wide
   screen. Sizes and positions otherwise follow UE2 (`HudCanvasScale`, `HudScale`, pivot, scale modes, `Tints[TeamIndex]`).
 - **Resources**: a texture or material placeholder is resolved through the content cache's json (a material to its base
-  texture with its FinalBlend blending, TexRotator turning, TexScaler scale and a Combiner's FadeColor pulse; UE2 sizes
-  from the json, also as `Texture.USize` / `VSize` the first time script reads them). Fonts are the cache's UE2 bitmap
+  texture with its FinalBlend blending, its modifiers as they move (`ArenaMaterialAnim`) and a Combiner's FadeColor pulse; UE2
+  sizes from the json, also as `Texture.USize` / `VSize` the first time script reads them). Fonts are the cache's UE2 bitmap
   fonts drawn 1:1 (`ArenaRuntimeContent::LoadFontByObjectPath`), line height from the font's cell height, colour
   codes (ESC R G B) as colour runs. What only a mod package has (WS3SPN's scoreboard and flag textures, UTComp's logo,
   mod fonts and materials) is converted on demand from the package (`UE2NetModContent::EnsureConverted`, 15 - 25 ms per
@@ -949,12 +960,23 @@ them on our canvas, like the real client draws them:
 - **Messages**: the server's `ReceiveLocalizedMessage`, `ClientMessage` and `TeamMessage` to our controller go to the
   script HUD the way UE2's PlayerController passes them on (`LocalMessage.static.ClientReceive(PC, Switch, PRI1, PRI2,
   OptionalObject)`, which a mod's message class may override, and `HUD.Message(PRI, S, Type)`), so its own lists and
-  layout show them (`FUE2NetScriptHUD::FeedMessage`); ours then only plays their sounds (`AArenaPlayerController::
-  MessageDisplayHold`). A message whose script errs, and every message while the script HUD has fallen back, is ours.
-- **What stays ours**: stock HUD classes (the game's own packages) are drawn by our native HUD (`ArenaHUDUT`) unless
-  `-UE2ScriptHUD=all`. With a script HUD our HUD still draws the join / spectator notice and the mod status line; a stock HUD with a mod scoreboard (VCTF with the RezQ scoreboard) draws ours and runs only the scoreboard's
-  `DrawScoreboard`. Per element (HUD, scoreboard) the script falls back to ours after 5 script errors, 120 (60) frames
-  without a draw call or a runaway frame (over 5 M tokens); unsupported natives log once and return zero.
+  layout show them (`FUE2NetScriptHUD::FeedMessage`), and the message classes' own code plays their sounds and
+  announcements; ours stays silent and blank meanwhile (`AArenaPlayerController::MessageDisplayHold`). A message whose script
+  errs, and every message while the script HUD has fallen back, is ours. The controller's calls that only show or say
+  something run by script, too (`RunKnownCall`, `OfPlayer`: `PlayWinMessage`, `SetProgressMessage`, `PlayAnnouncement`,
+  `ClientVoiceMessage` with its portrait and text, ...).
+- **Typing**: while the player types, `PlayerController.Typing` tells the server, `Pawn.bIsTyping` makes the others see a player with
+  a hand at the ear (`idle_chat`, when the loop that plays has ended), and the script HUD draws the prompt.
+- **What stays ours**: our HUD (`ArenaHUDUT`) draws the notices about joining and the network, and stands in for a script HUD that
+  fails: after 5 script errors, 120 (60) frames without a draw call or a runaway frame (over 5 M tokens), for the HUD and the
+  scoreboard each on its own; unsupported natives log once and return zero. `-UE2ScriptHUD=mods` leaves UT2004's own
+  classes to our HUD, `-UE2ScriptHUD=0` all of them.
+- **Traces** of a script (`Trace` with `bTraceActors`) meet players as UT2004's do: an upright cylinder of the pawn's collision
+  radius and height, wider by the trace's box, but not whom the line begins in, nor the tracer and its owner. The place told is a thousandth
+  of the line before the surface (`MeetPlayers` in `UScriptNativesEngine.cpp`; measured with the lists `ra1` and `ra2` of the
+  test rig). That is how the HUD knows whose name to show at the crosshair.
+- **Arithmetic** is the processor's, as in the original: a division by zero gives infinity, `FMin`, `FMax` and `FClamp` compare in
+  the original's order, and numbers out of range become -2147483648 as integers.
 - **Exclusions** apply to other anti-cheat packages (`itsfake`, `UTSecure`, `ACE*`, ...) and packages named in
   `-UE2ScriptDeny=Pkg,Pkg`. These packages stay out of the script mirror.
 
@@ -983,7 +1005,11 @@ from the map's physics brushes, falling back to the level's default volume.
 
 Replicated mod actors receive the spawn events from `PreBeginPlay` through `SetInitialState` before their initial
 properties. After applying those fields the client runs `PostNetReceive` for actors with `bNetNotify`, then
-`PostNetBeginPlay`. Each frame the client runs timers, `Tick` and state code. Changes to `bClientTrigger` and
+`PostNetBeginPlay`. Each frame the client runs an actor's `Tick`, its state code and its timer, in that order, then
+its `LifeSpan` and its movement (`USActors::Tick`, `Age`; measured in UT2004's client). So the code of a state that something
+outside has sent it to runs before a timer still going from the state before: with the timer first, a space fighter that was
+shot down blew up at once instead of falling. What an actor makes has its first `Tick` in the same frame (`USActors::FRound`),
+and a `Sleep` ends in the frame nearest to its time (less than half a frame left). Changes to `bClientTrigger` and
 `FlashCount` trigger `ClientTrigger` and `FlashMuzzleFlash` or `ThirdPersonEffects` respectively.
 Replicated actors that belong to the channel receive `Destroyed` when the channel closes.
 The VM follows UE2's role rule (`USVM::IsSkippedOnProxy`): on a simulated proxy only simulated functions and the code
@@ -1015,8 +1041,8 @@ script reads the right `Location` / `Rotation` and `GetBoneCoords`.
   and limit of the last call.
 - **Stand-ins retired**: what the VM shows replaces a targeted stand-in when it is at least as good: an attachment a
   vehicle weapon's client code attaches (the Odin's ion cannon) removes the class-defaults stand-in
-  (`FUE2NetWorld::RetireClientAttachmentStandIn`). Kept: Freeze Tag's frozen look (the mod's frozen skins are
-  `Combiner`s made at run time, which our materials cannot draw) and the beacon's `bScriptPostRender` line.
+  (`FUE2NetWorld::RetireClientAttachmentStandIn`). Freeze Tag's frozen look is the mod's own as soon as its code has set skins;
+  ours covers a frozen player only without them (`AUE2NetPawn::UpdateIce`).
 - **Replicated calls**. On a proxy with a live channel, `USVM::EvalNetCondition` evaluates the original
   declaration's replication condition at `RepOffset` using the actor's actual role and `bNetOwner`.
   A client has a single server connection. The server checks ownership on receipt, even when it omits
@@ -1071,11 +1097,10 @@ script reads the right `Location` / `Rotation` and `GetBoneCoords`.
   camera's corpse): it is not drawn again as a client-side actor from its own mesh. It was, unanimated, so every
   dead player stood in the reference pose next to its ragdoll or where its gibs flew (and our own death showed it
   as a dark shape at the camera). `Actor.BoneRefresh` (xPawn.AssignInitialPose) is a no-op.
-- **What a mod pawn's code still lacks** (warnings, no effect on what we show): `xUtil.FindUPLPlayerRecord` (the
-  character record: its species, mesh and skins), so `UTComp_xPawn.Setup` and `xPawn.ProcessHitFX` ("Accessed None"
-  on the record's species and gib group) do not set the mirror's mesh, skins and hit gibs; our native pawn has the
-  character from the PRI and its own blood and gibs. `PlayerController.PlayBeepSound` (the HUD's chat beep,
-  `MenuSounds.selectJ`, `HUD.bMessageBeep`) plays as on a 3369 client.
+- **`PlayerController.PlayBeepSound`** (the HUD's chat beep, `MenuSounds.selectJ`, `HUD.bMessageBeep`) plays as on a 3369
+  client.
+- **Whom a player looks like** is settled once for each life, with the name the player's record has then
+  (`xPawn.PostNetReceive`, `AUE2NetPawn::SetCharacter`); a character chosen meanwhile shows after the next start.
 - **Spawning players**: a pawn whose PRI has not named its character yet is not drawn until its model is applied
   (at most a second, then the stock pick), and the model's skins and team colours are applied with the mesh, not
   on the next tick (a frame of the converted mesh's own, untextured materials). Our own corpse is drawn as before.
@@ -1122,8 +1147,19 @@ script reads the right `Location` / `Rotation` and `GetBoneCoords`.
   ini (`<Saved>/UE2Config/User.ini`, UT2004's section names), which config reads look at before the player's UT2004 ini
   files; the UT2004 install is never written.
 - **Menus**: see "Mod menus" below.
-- **Mod pawns' skins**: a mod pawn's client code setting `Skins` to a mod's own materials (bright skins, a mod's team
-  skins) is shown on our pawn (UT2004's own skins and run-time materials are left out).
+- **Pawns' skins**: what a pawn's client code sets as `Skins` is shown on our pawn (bright skins, team skins, ice), full
+  bright with `bUnlit`, and so is its `OverlayMaterial`. Materials that script makes while the game runs (`new
+  class'Combiner'`, UTComp's and 3SPN's skins) are calculated by the same compiler as a map's
+  (`FArenaMaterialProgram`): `FUE2NetScriptVisuals::GetMaterialPath` gives each content a name of its own
+  (`MadeByScript.Combiner7`; the log says what it is made of). A material whose numbers script changes in every frame would make
+  a new one each time. Of a `Combiner` that is a skin by itself, UT2004 lights only what it draws first: a `Combiner` among its two
+  materials, else a constant colour, else `Material1`. The rest is added or multiplied as it is. So the colour of a bright
+  skin gets brighter in the light, and the texture under it doesn't (`FArenaMaterialProgram`, measured on a board of all kinds).
+- **Pickup bases** that the server hides as soon as we join (3SPN's `ClientKillBases`) are not shown, nor their sparks. Hidden
+  later (IK_STORM_V4b's `BeginPlay`), only the sparks go: a level that is running goes on showing what is static, as the
+  original does.
+- **Detail**: `Level.DetailMode` is "Effects Detail" of our settings (0 Low, 1 High, 2 Super high), not what the map was saved with.
+- **Net speed**: `netspeed <n>` and `PlayerController.SetNetSpeed` tell the server, from 1801 to 100000.
 - **Weapons**: for the local player's mod weapons (they play as our stand-in), the fire modes' `FlashEmitterClass`
   (the mod's muzzle flash on the barrel) and `SelectSound`; other players' mod weapon attachments run their own
   `ThirdPersonEffects` (muzzle flashes, tracers, shell and hit effects: Ballistic Weapons' `TraceEmitter`s).
@@ -1143,11 +1179,11 @@ Results (local 3369.3 servers, client at 1280x720):
 | WS3SPN_V6 TAM + WSUTComp_V6 (DM-Rankin, DM-TrainingDay, 4 bots) | `TAM_HUD` (timer, team scores with team symbols, adrenaline, health / shield, weapon bar with ammo bars, ammo with icon, the weapon's custom crosshair, spectator bar) and `TAM_Scoreboard` (header with score limit / stats / server skill / date, both teams with NOT RDY, ranks and the TAM logo, elapsed and round time) | 0.1 - 0.25 ms, 2000 - 4000 tokens per frame |
 | WSUTComp_V6 on stock TDM | `UTComp_HudCTeamDeathmatch`, `UTComp_ScoreBoard` (UTComp logo, per player ping / PL / time, location names), the team overlay interaction runs | 0.2 - 0.3 ms, about 5000 tokens |
 | Replica of a popular Vehicle CTF server (stock VCTF HUD, RezQ scoreboard, 16 bots) | `RZQ_ScoreBoardTeamDeathMatch` (per player stats, denied / flag kills, location names, times) | 1.3 ms per scoreboard frame |
-| Stock TDM with `-UE2ScriptHUD=all` | `HudCTeamDeathMatch` / `ScoreBoardTeamDeathMatch` | 0.2 ms |
+| Stock TDM | `HudCTeamDeathMatch` / `ScoreBoardTeamDeathMatch` | 0.12 ms |
 
 Compared with the OldUnreal 3374 client on the same TAM server (screenshots of the other test round): HUD layout,
-widget sizes, scoreboard layout, fonts, date line and team scores match; texts the mods show as local messages ("You
-are in warmup, press F5 ...") are ours (the warmup line).
+widget sizes, scoreboard layout, fonts, date line and team scores match, and so do the HUDs of all nine kinds of game that UT2004
+has (test rig: `hmset.sh`).
 
 ### Mod menus
 
@@ -1244,7 +1280,7 @@ focus, every widget's `InitComponent`, value and key handling, the mod's pages a
   opens the stock script page with the server's maps and game types.
 - Off with `-UE2ScriptMenus=0`. Test hooks (development builds): `ModMenuOpen <class>`, `ModMenuDump` (the top page's
   components with captions, values, states and bounds), `ModMenuClick <name or caption>`, `ModMenuKey <EInputKey>`,
-  `ModMenuType <text>`, `ModMenuClose`, `ModDisasm <class> <function>`, `ModRef <hex>`, `ModPCProp <property>`;
+  `ModMenuType <text>`, `ModMenuClose`, `ModDisasm <class> <function>`, `ModRef <hex>`, `arena.ModPCProp <property>`;
   `-UE2NetPlayScript` takes `exec=<command>` steps (`+` for spaces).
 
 Results (local 3369.3 server, DM-Rankin, utcompv17a, 1 bot, client at 1024x768):
@@ -1422,20 +1458,20 @@ roles are used as they come (the client's: see "Notes for step 3"). Actors are c
 | `PlayerReplicationInfo` | an `AArenaPlayerState` (name, score, deaths, team, bot, spectator, out of lives, ping): the HUD, scoreboard and spectator bar use it. Our own PRI (the PlayerController's `PlayerReplicationInfo`) is the local spectator's player state |
 | `GameReplicationInfo` | `AArenaGameState`: goal score, time limit, remaining time (counted down locally between `RemainingMinute` updates like UE2's `GRI.Timer`), match phase (`bMatchHasBegun`, `Winner`, `ClientGameEnded`), winner |
 | `TeamInfo` | `AArenaGameState::TeamScores`; the team index of PRIs, flags and DOM points |
-| `Pawn` (xPawn) | `AUE2NetPawn`: our character body with the player model and skins of the PRI's `CharacterName` (the install's player lists, `System/*.upl`: mesh, `BodySkin`, `FaceSkin`; team skins `<skin>_0 / _1`; the animation set from the cache's mesh record), `PawnPosition` extrapolated along its velocity and eased in (no lag behind a moving target, snaps above 4 m), yaw smoothed, aim pitch from `ViewPitch`, movement state from `bIsCrouched` / `CollisionHeight` and from each `PawnPosition` (`Physics` reaches a simulated pawn in its initial bunch only, so, like the UE2 client, we work it out: a water volume means swimming, a vertical speed of 100 UU/s or more falling, a small one or a fall's end walking once a floor is below; our native animation reads velocity and movement mode), `AnimAction` weapon switches, hits from `HitFxTicker` and death on `bTearOff`, both as xPawn's own code shows them (`ProcessHitFX`, `PlayDyingAnimation`, `DoDamageFX`: blood, glows, torn limbs, gibs, the throw with `TearOffMomentum`; next section); the body stays 8 s after the channel closes. Camera: behind the pawn when the server says `ClientSetBehindView(True)` (stock spectating), else first person |
-| `WeaponAttachment` | the third-person weapon of its `Instigator` (attachment class -> our weapon art), fire animation, flash, smoke and light on `FlashCount` (`ThirdPersonEffects`), bullet tracers and what the shot leaves where it ends (`ArenaHits`) from `mHitLocation` / `SpawnHitCount` (assault rifle, minigun; for our own attachment, which gets no `FlashCount`, the hits only: our weapon draws the tracer) |
+| `Pawn` (xPawn) | `AUE2NetPawn`: our character body with the player model and skins of the PRI's `CharacterName` (the install's player lists, `System/*.upl`: mesh, `BodySkin`, `FaceSkin`; team skins `<skin>_0 / _1`; the animation set from the cache's mesh record), moved between two words of the server as UT2004's client does it ("Other players" below), turned and bent as `Docs/UE2Look.md` ("How players move") says, crouching by `bIsCrouched` / `CollisionHeight`, `AnimAction` weapon switches, hits from `HitFxTicker` and death on `bTearOff`, both as xPawn's own code shows them (`ProcessHitFX`, `PlayDyingAnimation`, `DoDamageFX`: blood, glows, torn limbs, gibs, the throw with `TearOffMomentum`; next section); the body then lives by the rules of its class (`ArenaCorpse.*`). Camera: "Spectators" below |
+| `WeaponAttachment` | the third-person weapon of its `Instigator` (attachment class -> our weapon art), fire animation, flash, smoke and light on `FlashCount` (`ThirdPersonEffects`), bullet tracers and what the shot leaves where it ends (`ArenaHits`) from `mHitLocation` / `SpawnHitCount` (assault rifle, minigun; for our own attachment, which gets no `FlashCount`, the hits only: our weapon draws the tracer). A second assault rifle (`AssaultAttachment.bDualGun`, `TwinGun`) goes into the left hand (`AUE2NetPawn::SetNetSecond`) |
 | `ShockBeamEffect`, `NewLightningBolt` | the shock / instagib / lightning beams of the packages with their flash, coil and ring (`ArenaBeams.*`, `ArenaWeaponEffects`; our own from our first-person weapon) |
 | `ShieldEffect3rd` (RED, BLUE, mods') | the shield about its player (`Instigator`): `UArenaHeldEffects::HoldShield` places it by the player's yaw and `ViewPitch` as UE2's `AimedAttachment` does (`Docs/UE2Look.md`, "Weapon effects"). It is up while not `bHidden`; each `HitCount` after the first shows the hit skin and sparks. Our own shield is `ShieldEffect` before the eyes; a hit on it comes as the RPC `ClientTakeHit` |
 | Effects with `bNetTemporary` (`Effects`, `Emitter`, `xEmitter`, `Projector`, `UT2k4Assault*.FX_*`): hits, explosions, blood, the shock combo, the Redeemer's nuke, the flash of a player who appears, teleports or translocates (`NewTransEffect*`, `NewTransDeres*`) | a script actor of the class in the effects world (`FUE2NetWorld::ShowEffect`, `ArenaScriptEffects`) with the replicated place, rotation, `Instigator` and values; its simulated `PostBeginPlay` / `PostNetBeginPlay` do the rest. `ShowEffectByRecipe` is for want of the packages |
 | `LinkBeamEffect`, `PainterBeamEffect`, `ONSMineLayerTargetBeamEffect` (other players') | `AUE2NetBeam` from the player's third-person weapon to the replicated `EndEffect` while it exists (the mine laser until `bCancel`); the beams are camera-facing quads of the effect's texture and width (xEmitter beam textures run lengthwise, so `XEffectMat.Ion.painter_beam`'s stripe runs along the beam; an xEmitter beam is 1.5 x `mSizeRange` across, the painter's 12 UU, a BeamEmitter 2 x `StartSizeRange`; an xEmitter beam's colour is `mColorRange` x 2 x 1.8: UE2 adds it to the frame in gamma space, we add it in linear light, which over the mid-tone ground under a painted spot came out about 0.6 as bright as 3369). The painter's beam is dim where it starts, as 3369 draws it (measured against 3369 in the same view: 0.12 as bright at the start, closing on full as 1 - exp(-UU along / 38), from quads along its first 110 UU; `PainterBeamEffect` is the one PT_Beam xEmitter with a non-zero `mAttenKa`, the cause is native). Our own first-person beam starts where `PainterBeamEffect.Tick` puts it: the eye + `CalcDrawOffset` (`PlayerViewOffset` x 0.9 / `DisplayFOV` x 100, Y x Hand) + its `EffectOffset` (-5, 15 x Hand, -7) in the view axes (the pawn's location for the hidden hand); seen from outside, and other players', at the third-person weapon's tip. The painter's brightness and width (`mSizeRange`) follow `TargetState` as `PainterBeamEffect` does (40 aiming, up to 250 once marked; acquired: 250 and widening to 16 UU for its 0.4 s, then the `Cancelled` fade to 40 and 1 UU, since `TargetState` stays acquired on the wire), with its `MarkSound` / `AquiredSound` and its hum (`AmbientSound` TAGFireA, `SoundVolume` 45, `SoundRadius` 120, off once acquired). On a dedicated server the beam is gone 4 game seconds after it came (its xEmitter `mLifeRange`, as measured against 3369; the cause is native) unless a strike ended it first: painting on without a mark then shows no beam, ours included. Ours: our own weapon draws the beam while we hold fire and until our `PainterBeamEffect` closes (released: `TargetState` cancelled, its 0.4 s fade at the last end); our painter takes `TargetState` from it. A strike puts the painter down at once (`ClientSwitchToBestWeapon`: the best other weapon with ammo), so our beam ends there (stock UT2004 would point it at the new weapon's missing `EndEffect`) |
 | `ShockCombo` | also takes the place of the shock core's own explosion (the core's close waits 0.1 s for it) |
 | `Projectile` | `AUE2NetProjectile` with the mesh or sprite, trail, light and flight sound of its class (`UArenaProjectileLook`), flown along the replicated velocity with gravity when falling, or by its own script when it steers itself (next section). **`bNetTemporary` projectiles** (rockets, flak, link plasma...) are sent once and their channel closes at once: the client flies them itself until they hit something or their `LifeSpan` ends. What happens then (`HitWall`, `ProcessTouch`, `Landed`, `Explode`, `Timer`, `Destroyed`) is the class's own code in the effects world; it also says how they bounce and stick. The others go when their channel closes; if the client's own copy has not hit anything by then, nothing shows that it exploded. (A shock ball now and then ends so at a wall.) `CollisionRadius` and `CollisionHeight` are sent when they change; with `bSwitchToZeroCollision` (shock ball, goop, sticky grenade) the touch of its box makes a projectile a point, which flies on until its exact way hits. A box meets what stops players, a point what stops shots (`ArenaDamage::TraceLevel`): the two may differ. A velocity of 0 does not stop what still falls: it falls on to the floor (the server's places are whole units, so it may start inside of that by a fraction). `TransBeacon` (the translocator's disc) runs its `Timer` every 0.3 s, which shows its sparks once the replicated `Disruption` is above 65 |
-| `Pickup` | the map's `AArenaPickup` nearest to the replicated location (pickups are spawned actors in UE2): shown / hidden by `bHidden` (taken / respawned) |
+| `Pickup` | the map's `AArenaPickup` nearest to the replicated location (pickups are spawned actors in UE2): shown / hidden by `bHidden` (taken / respawned). One that stands for none of the map's (`FUE2NetWorld::FindPickup`), because a mutator has put it there, is drawn and turned by its own script (next section) |
 | `Mover` (map actors) | the map's `AArenaMover` of the same export name (`ArenaUE2World::FindActorByName`), moved by `SimInterpolate` (X = 100 * alpha, Y = 100 * rate, Z = 256 * previous key + key) and `RealPosition / RealRotation`. In `?UE2Net=1` worlds every mover is the server's from the start: our pawns standing on it, bumping it, local triggers and encroachment do nothing |
 | `CTFFlag` | our `AArenaFlag` of its team: home, carried by the pawn of `HolderPRI` (attached like ours), dropped at its location |
 | `xDomPoint` | our `AArenaDOM_ControlPoint` with the same letter: `ControllingTeam`, locked while not `bControllable` |
-| `Vehicle` (ONS vehicles, Assault vehicles and turrets) | `AUE2NetVehicle`: the class's own skeletal mesh (`Mesh` default), or its static mesh when drawn as one. When the mesh is one of our vehicle types' (`ArenaArtVehicles.h`: Manta, Scorpion, Goliath, Raptor, Hellbender), our art rig draws it (team skins, wheels spinning with the forward speed and steering from the yaw rate, tank rollers, thruster glows); other classes (Leviathan, SPMA, Paladin, mods ...) get their mesh with `RedSkin` / `BlueSkin`, and their wheels from the class's `SVehicleWheel` subobjects (`BoneName`, `WheelRadius`, `SteerType`; read from the package's saved subobject properties) spin, steer and follow the ground. Wheel suspension is not replicated: every wheel (ours and the rig's) traces the ground under it each frame and moves along the chassis up axis within its travel (60 % of the radius). Moved by the KRigidBody state struct (`ChassisPosition`, `ChassisQuaternion`; `ChassisLinVel` is 10 x the velocity in UU/s, see below), extrapolated and eased like pawns. `Driver` rides along (seated, see `ONSWeaponPawn`); `AmbientSound` / `SoundVolume` is the engine loop; `bDestroyAppearance` swaps in the class's `DestroyedVehicleMesh` (still moved by its rigid body), `bDisintegrateVehicle` leaves nothing; explosions (`ExplosionCount`), smoke and fire by `Health` and the burning wreck are the class's own (next section) |
-| `ONSWeaponPawn` (gunner seats; `ONSStationaryWeaponPawn` turrets) | the gunner (`Driver`) is seated on its `Gun` of `VehicleBase` when the class draws it (`bDrawDriverInTP`, at `DrivePos` / `DriveRot`), in the model's `Vehicle_Driving` pose (pool models and the 2004 characters' own animation sets); a model without one keeps its idle stance, as UE2 does when `PlayAnim(DriveAnim)` finds nothing. A stationary turret (no `VehicleBase`) is a vehicle of its own |
+| `Vehicle` (ONS vehicles, Assault vehicles and turrets) | `AUE2NetVehicle`: the class's own skeletal mesh (`Mesh` default), or its static mesh when drawn as one. When the mesh is one of our vehicle types' (`ArenaArtVehicles.h`: Manta, Scorpion, Goliath, Raptor, Hellbender), our art rig draws it (team skins, wheels spinning with the forward speed and steering from the yaw rate, tank rollers, thruster glows); other classes (Leviathan, SPMA, Paladin, mods ...) get their mesh with `RedSkin` / `BlueSkin`, and their wheels from the class's `SVehicleWheel` subobjects (`BoneName`, `WheelRadius`, `SteerType`; read from the package's saved subobject properties) spin, steer and follow the ground. Wheel suspension is not replicated: every wheel (ours and the rig's) traces the ground under it each frame and moves along the chassis up axis within its travel (60 % of the radius). Moved by the KRigidBody state struct (`ChassisPosition`, `ChassisQuaternion`; `ChassisLinVel` is 10 x the velocity in UU/s, see below), extrapolated and eased; turrets, which only turn, show each told rotation at once. Lit as its class says (`GetLight`), and solid for our pawn ("Vehicles" in step 4). `Driver` rides along (seated, see `ONSWeaponPawn`); `AmbientSound` / `SoundVolume` is the engine loop; `bDestroyAppearance` swaps in the class's `DestroyedVehicleMesh` (still moved by its rigid body), `bDisintegrateVehicle` leaves nothing; explosions (`ExplosionCount`), smoke and fire by `Health` and the burning wreck are the class's own (next section) |
+| `ONSWeaponPawn` (gunner seats; `ONSStationaryWeaponPawn` turrets) | the gunner (`Driver`) is seated on its `Gun` of `VehicleBase` when the class draws it (`bDrawDriverInTP`, at `DrivePos` / `DriveRot`), in the model's `Vehicle_Driving` pose (pool models and the 2004 characters' own animation sets); a model without one keeps its idle stance, as UE2 does when `PlayAnim(DriveAnim)` finds nothing. A stationary turret (no `VehicleBase`) is a vehicle of its own: its pawn, which turns with the view, is not seen, its gun stays as it was put up, and the wreck has the pawn's rotation |
 | `ONSWeapon` (turrets, gun pods) | its own mesh (class `Mesh`, `RedSkin` / `BlueSkin`) on the vehicle's `AttachmentBone`; `YawBone` / `PitchBone` turn towards the replicated `CurrentHitLocation` (at most a few degrees per frame, like UE2's turret rotation rate), within the class's `PitchUpLimit` / `PitchDownLimit` and `YawStartConstraint` .. `YawEndConstraint` (the Manta's guns: -45 .. 45); a gun whose yaw and pitch bone are the same bone (Manta, Raptor) gets both on it. A gun our rig already draws (same mesh) drives the rig's driver or rear turret instead; a rig gun the rig keeps fixed (the Hellbender's side gun) is replaced by an aimed one. What `FlashCount` and `HitCount` with `LastHitLocation` show is the gun's own code (next section) |
 | `GameObjective`: `ONSPowerCore` / `ONSPowerNode` | our `AArenaONS_PowerNode` made from the same map actor (`UE2SourceName`, the export name): `CoreStage` (0 active, 2 constructing, 1 / 4 neutral), `DefenderTeamIndex`, `Health` of `DamageCapacity` (construction progress counts it up), `bUnderAttack` / falling health (the HUD's flashing), `bPoweredByRed` / `bPoweredByBlue` (attackable / buildable). The node's own built / destroyed effects play on the changes; local construction, touch and damage are off (`SetNetState`). The ONS HUD (minimap, links, core health) reads the nodes |
 | `GameObjective` (Assault) | our `AArenaAS_Objective` made from the same map actor (all of the server's: in `?UE2Net=1` worlds our rules keep bot-only and unreachable ones). Current, as UT2004 works on them: active (`bActive`, not `bDisabled`) objectives of the highest `DefensePriority` (our stage; several when they share it, e.g. AS-Glacier's two consoles) plus active bonus objectives; completed = `bDisabled`. `DestroyableObjective` `Health` (the map's `DamageCapacity` is not replicated: the full health is the highest reported, or the map's when none was sent), `bIsCritical` / `bIsUnderAttack`. Hold / use progress is not replicated (only `HoldObjective.bIsHeld`; `SavedObjectiveProgress` is the round's saved total): while held, it is counted locally over the objective's time. `ASGameReplicationInfo.ObjectiveProgress` (objectives completed this round) is our stage counter. `ASGameReplicationInfo`: `bTeamZeroIsAttacking` (attacking team), `CurrentRound`, and the time left of the round: `RoundTimeLimit` - (`RoundStartTime` - `RemainingTime`), for `RoundStartTime` is the match's remaining time when the round began; once the round is over the clock stands. Objectives our rules left out (bot-only helpers, unreachable ones) are not shown |
@@ -1450,7 +1486,8 @@ them. We run that code, from the packages of the install, instead of copying it:
 - **In the mirror** ("Mods' client code") run, besides mods' classes, of UT2004's own: the guns of vehicles (`ONSWeapon`:
   `OwnerEffects`, `FlashCount`, `HitCount`: flashes, tracers, beams, what is hit, hums), Assault's turrets, sentinels and
   space fighters with their weapons and attachments (`ASVehicle`; they build themselves of base, swivel and gun), effects
-  that last (`FUE2NetWorld::IsLastingEffect`), pickups that somebody has dropped, and the projectiles that steer themselves:
+  that last (`FUE2NetWorld::IsLastingEffect`), short ones on something that is drawn there (`HangsOnDrawn`: a space fighter's
+  shield), pickups that somebody has dropped or a mutator has put into the level, and the projectiles that steer themselves:
   `SeekingRocketProj`, a `RocketProj` with a `FlockIndex`, `ONSAVRiLRocket`, `ONSAttackCraftMissle`,
   `ONSBomberRocketProjectile`, `ONSDualACRocket`, `PROJ_SpaceFighter_Rocket`, `ONSMineProjectile` (`IsFlownByScript`).
 - **In the effects world** (`ArenaScriptEffects.*`; `Docs/UE2Look.md`, "Hits, explosions, marks"), which own games use as
@@ -1495,7 +1532,8 @@ not `bIsSpecial` (or `bIsConsoleMessage`) ones go to the console lines; `Announc
 class has one), `TeamMessage` / `ClientMessage` (console lines; team chat in the team colour),
 `PlayStartupMessage` (its stages beep or play the fanfare; "Play!" is announced only where `Level.Game` is, so never on a
 client), `ClientHearSound` (positional, the same sound id only once; `Parameters` = (Volume * 1000,
-Radius, Pitch * 1000), see below) and `ClientPlaySound`,
+Radius, Pitch * 1000), see below; with `Attenuate` False from the pawn we look through or from what it owns, its gun, it is in the
+middle) and `ClientPlaySound` (always in the middle),
 `ClientSetViewTarget`, `ClientSetBehindView`, `ClientGameEnded`. The announcer: first blood, flag taken / dropped /
 returned / scores, and the sprees, multi kills and head shots of the followed player (AnnouncerMale2K4).
 
@@ -1504,12 +1542,12 @@ The local game mode runs no rules or timers in `?UE2Net=1` worlds (the server's 
 a plain `APlayerController`, had no HUD messages or input).
 
 Spectator controls (`ArenaNet::HandleSpectatorFire`, called first by the player controller's fire handlers): fire sends
-`ServerViewNextPlayer`, alt fire `ServerViewSelf` (free camera; from the free camera, alt fire follows the next player
-again). The server answers with `ClientSetViewTarget`. Its reference is None when the new target's pawn is not yet
+`ServerViewNextPlayer`, alt fire always `ServerViewSelf` (one's own camera). The server answers with `ClientSetViewTarget`. Its reference is None when the new target's pawn is not yet
 relevant to us (actors without an open channel serialize as None): like a UE2 client we then call
 `ServerVerifyViewTarget`, and the answer names the pawn, which is open by then. A pawn named before its channel opens
-is followed when it opens. While following a player, their next pawn is followed after a death. When the cycle
-reaches our own controller, the view is the free camera. The spectator bar shows "Now viewing <name>" with the
+is followed when it opens. Whatever happens to a player whom one follows, the server names what to look at next ("Spectators" in
+step 4). When the cycle reaches our own controller, the view is the free camera. The bar is UT2004's own (`DrawSpectatingHud`,
+"HUDs and scoreboards"); without the script HUD ours shows "Now viewing <name>" with the
 player's score and health (`Pawn.Health` is replicated to everyone; ammo, inventory, adrenaline and the weapon only to
 the pawn's owner, so HudCDeathmatch's other widgets have nothing to show for a spectator), else "Spectating <server> -
 Fire: view a player, Alt-Fire: free camera".
@@ -1575,14 +1613,22 @@ scripts in the player's install (`Engine.PlayerController`, `UnrealGame.UnrealPl
   (UE2 `BaseSpectating.PlayerMove` does in `PlayerWaiting` and `Spectating` too), and the server's corrections carry
   its controller state. While our PRI is out of lives or the state is `Spectating`, Fire / Alt-Fire are the
   spectator's (`ServerViewNextPlayer` / `ServerViewSelf`) and the bar says the player joins at the next round.
+- **Out of lives** (Last Man Standing) one is still in the state `Dead` at first. There Fire and Alt-Fire send `ServerSpectate`
+  (`UnrealPlayer.Dead.Fire`), which makes one a spectator and shows the next player from behind.
+- **Put somewhere** (`FUE2NetPlay::PutUs`): `ClientSetLocation(NewLocation, NewRotation)` (a new round of Assault, after a goal in
+  Bombing Run, warp zones) moves pawn and view at once; `ClientSetRotation` (after every spawn, teleporters) only turns the view.
+  The pitch of the pawn is kept within its `RotationRate`. `ClientRestart` turns nobody.
+- **The first weapon**: 0.05 s after the pawn is there, the weapon that was given last is taken up, and then a better one if there is
+  one (`ClientWeaponSet`, which asks again every 0.05 s while its owner is missing: `TickWaitingWeapons`).
 
 ### Time
 
 UT2004 games run at `Level.TimeDilation` 1.1 (`GameInfo.SetGameSpeed`; the LevelInfo default in 3369). Our world runs
 at the same dilation while joined, so world seconds are the server's game seconds: move time stamps, the server's
-speed hack check and all replicated velocities line up. A frame is at most `MaxResponseTime` (0.125 game seconds), as a
-UE2 client's move is (`AWorldSettings::MaxUndilatedFrameTime`). Longer frames (hitches) slow the game down instead of
-putting us ahead of the server, which clamps each move to that.
+speed hack check and all replicated velocities line up. However long a frame takes, the clock goes on by 0.4 game seconds at
+most (`AWorldSettings::MaxUndilatedFrameTime`), and our pawn by 0.125 x TimeDilation (`FUE2NetPlay::GetMoveLimit`, the server's
+`MaxResponseTime`). So after a long hitch the pawn is behind its clock, and the server's next correction puts it where it
+belongs; UT2004's client does the same.
 
 ### Moves (`ReplicateMove` / `CallServerMove`)
 
@@ -1595,6 +1641,11 @@ resulting location and velocity. Moves are sent like UE2 does:
 | `ServerMove` | one move | `TimeStamp, InAccel, ClientLoc, NewbRun, NewbDuck, NewbJumpStatus, NewbDoubleJump, DoubleClickMove, ClientRoll, View, [OldTimeDelta, OldAccel]` |
 | `DualServerMove` | two moves in one bunch (more than one frame since the last send) | `TimeStamp0, InAccel0, PendingCompress, DoubleClickMove0, View0, TimeStamp, InAccel, ClientLoc, DoubleClickMove, ClientRoll, View, [OldTimeDelta, OldAccel]` |
 | `ShortServerMove` | a move without acceleration, dodge or double jump | `TimeStamp, ClientLoc, NewbRun, NewbDuck, NewbJumpStatus, ClientRoll, View` |
+| `TurretServerMove`, `DualTurretServerMove` | in a gunner's seat or a manned turret (state `PlayerTurreting`) | `TimeStamp, ClientLoc, NewbDuck, ClientRoll, View` (twice) |
+| `SpaceFighterServerMove`, `DualSpaceFighterServerMove` | in a space fighter (`PlayerSpaceFlying`) | `TimeStamp, InAccel, ClientLoc, NewbDuck, ViewPitch, ViewYaw, ViewRoll` |
+
+The dead and the spectators, also those who follow somebody, send moves as well, without acceleration (`Dead.PlayerMove` from one second
+on, `BaseSpectating.PlayerMove`; `SendSpectatorMove`). The answers are how a client learns the state of its controller.
 
 - `InAccel` is the acceleration in UU/s² times 10, because vectors travel as whole numbers. It is the acceleration we
   simulated with (`AccelRate` 2048 at full input). The 3374 client sends the input acceleration capped at 3072
@@ -1638,6 +1689,9 @@ server's physics, location and velocity (relative to a mover base) and **replays
 `DoJumpUE2(bUpdating)` (no double jump from a replayed jump press, as in UE2). The log counts the corrections and their
 size, and every 30 s prints a `UE2NetPlay summary`. Test runs log each correction with its details.
 
+On a mover or a vehicle, `NewLoc` is the pawn's place less the base's, along the world's axes. With the same base it matches within 3 UU,
+on a vehicle within 30 UU if the pawn hardly moves. If the vehicle is gone by then, the correction is left out.
+
 ### What the server's physics turned out to be
 
 `-UE2NetPlayProbe` makes the server report its pawn's state for every move. The client logs it next to its own. What
@@ -1651,7 +1705,7 @@ that showed, and what our pawn now does to match:
 | Falling (jumps, dodges, double jumps, gravity) matches our midpoint integration to 0.01 UU | as before |
 | UE2 collides a pawn with the world (BSP, static meshes, terrain) as an axis-aligned box of half size (R, R, H); the cylinder is only for actor against actor | `UUE2NetBoxCollision`: our pawn's collision is that box (it does not turn with the view). `-UE2NetCapsuleCollision` brings the capsule back (A/B) |
 | `ULevel::MoveActor` extends each move's trace by 2 UU and pulls a hit back by 2 UU along the move (`TestAdjust`: the constant 2.0 next to the hit time in the binary); a hit within 2 UU does not move the actor. Pawns stop up to 2 UU off walls and land one step early | `UArenaCharacterMovement::bUE2MoveBackoff`: the same for falling moves and mostly horizontal walking moves. `-UE2NetNoBackoff` turns it off (A/B) |
-| The floor height differs by surface (BSP, each static mesh, terrain) and steepness | a height offset learned per floor component and steepness class from height-only corrections; the class average for a surface not seen yet |
+| The floor height differs by surface (BSP, each static mesh, terrain) and steepness | a height offset learned per floor component and steepness class from height-only corrections; the class average for a surface not seen yet. The eye stands on it, and a jump starts from it (`StandAtServers`), otherwise each jump from terrain cost a correction |
 | On a lift the adjustment's location is relative to the lift, and the two copies of the lift move on their own clocks | matching compares our location relative to our lift at the end of that move |
 | Swimming at part input: UE2 `calcVelocity` has no analog speed limit (a part input reaches `WaterSpeed` / `GroundSpeed`, only more slowly) | net play skips the engine's `AnalogInputModifier` limit in `UArenaCharacterMovement::CalcVelocity` (a 0.6 input swam 88 UU/s slower than the server) |
 | Falling while pressing into a wall (jumps, dodges and falls along walls): the server's pawn gets no air control at all. Its horizontal velocity stays exactly as it was (0 into the wall, unchanged along it, also above the maximum speed during a dodge), so it never drifts closer than where it took off. physFalling's `TestWalk` check (the next step's horizontal move with air control) cuts air control when it would hit something: to 0.05 on a walkable slope, to 0 on a wall | `UArenaCharacterMovement::GetAirControl`: 0 when the test move (with the pawn's own collision shape, the box in net play) hits a wall. Ours drifted up to 2 UU into the wall's 2 UU gap during every jump and slid along it with air control: one correction after another while jumping along walls |
@@ -1687,13 +1741,25 @@ and UTComp's) before.
   side) through `Controller.PickTarget`, which only finds pawns with a controller: driven vehicles, not empty ones (in
   team games only the other team's). The translocator plays one throw / recall per
   press with its charges from `TransLauncher.RepAmmo` (full until it first comes) and whether `TransBeacon` is out;
-  the translocations themselves are the server's (`NewTransEffect*` / `NewTransDeres*`). Instagib's two modes share
-  one refire time (`bSharedFireMode`). Projectiles, beams, bullet impacts, hits and kills come from the server.
+  the translocations themselves are the server's (`NewTransEffect*` / `NewTransDeres*`). Projectiles, beams, bullet impacts,
+  hits and kills come from the server.
+- **The minigun** starts only when its barrels have come to rest from both modes (`MinigunFire`: states Idle, WindUp, FireLoop, WindDown;
+  `AArenaWeapon::MayStart`).
+- **Two assault rifles**: `AssaultRifle.bDualMode` puts the second one into our hands (`AWeap_Carbine::SetDual`) and doubles the ammo that
+  one can carry. Our own rhythm of fire stays that of one rifle, only the server's gets shorter, as in UT2004.
+- **When a shot may begin** (`Weapon.ReadyToFire`, `FUE2NetPlay::IsReadyToFire`, asked again in every frame while the button is
+  down): not while the other mode fires, if this one is `bModeExclusive`, with ammo, and not before `NextFireTime` - `PreFireTime`.
+  A shot puts the `NextFireTime` of its own mode on by the `FireRate`, and starting a mode waits for the other one's too. A click
+  that comes and goes before that is no shot.
+- **Berserk** (`xPawn.bBerserk`, the super berserk of `GRI.WeaponBerserk`) follows the `StartBerserk` of each fire mode
+  (`FArenaFireMode::bBerserkRate`, `bBerserkCharge`, `bBerserkDamage`): most fire a third faster, but the assault rifle, the minigun
+  and the link beam hit harder instead, and the shield gun, the bio rifle's load and the assault rifle's grenades charge faster.
 - **Guided Redeemer**: alt fire makes the server possess a `RedeemerWarhead` (`ClientRestart`, then our autonomous
   pawn): we fly it like `PlayerController.PlayerRocketing` (`AArenaGuidedWarhead` in net mode: its
-  `UpdateRocketAcceleration`, view and scope HUD) and send `RocketServerMove(TimeStamp, Accel * 10, Location, bDuck,
-  ClientRoll, View)` at most every 1/45 s; the server's corrections (`ClientAdjustPosition`) are replayed with our
-  moves since. Fire / alt fire send `RedeemerWarhead.ServerBlowUp`; `bStaticScreen` shows the static until the server
+  `UpdateRocketAcceleration` and view) and send `RocketServerMove(TimeStamp, Accel * 10, Location, bDuck,
+  ClientRoll, View)` as often as other moves; the server's corrections (`ClientAdjustPosition`) are replayed with our
+  moves since. What lies over the picture is the warhead's own `DrawHUD`: the mirror's warhead is placed where ours flies
+  (`PlaceWarhead`), and its scope and altitude scale turn and run with it. Fire / alt fire send `RedeemerWarhead.ServerBlowUp`; `bStaticScreen` shows the static until the server
   gives us our pawn back (`ClientRestart`). Meanwhile our old body is an ordinary replicated pawn. Other players'
   warheads are shown as the missile (projectile kind).
 - **Weapons**: weapons are replicated to their owner only; each is our inventory. The class is mapped with
@@ -1756,7 +1822,9 @@ gunner, the Hellbender's rear gunner and stationary turrets zoom with alt fire. 
   a Vehicle), and we acknowledge it with `ServerAcknowledgePossession` like any pawn (without it the server keeps
   sending `GivePawn`). Our pawn hides, stops moving and hands our xPawn to the world layer, which shows us as the
   driver. The camera is the seat's ("What one sees from a seat" below). Driving sends `ServerDrive(aForward, aStrafe, aUp, bJump, View)` as
-  `PlayerDriving` does (throttle = aForward / 5000), at most every 1/45 s, and every 0.5 s when nothing changes. Fire
+  `PlayerDriving` does (throttle = aForward / 5000): with every frame, also when nothing changes, because the update is
+  unreliable and the next one makes up for a lost one. Only below a net speed of 10000 every second one within 1/45 s is
+  left out, unless a key was pressed. Fire
   is `VehicleFire(bAlt)` / `VehicleCeaseFire(bAlt)`; the server aims turrets from `View`. Vehicles are not predicted
   (UE2 clients do not either): the vehicle is the server's. Leaving (Use again) gives us our xPawn back, with another
   `ServerAcknowledgePossession`.
@@ -1778,8 +1846,10 @@ gunner, the Hellbender's rear gunner and stationary turrets zoom with alt fire. 
   map's factories next to the server's vehicles, and stayed there when the server's were driven away: they looked like
   vehicles to get in (Use found nothing on the server) and blocked our pawn where the server had nothing, so the server
   kept correcting us (ONS-Lolkheim: about 30 UU while standing still, "wall probe: our blocker ArenaONS_Vehicle_...").
-  The server's vehicles (`AUE2NetVehicle`) have no collision on our side: walking into one, the server stops us and
-  corrects us by a few UU.
+- **Vehicles are solid** on our side as they are on the server: our pawn's box meets the boxes on the vehicle's bones, the ones that
+  shots meet (`ArenaHitBoxes`), so that it can be pushed by one, stand on it and ride along. What it is inside of doesn't hold it
+  back. A vehicle that runs into somebody is the server's business. `-UE2NetNoVehicleBlocks` leaves all of it to the server, and
+  costs corrections.
 - **Prompt**: stock UT2004 shows none near a vehicle. The only hints are the Onslaught tutorial line "The 'USE' key gets
   in or out of vehicles." (`ActionMessage_ONS`, training only), the loading hints, "Vehicle is Locked!", and the
   vehicle's name for 1.5 s after getting in (`HudCDeathmatch.DrawVehicleName`). Use is `E` (also `U` and `Enter`) in
@@ -1789,7 +1859,7 @@ gunner, the Hellbender's rear gunner and stationary turrets zoom with alt fire. 
   climbs along it at `LadderSpeed` (200 UU/s) and steps off onto a walkable floor going down. Our level has no ladder
   volumes, so the first move on a ladder comes from the server.
 - **Lifts**: movers in a joined world move only with the server's `SimInterpolate` / `RealPosition` (world layer).
-  The adjustment's location is relative to its `NewBase` (a mover, also on a dynamic channel).
+  The adjustment's location is relative to its `NewBase` (a mover, also on a dynamic channel, or a vehicle that we stand on).
 
 ### What one sees from a seat
 
@@ -1810,7 +1880,15 @@ The script of the seat says it, run on its mirror (`FUE2NetScriptHUD::GetSeatVie
   inertia (`ASTurret.UpdateRocketAcceleration`) and sends `TurretServerMove(TimeStamp, ClientLoc, bDuck, ClientRoll, View)`,
   not `ServerDrive`. They hold a real `Weapon`, whose fire modes run like a hand weapon's. Forward and back zoom, next and
   previous weapon ask for the next turret (`ServerSwitchTurret`). What script builds around them blocks our pawn as it does
-  on the server (`SetBlocksPawns`). Space fighters (`SpaceFighterServerMove`) cannot be flown by oneself yet.
+  on the server (`SetBlocksPawns`). An empty turret turns by the server's word alone, step by step. Who gets in looks where it pointed.
+- **Gunners' seats** (`ONSWeaponPawn`) send `TurretServerMove`, too. Gunners sit on their gun and turn with it (`DrivePos`, scaled with the
+  gun), a driver in the vehicle (`DrivePos`, not scaled). A body that falls out starts from there (`UpdateSeat`, `NetDie`).
+- **Space fighters** are flown by their own script here (`UpdateRocketAcceleration`; `FUE2NetPlay::Fly`, `FUE2NetScriptHUD::FlySeat`), and
+  their flight is UT2004's: 2 x Acceleration as speed, then turned and braked by 0.15 a second, never slower than `MinFlySpeed`
+  (1100), never faster than `AirSpeed` (2000). The moves go out as `SpaceFighterServerMove`; the server corrects every 0.3 s even
+  if nothing is wrong, and moves not confirmed are flown again. Next and previous weapon change the target. Shot down it falls
+  by the script's `ShotDown`, with its own thrust kept, and the camera stays with it. In AS-MotherShip one starts in a fighter:
+  the vehicle comes first and says who its `Driver` is (`TakeDriver`). Test step: `stick=<yaw>,<pitch>`.
 
 ### Dying, and the end of a match
 
@@ -1818,8 +1896,13 @@ The script of the seat says it, run on its mirror (`FUE2NetScriptHUD::GetSeatVie
   the server's momentum, hit place and `HitFx`. As in the state `Dead`, the view turns down to a pitch of 56000, 225 units
   behind the body (9 x `CollisionRadius`), stands for a second and can then be turned around it. Once our pawn has been torn
   off, its channel is remembered (`CorpseChannel`): what the server still says of it means the body.
-- **In a vehicle** the camera follows the vehicle while it is there (`Vehicle.SpectatorSpecialCalcView`), then stays. A gunner whose
-  vehicle is destroyed is told so by `ClientSetViewTarget(<the vehicle>)` alone (`FUE2NetPlay::LoseSeat`). No body is shown.
+- **In a vehicle** the camera follows the vehicle while it is there (`Vehicle.SpectatorSpecialCalcView`), then stays, and after a second it
+  goes to the place that the server names. A gunner whose vehicle is destroyed is told so by `ClientSetViewTarget(<the vehicle>)` alone
+  (`FUE2NetPlay::LoseSeat`). Where the pawn itself goes away on the client (gunners' seats, Assault's own vehicles) its controller's
+  `PawnDied` runs there, too, and turns the view towards the middle of the map (yaw of `-Location`): a quirk of UT2004 that shows.
+  Assault's fighter and ion cannon show the wreck along its own rotation. Drivers who are shot out of a vehicle are followed as bodies.
+- **Link and ball turrets** let their gunner out alive (`ClientKDriverLeave`, twice `FixPCRotation`), so nothing of this happens there.
+- **Hits** shake the view (`ClientDamageShake`: `ShakeView` with UT2004's numbers), also of who follows somebody else.
 - **A match ends** with `ClientSetBehindView(True)`, `ClientSetViewTarget(x)` and `ClientGameEnded`, an Onslaught or Assault
   round with `ClientRoundEnded` in its place. x is the winner's pawn (which may be ours), the winners' flag base, the lost
   power core, or in Assault the camera that belongs to the objective, with `ClientSetFixedCamera(True)`. Things of the map
@@ -1833,10 +1916,56 @@ The script of the seat says it, run on its mirror (`FUE2NetScriptHUD::GetSeatVie
 ### Spectators
 
 A spectator's `ServerMove` moves the server's spectator by `SpectateSpeed * Normal(InAccel) * DeltaTime`
-(`BaseSpectating.ProcessMove`, colliding with the world). In the free camera the client now steers the server's
+(`BaseSpectating.ProcessMove`, colliding with the world). In the free camera the client steers the server's
 spectator toward the camera, and the server's corrections tell it where that spectator is. The server computes
-relevancy from its spectator's location, so far players are replicated around the free camera too. Following a
-player sends no moves: the followed pawn is the view target.
+relevancy from its spectator's location, so far players are replicated around the free camera too.
+
+- **Whom one looks at** the server says with `ClientSetViewTarget`: the player's pawn, vehicle or seat, again whenever they get in, out
+  or to another seat, and their new body after a respawn. `None` means that our client doesn't know the target yet: it asks with
+  `ServerVerifyViewTarget` until it does.
+- **How**: `ClientSetBehindView`. From behind the camera goes by our own mouse. Through the eyes of the player it goes by `TargetViewRotation` and
+  `TargetEyeHeight`, which come in steps on our controller's channel (`BlendRot`: 24 of the difference per second, at once above 4096
+  units). A vehicle or a seat shows its own view (`SpectatorSpecialCalcView`; `AUE2NetSeatView`), and from inside what its driver sees.
+- **A driver who can't be seen** (tank, Raptor) is sent only to who follows that vehicle.
+- **When they die on foot** the view stays with the body until that is gone, and from inside in its falling eyes; the body itself isn't drawn
+  then. Afterwards one looks from one's own place until the server names the new pawn.
+- **`ServerViewSelf`** leaves the spectator where the target is, with one's own rotation. Who turns spectator gets the free camera at
+  once here; UT2004 looks out of the dead body for some 3 s first.
+
+### Other players
+
+A pawn that somebody else steers gets a place and a speed from the server some ten to twenty times a second. In between UT2004's client moves
+it by rules of its own, measured there with a script that logged place, speed, physics and base of each frame.
+`FUE2NetSimulatedPawn` does the same (units; the pawn's box is 25 x 25 x 44):
+
+- **Each frame** it goes on first, with the speed it had, and only then the server's word counts.
+- **Walking**: along its speed over the floor, up steps of 37, down as far as 25 (else it falls), around other players. An upward speed
+  makes it fall at once.
+- **Falling**: its place goes on by the speed, then the speed by half of the zone's gravity. Going down, it lands as soon as a floor is
+  8 below it. If it walks over an edge, it starts with 0.15 of the gravity.
+- **Swimming and flying** (`bSimulateGravity` False): straight on, swimming if the volume it is in is water, else flying. Who first turns up
+  inside a volume is taken to be outside of any until they cross a border: such swimmers show the poses of a jump.
+- **The server's word** T: a pawn that is at rest is put exactly there and looks for no floor. Otherwise it aims at 2 above T: at once if less
+  than 4 are missing, else by half of the way, at most by its radius (25; a fighter 60). If there is no room, exactly T. A speed alone
+  changes nothing but the speed.
+- **On a mover or a vehicle** the server says the base and how far from it (`RelativeLocation`), and it is carried along in between.
+- **Crouching** the place drops by 15.
+
+So others hover by 14 to 24 above the ground downhill, hop a little, and sink by some 4 uphill. It is not pretty, but one shoots at what one sees,
+and the server's trace uses its own places in either case.
+
+### Rotations
+
+Scripts carry on with what the engine's functions for rotations give, and some of it goes to the server in steps of 256 units: with a yaw of
+1791 instead of 1792 a space fighter's rockets leave 1.4 degrees further to the left. So `USRotation` (`UScript/UScriptRotation.*`)
+computes as UT2004 does, measured with 1286 rotations and directions:
+
+- All of it is in single precision, the sine and cosine of the angle as it is, without cutting off full circles first.
+- `rotator(V)` counts 65535 units to a circle and cuts off the fraction: the direction of a rotation comes back one unit lower.
+- `OrthoRotation` counts 65536, computes the angle in double precision and cuts off the fraction, too. `QuatToRotator` goes that way.
+- `QuatFromRotator` goes by the matrix, also where W gets small.
+
+`string(rotator)` shows the angles within one circle, whatever they are.
 
 ### Results (local 3369.3 servers, editor `-game` build)
 
@@ -2238,7 +2367,7 @@ refreshes the bag from our native game every tick; each connection then sends wh
 | team scores | `XGame.xTeamRoster` | `TeamIndex`, `Score`, `HomeBase` (the flag base) |
 | `AArenaPlayerState` | `XGame.xPlayerReplicationInfo` | `PlayerName`, `Score`, `Deaths`, `CharacterName`, `bIsFemale` (the .upl record's `Sex`), `PlayerID`, `bBot`, `bNoTeam`, `Team`, `TeamID`, `bIsSpectator`, `bOnlySpectator`, `bOutOfLives`, `Ping`, `HasFlag`, `PlayerZone` / `PlayerVolume` (the pawn's zone and named volume as static map references: `GetLocationName` for team chat and the scoreboard) |
 | a remote player | `XGame.xPlayer` (owner only) | `Role`, `bNetOwner`, `PlayerReplicationInfo`, `GameReplicationInfo`, `Pawn`, `Adrenaline` |
-| `AArenaCharacter` | `XGame.xPawn` | `PawnPosition` (not owner; walking pawns 4.78 UU higher, where a UE2 pawn rests), `ViewPitch`, `Physics` (initial), `PlayerReplicationInfo`, `Health`, `ShieldStrength`, `bIsCrouched`, `bInvis`, `AnimAction` (weapon switch), owner: `Owner`, `Controller`, `Inventory`; death: `bTearOff`, `TearOffMomentum`, `TakeHitLocation`, `HitDamageType` |
+| `AArenaCharacter` | `XGame.xPawn` | `PawnPosition` (not owner; `GetPlace`, where a UE2 pawn would be), `ViewPitch`, `AmbientSound`, `SoundVolume`, `SoundRadius` (what its weapon hums: `GetHum`), `Physics` (initial), `PlayerReplicationInfo`, `Health`, `ShieldStrength`, `bIsCrouched`, `bInvis`, `AnimAction` (weapon switch), owner: `Owner`, `Controller`, `Inventory`; death: `bTearOff`, `TearOffMomentum`, `TakeHitLocation`, `HitDamageType` |
 | current weapon | its attachment (`XWeapons.RocketAttachment` ...) | `Instigator`, `Base`, `FlashCount` and `FiringMode` (each shot, from `AArenaWeapon::NetShotCount`), `mHitLocation` / `SpawnHitCount` (assault rifle, minigun) |
 | instant hit shots | `XWeapons.ShockBeamEffect`, `SuperShockBeamEffect`, `NewLightningBolt` (short-lived) | spawned at the shot's start, `mSpawnVecA` (end), `HitNormal`, `Instigator` |
 | `AArenaWeapon` (remote players' own) | the stock weapon (`XWeapons.RocketLauncher` ...), owner only | `Owner`, `Instigator`, `Inventory` (the next weapon), `AmmoCharge[0..1]`, `ThirdPersonActor` |
@@ -2252,7 +2381,7 @@ refreshes the bag from our native game every tick; each connection then sends wh
 | `AArenaONS_Vehicle` | `Onslaught.ONSHoverBike` (Wisp), `ONSRV` (Dustrunner), `ONSHoverTank` (Bulwark), `ONSAttackCraft` (Kestrel), `ONSPRV` (Caravan) | the class's KRigidBody state (`CarState` / `HoverState` / `TreadState` / `CopState`: `ChassisPosition`, `ChassisQuaternion`, `ChassisLinVel` x 10, the driver's controls as range bytes `ServerGas` / `ServerBrake` / `ServerSteering` / `ServerGear` or `ServerThrust` / `ServerStrafe` / `ServerTurn` / `ServerRise`, `ServerViewPitch` / `ServerViewYaw`). The position is the stock vehicle's origin, its mesh's origin: our actor location plus the art's `MeshOffset` (ArenaArtVehicles). Sent at our collision box centre, the clients' Karma chassis floated about 20 UU above the ground and the 3374 client showed "Daredevil!" stunt messages while standing still. `Team`, `bDriving`, `Driver`, `Health`, `bTeamLocked`, `bVehicleDestroyed` / `bDestroyAppearance` / `ExplosionCount`; owner: `Role` 3, `Owner`, `Controller`. Its guns: the class's default `DriverWeapons` (`ONSWeapon` actors on their `WeaponBone`), `CurrentHitLocation` (to everyone but the driver: our turret's aim, 5000 cm out) so the turret turns on the other clients. The Caravan's gunner seat: its `PassengerWeapons` pawn (`VehicleBase`, `Driver`, `Gun`) and that pawn's own gun (its `GunClass`, `ONSPRVSideGun`, on the vehicle's `WeaponBone`, as `ONSWeaponPawn.BeginPlay` / `AttachToVehicle`), with `CurrentHitLocation` from our rear turret's aim. Drivers: `xPawn.DrivenVehicle` |
 | `AArenaINV_Monster` | `SkaarjPack.SkaarjPupae`, `RazorFly`, `Manta`, `Krall`, `EliteKrall`, `GasBag`, `Brute`, `Behemoth`, `Skaarj`, `IceSkaarj`, `FireSkaarj`, `Warlord` | as a pawn (`PawnPosition`, `Health`, death) |
 | `AArenaAS_Objective` | the map's objective (`UE2SourceName`) | `bActive`, `bDisabled` (done), `DefenderTeamIndex`, `bIsCritical`, `Health` (destroyable ones) |
-| Assault / Invasion game info | `UT2k4Assault.ASGameReplicationInfo` (`bTeamZeroIsAttacking`, `CurrentRound`, `MaxRounds`, `ObjectiveProgress`), `SkaarjPack.InvasionGameReplicationInfo` (`WaveNumber`, `BaseDifficulty`); LMS: GRI `MaxLives`; ONS players: `Onslaught.ONSPlayerReplicationInfo` | |
+| the game's own info (the class that `GameReplicationInfoClass` names) | `UT2k4Assault.ASGameReplicationInfo` (`bTeamZeroIsAttacking`, `CurrentRound`, `MaxRounds`, `ObjectiveProgress`), `SkaarjPack.InvasionGameReplicationInfo` (`WaveNumber`, `BaseDifficulty`), `BonusPack.MutantGameReplicationInfo` (who is the Mutant, who the last); LMS: GRI `MaxLives`; ONS players: `Onslaught.ONSPlayerReplicationInfo` | |
 | link gun beam / shield | `XWeapons.LinkBeamEffect` while the beam fires (`StartEffect`, `EndEffect`, `bHitSomething`, `Links`, `LinkColor` 0 / team + 1 while linked to a team mate, `LinkedPawn`, `bLockedOn`); `LinkAttachment.Links` and `LinkColor` (`LC_Red` / `LC_Blue` while linking a team mate, `LC_Gold` when powered by links, `LC_Green`); `ShieldEffect3rd(RED/BLUE)` on the shield gun's attachment, shown while the shield is up, `HitCount` with each hit it takes; the owner gets `ClientTakeHit(Drain)` on the weapon's channel | |
 
 Weapon, attachment, pickup and damage type classes come from tables in `UE2ServerWorld.cpp` (our weapon class to the
@@ -2274,8 +2403,8 @@ Calls to the clients:
   teams `ServerTeamSay` is plain chat, as `PlayerController.ServerTeamSay`). The listen host's own player types with
   T / R (see "In-game chat" below), its lines go out through `UE2ServerHooks::Chat`, and remote players' lines show
   in its console (`ArenaChat::ShowChat`)
-- `ClientHearSound(None, id, sound, location, (volume * 1000, radius, pitch * 1000), false)`: other players' shots
-  (PlayOwnedSound: not to the shooter)
+- `ClientHearSound(actor, id, sound, location, (volume * 1000, radius, pitch * 1000), attenuate)`: other players' shots
+  (PlayOwnedSound: not to the shooter, and `attenuate` False, which puts them into the middle for who looks through the shooter)
 - spectators: `ClientSetViewTarget` + `ClientSetBehindView`
 - head shots (`XGame.SpecialKillMessage`), picked up items (the pickup's `MessageClass` with its class), the countdown
   (`PlayStartupMessage` 2..4, 5 when the match begins), the end of the match (`PlayStatusAnnouncement` of the game
@@ -2283,8 +2412,7 @@ Calls to the clients:
 - sounds (`ClientHearSound`, from the stock classes' defaults): pickups taken (`PickupSound`), pain, death, landing and
   jumping (`PainSounds`, `DeathSounds`, `Sounds[EST_Land / EST_Jump]` of the character's own sound group: the species of
   its .upl record (`Species=xGame.SPECIES_Merc` ...), its `MaleSoundGroup` / `FemaleSoundGroup` default by the record's
-  `Sex`, as `SpeciesType.Setup`: female voices, `xBotSoundGroup` for robots, Juggernauts, Skaarj ...); weapon loops as the
-  pawn's `AmbientSound` (the fire mode's `FiringSound` / `ChargingSound`: minigun, shield gun charge)
+  `Sex`, as `SpeciesType.Setup`: female voices, `xBotSoundGroup` for robots, Juggernauts, Skaarj ...); what hums goes with the pawn
 - vehicles: `ClientRestart(vehicle)` and `Vehicle.ClientKDriverEnter(PC)` when a remote player gets in,
   `ClientKDriverLeave` when they get out
 - match end: `ClientTravel(<NEXTMAP>, TRAVEL_Relative, false)` to everyone, then the next map loads (below)
@@ -2307,12 +2435,12 @@ Moves (`PlayerController.ServerMove`, `DualServerMove`, `ShortServerMove`, read 
 - Each move is one physics step of the pawn (UE2 `MoveAutonomous`): `UArenaCharacterMovement::SimulateNetStep` with the
   step's inputs (`AArenaCharacter::StepInputOverride`: run, duck, jump pressed when `bJumpStatus` toggles, double jump,
   dodge direction) and `InAccel / 10` as the acceleration. The remote pawn's movement component does not tick by itself.
-- Then the client's `ClientLoc` is compared with our pawn (a walking UE2 pawn rests 4.78 UU higher than ours above a
-  floor: added to ours). Within 48 UU the client's position is taken as it is (UE2 itself corrects anything above
+- Then the client's `ClientLoc` is compared with our pawn (with the place UT2004's would have: `AArenaCharacter::GetPlace`). Within 48 UU the client's position is taken as it is (UE2 itself corrects anything above
   sqrt(3) UU, and our movement, though following UE2's rules, is not bit-identical), except when walking with only a
   small height difference (our pawn stays on its floor). Further away, `ClientAdjustPosition` (or
   `ShortClientAdjustPosition` when our velocity is zero) is sent at the end of the tick, at most one per player and
   tick, unreliable, as UE2's `SendClientAdjustment`.
+- `TurretServerMove`, `DualTurretServerMove` (a gunner of an original client) turn the view.
 - UE2 also confirms the position every 0.3 s. Our server does not confirm a move it took from the client: a
   confirmation carries our velocity, and the client corrects itself whenever velocities differ by more than 3 UU/s.
   The client keeps at most 100 saved moves (`PlayerController.GetFreeMove`) without confirmations. Dead and
@@ -2404,7 +2532,7 @@ The uplink keeps one link per master group (the masters of a group share their l
 user: a dedicated, password-protected DM-Rankin server without bots named "OpenUT2k4 uplink test - do not join", listed
 for 10 minutes. Both groups accepted it (`ut2004master.333networks.com` and `utmaster.openspy.net`: challenge,
 `APPROVED`, heartbeat phase with a 120 s period and no UDP heartbeat requests, game state sent), and a list query found
-it on both (333networks: "75.166.170.232 7787 7788 OpenUT2k4 uplink test - d DM-Rankin", openspy: the full name). No
+it on both (333networks: "<address> 7787 7788 OpenUT2k4 uplink test - d DM-Rankin", openspy: the full name). No
 query came back from the internet to the query port in those 10 minutes, and 333networks' web list (which shows the
 servers its query daemon reaches) did not show it: the router's NAT most likely drops incoming UDP to the game and
 query ports. Nothing was changed on the router or the system. After the stop, openspy dropped the server at once,

@@ -27,11 +27,14 @@
  *                    comes before it. None in a Combiner, in a Shader with an opacity layer, under a FinalBlend around a bare
  *                    texture. A bare texture's detail moves with it, a Shader's only follows what is above the Shader.
  * Combiner           as a Shader's material it is calculated first and lit as a whole, and so it is by the lightmap of a BSP
- *                    surface. Directly on a mesh only its first stage is lit: Material1, or the Combiner among its two materials.
+ *                    surface. Directly on a mesh only what is drawn first is lit: the Combiner among its two materials (of that
+ *                    one again only what is drawn first), else a constant colour (ConstantColor, FadeColor), else Material1.
+ *                    That's how mods paint players (texture + colour): the colour gets brighter with the light, not the texture.
  *                    Add: 1 + 2. Subtract: 2 - 1. AlphaBlend_With_Mask: lerp(1, 2, mask), by Material1's alpha without a mask.
  *                    Add_With_Mask_Modulation: 2 + alpha of 2 x 1, all lit, where a Combiner or a constant colour as Material2
- *                    has the alpha of the mask, if there is one. Use_Color_From_Mask shows Material1. Modulate2X and 4X only
- *                    work on Multiply.
+ *                    has the alpha of the mask, if there is one. Use_Color_From_Mask shows what is drawn first. Modulate2X and
+ *                    4X only work on Multiply. (Two constant colours, or one beside a Combiner, are more than UT2004 can draw:
+ *                    it shows Engine.DefaultTexture, this one what was meant.)
  *                    Its alpha has nothing to do with the colour operation: the mask's (Material1's without a mask), 1 x 2,
  *                    1 + 2, or that of one of the two. InvertMask turns the alpha of the mask's texture around wherever
  *                    this Combiner uses it.
@@ -998,6 +1001,20 @@ namespace ArenaMaterialProgramLocal
 			return false;
 		}
 
+		/** Ref, a material of the Combiner Above, if it is another Combiner (and not that one again: scripts have made such). */
+		FNodePtr InnerCombiner(const FString& Ref, const FNode& Above) const
+		{
+			const FNodePtr N = Graph().Node(Ref);
+			return N.IsValid() && N->bMaterial && N->IsA(TEXT("Combiner")) && !N->Path.Equals(Above.Path, ESearchCase::IgnoreCase) && !Active.Contains(N.Get()) ? N : nullptr;
+		}
+
+		/** Which of a Combiner's two materials is drawn first: another Combiner, else a constant colour, else Material1. True: Material2. */
+		static bool IsSecondFirst(const FString& Ref1, const FString& Ref2, bool bInner1, bool bInner2)
+		{
+			const auto IsConstant = [](const FString& Ref) { return IsAnyOf(Ref, { TEXT("ConstantColor"), TEXT("FadeColor") }); };
+			return !bInner1 && (bInner2 || (IsConstant(Ref2) && !IsConstant(Ref1)));
+		}
+
 		/** Register with Colour's colour and the alpha of From. */
 		int32 WithAlpha(int32 Colour, int32 From, bool bInvert = false)
 		{
@@ -1015,7 +1032,9 @@ namespace ArenaMaterialProgramLocal
 			// (UE2 inverts the alpha of the texture, wherever this combiner uses it)
 			const bool bInvert = !RefMask.IsEmpty() && Truthy(Prop(N, TEXT("InvertMask")));
 			const bool bInvert1 = bInvert && RefMask.Equals(Ref1, ESearchCase::IgnoreCase), bInvert2 = bInvert && !bInvert1 && RefMask.Equals(Ref2, ESearchCase::IgnoreCase);
-			const bool bUse2 = Op == 1 || (Op == 7 && bInvert2), bUse1 = !bUse2 && (Op == 0 || Op == 7);
+			const FNodePtr Inner1 = InnerCombiner(Ref1, N), Inner2 = InnerCombiner(Ref2, N);
+			const bool bSecondFirst = IsSecondFirst(Ref1, Ref2, Inner1.IsValid(), Inner2.IsValid());
+			const bool bUse2 = Op == 1 || (Op == 7 && (bInvert2 || bSecondFirst)), bUse1 = !bUse2 && (Op == 0 || Op == 7);
 			int32 R1 = bUse2 ? INDEX_NONE : Evaluate(Ref1, Coords, Depth + 1, &N);
 			int32 R2 = bUse1 ? INDEX_NONE : Evaluate(Ref2, Coords, Depth + 1, &N);
 			if (R1 == INDEX_NONE && R2 == INDEX_NONE)
@@ -1032,6 +1051,18 @@ namespace ArenaMaterialProgramLocal
 			}
 			const int32 Mask = RefMask.IsEmpty() ? INDEX_NONE : Evaluate(RefMask, Coords, Depth + 1, &N);
 			auto Light = [this, bLit](int32 Reg) { return bLit ? Emit(EOp::Multiply, Reg, FProgram::RegLight) : Reg; };
+			// of what is drawn first, if that is another Combiner, only its first
+			auto LightFirst = [&](int32 Reg, const FNodePtr& Inner)
+			{
+				if (!bLit || !Inner.IsValid() || Depth > 24)
+				{
+					return Light(Reg);
+				}
+				Active.Add(Inner.Get());
+				const int32 Lit = CombinerMaterial(*Inner, Coords, Depth + 1, true);
+				Active.Remove(Inner.Get());
+				return Lit != INDEX_NONE ? Lit : Light(Reg);
+			};
 			// the alpha, whatever the operation for the colour is
 			auto Finished = [&](int32 Colour)
 			{
@@ -1055,7 +1086,8 @@ namespace ArenaMaterialProgramLocal
 			if (R1 == INDEX_NONE || R2 == INDEX_NONE)
 			{
 				const int32 Only = R1 == INDEX_NONE ? R2 : R1;
-				return Finished(bUse2 && !bShader2 ? Only : Light(Only));
+				const bool bNotFirst = bUse2 ? !bSecondFirst && !bShader2 : bUse1 && bSecondFirst;
+				return Finished(bNotFirst ? Only : LightFirst(Only, R1 == INDEX_NONE ? Inner2 : Inner1));
 			}
 			if (Op == 6)
 			{
@@ -1065,9 +1097,7 @@ namespace ArenaMaterialProgramLocal
 				}
 				return Light(Finished(bInvert2 ? Emit(EOp::Add, R2, R1, R2, true) : Emit(EOp::AddMasked, R1, R2)));
 			}
-			// the first stage is lit: Material1, or the combiner below
-			int32 L1 = R1, L2 = R2;
-			(bLit && !IsCombiner(Ref1) && IsCombiner(Ref2) ? L2 : L1) = Light(bLit && !IsCombiner(Ref1) && IsCombiner(Ref2) ? R2 : R1);
+			const int32 L1 = bSecondFirst ? R1 : LightFirst(R1, Inner1), L2 = bSecondFirst ? LightFirst(R2, Inner2) : R2;
 			switch (Op)
 			{
 			case 2:

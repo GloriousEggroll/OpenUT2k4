@@ -75,9 +75,9 @@ namespace UE2NetModWeapons
 	/** A mod pickup's PrePivot less its nearest stock ancestor's (UE2 units; zero for stock classes): where UE2 draws its
 	 *  mesh against the stock pickup's place (BallisticV25.AP_6Magnum: 70 UU up). */
 	OPENUT2K4_API FVector PickupPrePivotDelta(const FString& UE2Class);
-	/** What a mod's pickup class shows (its mesh, scale, pivot, skins, spin and glow); false for a stock class and when
-	 *  its mesh cannot be converted. Item's place stays. */
-	OPENUT2K4_API bool ReadPickupItem(const FString& UE2Class, FArenaPickupItem& Item);
+	/** What a mod's pickup class shows (its mesh, scale, pivot, skins, spin and glow); false for a stock class (unless
+	 *  bStock) and when its mesh cannot be converted. Item's place stays. */
+	OPENUT2K4_API bool ReadPickupItem(const FString& UE2Class, FArenaPickupItem& Item, bool bStock = false);
 	/** A class of UT2004's own script packages ("XWeapons.ShockRifle"), not a mod's. */
 	OPENUT2K4_API bool IsStockClass(const FString& ClassPath);
 	/** Loads the materials of a Skins list (null entries: the mesh's own), converting a mod's that are not in the cache yet. */

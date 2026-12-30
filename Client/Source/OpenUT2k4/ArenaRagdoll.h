@@ -58,10 +58,40 @@ namespace ArenaRagdoll
 	};
 	/** A pawn's body goes limp and is thrown as UT2004 does it. Center: the pawn's place. False: it has no bones for that. */
 	OPENUT2K4_API bool Drop(USkeletalMeshComponent& Body, const FVector& Center, const FBlow& Blow);
+	/**
+	 * A limp body is struck again (xPawn, state Dying, TakeDamage): the blast of a kind of damage that throws bodies (bThrowRagdoll) sends it flying,
+	 * another only pushes what is nearest to Location. Way: that of the blow's momentum.
+	 */
+	OPENUT2K4_API void Strike(USkeletalMeshComponent& Body, const FString& DamageType, const FVector& Way, const FVector& Location, float TimeScale = 0.9f);
 	/** A bone and all that hangs on it is gone (xPawn.HideBone), limp or not. Bone: the skeleton's name, or UT2004's for the place ("spine"). */
 	OPENUT2K4_API void TearOff(USkeletalMeshComponent& Body, FName Bone);
-	/** Every frame from then on: it falls as Karma lets things fall. */
+	/** Every frame from then on: it falls as Karma lets things fall, or rises (Lift). */
 	OPENUT2K4_API void Fall(USkeletalMeshComponent& Body, float TimeScale = 0.9f);
+	/**
+	 * It is limp, and moves as such. UT2004 lets no more than LevelInfo.MaxRagdolls (4) do that at a time: another one stops the oldest,
+	 * which stays as it lies (KMakeRagdollAvailable), except that of the player who looks at it. Ours stops when it has come to rest.
+	 */
+	OPENUT2K4_API bool IsLimp(const USkeletalMeshComponent& Body);
+
+	/**
+	 * How fast that point of a limp body moved when it struck something (cm per second of Karma's time, against what it struck), as Actor.KImpact
+	 * is told it. Hit: of the component's OnComponentHit.
+	 */
+	OPENUT2K4_API FVector GetImpact(const USkeletalMeshComponent& Body, const FHitResult& Hit, float TimeScale = 0.9f);
+
+	/** An InterpCurve of UT2004: what comes out for a value. */
+	using FCurve = TArray<FVector2f>;
+	/**
+	 * Actor.KAddBoneLifter: a bone goes up from now on, as fast as Speed says of the seconds since then (UE2 units per second), and all that
+	 * hangs on it with it. It lags behind by the seconds of Softness; sideways it is held by Friction times the force upwards.
+	 */
+	OPENUT2K4_API void Lift(USkeletalMeshComponent& Body, FName Bone, const FCurve& Speed, float Friction, const FCurve& Softness);
+	/** Actor.KRemoveLifterFromBone, KRemoveAllBoneLifters (NAME_None). */
+	OPENUT2K4_API void LetDown(USkeletalMeshComponent& Body, FName Bone);
+	/** Actor.KSetActorGravScale: that share of the gravity pulls it. */
+	OPENUT2K4_API void SetGravity(USkeletalMeshComponent& Body, float Share);
+	/** Actor.KSetBlockKarma(False): nothing is in its way any more. */
+	OPENUT2K4_API void PassThroughAll(USkeletalMeshComponent& Body);
 
 	enum class EGibKind : uint8
 	{

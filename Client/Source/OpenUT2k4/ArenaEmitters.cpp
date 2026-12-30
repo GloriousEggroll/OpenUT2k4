@@ -4,6 +4,7 @@
 #include "ArenaBakedLight.h"
 #include "ArenaDrawOrder.h"
 #include "ArenaMaterialProgram.h"
+#include "ArenaPlaceView.h"
 #include "ArenaRuntimeContent.h"
 #include "ArenaRuntimeContentPrivate.h"
 #include "ArenaSkybox.h"
@@ -586,6 +587,8 @@ void FArenaParticleParams::Load(const FString& UE2Class, const TArray<FString>& 
 	Space = ReadEnum(P, TEXT("CoordinateSystem"), ESpace::Independent, ESpace::Absolute);
 	Turn = ReadEnum(P, TEXT("UseRotationFrom"), ETurn::None, ETurn::Normal);
 	Aim = ReadEnum(P, TEXT("GetVelocityDirectionFrom"), EAim::None, EAim::Radial);
+	bOnBones = int32(P.Num(TEXT("UseSkeletalLocationAs"), 0)) == 1 || P.Str(TEXT("UseSkeletalLocationAs")) == TEXT("PTSU_SpawnOffset");
+	BoneRange = P.Range(TEXT("RelativeBoneIndexRange"), FVector2D(0.f, 1.f));
 	TexturePath = P.Str(TEXT("Texture"));
 	if (TexturePath.StartsWith(TEXT("Engine.S_")))
 	{
@@ -988,7 +991,10 @@ namespace ArenaEmittersLocal
 				const FVector3f Up(FVector(ViewToPlace.TransformVector(FVector(0, 1, 0))).GetUnsafeNormal());
 				const FVector3f Forward(FVector(ViewToPlace.TransformVector(FVector(0, 0, 1))).GetUnsafeNormal());
 				const FVector3f Eye(FVector(ToPlace.TransformPosition(View->ViewMatrices.GetViewOrigin())));
-				FDynamicMeshBuilder Builder(View->GetFeatureLevel(), 3); // (texture coordinates: this frame, the next, its share)
+				// What is small and moves is marked for TSR, see ue2_small_particles in Tools/GenerateContent.py
+				const bool bMarks = IsTSR(*View);
+				const float Zoom = float(View->ViewMatrices.GetViewToClip().M[1][1]) * 0.5f, Pixel = 1.f / float(FMath::Max(View->UnscaledViewRect.Height(), 1));
+				FDynamicMeshBuilder Builder(View->GetFeatureLevel(), 3); // (texture coordinates: this frame, the next, its share and the mark)
 				for (const FStrip& R : Strips)
 				{
 					const FVector3f Picture[2] = { Right, Up };
@@ -1024,7 +1030,15 @@ namespace ArenaEmittersLocal
 					{
 						U = P.U;
 					}
-					AddQuad(Builder, P.Location, U * P.Size.X, V * P.Size.Y, P);
+					const float Away = (P.Location - Eye) | Forward;
+					const FVector3f Step = P.Step.Get(FVector3f::ZeroVector);
+					const bool bMark = bMarks && 2.f * FMath::Min(FMath::Abs(P.Size.X), FMath::Abs(P.Size.Y)) * Zoom < SmallShare * Away
+						&& (!P.Step || (Step - Forward * (Step | Forward)).Size() * Zoom > 0.5f * Pixel * Away);
+					AddQuad(Builder, P.Location, U * P.Size.X, V * P.Size.Y, P, bMark ? 1.f : 0.f);
+					if (bMark && P.Step)
+					{
+						AddQuad(Builder, P.Location - Step, U * P.Size.X, V * P.Size.Y, P, 2.f);
+					}
 				}
 				for (const FRibbon& R : Ribbons)
 				{
@@ -1060,30 +1074,39 @@ namespace ArenaEmittersLocal
 			Result.bShadowRelevance = false;
 			MaterialRelevance.SetPrimitiveViewRelevance(Result);
 			Result.bVelocityRelevance = false;
+			Result.bOutputsTranslucentVelocity &= IsTSR(*View);
 			return Result;
 		}
 
 		virtual uint32 GetMemoryFootprint() const override { return sizeof(*this) + GetAllocatedSize() + Particles.GetAllocatedSize() + Ribbons.GetAllocatedSize() + Strips.GetAllocatedSize() + Meshes.GetAllocatedSize() + Trails.GetAllocatedSize(); }
 
 	private:
+		/** Of the picture's height: narrower ones are small. */
+		static constexpr float SmallShare = 1.f / 60.f;
+
+		static bool IsTSR(const FSceneView& View)
+		{
+			return View.AntiAliasingMethod == AAM_TSR && !(View.Family && View.Family->GetTemporalUpscalerInterface());
+		}
+
 		static int32 AddVertex(FDynamicMeshBuilder& Builder, const FVector3f& Location, const FVector3f& Tangent, const FVector3f& Normal, const FColor& Color, const FVector2f& UV,
-			const FVector2f& NextUV, float Next)
+			const FVector2f& NextUV, float Next, float Mark = 0.f)
 		{
 			FDynamicMeshVertex Vertex(Location, Tangent, Normal, UV, Color);
 			Vertex.TextureCoordinate[1] = NextUV;
-			Vertex.TextureCoordinate[2] = FVector2f(Next, 0.f);
+			Vertex.TextureCoordinate[2] = FVector2f(Next, Mark);
 			return Builder.AddVertex(Vertex);
 		}
 
-		static void AddQuad(FDynamicMeshBuilder& Builder, const FVector3f& Location, const FVector3f& U, const FVector3f& V, const FQuad& P)
+		static void AddQuad(FDynamicMeshBuilder& Builder, const FVector3f& Location, const FVector3f& U, const FVector3f& V, const FQuad& P, float Mark)
 		{
 			const FVector3f Tangent = U.GetSafeNormal();
 			const FVector3f Normal = FVector3f::CrossProduct(U, V).GetSafeNormal();
 			const FVector4f &A = P.UV, &B = P.NextUV;
-			const int32 First = AddVertex(Builder, Location - U - V, Tangent, Normal, P.Color, FVector2f(A.X, A.Y), FVector2f(B.X, B.Y), P.Next);
-			AddVertex(Builder, Location - U + V, Tangent, Normal, P.Color, FVector2f(A.X, A.W), FVector2f(B.X, B.W), P.Next);
-			AddVertex(Builder, Location + U + V, Tangent, Normal, P.Color, FVector2f(A.Z, A.W), FVector2f(B.Z, B.W), P.Next);
-			AddVertex(Builder, Location + U - V, Tangent, Normal, P.Color, FVector2f(A.Z, A.Y), FVector2f(B.Z, B.Y), P.Next);
+			const int32 First = AddVertex(Builder, Location - U - V, Tangent, Normal, P.Color, FVector2f(A.X, A.Y), FVector2f(B.X, B.Y), P.Next, Mark);
+			AddVertex(Builder, Location - U + V, Tangent, Normal, P.Color, FVector2f(A.X, A.W), FVector2f(B.X, B.W), P.Next, Mark);
+			AddVertex(Builder, Location + U + V, Tangent, Normal, P.Color, FVector2f(A.Z, A.W), FVector2f(B.Z, B.W), P.Next, Mark);
+			AddVertex(Builder, Location + U - V, Tangent, Normal, P.Color, FVector2f(A.Z, A.Y), FVector2f(B.Z, B.Y), P.Next, Mark);
 			Builder.AddTriangle(First, First + 1, First + 2);
 			Builder.AddTriangle(First, First + 2, First + 3);
 		}
@@ -2115,7 +2138,14 @@ void AArenaEmitter::SpawnParticle(FEmitterState& E, FArenaParticle& Pt, float Ag
 	case FArenaParticleParams::ETurn::Normal: Turn = P.RotationNormal.Rotation().Quaternion(); break;
 	default: break;
 	}
-	const FVector Origin = P.Space == FArenaParticleParams::ESpace::Independent ? Frame.GetLocation() : FVector::ZeroVector;
+	FVector Origin = P.Space == FArenaParticleParams::ESpace::Independent ? Frame.GetLocation() : FVector::ZeroVector;
+	if (const USkeletalMeshComponent* Mesh = P.bOnBones ? E.Skeleton.Get() : nullptr; Mesh && Mesh->GetNumBones() > 1)
+	{
+		// (measured: every bone is as likely as any other, and the last one never comes)
+		const int32 Last = Mesh->GetNumBones() - 1;
+		const FVector Bone = Mesh->GetBoneTransform(FMath::Clamp(int32(RandRange(Rng, P.BoneRange) * Last), 0, Last - 1)).GetLocation();
+		Origin = bRelative ? Frame.InverseTransformPosition(Bone) : Bone;
+	}
 	Start = Turn.RotateVector(Start);
 	Velocity = Turn.RotateVector(Velocity);
 	// (with relative coordinates the direction is the other way round, for all three)
@@ -2258,17 +2288,37 @@ void AArenaEmitter::SpawnParticle(FEmitterState& E, FArenaParticle& Pt, float Ag
 	if (P.Kind == FArenaParticleParams::EKind::Trail)
 	{
 		Pt.TrailFrom = Place;
-		Pt.TrailEnd = GetTrailHead(E, Pt, Place);
-		Pt.TrailShare = Rng.FRand();
-		Pt.bTrailWorn = false;
-		Pt.Trail.Reset();
-		Pt.Trail.Add({ Pt.TrailEnd, ToneOf(P, Pt), float(SizeOf(P, Pt).X), Pt.Age, Rng.FRand() });
+		BeginTrail(E, Pt, Place);
 	}
 }
 
 FVector AArenaEmitter::GetTrailHead(const FEmitterState& E, const FArenaParticle& Pt, const FVector& Place) const
 {
 	return E.P.Space == FArenaParticleParams::ESpace::Relative ? Place + GetActorQuat().RotateVector(Pt.Location) : Pt.Location + (E.P.bTrailFollows ? Place - Pt.TrailFrom : FVector::ZeroVector);
+}
+
+void AArenaEmitter::BeginTrail(const FEmitterState& E, FArenaParticle& Pt, const FVector& Place)
+{
+	Pt.TrailEnd = GetTrailHead(E, Pt, Place);
+	Pt.TrailShare = Rng.FRand();
+	Pt.bTrailWorn = false;
+	Pt.Trail.Reset();
+	Pt.Trail.Add({ Pt.TrailEnd, ArenaEmittersLocal::ToneOf(E.P, Pt), float(ArenaEmittersLocal::SizeOf(E.P, Pt).X), Pt.Age, Rng.FRand() });
+}
+
+void AArenaEmitter::ResetTrail(int32 Index)
+{
+	if (!Emitters.IsValidIndex(Index) || Emitters[Index].P.Kind != FArenaParticleParams::EKind::Trail)
+	{
+		return;
+	}
+	for (FArenaParticle& Pt : Emitters[Index].Particles)
+	{
+		if (Pt.bAlive)
+		{
+			BeginTrail(Emitters[Index], Pt, GetActorLocation());
+		}
+	}
 }
 
 bool AArenaEmitter::LayTrail(const FEmitterState& E, FArenaParticle& Pt)
@@ -3118,10 +3168,11 @@ void AArenaEmitter::Draw(FEmitterState& E)
 	const auto DirToWorld = [&](const FVector& V) { return FVector3f(bRelative ? Frame.TransformVectorNoScale(V) : V); };
 	int32 FirstFrame, NumFrames;
 	FramesOf(P, FirstFrame, NumFrames);
-	for (const FArenaParticle& Pt : E.Particles)
+	for (FArenaParticle& Pt : E.Particles)
 	{
 		if (!Pt.bAlive || Pt.Age < 0.f)
 		{
+			Pt.Drawn.Reset();
 			continue;
 		}
 		FLinearColor Tone = ToneOf(P, Pt);
@@ -3197,6 +3248,8 @@ void AArenaEmitter::Draw(FEmitterState& E)
 		}
 		UArenaParticleComponent::FDrawParticle D;
 		D.Location = FVector3f(Location);
+		D.Step = Pt.Drawn ? D.Location - *Pt.Drawn : TOptional<FVector3f>();
+		Pt.Drawn = D.Location;
 		D.Color = ToBytes(Tone);
 		D.UV = FrameUV(P, Frame0);
 		D.NextUV = FrameUV(P, Frame1);
@@ -3629,22 +3682,60 @@ void AArenaAmbientSound::Play(TWeakObjectPtr<AArenaAmbientSound>& Hum, USceneCom
 		Has->AttachToComponent(&At, FAttachmentTransformRules::SnapToTargetNotIncludingScale);
 		Has->bHum = true;
 	}
-	if (!(Has->Playing == Now))
+	if (Has->Playing == Now)
 	{
-		if (Has->Playing.Sound == Now.Sound && Has->Playing.Radius == Now.Radius)
-		{
-			// (a charge that gets louder and higher)
-			Has->SoundVolume = Now.Volume;
-			Has->Scaling = Now.Gain;
-			Has->UpdateLoudness();
-			Has->Audio->SetPitchMultiplier(FMath::Clamp(Now.Pitch / 64.f, 0.25f, 4.f));
-		}
-		else
-		{
-			Has->Setup(Sound, Now.Radius, Now.Volume, Now.Pitch, Now.Gain);
-		}
-		Has->Playing = Now;
+		return;
 	}
+	const bool bGoesOn = Has->Playing.Sound == Now.Sound && Has->Playing.Radius == Now.Radius;
+	Has->Playing = Now;
+	if (!bGoesOn)
+	{
+		Has->Setup(Sound, Now.Radius, Now.Volume, Now.Pitch, Now.Gain);
+		return;
+	}
+	// (a charge that gets louder and higher)
+	Has->SoundVolume = Now.Volume;
+	Has->SoundPitch = Now.Pitch;
+	Has->Scaling = Now.Gain;
+	Has->UpdateLoudness();
+	Has->Audio->SetPitchMultiplier(FMath::Clamp(Now.Pitch / 64.f, 0.25f, 4.f));
+	Has->RunLoop();
+	if (Has->IsOurs() != Has->bOurs)
+	{
+		Has->Begin();
+	}
+}
+
+bool AArenaAmbientSound::IsOurs() const
+{
+	if (Playing.bOurs.IsSet())
+	{
+		return *Playing.bOurs;
+	}
+	const USceneComponent* const At = bHum ? Audio->GetAttachParent() : nullptr;
+	return At && At->GetOwner() && AArenaPlaceView::GetWatched(GetWorld()) == At->GetOwner();
+}
+
+void AArenaAmbientSound::RunLoop()
+{
+	const double Now = GetWorld()->GetAudioTimeSeconds();
+	ArenaSounds::RunLoop(Audio->GetAudioComponentID(), Now - LoopTime, Audio->PitchMultiplier);
+	LoopTime = Now;
+}
+
+void AArenaAmbientSound::Begin()
+{
+	bOurs = IsOurs();
+	Audio->Stop();
+	Audio->bAllowSpatialization = !bOurs; // (the engine then knows neither its direction nor how far away it is)
+	UpdateLoudness();
+	Audio->Play();
+}
+
+void AArenaAmbientSound::EndPlay(const EEndPlayReason::Type Reason)
+{
+	ArenaSounds::EndLoop(Audio->GetAudioComponentID());
+	Super::EndPlay(Reason);
 }
 
 void AArenaAmbientSound::Tick(float DeltaSeconds)
@@ -3653,6 +3744,15 @@ void AArenaAmbientSound::Tick(float DeltaSeconds)
 	if (bHum && !Audio->GetAttachParent())
 	{
 		Destroy();
+		return;
+	}
+	RunLoop();
+	if (IsOurs() != bOurs)
+	{
+		Begin();
+	}
+	if (bOurs)
+	{
 		return;
 	}
 	if (const bool bNow = ArenaSounds::IsHidden(GetWorld(), GetActorLocation(), ArenaSounds::GetLoopEnd(SoundRadius)); bNow != bBehindWall)
@@ -3669,7 +3769,7 @@ void AArenaAmbientSound::Tick(float DeltaSeconds)
 
 void AArenaAmbientSound::UpdateLoudness()
 {
-	Audio->SetVolumeMultiplier(bInGround ? 0.f : SoundVolume / 255.f * Scaling * ArenaSounds::LoopVolume);
+	Audio->SetVolumeMultiplier(bInGround && !bOurs ? 0.f : SoundVolume / 255.f * Scaling * ArenaSounds::LoopVolume);
 }
 
 void AArenaAmbientSound::Setup(USoundBase* Sound, float InRadius, uint8 InVolume, uint8 InPitch, float Gain)
@@ -3682,14 +3782,16 @@ void AArenaAmbientSound::Setup(USoundBase* Sound, float InRadius, uint8 InVolume
 	{
 		return;
 	}
+	Audio->Stop();
 	bBehindWall = ArenaSounds::IsHidden(GetWorld(), GetActorLocation(), ArenaSounds::GetLoopEnd(SoundRadius));
 	Audio->AdjustAttenuation(ArenaSounds::MakeLoopFalloff(SoundRadius, bBehindWall));
 	Audio->SetSound(Sound);
 	Scaling = Gain;
 	bInGround = ArenaSounds::IsInGround(GetWorld(), GetActorLocation());
-	UpdateLoudness();
 	Audio->SetPitchMultiplier(FMath::Clamp(SoundPitch / 64.f, 0.25f, 4.f));
 	Audio->bIsUISound = false;
-	Audio->Play(FMath::FRand() * 2.f);
+	LoopTime = GetWorld()->GetAudioTimeSeconds();
+	ArenaSounds::StartLoop(Audio->GetAudioComponentID(), Audio->PitchMultiplier);
+	Begin();
 	SetActorTickEnabled(true);
 }

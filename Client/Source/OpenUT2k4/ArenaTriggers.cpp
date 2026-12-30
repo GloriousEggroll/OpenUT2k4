@@ -2,6 +2,7 @@
 #include "OpenUT2k4.h"
 #include "ArenaCharacter.h"
 #include "ArenaGameMode.h"
+#include "ArenaMessages.h"
 #include "ArenaPlayerController.h"
 #include "ArenaRules_AS.h"
 #include "ArenaRuntimeContent.h"
@@ -17,22 +18,15 @@
 
 namespace ArenaTriggersLocal
 {
-	void ShowMessage(APawn* To, const FString& Text, bool bBroadcast = false)
+	/** Pawn.ClientMessage */
+	void ShowMessage(const APawn* To, const FString& Text, bool bBroadcast = false)
 	{
-		if (Text.IsEmpty() || !To)
+		if (To)
 		{
-			return;
-		}
-		UWorld* World = To->GetWorld();
-		for (FConstPlayerControllerIterator It = World->GetPlayerControllerIterator(); It; ++It)
-		{
-			AArenaPlayerController* PC = Cast<AArenaPlayerController>(It->Get());
-			if (PC && (bBroadcast || PC->GetPawn() == To))
-			{
-				PC->AddCenterMessage(Text, FLinearColor::White, 3.f);
-			}
+			ArenaMessages::Write(To->GetWorld(), Text, NAME_None, bBroadcast ? ArenaMessages::FTo() : ArenaMessages::FTo::One(To->GetController()));
 		}
 	}
+
 
 	/** Pawn cylinder (radius, half height) for UE2 touch tests. */
 	void PawnCylinder(const APawn* P, float& R, float& H)
@@ -436,6 +430,29 @@ void AArenaCounter::Trigger(AActor* Other, APawn* EventInstigator)
 	else if (bShowMessage)
 	{
 		ArenaTriggersLocal::ShowMessage(EventInstigator, CountMessage.Replace(TEXT("%i"), *FString::FromInt(Remaining)));
+	}
+}
+
+void AArenaAnnouncerTrigger::InitFromUE2(const FArenaUE2ActorDesc& Desc)
+{
+	Super::InitFromUE2(Desc);
+	const FString Sound = Desc.Props.Str(TEXT("AnnouncerSound"));
+	int32 Dot = INDEX_NONE;
+	Sound.FindLastChar(TEXT('.'), Dot);
+	Word = *Sound.Mid(Dot + 1);
+	Side = int32(Desc.Props.Num(TEXT("AssaultTeam"), 2.0));
+	Priority = uint8(Desc.Props.Num(TEXT("Priority"), 0.0));
+	PrimaryActorTick.bStartWithTickEnabled = false;
+}
+
+void AArenaAnnouncerTrigger::Trigger(AActor* Other, APawn* EventInstigator)
+{
+	const AArenaGameMode* const Mode = GetWorld()->GetAuthGameMode<AArenaGameMode>();
+	const UArenaRules_AS* const Rules = Mode && Mode->IsPlaying() ? Cast<UArenaRules_AS>(Mode->GetRules()) : nullptr;
+	if (Rules && !Word.IsNone())
+	{
+		const int32 Attack = Rules->GetAttackingTeam();
+		ArenaMessages::Queue(GetWorld(), Word, Side == 2 ? ArenaMessages::FTo() : ArenaMessages::FTo::OfTeam(Side == 0 ? Attack : 1 - Attack), Priority, 210);
 	}
 }
 

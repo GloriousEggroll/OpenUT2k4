@@ -13,6 +13,7 @@
 #include "../ArenaUserSettings.h"
 #include "../Convert/ArenaConvPackage.h"
 #include "../UScript/ArenaUScript.h"
+#include "../UScript/UScriptBridge.h"
 #include "../UScript/UScriptRuntime.h"
 #include "Engine/World.h"
 #include "Kismet/GameplayStatics.h"
@@ -80,19 +81,6 @@ namespace UE2ServerLocal
 			}
 		}
 		return Out;
-	}
-
-	/** UE2 game class of a mode id. */
-	FString GameClassOfMode(const FString& ModeId)
-	{
-		static const TMap<FString, FString> Classes = {
-			{ TEXT("DM"), TEXT("XGame.xDeathMatch") }, { TEXT("TDM"), TEXT("XGame.xTeamGame") }, { TEXT("CTF"), TEXT("XGame.xCTFGame") },
-			{ TEXT("BR"), TEXT("XGame.xBombingRun") }, { TEXT("DOM"), TEXT("XGame.xDoubleDom") }, { TEXT("ONS"), TEXT("Onslaught.ONSOnslaughtGame") },
-			{ TEXT("AS"), TEXT("UT2k4Assault.ASGameInfo") }, { TEXT("INV"), TEXT("SkaarjPack.Invasion") }, { TEXT("LMS"), TEXT("BonusPack.xLastManStandingGame") },
-			{ TEXT("MUT"), TEXT("BonusPack.xMutantGame") },
-		};
-		const FString* C = Classes.Find(ModeId.ToUpper());
-		return C ? *C : FString(TEXT("XGame.xDeathMatch"));
 	}
 
 	FString DecodeOption(const FString& In)
@@ -228,7 +216,7 @@ bool FUE2Server::Init(UWorld* InWorld, const FUE2ServerSettings& InSettings, FSt
 		OutError = FString::Printf(TEXT("the layout %s is not a UT2004 map (UT2004 clients need the stock map)"), *GM->GetLayoutId());
 		return false;
 	}
-	GameClass = GameClassOfMode(GM->GetModeId());
+	GameClass = USGameClassOf(GM->GetModeId());
 	FString Err;
 	if (!ArenaUScript::EnsureRuntime(&Err))
 	{

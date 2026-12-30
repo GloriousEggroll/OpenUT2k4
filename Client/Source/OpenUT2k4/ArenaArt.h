@@ -155,8 +155,10 @@ namespace ArenaArt
 		/**
 		 * Placement in the source game's units: view offset (units), view pivot and hand rotation (65536 = 360 deg),
 		 * draw scales and display FOV. One unit is 2 cm in the imported content.
+		 * The pivot takes the place of the rotation that the model in the hands has of its own (the flak cannon's, the classic
+		 * shock rifle's). Model: that one, unless the pivot is already what remains to be turned.
 		 */
-		void SetViewFromSource(const FVector& Offset, const FIntVector& Pivot, float DrawScale, float DisplayFOV);
+		void SetViewFromSource(const FVector& Offset, const FIntVector& Pivot, float DrawScale, float DisplayFOV, const USkeletalMesh* Model = nullptr);
 		void SetHandFromSource(const FVector& Offset, const FIntVector& Rotation, float DrawScale);
 		/** Two-handed heavy weapon: characters use the heavy idle / fire poses. */
 		bool bHeavy = false;

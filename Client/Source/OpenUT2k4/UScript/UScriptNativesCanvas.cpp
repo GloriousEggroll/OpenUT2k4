@@ -5,9 +5,7 @@
 #include "UScriptCanvas.h"
 #if OPENUT2K4_USCRIPT_ENABLED
 #include "UScriptRuntime.h"
-#include "HAL/FileManager.h"
-#include "Misc/FileHelper.h"
-#include "Misc/Paths.h"
+#include "../ArenaCacheRecords.h"
 
 namespace
 {
@@ -119,22 +117,6 @@ namespace
 		GBackend->DrawTile(Mat, X, Y, XL, YL, U, V, UL, VL, FinalColor(C), Style);
 	}
 
-	/** Removes the '&' hot key marks ("&&" stays one '&'). */
-	FString StripHotKeys(const FString& S)
-	{
-		FString Out;
-		Out.Reserve(S.Len());
-		for (int32 i = 0; i < S.Len(); ++i)
-		{
-			if (S[i] == TEXT('&') && i + 1 < S.Len())
-			{
-				++i;
-			}
-			Out.AppendChar(S[i]);
-		}
-		return Out;
-	}
-
 	void Measure(FUSObject* C, const FString& Text, float& XL, float& YL)
 	{
 		FCanvasProps& P = CP(C);
@@ -142,6 +124,18 @@ namespace
 		if (GBackend)
 		{
 			GBackend->TextSize(P.Font.Get<FUSObject*>(C), Text, P.FontScaleX.Get<float>(C), P.FontScaleY.Get<float>(C), XL, YL);
+		}
+	}
+
+	/** The same with the space after the last letter: what Canvas.StrLen says and DrawText moves the cursor by. */
+	void MeasureLine(FUSObject* C, const FString& Text, float& XL, float& YL)
+	{
+		Measure(C, Text, XL, YL);
+		if (GBackend && XL > 0.f)
+		{
+			FCanvasProps& P = CP(C);
+			const float ScaleX = P.FontScaleX.Get<float>(C);
+			XL += GBackend->LetterSpacing(P.Font.Get<FUSObject*>(C)) * (ScaleX > 0.f ? ScaleX : 1.f);
 		}
 	}
 
@@ -193,7 +187,7 @@ namespace
 				}
 				const FString Test = Line + Word;
 				float XL = 0.f, YL = 0.f;
-				Measure(C, Test, XL, YL);
+				MeasureLine(C, Test, XL, YL);
 				// half a pixel of slack: text placed at ClipX - its own StrLen width must not wrap from float rounding
 				if (XL > Width + 0.5f && !Line.IsEmpty())
 				{
@@ -226,7 +220,7 @@ namespace
 		for (const FString& Line : Lines)
 		{
 			float XL = 0.f, YL = 0.f;
-			Measure(C, Line.IsEmpty() ? FString(TEXT(" ")) : Line, XL, YL);
+			MeasureLine(C, Line.IsEmpty() ? FString(TEXT(" ")) : Line, XL, YL);
 			if (Line.IsEmpty())
 			{
 				XL = 0.f;
@@ -328,6 +322,12 @@ namespace
 		return (F && F->Parms.IsValidIndex(Parm)) ? F->Parms[Parm]->Struct : nullptr;
 	}
 
+	/** How many texels a widget shows from its first coordinate on: X1 to X2 with both of them, backwards if it is mirrored. */
+	float Span(int32 From, int32 To)
+	{
+		return float(To >= From ? To - From + 1 : To - From - 1);
+	}
+
 	/** EDrawPivot as fractions of the size to move left / up. */
 	void PivotShift(uint8 Pivot, float& SX, float& SY)
 	{
@@ -340,7 +340,7 @@ namespace
 	/** HUD values the widget natives use (HUD.HudScale, HudCanvasScale, ResScaleX / Y, HudBase.TeamIndex). */
 	struct FWidgetFrame
 	{
-		float HudScale = 1.f, HudCanvasScale = 0.95f, ResScaleX = 1.f, ResScaleY = 1.f;
+		float HudScale = 1.f, HudCanvasScale = 1.f, ResScaleX = 1.f, ResScaleY = 1.f;
 		int32 TeamIndex = 1;
 		float ClipX = 640.f, ClipY = 480.f;
 	};
@@ -365,7 +365,7 @@ namespace
 		if (bHud)
 		{
 			F.HudScale = HudScale.Get<float>(Hud, 1.f);
-			F.HudCanvasScale = HudCanvasScale.Get<float>(Hud, 0.95f);
+			F.HudCanvasScale = HudCanvasScale.Get<float>(Hud, 1.f);
 			F.ResScaleX = ResScaleX.Get<float>(Hud, 1.f);
 			F.ResScaleY = ResScaleY.Get<float>(Hud, 1.f);
 		}
@@ -482,12 +482,30 @@ namespace USCanvasNatives
 			return;
 		}
 		FCanvasProps& P = CP(Self);
-		const FString Shown = ClipToWidth(Self, (bCheckHotKey & 1) ? StripHotKeys(Text) : Text, P.ClipX.Get<float>(Self) - P.CurX.Get<float>(Self));
+		// (measured: with bCheckHotKey the letter after a chr(4) is underlined, by the font's own "_"; that is the cursor in a line one writes)
+		int32 Marked = INDEX_NONE;
+		if (bCheckHotKey & 1)
+		{
+			Text.FindChar(TCHAR(4), Marked);
+			Text.ReplaceInline(TEXT("\x04"), TEXT(""), ESearchCase::CaseSensitive);
+		}
+		const float Width = P.ClipX.Get<float>(Self) - P.CurX.Get<float>(Self);
+		const FString Shown = ClipToWidth(Self, Text, Width);
 		if (!Shown.IsEmpty() && P.Style.Get<uint8>(Self) != STY_None)
 		{
-			++GDrawCount;
-			GBackend->DrawText(P.Font.Get<FUSObject*>(Self), Shown, P.OrgX.Get<float>(Self) + P.CurX.Get<float>(Self), P.OrgY.Get<float>(Self) + P.CurY.Get<float>(Self),
-				P.FontScaleX.Get<float>(Self), P.FontScaleY.Get<float>(Self), FinalColor(Self), P.Style.Get<uint8>(Self));
+			const auto Print = [&P, Self](const FString& Letters, float Right)
+			{
+				++GDrawCount;
+				GBackend->DrawText(P.Font.Get<FUSObject*>(Self), Letters, P.OrgX.Get<float>(Self) + P.CurX.Get<float>(Self) + Right, P.OrgY.Get<float>(Self) + P.CurY.Get<float>(Self),
+					P.FontScaleX.Get<float>(Self), P.FontScaleY.Get<float>(Self), FinalColor(Self), P.Style.Get<uint8>(Self));
+			};
+			Print(Shown, 0.f);
+			if (Marked != INDEX_NONE && Marked < Shown.Len())
+			{
+				float Before = 0.f, Height = 0.f;
+				MeasureLine(Self, Shown.Left(Marked), Before, Height);
+				Print(TEXT("_"), Before);
+			}
 		}
 	}
 
@@ -930,7 +948,7 @@ namespace USCanvasNatives
 		PivotShift(Member<uint8>(S, W.Addr, TEXT("DrawPivot")), PX, PY);
 		X -= XL * PX;
 		Y -= YL * PY;
-		float U = float(X1), V = float(Y1), UL = float(X2 - X1), VL = float(Y2 - Y1);
+		float U = float(X1), V = float(Y1), UL = Span(X1, X2), VL = Span(Y1, Y2);
 		const float Sc = FMath::Clamp(Member<float>(S, W.Addr, TEXT("Scale")), 0.f, 1.f);
 		switch (Member<uint8>(S, W.Addr, TEXT("ScaleMode")))
 		{
@@ -1040,7 +1058,7 @@ namespace USCanvasNatives
 			const float CW = float(FMath::Abs(X2 - X1) + 1) * SX;
 			if (Cell >= 0)
 			{
-				TileWith(C, Mat, Style, Tint, X, Y, CW, float(FMath::Abs(Y2 - Y1) + 1) * SY, float(X1), float(Y1), float(X2 - X1), float(Y2 - Y1));
+				TileWith(C, Mat, Style, Tint, X, Y, CW, float(FMath::Abs(Y2 - Y1) + 1) * SY, float(X1), float(Y1), Span(X1, X2), Span(Y1, Y2));
 			}
 			X += CW;
 		}
@@ -1056,86 +1074,74 @@ namespace USCanvasNatives
 		}
 	}
 
-	/**
-	 * CacheManager.GetCrosshairList: the Crosshair= records of the install's .ucl cache files (CacheRecords.ucl and the
-	 * mods'), in file order, as UE2's cache manager lists them for HudCDeathmatch.SetCustomCrosshairs.
-	 */
-	US_NATIVE(GetCrosshairList)
+	/** The records of UT2004's cache of a kind (the .ucl files), in the fields that the list's structure has. */
+	void ListRecords(FUSScriptArray* Out, const FUSProperty* OutProp, const TCHAR* Kind)
 	{
-		USP_GET_ARRAY_REF(Out, OutProp);
-		USP_FINISH;
-		struct FRec { FString Name, Texture; };
-		static TArray<FRec> Records;
-		static bool bRead = false;
-		if (!bRead)
-		{
-			bRead = true;
-			TArray<FString> Dirs = { FUSRuntime::Get().GetGameDir() / TEXT("System") };
-			for (const FString& F : FUSRuntime::Get().GetExtraFolders())
-			{
-				Dirs.AddUnique(F / TEXT("System"));
-			}
-			TSet<FString> Seen;
-			for (const FString& Dir : Dirs)
-			{
-				TArray<FString> Files;
-				IFileManager::Get().FindFiles(Files, *(Dir / TEXT("*.ucl")), true, false);
-				Files.Sort();
-				for (const FString& File : Files)
-				{
-					TArray<FString> Lines;
-					FFileHelper::LoadFileToStringArray(Lines, *(Dir / File));
-					for (const FString& Line : Lines)
-					{
-						FRec R;
-						if (Line.StartsWith(TEXT("Crosshair=")) && FParse::Value(*Line, TEXT("FriendlyName="), R.Name) && FParse::Value(*Line, TEXT("CrosshairTexture="), R.Texture))
-						{
-							R.Texture.RemoveFromEnd(TEXT(")"));
-							if (!Seen.Contains(R.Texture.ToLower()))
-							{
-								Seen.Add(R.Texture.ToLower());
-								Records.Add(R);
-							}
-						}
-					}
-				}
-			}
-		}
 		FUSProperty* Inner = OutProp && OutProp->Type == EUSType::Array ? OutProp->Inner : nullptr;
 		FUSStruct* S = Inner ? Inner->Struct : nullptr;
 		if (!Out || !S)
 		{
 			return;
 		}
+		const TArray<ArenaCacheRecords::FRecord> Records = ArenaCacheRecords::Read(Kind);
 		const int32 ES = Inner->ElementSize;
 		for (int32 i = 0; i < Out->Num; ++i)
 		{
 			Inner->DestroySingle(Out->Data + int64(i) * ES);
 		}
-		Out->Data = static_cast<uint8*>(FMemory::Realloc(Out->Data, int64(FMath::Max(1, Records.Num())) * ES, 16));
 		Out->Max = FMath::Max(1, Records.Num());
+		Out->Data = static_cast<uint8*>(FMemory::Realloc(Out->Data, int64(Out->Max) * ES, 16));
 		Out->Num = Records.Num();
-		FMemory::Memzero(Out->Data, int64(Records.Num()) * ES);
+		FMemory::Memzero(Out->Data, int64(Out->Max) * ES);
+		// a field, what the files call it, and what they have for it if the text it refers to is not there
+		static const TCHAR* Fields[][3] = {
+			{ TEXT("ClassName"), TEXT("ClassName"), nullptr }, { TEXT("FriendlyName"), TEXT("FriendlyName"), TEXT("FallbackName") },
+			{ TEXT("Description"), TEXT("Description"), TEXT("FallbackDesc") }, { TEXT("IconMaterialName"), TEXT("IconMaterialName"), nullptr },
+			{ TEXT("ConfigMenuClassName"), TEXT("ConfigMenuClassName"), nullptr }, { TEXT("GroupName"), TEXT("GroupName"), nullptr },
+			{ TEXT("PickupClassName"), TEXT("PickupClassName"), nullptr }, { TEXT("AttachmentClassName"), TEXT("AttachmentClassName"), nullptr },
+			{ TEXT("PackageName"), TEXT("PackageName"), nullptr }, { TEXT("FallbackPackage"), TEXT("FallbackPackage"), nullptr },
+			{ TEXT("bEnglishOnly"), TEXT("EnglishOnly"), nullptr }, { TEXT("CrosshairTexture"), TEXT("CrosshairTexture"), nullptr } };
 		FUSClass* TexClass = FUSRuntime::Get().FindClass(TEXT("Engine.Texture"));
-		FUSProperty* PName = S->FindPropertyByName(TEXT("FriendlyName"));
-		FUSProperty* PTex = S->FindPropertyByName(TEXT("CrosshairTexture"));
-		FUSProperty* PIndex = S->FindPropertyByName(TEXT("RecordIndex"));
+		FUSProperty* Index = S->FindPropertyByName(TEXT("RecordIndex"));
 		for (int32 i = 0; i < Records.Num(); ++i)
 		{
 			uint8* E = Out->Data + int64(i) * ES;
-			if (PName)
+			auto Text = [&Record = Records[i]](const TCHAR* Key) { const FString* V = Key ? Record.Find(Key) : nullptr; return V ? ArenaCacheRecords::Unquote(*V) : FString(); };
+			for (const TCHAR* const (&F)[3] : Fields)
 			{
-				*reinterpret_cast<FString*>(E + PName->Offset) = Records[i].Name;
+				FUSProperty* P = S->FindPropertyByName(F[0]);
+				if (!P)
+				{
+					continue;
+				}
+				const FString Value = F[2] ? ArenaCacheRecords::LocRef(Text(F[1]), Text(F[2])) : Text(F[1]);
+				if (P->Type == EUSType::Str)
+				{
+					*reinterpret_cast<FString*>(E + P->Offset) = Value;
+				}
+				else if (P->Type == EUSType::Bool)
+				{
+					*reinterpret_cast<uint32*>(E + P->Offset) = Value == TEXT("1") || Value.Equals(TEXT("True"), ESearchCase::IgnoreCase) ? 1u : 0u;
+				}
+				else if (P->Type == EUSType::Object && !Value.IsEmpty())
+				{
+					*reinterpret_cast<FUSObject**>(E + P->Offset) = FUSRuntime::Get().GetPlaceholder(Value, TexClass);
+				}
 			}
-			if (PTex)
+			if (Index)
 			{
-				*reinterpret_cast<FUSObject**>(E + PTex->Offset) = FUSRuntime::Get().GetPlaceholder(Records[i].Texture, TexClass);
-			}
-			if (PIndex)
-			{
-				*reinterpret_cast<int32*>(E + PIndex->Offset) = i;
+				*reinterpret_cast<int32*>(E + Index->Offset) = i;
 			}
 		}
+	}
+
+	template <int32 Kind>
+	US_NATIVE(GetRecordList)
+	{
+		USP_GET_ARRAY_REF(Out, OutProp);
+		USSkipNativeParms(Stack);
+		static const TCHAR* Kinds[] = { TEXT("Crosshair"), TEXT("Weapon"), TEXT("Vehicle"), TEXT("Mutator"), TEXT("Announcer") };
+		ListRecords(Out, OutProp, Kinds[Kind]);
 	}
 
 	/** GUIFont.GetFont(XRes): FontArrayNames[index for XRes] (GUIFont.LoadFont / FontArrayFonts are not kept). */
@@ -1198,7 +1204,9 @@ namespace USNatives
 			{ TEXT("Interaction"), TEXT("Initialize"), &InteractionInitialize }, { TEXT("FileLog"), TEXT("Logf"), &Ignore },
 			{ TEXT("FileLog"), TEXT("OpenLog"), &Ignore }, { TEXT("FileLog"), TEXT("CloseLog"), &Ignore },
 			{ TEXT("Actor"), TEXT("GetAnimParams"), &Ignore }, { TEXT("PlayerController"), TEXT("GetDefaultURL"), &EmptyString },
-			{ TEXT("GUIFont"), TEXT("GetFont"), &GUIFontGetFont }, { TEXT("CacheManager"), TEXT("GetCrosshairList"), &GetCrosshairList },
+			{ TEXT("GUIFont"), TEXT("GetFont"), &GUIFontGetFont }, { TEXT("CacheManager"), TEXT("GetCrosshairList"), &GetRecordList<0> },
+			{ TEXT("CacheManager"), TEXT("GetWeaponList"), &GetRecordList<1> }, { TEXT("CacheManager"), TEXT("GetVehicleList"), &GetRecordList<2> },
+			{ TEXT("CacheManager"), TEXT("GetMutatorList"), &GetRecordList<3> }, { TEXT("CacheManager"), TEXT("GetAnnouncerList"), &GetRecordList<4> },
 		};
 		Register(Entries, UE_ARRAY_COUNT(Entries));
 	}

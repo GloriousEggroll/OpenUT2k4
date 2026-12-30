@@ -19,6 +19,8 @@ public:
 	/** Current wave (0 before the first one). */
 	UPROPERTY(Replicated) int32 Wave = 0;
 	UPROPERTY(Replicated) int32 NumWaves = 16;
+	/** InvasionGameReplicationInfo.WaveNumber: counts from 0, and is the next wave's from twelve seconds before that. */
+	int32 GetUE2Number() const { return FMath::Clamp(Wave - 1 + (Countdown > 0 && Countdown <= 12 ? 1 : 0), 0, 255); }
 	/** Monsters are attacking (false during the countdown between waves). */
 	UPROPERTY(Replicated) bool bWaveActive = false;
 	/** Seconds until the next wave (countdown). */

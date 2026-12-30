@@ -12,7 +12,11 @@
 #include "ArenaGameRules.h"
 #include "ArenaLevelBuilder.h"
 #include "ArenaRuntimeContent.h"
+#include "ArenaSounds.h"
+#include "ArenaMessages.h"
+#include "ArenaSPData.h"
 #include "ArenaSkybox.h"
+#include "ArenaWeaponHand.h"
 #include "Components/SceneComponent.h"
 #include "Components/SphereComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -37,6 +41,39 @@ namespace
 	{
 		return Class ? Class->GetDefaultObject<AArenaWeapon>() : nullptr;
 	}
+
+	/** Pickup.PickupSound of UT2004's class for that, if its packages are there. */
+	/** UT2004's class of that pickup. */
+	FString FindClass(EArenaPickupType Type, const UClass* Weapon)
+	{
+		FString Class;
+		switch (Type)
+		{
+		case EArenaPickupType::HealthVial: Class = TEXT("XPickups.MiniHealthPack"); break;
+		case EArenaPickupType::HealthPack: Class = TEXT("XPickups.HealthPack"); break;
+		case EArenaPickupType::SuperHealth: Class = TEXT("XPickups.SuperHealthPack"); break;
+		case EArenaPickupType::ShieldSmall: Class = TEXT("XPickups.ShieldPack"); break;
+		case EArenaPickupType::ShieldLarge: Class = TEXT("XPickups.SuperShieldPack"); break;
+		case EArenaPickupType::DoubleDamage: Class = TEXT("XPickups.UDamagePack"); break;
+		case EArenaPickupType::Adrenaline: Class = TEXT("XPickups.AdrenalinePickup"); break;
+		case EArenaPickupType::Weapon: Class = ArenaSP::GetStockValue(ArenaWeaponHand::UE2WeaponClass(Weapon), TEXT("PickupClass")); break;
+		case EArenaPickupType::Ammo:
+			Class = ArenaSP::GetStockValue(ArenaWeaponHand::UE2WeaponClass(Weapon), TEXT("FireModeClass"));
+			Class = Class.IsEmpty() ? Class : ArenaSP::GetStockValue(Class, TEXT("AmmoClass"));
+			Class = Class.IsEmpty() ? Class : ArenaSP::GetStockValue(Class, TEXT("PickupClass"));
+			break;
+		}
+		return Class;
+	}
+}
+
+const FString& AArenaPickup::GetUE2Class() const
+{
+	if (UE2Class.IsEmpty())
+	{
+		UE2Class = FindClass(PickupType, WeaponClass);
+	}
+	return UE2Class;
 }
 
 FArenaPickupItem FArenaPickupItem::Read(const TSharedPtr<FJsonObject>& Pickup)
@@ -111,6 +148,7 @@ void AArenaPickup::Setup(EArenaPickupType InType, TSubclassOf<AArenaWeapon> InWe
 {
 	PickupType = InType;
 	WeaponClass = InWeaponClass;
+	UE2Class.Empty();
 	if (bModelBuilt)
 	{
 		BuildModel();
@@ -225,17 +263,35 @@ void AArenaPickup::SetNetItemOffset(const FVector& Offset)
 	NetItemOffset = Shift;
 }
 
-bool AArenaPickup::BuildItem()
+bool FArenaPickupItem::Dress(UStaticMeshComponent& Comp) const
 {
-	UStaticMesh* Mesh = Item.IsSet() ? ArenaRuntimeContent::LoadStaticMeshByObjectPath(Item.Mesh) : nullptr;
-	if (!Mesh)
+	UStaticMesh* Shown = IsSet() ? ArenaRuntimeContent::LoadStaticMeshByObjectPath(Mesh) : nullptr;
+	if (!Shown)
 	{
 		return false;
 	}
+	Comp.SetStaticMesh(Shown);
+	Comp.EmptyOverrideMaterials();
+	for (int32 i = 0; i < Skins.Num(); ++i)
+	{
+		const int32 Slot = Skins[i].IsEmpty() || Skins[i] == TEXT("None") ? -1 : ArenaRuntimeContent::GetStaticMeshSlotForSection(Mesh, i);
+		if (Slot >= 0)
+		{
+			Comp.SetMaterial(Slot, ArenaRuntimeContent::LoadMaterialByObjectPath(Skins[i]));
+		}
+	}
+	return true;
+}
+
+bool AArenaPickup::BuildItem()
+{
 	UArenaMapMeshComponent* Comp = NewObject<UArenaMapMeshComponent>(this);
-	Comp->CullDistance = Item.CullDistance;
 	Comp->SetMobility(EComponentMobility::Movable);
-	Comp->SetStaticMesh(Mesh);
+	if (!Item.Dress(*Comp))
+	{
+		return false;
+	}
+	Comp->CullDistance = Item.CullDistance;
 	Comp->SetupAttachment(ModelRoot);
 	Comp->SetRelativeTransform(FTransform(FRotator::ZeroRotator, -Item.Scale * Item.PrePivot, Item.Scale));
 	Comp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
@@ -243,14 +299,6 @@ bool AArenaPickup::BuildItem()
 	Comp->SetGenerateOverlapEvents(false);
 	Comp->SetCastShadow(false);
 	Comp->SetCanEverAffectNavigation(false);
-	for (int32 i = 0; i < Item.Skins.Num(); ++i)
-	{
-		const int32 Slot = Item.Skins[i].IsEmpty() || Item.Skins[i] == TEXT("None") ? -1 : ArenaRuntimeContent::GetStaticMeshSlotForSection(Item.Mesh, i);
-		if (Slot >= 0)
-		{
-			Comp->SetMaterial(Slot, ArenaRuntimeContent::LoadMaterialByObjectPath(Item.Skins[i]));
-		}
-	}
 	for (int32 Slot = 0; Slot < Comp->GetNumMaterials() && Item.bLocker; ++Slot)
 	{
 		// (these are white mesh particles, XWeapons.LockerWeapon)
@@ -593,12 +641,25 @@ bool AArenaPickup::GiveTo(AArenaCharacter* Character)
 		return false;
 	}
 
-	ArenaAssets::PlaySoundAt(this, Sound, GetActorLocation());
+	// Pickup.AnnouncePickup
+	const FString Heard = ArenaSP::GetStockValue(GetUE2Class(), TEXT("PickupSound"));
+	if (USoundBase* Stock = Heard.IsEmpty() ? nullptr : ArenaRuntimeContent::LoadSoundByObjectPath(Heard))
+	{
+		ArenaSounds::Play(GetWorld(), Stock, GetActorLocation(), ArenaSounds::DefaultVolume, ArenaSounds::DefaultRadius, 1.f, false, { this, ArenaSounds::ESlot::Interact, false });
+	}
+	else
+	{
+		ArenaAssets::PlaySoundAt(this, Sound, GetActorLocation());
+	}
 	// UE2 Pawn.HandlePickup: MakeNoise(0.2)
 	AArenaBotController::ReportNoise(Character, Character->GetActorLocation(), 0.2f);
 	if (AArenaPlayerController* PC = Cast<AArenaPlayerController>(Character->GetController()))
 	{
 		PC->NotifyPickup(GetDisplayName());
+	}
+	if (const FString Message = ArenaSP::GetStockValue(GetUE2Class(), TEXT("MessageClass")); !Message.IsEmpty())
+	{
+		ArenaMessages::Send(GetWorld(), *Message, 0, nullptr, nullptr, ArenaMessages::FValue::Asset(GetUE2Class()), ArenaMessages::FTo::One(Character->GetController()));
 	}
 
 	// Weapons stay (UE2 bWeaponStay); everything else respawns after its RespawnTime.

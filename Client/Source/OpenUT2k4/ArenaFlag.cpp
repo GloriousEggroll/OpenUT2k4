@@ -264,12 +264,26 @@ FVector AArenaFlag::GetLightLocation() const
 	{
 		return MapBase->GetLocation();
 	}
-	const USkeletalMeshComponent* Body = State == EArenaFlagState::Carried && IsValid(Holder) ? Holder->GetMesh() : nullptr;
+	const USkeletalMeshComponent* Body = GetCarrierBody();
 	if (Body && Body->DoesSocketExist(FlagHand))
 	{
 		return Body->GetSocketLocation(FlagHand);
 	}
 	return FlagModel->GetComponentLocation() + FVector(0.0, 0.0, MapFlagHeight * ArenaUE2World::Scale);
+}
+
+void AArenaFlag::ShowAtBase(bool bShow)
+{
+	if (bAtBase != bShow)
+	{
+		bAtBase = bShow;
+		PlaceMapModel();
+	}
+}
+
+USkeletalMeshComponent* AArenaFlag::GetCarrierBody() const
+{
+	return !bAtBase && State == EArenaFlagState::Carried && IsValid(Holder) ? Holder->GetMesh() : nullptr;
 }
 
 bool AArenaFlag::BuildMapModel()
@@ -339,7 +353,7 @@ void AArenaFlag::PlaceMapModel()
 	{
 		return AArenaMapPart::MeshPlace(Location, Rotation, FVector::ZeroVector, FVector(MapFlagScale), MapFlagPivot);
 	};
-	USkeletalMeshComponent* Body = State == EArenaFlagState::Carried && IsValid(Holder) ? Holder->GetMesh() : nullptr;
+	USkeletalMeshComponent* Body = GetCarrierBody();
 	if (Body && Body->DoesSocketExist(FlagHand))
 	{
 		FlagSkel->AttachToComponent(Body, FAttachmentTransformRules::SnapToTargetNotIncludingScale, FlagHand);
@@ -347,7 +361,7 @@ void AArenaFlag::PlaceMapModel()
 	}
 	else
 	{
-		FlagSkel->AttachToComponent(FlagModel, FAttachmentTransformRules::SnapToTargetNotIncludingScale);
+		FlagSkel->AttachToComponent(IsBaseShown() ? RootComponent.Get() : FlagModel.Get(), FAttachmentTransformRules::SnapToTargetNotIncludingScale);
 		if (IsBaseShown())
 		{
 			FlagSkel->SetWorldTransform(*MapBase);
@@ -504,7 +518,7 @@ void AArenaFlag::SendHome()
 // Rules
 // ---------------------------------------------------------------------------------------------
 
-void AArenaFlag::Drop(AController* By)
+void AArenaFlag::Drop(AController* By, const AController* Killer)
 {
 	if (State != EArenaFlagState::Carried)
 	{
@@ -537,7 +551,7 @@ void AArenaFlag::Drop(AController* By)
 	DroppedTime = GetWorld()->GetTimeSeconds();
 	if (GM)
 	{
-		GM->FlagDropped(this, By ? By : HolderController);
+		GM->FlagDropped(this, By ? By : HolderController, Killer);
 	}
 
 	if (!bFloor)
@@ -617,6 +631,7 @@ void AArenaFlag::TryTouch(AArenaCharacter* Character)
 	{
 		return;
 	}
+	const bool bFromBase = State == EArenaFlagState::Home;
 	Holder = Character;
 	Character->CarriedFlag = this;
 	State = EArenaFlagState::Carried;
@@ -631,7 +646,7 @@ void AArenaFlag::TryTouch(AArenaCharacter* Character)
 
 	if (GM)
 	{
-		GM->FlagTaken(this, Controller);
+		GM->FlagTaken(this, Controller, bFromBase);
 	}
 }
 
@@ -682,7 +697,7 @@ void AArenaFlag::Tick(float DeltaSeconds)
 	if (MapBase && FlagSkel)
 	{
 		// hidden from its carrier like the carrier's own body
-		const USkeletalMeshComponent* Body = State == EArenaFlagState::Carried && IsValid(Holder) ? Holder->GetMesh() : nullptr;
+		const USkeletalMeshComponent* Body = GetCarrierBody();
 		if (AActor* Carrier = Body ? Holder.Get() : nullptr; Carrier != GetOwner())
 		{
 			SetOwner(Carrier);

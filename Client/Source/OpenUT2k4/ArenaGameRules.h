@@ -145,6 +145,17 @@ public:
 	virtual bool ShouldSwapSides(int32 Round) const { return false; }
 	/** AArenaGameMode::EndMatch is ending the match. */
 	virtual void OnMatchEnd(const FString& WinnerText, int32 WinningTeam, APlayerState* WinningPlayer) {}
+	/** GameInfo.PlayEndOfMatchMessage: the announcer names the winner, some seconds after the end. */
+	virtual void AnnounceEnd() const;
+	/** The next round starts in so many seconds: said once for each second. */
+	virtual void AnnounceNextRound(int32 Seconds) const {}
+	/** GameInfo.EndGameFocus: what everyone looks at once the match or a round is over. Null: each at what he sees already. */
+	virtual const AActor* GetEndFocus(int32 WinTeam, const APlayerState* WinPlayer) const;
+	/** Shows it to a player at this computer. */
+	virtual void ShowEnd(class AArenaPlayerController& Player, int32 WinTeam, const APlayerState* WinPlayer) const;
+	/** "You have won the match!" stands on the screen at the end (Assault doesn't say it). */
+	virtual bool TellsWinners() const { return true; }
+	virtual bool HasWon(const AArenaPlayerState& Player) const;
 	/** Every game mode tick, all phases (check GS->Phase). */
 	virtual void Tick(float DeltaSeconds) {}
 	/** A human joined (after team assignment) / a controller left. */
@@ -168,8 +179,10 @@ public:
 	virtual bool CanRespawn(AController* Controller) const { return true; }
 	/** Seconds after death before the controller may respawn (humans press fire, bots respawn at once). */
 	virtual float GetRespawnDelay(AController* Controller) const;
-	/** Extra seconds after GetRespawnDelay after which a waiting human is respawned automatically. */
-	virtual float GetForcedRespawnDelay(AController* Controller) const;
+	/** One who is out of the game presses Fire: he watches the next of those who aren't (UnrealPlayer.Dead.Fire, PlayerController.ServerViewNextPlayer). */
+	void WatchNext(class AArenaPlayerController& Player) const;
+	/** DeathMatch.bForceRespawn: a player who is dead comes back by himself, not only when he presses Fire. */
+	virtual bool ForcesRespawn() const;
 	/** Called after a pawn was spawned and possessed (default inventory already given). */
 	virtual void OnPawnSpawned(AArenaCharacter* Character) {}
 	/** Starting weapons. Weapons already holds the defaults (gauntlet + carbine, or the instagib rifle). */
@@ -183,6 +196,8 @@ public:
 	virtual bool GetDefaultTranslocator() const { return false; }
 	/** UE2 DeathMatch.SpawnProtectionTime (2 s; Assault 3 s). */
 	virtual float GetSpawnProtectionTime() const { return 2.f; }
+	/** Controller.bAdrenalineEnabled: the default mutators of Onslaught and Assault switch it off. */
+	virtual bool HasAdrenaline() const { return true; }
 	/** UE2 ADR_Kill: adrenaline for a kill (DeathMatch 5; CTF, Bombing Run, Double Domination, Onslaught, Assault 2). */
 	virtual float GetKillAdrenaline() const { return 5.f; }
 	/** Spawn filter for one pickup (default: instagib keeps adrenaline only). */
@@ -196,6 +211,8 @@ public:
 
 	/** Final damage (default: 0 when not playing / spawn protected / friendly, instagib = 1000). */
 	virtual float ModifyDamage(float Damage, AController* Instigator, AArenaCharacter* Victim) const;
+	/** Within DeathMatch.SpawnProtectionTime; the damage dealt just now (ArenaDamage::GetTypeDealt) is of a kind that this stops: a weapon's or a vehicle's. */
+	static bool IsProtected(const AArenaCharacter& Victim);
 	/** Friendly test used for damage, bot targeting and kill scoring. */
 	virtual bool AreOnSameTeam(const AController* A, const AController* B) const;
 	/**
@@ -287,6 +304,13 @@ public:
 	void SetModeId(const FString& InModeId) { ModeId = InModeId; }
 
 protected:
+	/** How long a second of the game's clock lasts in the world's time (UT2004's games set their timer to Level.TimeDilation: they count real seconds). */
+	float GetSecond() const;
+	/** True once for each second of that clock on the way to a time of the world. Left: how many are still to go; belongs to the caller. */
+	bool CountsDown(float Until, int32& Left) const;
+	/** One of the game's class defaults that name a word of the announcer, to one player. */
+	virtual void Announce(const TCHAR* Property, int32 Index, const AController& To) const;
+
 	UPROPERTY() TObjectPtr<AArenaGameMode> GameMode;
 	FString ModeId;
 };

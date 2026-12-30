@@ -17,7 +17,11 @@
 #include "ArenaHUD.h"
 #include "ArenaArtHUD.h"
 #include "ArenaLevelBuilder.h"
+#include "ArenaMessages.h"
+#include "ArenaSPData.h"
 #include "ArenaNavGraph.h"
+#include "ArenaPlaceView.h"
+#include "ArenaPlayerController.h"
 #include "ArenaONS_Vehicle.h"
 #include "ArenaPlayerState.h"
 #include "ArenaUE2World.h"
@@ -77,9 +81,8 @@ namespace ArenaAS
 		}
 		return false;
 	}
-	/** Bots attacking a destroy objective: max distance and assist damage per second while firing. */
+	/** Bots attacking a destroy objective: max distance. */
 	constexpr float BotDestroyRange = 2200.f;
-	constexpr float BotAssistDps = 10.f;
 
 	// ---- tolerant json access (raw marker fields may be top level or inside "properties") ----
 
@@ -568,7 +571,7 @@ bool UArenaRules_AS::ReadImportedObjectives(AArenaLevelBuilder* Builder, TArray<
 		case EArenaASObjectiveType::Destroy:
 			Def.Radius = 160.f;
 			Def.Health = GetNum(M, { TEXT("damage_capacity"), TEXT("DamageCapacity"), TEXT("health"), TEXT("max_health"), TEXT("Health") }, Num) && Num > 0.0
-				? FMath::Clamp(float(Num), 250.f, 3000.f) : DefaultDestroyHealth;
+				? float(Num) : DefaultDestroyHealth;
 			break;
 		}
 
@@ -683,6 +686,11 @@ void UArenaRules_AS::BuildAnchorObjectives(AArenaLevelBuilder* Builder, TArray<F
 	AttackSide = 0; // the chain runs from side 0 towards side 1
 }
 
+namespace ArenaASLocal
+{
+	bool VehicleTypeFor(const FString& ClassPath, EArenaONS_VehicleType& Out);
+}
+
 void UArenaRules_AS::SpawnObjectives(const TArray<FObjectiveDef>& Defs)
 {
 	UWorld* World = GetWorld();
@@ -705,7 +713,7 @@ void UArenaRules_AS::SpawnObjectives(const TArray<FObjectiveDef>& Defs)
 		{
 			continue;
 		}
-		const float Health = D.Health;
+		float Health = D.Health;
 		if (!D.SourceActor.IsEmpty())
 		{
 			// UT2004's objectives are the map's own things: its mesh (DestroyableObjective_SM) or nothing visible.
@@ -721,17 +729,66 @@ void UArenaRules_AS::SpawnObjectives(const TArray<FObjectiveDef>& Defs)
 				Obj->UE2Tag = Tag.IsEmpty() || Tag == TEXT("None") ? NAME_None : FName(*Tag);
 				FString VehicleMesh;
 				FTransform VehicleTM;
-				const bool bRealVehicle = AssaultVehicles.ContainsByPredicate([&Tag](const FAssaultVehicle& AV) { return AV.bTurret && !Tag.IsEmpty() && AV.VehicleEvent.Equals(Tag, ESearchCase::IgnoreCase); });
-				if (D.SourceClass.Contains(TEXT("DestroyVehicle")) && !bRealVehicle && ArenaASLocal::FindObjectiveVehicle(MapName, Tag, VehicleMesh, VehicleTM))
+				const FAssaultVehicle* const RealVehicle = AssaultVehicles.FindByPredicate([&Tag](const FAssaultVehicle& AV) { return AV.bTurret && !Tag.IsEmpty() && AV.VehicleEvent.Equals(Tag, ESearchCase::IgnoreCase); });
+				if (D.SourceClass.Contains(TEXT("DestroyVehicle")))
 				{
-					Obj->SetMapVehicle(VehicleMesh, VehicleTM);
+					if (RealVehicle)
+					{
+						Health = RealVehicle->Turret.Health;
+					}
+					else if (ArenaASLocal::FindObjectiveVehicle(MapName, Tag, VehicleMesh, VehicleTM))
+					{
+						Obj->SetMapVehicle(VehicleMesh, VehicleTM);
+					}
 				}
 				Obj->UE2Event = Event.IsEmpty() || Event == TEXT("None") ? NAME_None : FName(*Event);
 				Obj->bCompletedByEvent = D.SourceClass.Contains(TEXT("Triggered"));
-				// UT2004 Hold / Use objectives' MoverTag: the mover they work (AS-Convoy's crane extends the boarding platform)
 				const TSharedPtr<FJsonObject>* Props = nullptr;
+				(*Rec)->TryGetObjectField(TEXT("properties"), Props);
+				const auto WordOf = [Props](const TCHAR* Property)
+				{
+					FString Sound;
+					if (!Props || !(*Props)->TryGetStringField(Property, Sound))
+					{
+						Sound = ArenaSP::GetStockValue(TEXT("UnrealGame.GameObjective"), Property);
+					}
+					int32 Dot = INDEX_NONE;
+					Sound.FindLastChar(TEXT('.'), Dot);
+					return FName(*Sound.Mid(Dot + 1));
+				};
+				Obj->WordDone = WordOf(TEXT("Announcer_DisabledObjective"));
+				Obj->WordAttack = WordOf(TEXT("Announcer_ObjectiveInfo"));
+				Obj->WordDefend = WordOf(TEXT("Announcer_DefendObjective"));
+				if (Props)
+				{
+					(*Props)->TryGetBoolField(TEXT("bAnnounceNextObjective"), Obj->bAnnouncesNext);
+					double Scale = 1.0;
+					if ((*Props)->TryGetNumberField(TEXT("VehicleDamageScaling"), Scale))
+					{
+						Obj->ByVehicles = float(Scale);
+					}
+					if ((*Props)->TryGetNumberField(TEXT("BotDamageScaling"), Scale))
+					{
+						Obj->ByBots = float(Scale);
+					}
+					// (CI_PawnClass: only such a pawn can do it, a kind of vehicle, for all others are players)
+					double Constraint = 0.0;
+					FString Only;
+					EArenaONS_VehicleType Type;
+					if ((*Props)->TryGetNumberField(TEXT("ConstraintInstigator"), Constraint) && Constraint == 1.0
+						&& (*Props)->TryGetStringField(TEXT("ConstraintPawnClass"), Only) && ArenaASLocal::VehicleTypeFor(Only, Type))
+					{
+						Obj->OnlyVehicle = int32(Type);
+					}
+					FString CameraTag;
+					if ((*Props)->TryGetStringField(TEXT("EndCameraTag"), CameraTag))
+					{
+						EndCameraTags.Add(D.SourceActor, FName(*CameraTag));
+					}
+				}
+				// UT2004 Hold / Use objectives' MoverTag: the mover they work (AS-Convoy's crane extends the boarding platform)
 				FString MoverTag;
-				if ((*Rec)->TryGetObjectField(TEXT("properties"), Props) && Props && (*Props)->TryGetStringField(TEXT("MoverTag"), MoverTag)
+				if (Props && (*Props)->TryGetStringField(TEXT("MoverTag"), MoverTag)
 					&& !MoverTag.IsEmpty() && MoverTag != TEXT("None"))
 				{
 					ObjectiveMoverTags.Add(D.SourceActor, FName(*MoverTag));
@@ -740,7 +797,7 @@ void UArenaRules_AS::SpawnObjectives(const TArray<FObjectiveDef>& Defs)
 		}
 		Obj->UE2SourceName = D.SourceActor; // a UT2004 server's state finds its objective by this (Net/UE2NetWorld.h)
 		Obj->Setup(D.Type, Objectives.Num(), D.Stage, D.bOptional, MakeDescription(D.Type, D.Stage, D.bOptional, i), D.Radius, D.Duration, Health);
-		if (D.bNeedsVehicle)
+		if ((D.bNeedsVehicle && Obj->ByVehicles > 0.f) || Obj->OnlyVehicle != INDEX_NONE)
 		{
 			VehicleObjectives.Add(Objectives.Num());
 		}
@@ -751,7 +808,6 @@ void UArenaRules_AS::SpawnObjectives(const TArray<FObjectiveDef>& Defs)
 			if (AV.bTurret && Obj->UE2Tag != NAME_None && AV.VehicleEvent.Equals(Obj->UE2Tag.ToString(), ESearchCase::IgnoreCase) && D.SourceClass.Contains(TEXT("DestroyVehicle")))
 			{
 				AV.Objective = Obj;
-				AV.Turret.Health = FMath::Max(AV.Turret.Health, Health);
 				Obj->SetLinkedVehicle(nullptr);
 			}
 		}
@@ -989,6 +1045,10 @@ FVector UArenaRules_AS::GetStageLocation(int32 InStage) const
 void UArenaRules_AS::OnRoundStart(int32 Round)
 {
 	RoundStartTime = GetWorld()->GetTimeSeconds();
+	if (Info)
+	{
+		Info->RoundWinner = AArenaAS_Info::None;
+	}
 	if (AssaultVehicles.Num() > 0 && !AssaultVehicles.ContainsByPredicate([](const FAssaultVehicle& AV) { return AV.Pawn.IsValid(); }))
 	{
 		ResetAssaultVehicles();
@@ -1019,6 +1079,7 @@ void UArenaRules_AS::OnRoundStart(int32 Round)
 			: FString(TEXT("Attack! Complete the objectives")), ArenaTeam::Color(Attack), 3.f);
 		GameMode->BroadcastTeamMessage(1 - Attack, TEXT("Defend the objectives!"), ArenaTeam::Color(1 - Attack), 3.f);
 	}
+	ArenaMessages::ForEachPlayer(GetWorld(), [this](const AController& Player) { TellRole(Player.GetPawn() ? &Player : nullptr); });
 	// (UE2 ASGameInfo tells the map's scripts: on AS-Convoy and AS-Junkyard it brings the attackers' first sentinels)
 	if (UArenaEventSubsystem* Events = UArenaEventSubsystem::Get(GetWorld()))
 	{
@@ -1046,6 +1107,12 @@ void UArenaRules_AS::OnRoundReset(int32 Round)
 	BotAttackTime.Reset();
 	CurrentStage = 0;
 	bAttackFinished = false;
+	Scene.Reset();
+	LastDone.Reset();
+	if (Info)
+	{
+		Info->RoundWinner = AArenaAS_Info::None;
+	}
 	ResetAssaultVehicles();
 	if (AArenaGameState* GS = GetGameState())
 	{
@@ -1062,6 +1129,7 @@ void UArenaRules_AS::Tick(float DeltaSeconds)
 	{
 		return;
 	}
+	TickScene();
 	if (GS->IsPlaying() && !bAttackFinished)
 	{
 		const float Now = GetWorld()->GetTimeSeconds();
@@ -1183,26 +1251,90 @@ void UArenaRules_AS::OnUE2Event(FName Event, AActor* Other, APawn* EventInstigat
 	{
 		if (Obj && Obj->bCompletedByEvent && Obj->UE2Tag == Event)
 		{
-			Obj->CompleteByEvent();
+			Obj->CompleteByEvent(EventInstigator ? EventInstigator->GetController() : nullptr);
 		}
+	}
+}
+
+void UArenaRules_AS::TellRole(const AController* Player) const
+{
+	const AArenaPlayerState* const PS = Player ? Player->GetPlayerState<AArenaPlayerState>() : nullptr;
+	if (PS && (PS->Team == 0 || PS->Team == 1) && GameMode && GameMode->IsPlaying())
+	{
+		// (it tells its own word for the current objective, too)
+		ArenaMessages::Send(GetWorld(), TEXT("UT2k4Assault.Message_AssaultTeamRole"), PS->Team == GetAttackingTeam() ? 0 : 1, PS, nullptr, ArenaMessages::FValue(),
+			ArenaMessages::FTo::One(Player));
+	}
+}
+
+void UArenaRules_AS::TellDone(const AArenaAS_Objective& Obj) const
+{
+	const AController* const By = Obj.GetDoneBy();
+	if (!By)
+	{
+		return; // (the map's script did it)
+	}
+	const APlayerState* const PS = By->PlayerState;
+	if (PS && !PS->IsABot())
+	{
+		const TCHAR* const Class = TEXT("UT2k4Assault.Message_Awards");
+		ArenaMessages::Send(GetWorld(), Class, 0, nullptr, nullptr, ArenaMessages::FValue(), ArenaMessages::FTo::One(By));
+		ArenaMessages::Send(GetWorld(), Class, 1, PS, nullptr, ArenaMessages::FValue(), ArenaMessages::FTo::Others(By));
+	}
+	ArenaMessages::Queue(GetWorld(), Obj.WordDone);
+}
+
+void UArenaRules_AS::TellNext(const AArenaAS_Objective& Done, bool bNewStage) const
+{
+	// (UpdateObjectiveProgression)
+	for (const AArenaAS_Objective* const Next : Objectives)
+	{
+		if (Next && !Next->IsOptional() && Next->GetStage() == CurrentStage && !Next->IsCompleted())
+		{
+			if (Done.bAnnouncesNext && (bNewStage || Done.IsOptional() || Next->WordAttack != Done.WordAttack))
+			{
+				constexpr uint8 NoDuplicates = 1, Highlight = 200;
+				const int32 Attack = GetAttackingTeam();
+				ArenaMessages::Queue(GetWorld(), Next->WordAttack, ArenaMessages::FTo::OfTeam(Attack), NoDuplicates, Highlight);
+				ArenaMessages::Queue(GetWorld(), Next->WordDefend, ArenaMessages::FTo::OfTeam(1 - Attack), NoDuplicates, Highlight);
+			}
+			return;
+		}
+	}
+}
+
+void UArenaRules_AS::Announce(const TCHAR* Property, int32 Index, const AController& To) const
+{
+	ArenaMessages::Queue(GetWorld(), *ArenaMessages::GetGameValue(GetWorld(), Property, Index), ArenaMessages::FTo::One(&To));
+}
+
+void UArenaRules_AS::AnnounceEnd() const
+{
+	const AArenaGameState* const GS = GetGameState();
+	if (GS && GS->TeamScores[0] == GS->TeamScores[1])
+	{
+		ArenaMessages::Queue(GetWorld(), *ArenaMessages::GetGameValue(GetWorld(), TEXT("DrawGameSound")));
+		return;
+	}
+	Super::AnnounceEnd();
+}
+
+void UArenaRules_AS::AnnounceNextRound(int32 Seconds) const
+{
+	if (Seconds >= 1 && Seconds < 10)
+	{
+		ArenaMessages::CountDown(GetWorld(), Seconds);
 	}
 }
 
 void UArenaRules_AS::OnObjectiveCompleted(AArenaAS_Objective* Obj)
 {
 	const int32 Attack = GetAttackingTeam();
+	LastDone = Obj;
 	// UE2 GameObjective.DisableObjective: TriggerEvent(Event) opens doors, starts movers and scripted sequences
 	if (UArenaEventSubsystem* Events = UArenaEventSubsystem::Get(GetWorld()))
 	{
-		APawn* By = nullptr;
-		for (const TWeakObjectPtr<AController>& C : Obj->GetContributors())
-		{
-			if (C.IsValid() && C->GetPawn())
-			{
-				By = C->GetPawn();
-				break;
-			}
-		}
+		APawn* const By = Obj->GetDoneBy() ? Obj->GetDoneBy()->GetPawn() : nullptr;
 		Events->TriggerEvent(Obj->UE2Event, Obj, By);
 		if (const FName* MoverTag = ObjectiveMoverTags.Find(Obj->UE2SourceName))
 		{
@@ -1211,24 +1343,27 @@ void UArenaRules_AS::OnObjectiveCompleted(AArenaAS_Objective* Obj)
 	}
 	const float Elapsed = GetWorld()->GetTimeSeconds() - RoundStartTime;
 	TArray<FString> Names;
-	for (const TWeakObjectPtr<AController>& C : Obj->GetContributors())
+	// (ASGameInfo.ObjectiveDisabled, ShareScore: each gets their share of the points, one the trophy)
+	for (const AArenaAS_Objective::FShare& Share : Obj->GetShares())
 	{
-		if (AController* Ctrl = C.Get())
+		if (AArenaPlayerState* const PS = Share.By.IsValid() ? Share.By->GetPlayerState<AArenaPlayerState>() : nullptr)
 		{
-			if (AArenaPlayerState* PS = Ctrl->GetPlayerState<AArenaPlayerState>())
-			{
-				PS->ObjectiveScore++;
-				PS->AddScore(Obj->IsOptional() ? 5.f : 10.f);
-				Names.Add(PS->GetPlayerName());
-			}
+			PS->AddScore((Obj->IsOptional() ? 5.f : 10.f) * Share.Share);
+			Names.Add(FString::Printf(TEXT("%s %.0f%%"), *PS->GetPlayerName(), Share.Share * 100.f));
 		}
+	}
+	if (AArenaPlayerState* const PS = Obj->GetDoneBy() ? Obj->GetDoneBy()->GetPlayerState<AArenaPlayerState>() : nullptr)
+	{
+		PS->ObjectiveScore++;
 	}
 	UE_LOG(LogOpenUT2k4, Log, TEXT("AS: objective %d completed (%s '%s', stage %d%s) by %s team [%s] at %.1f s"),
 		Obj->GetIndex(), *AArenaAS_Objective::TypeLabel(Obj->GetType()), *Obj->GetDescription(), Obj->GetStage(),
 		Obj->IsOptional() ? TEXT(", bonus") : TEXT(""), *ArenaTeam::Name(Attack), *FString::Join(Names, TEXT(", ")), Elapsed);
+	TellDone(*Obj);
 
 	if (Obj->IsOptional())
 	{
+		TellNext(*Obj, false);
 		GameMode->BroadcastCenterMessage(FString::Printf(TEXT("Bonus objective complete: %s"), *Obj->GetDescription()),
 			ArenaTeam::Color(Attack), 2.5f, TEXT("S_Pickup_Power"));
 		return;
@@ -1245,6 +1380,7 @@ void UArenaRules_AS::OnObjectiveCompleted(AArenaAS_Objective* Obj)
 	if (!bStageDone)
 	{
 		GameMode->BroadcastCenterMessage(FString::Printf(TEXT("%s - done"), *Obj->GetDescription()), ArenaTeam::Color(Attack), 2.f, TEXT("S_Flag_Taken"));
+		TellNext(*Obj, false);
 		return;
 	}
 	if (CurrentStage >= NumStages - 1)
@@ -1264,6 +1400,7 @@ void UArenaRules_AS::OnObjectiveCompleted(AArenaAS_Objective* Obj)
 		}
 	}
 	GameMode->BroadcastCenterMessage(FString::Printf(TEXT("Objective complete! Next: %s"), *Next), ArenaTeam::Color(Attack), 2.5f, TEXT("S_Flag_Taken"));
+	TellNext(*Obj, true);
 }
 
 float UArenaRules_AS::GetAttackProgressScore() const
@@ -1297,6 +1434,84 @@ float UArenaRules_AS::GetAttackProgressScore() const
 	return Done + Partial + Bonus;
 }
 
+const AArenaAS_Objective* UArenaRules_AS::GetObjectiveInFocus() const
+{
+	// (ASGameInfo.GetCurrentObjective: the last one that counts, else the first of the others)
+	const AArenaAS_Objective* Current = nullptr;
+	for (const AArenaAS_Objective* const Obj : Objectives)
+	{
+		Current = Obj && Obj->IsActive() && Obj->GetStage() == CurrentStage && (!Obj->IsOptional() || !Current) ? Obj : Current;
+	}
+	return Current ? Current : LastDone.Get();
+}
+
+void UArenaRules_AS::ShowEnd(AArenaPlayerController& Player, int32 WinTeam, const APlayerState* WinPlayer) const
+{
+	const AArenaGameState* const GS = GetGameState();
+	if (Scene.IsSet() || !GS || GS->Phase == EArenaMatchPhase::Ended)
+	{
+		return; // (the match ends with what its last round has shown)
+	}
+	const AArenaAS_Objective* const Focus = GetObjectiveInFocus();
+	const FName* const Tag = Focus ? EndCameraTags.Find(Focus->UE2SourceName) : nullptr;
+	const UArenaViews* const Views = UArenaViews::Get(GetWorld());
+	if (const FArenaMapCamera* const Camera = Views && Tag ? Views->FindTagged(*Tag) : nullptr)
+	{
+		Player.SeeEnd(Camera->Name);
+	}
+	else
+	{
+		Player.SeeEnd(Focus);
+	}
+}
+
+void UArenaRules_AS::ShowShot(const FArenaMapCamera& Camera)
+{
+	UWorld* const World = GetWorld();
+	Scene->Camera = Camera.Name;
+	Scene->Until = World->GetTimeSeconds() + Camera.Length;
+	for (FConstPlayerControllerIterator It = World->GetPlayerControllerIterator(); It; ++It)
+	{
+		AArenaPlayerController* const Player = Cast<AArenaPlayerController>(It->Get());
+		if (Player && Player->IsLocalController())
+		{
+			Player->SeeEnd(Camera.Name);
+		}
+	}
+	if (UArenaEventSubsystem* const Events = UArenaEventSubsystem::Get(World))
+	{
+		Events->TriggerEvent(Camera.Viewing, nullptr, nullptr);
+	}
+}
+
+void UArenaRules_AS::TickScene()
+{
+	if (!Scene.IsSet() || GetWorld()->GetTimeSeconds() < Scene->Until)
+	{
+		return;
+	}
+	// ASCinematic_SceneManager.ShotEnded
+	const UArenaViews* const Views = UArenaViews::Get(GetWorld());
+	const FArenaMapCamera* Next = Views ? Views->FindCamera(Scene->Camera) : nullptr;
+	for (int32 i = 0; Next && (i == 0 || !Next->bActive) && i < 100; ++i)
+	{
+		Next = Views->FindTagged(Next->Next);
+		Next = Next && Next->Name != Scene->First ? Next : nullptr;
+	}
+	if (Next)
+	{
+		ShowShot(*Next);
+		return;
+	}
+	const TFunction<void()> Then = MoveTemp(Scene->Then);
+	Scene.Reset();
+	Then();
+	if (UArenaEventSubsystem* const Events = UArenaEventSubsystem::Get(GetWorld()); Events && Views && Views->GetEndScene().IsSet())
+	{
+		Events->TriggerEvent(Views->GetEndScene()->Ended, nullptr, nullptr);
+	}
+}
+
 void UArenaRules_AS::FinishAttack(bool bSuccess)
 {
 	AArenaGameState* GS = GetGameState();
@@ -1315,9 +1530,55 @@ void UArenaRules_AS::FinishAttack(bool bSuccess)
 	const int32 Attack = GetAttackingTeam();
 	const int32 Defend = 1 - Attack;
 	using ArenaHudStyle::FormatTime;
+	if (Info)
+	{
+		Info->RoundWinner = bSuccess ? AArenaAS_Info::RedAttacked + Attack : AArenaAS_Info::RedDefended + Defend;
+		Info->RoundOverTime = GS->RemainingTime;
+	}
+	// (EndRound: a trophy for the one whose objective won it)
+	const AController* const Victor = bSuccess && LastDone.IsValid() ? LastDone->GetDoneBy() : nullptr;
+	if (AArenaPlayerState* const PS = Victor ? Victor->GetPlayerState<AArenaPlayerState>() : nullptr)
+	{
+		PS->LastObjectives++;
+	}
 
 	UE_LOG(LogOpenUT2k4, Log, TEXT("AS: attack of %s team %s after %.1f s (stages %d/%d, progress %.2f)"),
 		*ArenaTeam::Name(Attack), bSuccess ? TEXT("SUCCEEDED") : TEXT("failed"), Elapsed, StagesDone, NumStages, Progress);
+	ArenaMessages::Queue(GetWorld(), *ArenaMessages::GetGameValue(GetWorld(), bSuccess ? TEXT("AttackerWinRound") : TEXT("DefenderWinRound"), bSuccess ? Attack : Defend));
+	const auto Close = [this, bSuccess](int32 WinTeam, const FString& Why, bool bMatchOver)
+	{
+		const TFunction<void()> Then = [this, WinTeam, Why, bMatchOver]()
+		{
+			if (bMatchOver)
+			{
+				GameMode->EndMatch(Why, WinTeam, nullptr);
+				return;
+			}
+			// (its new round begins ten seconds later: seven here, and the three before every start)
+			constexpr float Pause = 7.f;
+			ArenaMessages::Queue(GetWorld(), *ArenaMessages::GetGameValue(GetWorld(), TEXT("NewRoundSound")));
+			GameMode->SetIntermission(Pause);
+		};
+		const UArenaViews* const Views = UArenaViews::Get(GetWorld());
+		const UArenaViews::FScene* const Its = bSuccess && Views ? Views->GetEndScene().GetPtrOrNull() : nullptr;
+		const FArenaMapCamera* const First = Its ? Views->FindTagged(Its->First) : nullptr;
+		if (First)
+		{
+			Scene = FScene{ First->Name, First->Name, 0.f, Then };
+		}
+		constexpr float Long = 3600.f;
+		GameMode->EndRound(WinTeam, bMatchOver ? FString() : Why, Long);
+		if (!First)
+		{
+			Then();
+			return;
+		}
+		ShowShot(*First);
+		if (UArenaEventSubsystem* const Events = UArenaEventSubsystem::Get(GetWorld()))
+		{
+			Events->TriggerEvent(Its->Started, nullptr, nullptr);
+		}
+	};
 
 	if (PairRound == 0)
 	{
@@ -1337,7 +1598,7 @@ void UArenaRules_AS::FinishAttack(bool bSuccess)
 			Info->FirstTime = Elapsed;
 			Info->FirstStages = StagesDone;
 		}
-		GameMode->EndRound(bSuccess ? Attack : Defend, Msg, 7.f);
+		Close(bSuccess ? Attack : Defend, Msg, false);
 		return;
 	}
 
@@ -1376,6 +1637,11 @@ void UArenaRules_AS::FinishAttack(bool bSuccess)
 		Why = FString::Printf(TEXT("Both attacks failed - %s Team got further!"), *ArenaTeam::Name(First));
 	}
 
+	if (Info)
+	{
+		// (ASGameInfo.GetPairOfRoundWinner)
+		Info->RoundWinner = Winner < 0 ? AArenaAS_Info::Draw : Winner + (StagesDone != FirstStages ? AArenaAS_Info::RedMoreObjectives : bSuccess ? AArenaAS_Info::RedFaster : AArenaAS_Info::RedMoreProgress);
+	}
 	PairRound = 0;
 	FirstAttackTeam = -1;
 	bFirstSucceeded = false;
@@ -1390,12 +1656,12 @@ void UArenaRules_AS::FinishAttack(bool bSuccess)
 		UE_LOG(LogOpenUT2k4, Log, TEXT("AS: pair %d won by %s team - %s (score %d:%d)"), PairNumber, *ArenaTeam::Name(Winner), *Why, GS->TeamScores[0], GS->TeamScores[1]);
 		if (GS->TeamScores[Winner] >= Goal)
 		{
-			GameMode->EndMatch(FString::Printf(TEXT("%s Team wins the assault! %s"), *ArenaTeam::Name(Winner), *Why), Winner, nullptr);
+			Close(Winner, FString::Printf(TEXT("%s Team wins the assault! %s"), *ArenaTeam::Name(Winner), *Why), true);
 			return;
 		}
 		++PairNumber;
 		bOvertimePair = false;
-		GameMode->EndRound(Winner, Why, 8.f);
+		Close(Winner, Why, false);
 		return;
 	}
 
@@ -1405,10 +1671,10 @@ void UArenaRules_AS::FinishAttack(bool bSuccess)
 		bOvertimeUsed = true;
 		bOvertimePair = true;
 		++PairNumber;
-		GameMode->EndRound(-1, TEXT("Draw! Overtime: both teams attack again"), 8.f);
+		Close(-1, TEXT("Draw! Overtime: both teams attack again"), false);
 		return;
 	}
-	GameMode->EndMatch(TEXT("The assault ends in a draw"), -1, nullptr);
+	Close(-1, TEXT("The assault ends in a draw"), true);
 }
 
 void UArenaRules_AS::OnTimeLimitReached()
@@ -1542,15 +1808,16 @@ void UArenaRules_AS::BuildImportedSpawnGroups()
 	AArenaLevelBuilder* Builder = GetLevelBuilder();
 	const TArray<TObjectPtr<APlayerStart>>& Starts = Builder->GetPlayerStarts();
 
-	// spawn managers: start group -> attacker (0) / defender (1), enabled at round start
+	// spawn managers: the starts one points to (by their number), for attackers (0) or defenders (1), enabled at round start
 	struct FManager
 	{
+		int32 Group = 0;
 		int32 Role = -1;
 		bool bEnabled = false;
 		FString Tag;
 		bool bFighter = false;
 	};
-	TMap<int32, FManager> Managers;
+	TArray<FManager> Managers;
 	for (const FArenaRawMarker& M : Builder->GetRawMarkers(TEXT("spawn_managers")))
 	{
 		double Group = 0.0, Role = -1.0;
@@ -1562,17 +1829,33 @@ void UArenaRules_AS::BuildImportedSpawnGroups()
 		}
 		bool bEnabled = true;
 		GetBool(M, { TEXT("enabled"), TEXT("bEnabled") }, bEnabled);
-		FManager& F = Managers.FindOrAdd(int32(Group));
-		F.bFighter |= GetStr(M, { TEXT("ForcedPawnClass"), TEXT("forced_pawn_class") }).Contains(TEXT("SpaceFighter"));
-		if (F.Role < 0)
-		{
-			F.Role = (Role == 0.0 || Role == 1.0) ? int32(Role) : -1;
-			F.Tag = GetStr(M, { TEXT("tag") });
-		}
-		F.bEnabled |= bEnabled;
+		FManager& F = Managers.AddDefaulted_GetRef();
+		F.Group = int32(Group);
+		F.bFighter = GetStr(M, { TEXT("ForcedPawnClass"), TEXT("forced_pawn_class") }).Contains(TEXT("SpaceFighter"));
+		F.Role = (Role == 0.0 || Role == 1.0) ? int32(Role) : -1;
+		F.Tag = GetStr(M, { TEXT("tag") });
+		F.bEnabled = bEnabled;
 	}
 
-	TMap<int32, int32> GroupIndex;
+	// a group for each manager: several can point to the same starts (on AS-RobotFactory the attackers start later on
+	// where the defenders do at first). Starts without a manager: one group for each number
+	TMap<int32, int32> ManagersGroup, LooseGroup;
+	const auto AddStart = [this](TMap<int32, int32>& Index, int32 Key, const FManager* F, const FString& Name, APlayerStart* Start)
+	{
+		int32* Idx = Index.Find(Key);
+		if (!Idx)
+		{
+			FSpawnGroup G;
+			G.Role = F ? F->Role : -1;
+			G.bInitial = F && F->bEnabled;
+			G.Name = Name;
+			G.bSpawnInFighter = F && F->bFighter;
+			G.Tag = F && !F->Tag.IsEmpty() && F->Tag != TEXT("None") ? FName(*F->Tag) : NAME_None;
+			G.bEnabledNow = G.bInitial;
+			Idx = &Index.Add(Key, SpawnGroups.Add(G));
+		}
+		SpawnGroups[*Idx].Starts.AddUnique(Start);
+	};
 	int32 Matched = 0;
 	for (const FArenaRawMarker& M : Builder->GetRawMarkers(TEXT("player_starts")))
 	{
@@ -1602,8 +1885,7 @@ void UArenaRules_AS::BuildImportedSpawnGroups()
 		if (!Best)
 		{
 			// starts our level has none for: the ones in space where players spawn in a fighter (AS-MotherShip) get one
-			const FManager* FM = Managers.Find(Group);
-			if (FM && FM->bFighter && GetWorld())
+			if (GetWorld() && Managers.ContainsByPredicate([Group](const FManager& F) { return F.Group == Group && F.bFighter; }))
 			{
 				FActorSpawnParameters SP;
 				SP.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
@@ -1619,20 +1901,20 @@ void UArenaRules_AS::BuildImportedSpawnGroups()
 			}
 		}
 		++Matched;
-		int32* Idx = GroupIndex.Find(Group);
-		if (!Idx)
+		bool bManaged = false;
+		for (int32 m = 0; m < Managers.Num(); ++m)
 		{
-			FSpawnGroup G;
-			const FManager* F = Managers.Find(Group);
-			G.Role = F ? F->Role : -1;
-			G.bInitial = F ? F->bEnabled : false;
-			G.Name = FString::Printf(TEXT("group %d%s"), Group, F && !F->Tag.IsEmpty() ? *FString::Printf(TEXT(" '%s'"), *F->Tag) : TEXT(""));
-			G.bSpawnInFighter = F && F->bFighter;
-			G.Tag = F && !F->Tag.IsEmpty() && F->Tag != TEXT("None") ? FName(*F->Tag) : NAME_None;
-			G.bEnabledNow = G.bInitial;
-			Idx = &GroupIndex.Add(Group, SpawnGroups.Add(G));
+			const FManager& F = Managers[m];
+			if (F.Group == Group)
+			{
+				bManaged = true;
+				AddStart(ManagersGroup, m, &F, FString::Printf(TEXT("group %d%s"), Group, F.Tag.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(" '%s'"), *F.Tag)), Best);
+			}
 		}
-		SpawnGroups[*Idx].Starts.AddUnique(Best);
+		if (!bManaged)
+		{
+			AddStart(LooseGroup, Group, nullptr, FString::Printf(TEXT("group %d"), Group), Best);
+		}
 	}
 
 	if (SpawnGroups.Num() == 0)
@@ -1869,7 +2151,8 @@ void UArenaRules_AS::AssignStageSpawnGroups()
 		for (int32 g = 0; g < SpawnGroups.Num(); ++g)
 		{
 			const FSpawnGroup& G = SpawnGroups[g];
-			if (g == Best || !(G.Role == 1 || (G.Role == -1 && !bHasDefenderRole)))
+			if (g == Best || !(G.Role == 1 || (G.Role == -1 && !bHasDefenderRole))
+				|| (Best != INDEX_NONE && SpawnGroups[Best].Starts[0] == G.Starts[0])) // (the same starts by another manager)
 			{
 				continue;
 			}
@@ -2271,12 +2554,6 @@ void UArenaRules_AS::UpdateBotDestroyFire(float DeltaSeconds)
 			{
 				P->StartFire(0);
 				FiringBots.Add(Bot);
-			}
-			// Assist damage: bot aim at a static target is crude, so their fire is backed by a small steady rate
-			Obj->ApplyAttackDamage(ArenaAS::BotAssistDps * DeltaSeconds, Bot);
-			if (Obj->IsCompleted())
-			{
-				StopBotFire(Bot);
 			}
 		}
 	}
@@ -2713,9 +2990,23 @@ void UArenaRules_AS::ReadAssaultVehicles(const FString& MapName)
 		// VehicleTeam: 1 = the defenders (the stock factories' default for turrets and sentinels)
 		double TeamNum = -1.0;
 		bool bTeam = Props->TryGetNumberField(TEXT("VehicleTeam"), TeamNum);
+		// (ASVehicleFactory.VehicleSpawned)
+		double OwnHealth = 0.0, Heals = -1.0;
+		bool bKey = false, bHigh = false;
+		Props->TryGetNumberField(TEXT("VehicleHealth"), OwnHealth);
+		Props->TryGetNumberField(TEXT("VehicleLinkHealMult"), Heals);
+		Props->TryGetBoolField(TEXT("bKeyVehicle"), bKey);
+		Props->TryGetBoolField(TEXT("bHighScoreKill"), bHigh);
 		if (bScripts && ArenaASTurret::DescribeFactory(Class, VehicleClass, AV.Turret))
 		{
 			AV.bTurret = true;
+			AV.Turret.Health = OwnHealth >= 1.0 ? float(OwnHealth) : AV.Turret.Health;
+			AV.Turret.LinkHeal = Heals >= 0.0 ? float(Heals) : AV.Turret.LinkHeal;
+			AV.Turret.bScores = bKey || bHigh;
+			Props->TryGetBoolField(TEXT("bVehicleTeamLock"), AV.Turret.bLocked);
+			Props->TryGetBoolField(TEXT("bEnter_TeamUnlocks"), AV.Turret.bUnlocks);
+			Props->TryGetBoolField(TEXT("bSpawnProtected"), AV.Turret.bProtected);
+			Props->TryGetBoolField(TEXT("bSpawnCampProtection"), AV.Turret.bKeepsOut);
 			AV.RelTeam = bTeam ? FMath::Clamp(int32(TeamNum), 0, 1) : AV.Turret.Team; // (whatever isn't 0 are the defenders)
 			FString Tag, Next;
 			AV.Tag = FName(Props->TryGetStringField(TEXT("Tag"), Tag) && !Tag.IsEmpty() ? *Tag : *Class);
@@ -2755,6 +3046,13 @@ void UArenaRules_AS::ReadAssaultVehicles(const FString& MapName)
 		if (ArenaASLocal::VehicleTypeFor(VehicleClass, AV.Type))
 		{
 			AV.bTurret = false;
+			AV.Rules.Health = float(OwnHealth);
+			AV.Rules.LinkHeal = Heals >= 0.0 ? float(Heals) : 0.35f;
+			AV.Rules.bProtected = AV.Rules.bEjects = true;
+			AV.Rules.bScores = bKey || bHigh;
+			AV.Rules.bLocked = AV.Rules.bUnlocks = false;
+			Props->TryGetBoolField(TEXT("bVehicleTeamLock"), AV.Rules.bLocked);
+			Props->TryGetBoolField(TEXT("bEnter_TeamUnlocks"), AV.Rules.bUnlocks);
 			// Defensive factories are the defenders'; the others belong to the attackers unless the map says otherwise
 			AV.RelTeam = bTeam ? int32(TeamNum) : (Class.Contains(TEXT("Defensive")) ? 1 : 0);
 			AV.Transform.AddToTranslation(FVector(0.f, 0.f, AArenaONS_Vehicle::GetSpec(AV.Type).HalfExtent.Z + 30.f));
@@ -2820,6 +3118,7 @@ void UArenaRules_AS::SpawnAssaultVehicle(int32 Index)
 	if (V)
 	{
 		V->InitVehicle(AV.Type, Team, nullptr);
+		V->SetMapRules(AV.Rules);
 		V->FinishSpawning(AV.Transform);
 		AV.Pawn = V;
 		UE_LOG(LogOpenUT2k4, Log, TEXT("AS: %s for team %d at %s (from %s)"), *V->GetVehicleName(), Team, *AV.Transform.GetLocation().ToCompactString(), *AV.Source);
@@ -3096,6 +3395,7 @@ bool UArenaRules_AS::GetVehicleSiegeTarget(int32 Team, const FVector& Eye, float
 void UArenaRules_AS::OnPawnSpawned(AArenaCharacter* Character)
 {
 	Super::OnPawnSpawned(Character);
+	TellRole(Character ? Character->GetController() : nullptr);
 	// UE2 PlayerSpawnManager ForcedPawnClass (AS-MotherShip): the attackers start their space stages in a fighter; ours
 	// is our gunship (Kestrel), spawned around them where they appear
 	AController* C = Character ? Character->GetController() : nullptr;
@@ -3107,8 +3407,13 @@ void UArenaRules_AS::OnPawnSpawned(AArenaCharacter* Character)
 	// the group of the start the pawn appeared at (PlayerSpawnManager ForcedPawnClass)
 	int32 G = INDEX_NONE;
 	float BestD = 300.f;
+	const int32 Role = Team == GetAttackingTeam() ? 0 : 1;
 	for (int32 g = 0; g < SpawnGroups.Num(); ++g)
 	{
+		if (SpawnGroups[g].Role != Role && SpawnGroups[g].Role != -1)
+		{
+			continue; // the other side's
+		}
 		for (const TWeakObjectPtr<APlayerStart>& S : SpawnGroups[g].Starts)
 		{
 			const float D = S.IsValid() ? float(FVector::Dist(S->GetActorLocation(), Character->GetActorLocation())) : BIG_NUMBER;

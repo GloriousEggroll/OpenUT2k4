@@ -356,7 +356,7 @@ namespace UE2NetModMenusLocal
 			FUSObject* O = Args.Num() ? FUSRuntime::Get().ResolveRef(int32(FCString::Strtoi(*Args[0], nullptr, 16))) : nullptr;
 			UE_LOG(LogUE2Net, Log, TEXT("ModRef %s: %s"), Args.Num() ? *Args[0] : TEXT(""), O ? *O->GetFullName() : TEXT("None"));
 		}));
-	FAutoConsoleCommand CmdPCProp(TEXT("ModPCProp"), TEXT("ModPCProp <property>: a property of our controller's mirror."),
+	FAutoConsoleCommand CmdPCProp(TEXT("arena.ModPCProp"), TEXT("arena.ModPCProp <property>: a property of our controller's mirror."),
 		FConsoleCommandWithArgsDelegate::CreateLambda([](const TArray<FString>& Args)
 		{
 			FUE2NetScriptHUD* S = FUE2NetScriptHUD::Get();

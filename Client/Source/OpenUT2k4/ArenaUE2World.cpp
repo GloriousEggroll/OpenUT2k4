@@ -63,6 +63,7 @@ namespace ArenaUE2WorldLocal
 		Add(TEXT("Dispatcher"), AArenaDispatcher::StaticClass());
 		Add(TEXT("Counter"), AArenaCounter::StaticClass());
 		Add(TEXT("TriggeredCondition"), AArenaTriggeredCondition::StaticClass());
+		Add(TEXT("Trigger_ASMessageTrigger"), AArenaAnnouncerTrigger::StaticClass());
 		Add(TEXT("Teleporter"), AArenaTeleporter::StaticClass());
 		Add(TEXT("ScriptedTrigger"), AArenaScriptedTrigger::StaticClass());
 		Add(TEXT("Emitter"), AArenaEmitter::StaticClass());
@@ -793,6 +794,10 @@ TSet<int32> ArenaUE2World::SpawnWorldActors(UWorld* World, const TSharedPtr<FJso
 		(*Level)->TryGetBoolField(TEXT("soft_kill_z"), bSoft);
 		Zones->SetLevelKillZ(float(KillZ * Scale), bSoft);
 	}
+	if (Zones)
+	{
+		ArenaUE2Looks::ReadDustColors(Doc, Zones->DustColor, Zones->WaterDustColor);
+	}
 
 	// level gravity (LevelInfo.DefaultGravity relative to the stock -950)
 	double DefaultGravity = UE2DefaultGravity;
@@ -957,6 +962,15 @@ TSet<int32> ArenaUE2World::SpawnWorldActors(UWorld* World, const TSharedPtr<FJso
 				WS->bWorldGravitySet = true;
 				WS->WorldGravityZ = UPhysicsSettings::Get()->DefaultGravityZ * float(G.Z / UE2DefaultGravity);
 				UE_LOG(LogOpenUT2k4, Log, TEXT("UE2World: level gravity %.0f (UE2 %.0f, DefaultPhysicsVolume)"), WS->WorldGravityZ, G.Z);
+			}
+		}
+		if (const TSharedPtr<FJsonObject>* const M = Zones && D.IsA(TEXT("Volume")) ? MarkerByIndex.Find(D.Index) : nullptr)
+		{
+			UArenaWorldZoneSubsystem::FPlace Place{ D.Name, D.Props.Str(TEXT("LocationName"), TEXT("unspecified")), int32(D.Props.Num(TEXT("LocationPriority"))) };
+			Place.Shape.Load(*M);
+			if (Place.Shape.IsValid())
+			{
+				Zones->AddPlace(MoveTemp(Place));
 			}
 		}
 		UClass* NativeClass = FindClass(D.ClassChain);

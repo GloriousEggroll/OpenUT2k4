@@ -3,10 +3,12 @@
 #include "CoreMinimal.h"
 #include "../ArenaOverlay.h"
 #include "../ArenaRuntimeSkeletal.h"
+#include "../ArenaSounds.h"
 #include "../ArenaUE2Looks.h"
 #include "GameFramework/Actor.h"
 #include "UE2NetScriptVisuals.generated.h"
 
+struct FUSClass;
 struct FUSObject;
 class USceneComponent;
 
@@ -71,6 +73,13 @@ public:
 	USceneComponent* FindBody(FUSObject* Obj) const;
 	/** The vehicle of ours that an actor stands for or is a part of (a turret, its base): what a shot has hit that meets it. Null: only itself. */
 	TFunction<AActor*(FUSObject*)> StandsFor;
+	/**
+	 * The path under which ArenaRuntimeContent has a script's material: that in its package, or for one that its code has made
+	 * (new class'Combiner', ObjectPool.AllocateObject) one that stands for what it is now, with what is below it.
+	 */
+	static FString GetMaterialPath(const FUSObject* Material);
+	/** Those of an actor's Skins. */
+	static TArray<FString> GetSkins(FUSObject* Obj);
 	/** What moves an actor that is drawn from its script: a projectile's native actor. Null: it is where its script says. */
 	TFunction<USceneComponent*(FUSObject*)> MovedBy;
 	/**
@@ -90,6 +99,9 @@ public:
 	int32 Num() const { return Visuals.Num(); }
 	/** What an actor hums (its ambient sound), for those that something else shows. Without the actor: nothing any more. */
 	static void Play(FUSObject* Obj, TWeakObjectPtr<class AArenaAmbientSound>& Hum, USceneComponent* At);
+	static ArenaSounds::FHum GetHum(const FUSObject& Obj);
+	/** How UE2 lights the actors of a class. */
+	static FArenaActorLook GetLight(FUSClass* Class);
 	/** For the summary log: visuals made by kind. */
 	FString Describe() const;
 

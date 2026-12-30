@@ -140,6 +140,7 @@ void AArenaPlayerCameraManager::AddAmbientOffset(const FVector& OffsetUU)
 void AArenaPlayerCameraManager::UpdateViewTarget(FTViewTarget& OutVT, float DeltaTime)
 {
 	using namespace ArenaViewShakeLocal;
+	bSeesVehicle = false;
 	Super::UpdateViewTarget(OutVT, DeltaTime);
 
 	UWorld* World = GetWorld();
@@ -160,13 +161,13 @@ void AArenaPlayerCameraManager::UpdateViewTarget(FTViewTarget& OutVT, float Delt
 	}
 	const FVector Ambient = AmbientOffsetUU;
 	AmbientOffsetUU = FVector::ZeroVector;
-	// CalcFirstPersonView / Vehicle.SpecialCalc*View: only the player's own pawn or vehicle
+	// CalcFirstPersonView / Vehicle.SpecialCalc*View: only the player's own pawn, and vehicles
 	const APlayerController* PC = GetOwningPlayerController();
 	APawn* Own = PC ? PC->GetPawn() : nullptr;
 	AActor* Target = OutVT.Target.Get();
 	const bool bOwnView = Target && (Target == Own || (PC && Target == ArenaONS::GetControlledVehicle(PC)));
 	AArenaCharacter* Char = Cast<AArenaCharacter>(Own);
-	if (!bOwnView || (Char && Char->IsDead()))
+	if (!bSeesVehicle && (!bOwnView || (Char && Char->IsDead())))
 	{
 		return;
 	}
@@ -200,6 +201,15 @@ void ArenaViewShake::ShakeView(AController* Controller, const FArenaViewShake& S
 				*Shake.OffsetRate.ToCompactString(), Shake.OffsetTime);
 		}
 		Cam->ShakeView(Shake);
+	}
+}
+
+void ArenaViewShake::SeesVehicle(const UWorld* World)
+{
+	const APlayerController* const PC = World ? World->GetFirstPlayerController() : nullptr;
+	if (AArenaPlayerCameraManager* const Cam = PC ? Cast<AArenaPlayerCameraManager>(PC->PlayerCameraManager) : nullptr)
+	{
+		Cam->bSeesVehicle = true;
 	}
 }
 

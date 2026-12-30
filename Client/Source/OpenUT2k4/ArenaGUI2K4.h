@@ -22,7 +22,7 @@ class APlayerController;
  *
  * Layout: UE2 pages use relative coordinates (WinLeft/WinTop/WinWidth/WinHeight) of a 4:3 screen. Pages are laid out
  * in a centred 4:3 "safe area" sized by the screen height (FGUI::Page()); backgrounds, header and footer bars extend
- * to the full width. Values > 2 are UE2 absolute pixels of the 1024x768 reference and scale with the height (L()).
+ * to the full width. Values > 2 are UE2 absolute pixels, which scale with the height from 720 lines on (L()).
  * Text: a GUIFont picks its font like GUIFont.GetFont(ResX) for the virtual resolution of the page (the screen height
  * over 720 = the text size factor, at least 1); that font's height times the factor is the size drawn. The closest
  * size of the same face in the content (Verdana 8-34, Eurostile / Neuzeit 8-37) is resampled to exactly that height
@@ -183,7 +183,7 @@ namespace ArenaGUI2K4
 		/** The centred 4:3 page area (full height). */
 		FRect Page() const { return FRect(SafeX, 0.f, SafeW, D.H()); }
 		FRect Screen() const { return FRect(0.f, 0.f, D.W(), D.H()); }
-		/** UE2 pixels of the 1024x768 reference to screen pixels. */
+		/** UE2 pixels to screen pixels: 1:1 up to 720 lines, then as many times as much as the screen is higher. */
 		float L(float Ue2Pixels = 1.f) const { return Ue2Pixels * LScale; }
 		/** Whole-number scale of the bitmap fonts. */
 		int32 TextScale() const { return NScale; }
@@ -198,7 +198,7 @@ namespace ArenaGUI2K4
 		float Text(const FFontRef& F, const FString& Text, float X, float Y, const FLinearColor& Color, EAlign Align = EAlign::Left,
 			bool bShadow = false) const;
 		/** Text vertically centred in R, clipped by trimming with "..." when wider than R. */
-		void TextIn(const FFontRef& F, const FString& Text, const FRect& R, const FLinearColor& Color, EAlign Align, bool bShadow = false) const;
+		void TextIn(const FFontRef& F, const FString& Text, const FRect& R, const FLinearColor& Color, EAlign Align, bool bShadow = false, bool bInList = false) const;
 		/** Word wrapped lines of Text inside Width. */
 		TArray<FString> Wrap(const FFontRef& F, const FString& Text, float Width) const;
 		/** Style caption: the style's font / colour for State inside R minus BorderOffsets. */
@@ -222,6 +222,10 @@ namespace ArenaGUI2K4
 		bool ImageUV(const FString& ObjectPath, const FRect& R, float U0, float V0, float U1, float V1, const FLinearColor& Color, bool bAdditive = false) const;
 		/** The style's image for State (ImgColors tint). False when the style has no image or it is missing. */
 		bool StyleImage(const FStyle& S, EMenuState State, const FRect& R, float Alpha = 1.f) const;
+		/** GUIGFXButton: the picture over all of a button, in the colour of its style's text. */
+		void Mark(const FStyle& S, EMenuState State, const TCHAR* ObjectPath, const FRect& R) const;
+		/** The button of a combo box or scroll bar that points up or down (UT2K4GUIController.ImageList 6 and 7). */
+		void DrawArrow(const TCHAR* StyleKey, EMenuState State, const FRect& R, bool bUp) const;
 		/** True when the 2K4 menu textures are available (otherwise the procedural fallback is drawn). */
 		bool HasArt() const { return bHasArt; }
 		/** Procedural stand-in for a style image (no content yet). */
@@ -272,10 +276,11 @@ namespace ArenaGUI2K4
 			int32 MaxLen = 24, bool bMasked = false, bool bSelectAllOnFocus = false, TFunction<void(const FString&)> OnCommit = {});
 		/**
 		 * GUIListBox (+ GUIVertScrollBar): rows in the list style, selection in STY2ListSelection, wheel / drag scrolling.
-		 * Returns true when Selected changed; bOutActivated on double click / Enter.
+		 * Returns true when Selected changed; bOutActivated on double click / Enter. With OutDrop rows can be dragged to another
+		 * place (bDropSource, bDropTarget): it becomes the row where the selected one was let go, INDEX_NONE otherwise.
 		 */
 		bool List(uint32 Id, const FRect& R, const TArray<FListItem>& Items, int32& Selected, bool& bOutActivated, const FString& Hint,
-			const FString& FontKey = TEXT("UT2MenuFont"), bool bLargeRows = false, const TArray<FListColumn>* Columns = nullptr);
+			const FString& FontKey = TEXT("UT2MenuFont"), bool bLargeRows = false, const TArray<FListColumn>* Columns = nullptr, int32* OutDrop = nullptr);
 		/** Row height of List() with that font (column headers drawn above a list line up with it). */
 		float ListRowHeight(const FString& FontKey = TEXT("UT2MenuFont"), bool bLargeRows = false) const;
 		/** GUITabControl: tab buttons centred in R (TabButton style, NewTabBk strip). Returns true when Active changed. */
@@ -285,9 +290,14 @@ namespace ArenaGUI2K4
 		/** GUILabel / TextLabel style text. */
 		void Label(const FRect& R, const FString& Text, const FString& StyleKey = TEXT("TextLabel"), EAlign Align = EAlign::Left,
 			EFontScale Scale = EFontScale::Medium, EMenuState State = EMenuState::Blurry) const;
-		/** GUIScrollTextBox: word wrapped text (STY2NoBackground colour unless Color is given), scrolls with the wheel when hovered. */
+		/**
+		 * GUIScrollTextBox: word wrapped text (STY2NoBackground colour unless Color is given) with a scroll bar when it is longer than
+		 * its box. bTyped: it appears letter by letter whenever it changes, until the player clicks or scrolls.
+		 */
 		void ScrollText(uint32 Id, const FRect& R, const FString& Text, const FString& FontKey = TEXT("UT2MenuFont"),
-			const FLinearColor& Color = FLinearColor::Transparent);
+			const FLinearColor& Color = FLinearColor::Transparent, bool bTyped = false);
+		/** A button with an arrow up or down (GUIGFXButton) that goes on working while it is held; the focus stays where it is. */
+		bool ArrowButton(uint32 Id, const FRect& R, const TCHAR* StyleKey, bool bUp, const FString& Hint);
 
 		/** A custom drawn widget: registers it (hover, focus chain, hint) and returns its menu state. */
 		EMenuState CustomWidget(uint32 Id, const FRect& R, bool bEnabled, const FString& InHint, bool bFocusOnHover = false)
@@ -331,6 +341,9 @@ namespace ArenaGUI2K4
 		/** Injects a click at a page-relative position (0..1 of the 4:3 page) or screen pixels (bPixels). */
 		void InjectClick(float X, float Y, bool bPixels = false);
 		void InjectWheel(int32 Delta);
+		/** Puts the mouse at a place of the page (0..1) and keeps it there; its left button goes down or up. */
+		void InjectMouse(float X, float Y) { InjectedMouse = FVector2D(X, Y); }
+		static void InjectButton(bool bDown);
 
 	private:
 		struct FWidgetState
@@ -346,6 +359,11 @@ namespace ArenaGUI2K4
 		bool AnyKey(std::initializer_list<FKey> Keys) const;
 		void ConsumeKey(const FKey& K);
 		void DrawPopup();
+		/** GUIComponent.bRepeatClick: true when R is pressed, and again and again while it is held. */
+		bool Repeats(uint32 Id, const FRect& R);
+		/** GUIVertScrollBar for Num rows of which Visible are seen: moves First, the first one seen. */
+		void ScrollBar(uint32 Id, const FRect& Bar, int32 Num, int32 Visible, float& First);
+		float ScrollBarWidth() const;
 		void CaptionLabel(const FRect& R, const FString& Caption, EMenuState State) const;
 		float CaptionWidthFor(const FRect& R, const FString& Caption, float CaptionWidth) const;
 		void BeginTextEdit(uint32 Id, const FRect& R, const FString& Value, int32 MaxLen, bool bSelectAllOnFocus,
@@ -382,6 +400,12 @@ namespace ArenaGUI2K4
 		uint32 PressedId = 0;
 		uint32 CaptureId = 0;
 		uint32 LastHot = 0;
+		uint32 RepeatId = 0;
+		double RepeatAt = 0.0;
+		/** where the grip of a scroll bar is held */
+		float GrabOffset = 0.f;
+		/** the value of a slider while it is dragged, beside the mouse */
+		FString DragTip;
 		TArray<FWidgetState> FocusChain;
 		TArray<FWidgetState> PrevChain;
 		int32 NavDir = 0;
@@ -393,12 +417,15 @@ namespace ArenaGUI2K4
 		// popup (combo list)
 		uint32 PopupId = 0;
 		FRect PopupRect;
+		/** width of its scroll bar */
+		float PopupBar = 0.f;
 		TArray<FString> PopupItems;
 		int32 PopupHover = -1;
 		int32 PopupScroll = 0;
 		int32 PopupResult = -1;
 		uint32 PopupResultId = 0;
 		FRect PrevPopupRect;
+		bool bInPopup = false;
 
 		// overlay (BeginOverlay): covers the widgets drawn before it, from the next frame on
 		FRect OverlayRect;
@@ -409,6 +436,20 @@ namespace ArenaGUI2K4
 		TMap<uint32, float> Scrolls;
 		TMap<uint32, double> LastClickTime;
 		TMap<uint32, int32> KnownSelection;
+		/** a row of a list being dragged */
+		uint32 DragList = 0;
+		FVector2D DragStart = FVector2D::ZeroVector;
+		FVector2D DragGrab = FVector2D::ZeroVector; // the mouse in the row it drags
+		bool bDragging = false;
+
+		/** texts that are being typed */
+		struct FTyping
+		{
+			uint32 Text = 0;
+			double Since = 0.0;
+			double Drawn = 0.0;
+		};
+		TMap<uint32, FTyping> Typing;
 
 		// text editing
 		uint32 EditingId = 0;
@@ -428,6 +469,7 @@ namespace ArenaGUI2K4
 
 		// injected (automation)
 		TArray<FVector2D> InjectedClicks;
+		TOptional<FVector2D> InjectedMouse;
 		bool bInjectedDown = false;
 		int32 InjectedRelease = 0;
 

@@ -68,9 +68,12 @@ public:
 	};
 
 	/** Initialises the sequence (game thread, before first use). */
-	void InitRuntime(USkeleton* InSkeleton, float InLength, float InFrameRate, TArray<TArray<float>>&& InTimes, TArray<FTrack>&& InTracks);
+	void InitRuntime(USkeleton* InSkeleton, float InLength, float InFrameRate, int32 InNumFrames, TArray<TArray<float>>&& InTimes, TArray<FTrack>&& InTracks);
 
 	int32 GetNumTracks() const { return Tracks.Num(); }
+	/** A loop takes as long as all of its frames, for after the last one it goes back to the first in the time of one. */
+	int32 GetNumFrames() const { return NumFrames; }
+	float GetFrameRate() const { return FrameRate; }
 	/** In the order of their times. */
 	TArray<FArenaAnimNotify> UE2Notifies;
 
@@ -86,6 +89,7 @@ public:
 private:
 	float Length = 0.f;
 	float FrameRate = 30.f;
+	int32 NumFrames = 1;
 	TArray<TArray<float>> Times;
 	TArray<FTrack> Tracks;
 };
@@ -107,6 +111,8 @@ namespace ArenaRuntimeSkeletal
 	 * from it as RelativeLocation x this x the actor's DrawScale tell. (Measured with things on the hands of players.)
 	 */
 	OPENUT2K4_API double GetMeshScale(const USkinnedAsset* Mesh);
+	/** The rotation that a mesh has of its own (SkeletalMesh.RotOrigin): the converted one contains it. */
+	OPENUT2K4_API FQuat GetOwnRotation(const USkinnedAsset* Mesh);
 	/** A box on a bone that shots meet (USkeletalMesh's collision boxes): in cm, in the frame of the bone. */
 	struct FHitBox
 	{
@@ -124,6 +130,8 @@ namespace ArenaRuntimeSkeletal
 	OPENUT2K4_API void CoverPose(USkinnedMeshComponent& Mesh);
 	/** RelativeLocation of something on a component, or on a bone of it, relative to that: in cm, before the component's own scale. */
 	OPENUT2K4_API FVector GetAttachOffset(const FVector& RelativeLocation, const USceneComponent& Carrier, bool bOnBone);
+	/** What a bone (or a name of its own for one) that UT2004 knows by that name is called here: "bip01 Spine" is "bip01-Spine". None: it has no such bone. */
+	OPENUT2K4_API FName FindBone(const USceneComponent& Carrier, FName UE2Name);
 	/** Where a bone (or socket) of it is now. Its scale is what offsets from it are multiplied by: the mesh's and the component's own. */
 	OPENUT2K4_API FTransform GetBoneFrame(const USceneComponent& Carrier, FName Bone);
 	/** "SkeletalMeshes/<Pkg>/<Name>_Skeleton" or a mesh path -> the skeleton that mesh uses. */

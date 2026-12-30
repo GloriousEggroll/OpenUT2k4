@@ -11,12 +11,14 @@
 #include "ArenaCharacter.h"
 #include "ArenaGameRules.h"
 #include "ArenaGameState.h"
+#include "ArenaGUI2K4.h"
 #include "ArenaHudFonts.h"
 #include "ArenaLocalMessages.h"
 #include "ArenaONS_Vehicle.h"
 #include "ArenaPlayerController.h"
 #include "ArenaPlayerState.h"
 #include "ArenaScriptEffects.h"
+#include "ArenaScriptHUD.h"
 #include "ArenaSPData.h"
 #include "Net/UE2NetDownload.h"
 #include "Net/UE2NetJoin.h"
@@ -25,7 +27,9 @@
 #include "ArenaTypes.h"
 #include "ArenaUserSettings.h"
 #include "ArenaWeapon.h"
+#include "ArenaWeaponActors.h"
 #include "ArenaWeaponHand.h"
+#include "ArenaWeaponPrefs.h"
 #include "ArenaWeaponsExtra.h"
 #include "ArenaTranslocator.h"
 
@@ -121,24 +125,6 @@ namespace ArenaHUDUTLocal
 		{ { 253, 146, 333, 181 }, -13 },
 		{ { 246, 182, 331, 210 }, -15 },
 	};
-
-	/** HudBase.Crosshairs: texture name and TextureScale of each stock crosshair */
-	float CrosshairTextureScale(const FString& TexturePath)
-	{
-		if (TexturePath.Contains(TEXT("Pointer")) || TexturePath.Contains(TEXT("Bracket")))
-		{
-			return 0.6f;
-		}
-		if (TexturePath.Contains(TEXT("Triad")))
-		{
-			return 0.7f;
-		}
-		if (TexturePath.Contains(TEXT("Circle")))
-		{
-			return 0.4f;
-		}
-		return 0.75f;
-	}
 
 	int32 CurrentTeamIndex(const APlayerController* PC)
 	{
@@ -277,20 +263,14 @@ static FString GetOwnSeatName(const APawn& Pawn)
 	{
 		return Turret->GetTurretDesc().DisplayName;
 	}
-	const AArenaONS_VehicleSeat* Seat = Cast<AArenaONS_VehicleSeat>(&Pawn);
-	const AArenaONS_Vehicle* Vehicle = Seat ? Seat->GetVehicle() : Cast<AArenaONS_Vehicle>(&Pawn);
+	const AArenaONS_VehicleSeat* const Seat = Cast<AArenaONS_VehicleSeat>(&Pawn);
+	const AArenaONS_Vehicle* const Vehicle = Seat ? Seat->GetVehicle() : Cast<AArenaONS_Vehicle>(&Pawn);
 	if (!Vehicle)
 	{
 		return FString();
 	}
-	FString Class = UArenaScriptEffects::GetClassOf(*Vehicle);
-	if (Seat)
-	{
-		const FArenaONS_GunSpec* Gun = Vehicle->GetSpec().Guns.FindByPredicate([Seat](const FArenaONS_GunSpec& G) { return G.Seat == Seat->GetSeatIndex(); });
-		Class = Gun ? Gun->UE2Class + TEXT("Pawn") : FString(); // (they are all called so: ONSPRVSideGun, ONSPRVSideGunPawn)
-	}
-	UArenaScriptEffects* Scripts = Pawn.GetWorld()->GetSubsystem<UArenaScriptEffects>();
-	const FString Name = Scripts ? Scripts->GetVehicleName(Class) : FString();
+	UArenaScriptEffects* const Scripts = Pawn.GetWorld()->GetSubsystem<UArenaScriptEffects>();
+	const FString Name = Scripts ? Scripts->GetVehicleName(UArenaScriptEffects::GetClassOf(Pawn)) : FString();
 	return Name.IsEmpty() ? Vehicle->GetVehicleName() : Name;
 }
 
@@ -325,7 +305,26 @@ void AArenaHUD::DrawUTHud(AArenaCharacter* Char, bool bAlive, bool bEnded, bool 
 	FUE2NetScriptHUD::FDrawResult Script;
 	if (FUE2NetScriptHUD* ScriptHud = FUE2NetScriptHUD::Get())
 	{
-		Script = ScriptHud->Draw(this, Canvas, bScoreboard);
+		const AArenaPlayerController* PC = GetArenaPC();
+		const bool bAsked = bTestScoreboard || (PC && PC->ShowsScores());
+		Script = ScriptHud->Draw(this, Canvas, bAsked);
+		bScoreboard = Script.bHud ? bAsked : bScoreboard;
+	}
+	else if (UArenaScriptHUD* OwnHud = UArenaScriptHUD::Get(this))
+	{
+		// (in our own games UT2004's classes, too)
+		const AArenaPlayerController* PC = GetArenaPC();
+		const bool bAsked = bTestScoreboard || (PC && PC->ShowsScores());
+		const UArenaScriptHUD::FResult Drawn = OwnHud->Draw(this, Canvas, bAsked);
+		Script.bHud = Script.bMessages = Drawn.bHud;
+		Script.bScoreboard = Drawn.bScoreboard;
+		bScoreboard = Script.bHud ? bAsked : bScoreboard;
+	}
+	bScriptDrewHud = Script.bHud;
+	if (const AArenaGuidedWarhead* const Warhead = Script.bHud ? nullptr : Cast<AArenaGuidedWarhead>(GetOwningPawn()))
+	{
+		// its scope, which is under the rest of the HUD (without UT2004's scripts: they do it themselves, RedeemerWarhead.DrawHUD)
+		DrawWarheadScope(D, Warhead->GetBankingDeg(), Warhead->GetClimbRate(), Warhead->IsStaticScreen(), GetWorld()->GetTimeSeconds());
 	}
 	if (bScoreboard)
 	{
@@ -353,13 +352,13 @@ void AArenaHUD::DrawUTHud(AArenaCharacter* Char, bool bAlive, bool bEnded, bool 
 		}
 		else if (!bEnded)
 		{
-			const FString Bar = ArenaNet::GetSpectatorBarText(GetWorld());
+			const FString Bar = ArenaNet::GetSpectatorBarText(GetWorld(), true);
 			if (!Bar.IsEmpty())
 			{
 				const int32 Font = ArenaHudFonts::FontSizeIndex(D.UTClipX(), -1);
 				TArray<FString> Lines;
 				Bar.ParseIntoArray(Lines, TEXT("\n"));
-				float Y = UTFrame.ScreenY(0.8f);
+				float Y = UTFrame.ScreenY(0.65f); // (above the messages)
 				for (const FString& Line : Lines)
 				{
 					const FVector2D S = D.TextSizeUT(Font, Line);
@@ -441,9 +440,9 @@ void AArenaHUD::DrawUTHud(AArenaCharacter* Char, bool bAlive, bool bEnded, bool 
 	DrawKillFeed();
 	DrawUTCenterMessages();
 	DrawLocalMessages();
-	if (const FString ModStatus = ArenaNet::GetModStatusText(GetWorld()); !ModStatus.IsEmpty())
+	if (const FString ModStatus = Script.bHud ? FString() : ArenaNet::GetModStatusText(GetWorld()); !ModStatus.IsEmpty())
 	{
-		// a server mod's state (UTComp warmup and ready-up), near the top like its own overlay
+		// a server mod's state (UTComp warmup and ready-up), near the top like its own overlay; its HUD says it by itself
 		const int32 Font = ArenaHudFonts::FontSizeIndex(D.UTClipX(), 1);
 		const FVector2D S = D.TextSizeUT(Font, ModStatus);
 		D.TextUT(Font, ModStatus, D.W() * 0.5f - S.X * 0.5f, UTFrame.ScreenY(0.18f), FLinearColor(FColor(255, 255, 0)));
@@ -535,7 +534,7 @@ void AArenaHUD::DrawUTPlayerHud(const AArenaCharacter* Char)
 	const AArenaPlayerController* PC = GetArenaPC();
 	if (!(PC && PC->IsScoreboardVisible()) && !bTestScoreboard)
 	{
-		DrawUTCrosshair(Char);
+		DrawUTCrosshair(Char ? Char->GetWeaponInHands() : nullptr);
 	}
 }
 
@@ -945,19 +944,22 @@ void AArenaHUD::DrawUTWeaponBar(const AArenaCharacter* Char)
 // HudCDeathmatch.DrawCrosshair
 // =============================================================================================
 
-void AArenaHUD::DrawUTCrosshair(const AArenaCharacter* Char)
+void AArenaHUD::DrawUTCrosshair(const AArenaWeapon* Weapon)
 {
 	// also over a scope: UT2004's HUD does not ask whether the weapon is zoomed
 	using namespace ArenaHudUT;
 	using namespace ArenaHUDUTLocal;
-	// CrosshairStyle (Settings > Crosshair; 0 = the first stock crosshair), CrossHairColor white, CrosshairScale 1
-	const int32 Choice = FMath::Max(1, UArenaUserSettings::Get()->Crosshair);
-	const FString Path = ArenaArtHUD::GetCrosshairTexture(Choice);
-	if (Path.IsEmpty() || !ArenaArtHUD::GetTexture(*Path))
+	// each weapon's own, else the common one (Settings > Weapons). A server's weapon by the class it has there (a mod's)
+	const FUE2NetPlay* Play = FUE2NetPlay::Get();
+	const FString Served = Weapon && Play && Play->IsPlaying() ? Play->GetWeaponClass() : FString();
+	FString Path;
+	FColor Color;
+	float Scale = 1.f;
+	if (!ArenaWeaponPrefs::GetCrosshair(!Weapon ? FString() : Served.IsEmpty() ? ArenaWeaponHand::UE2WeaponClass(Weapon->GetClass()) : Served, Path, Color, Scale))
 	{
 		return;
 	}
-	float TS = CrosshairTextureScale(Path) * 0.5f;
+	float TS = 0.75f * 0.5f * Scale; // (HudCDeathmatch.SetCustomCrosshairs gives all of them the same TextureScale)
 	// the crosshair pulses for 0.4 s after a pickup
 	const float T = Now();
 	if (UTAnim.LastPickupTime > T - 0.4f)
@@ -965,13 +967,10 @@ void AArenaHUD::DrawUTCrosshair(const AArenaCharacter* Char)
 		TS *= UTAnim.LastPickupTime > T - 0.2f ? 1.f + 5.f * (T - UTAnim.LastPickupTime) : 1.f + 5.f * (UTAnim.LastPickupTime + 0.4f - T);
 	}
 	// drawn with HudScale 1, centred (DP_MiddleMiddle at 0.5, 0.5)
-	FHudFrame F = UTFrame;
-	F.HudScale = 1.f;
-	F.TotalScale = HudCanvasScale * F.ResScale;
-	const float Size = 65.f * TS * F.TotalScale;
-	const float X = FMath::RoundToFloat(F.W * 0.5f - Size * 0.5f);
-	const float Y = FMath::RoundToFloat(F.H * 0.5f - Size * 0.5f);
-	DrawTilePath(D, *Path, 64.f, 64.f, X, Y, Size, Size, 0.f, 0.f, 64.f, 64.f, FLinearColor::White);
+	const float Size = 65.f * TS * HudCanvasScale * UTFrame.ResScale;
+	const float X = FMath::RoundToFloat(UTFrame.W * 0.5f - Size * 0.5f);
+	const float Y = FMath::RoundToFloat(UTFrame.H * 0.5f - Size * 0.5f);
+	DrawTileTexture(D, ArenaGUI2K4::LoadTex(Path), X, Y, Size, Size, 0.f, 0.f, 64.f, 64.f, FArenaDraw::UTColor(Color));
 }
 
 // =============================================================================================
@@ -1285,7 +1284,7 @@ void AArenaHUD::DrawUTVehicleHud(const AArenaCharacter* Driver, int32 VehicleHea
 		FUE2NetScriptHUD* Scripts = FUE2NetScriptHUD::Get();
 		if (!Play || !Scripts || !Play->GetVehicleChannel() || !Scripts->DrawSeatCrosshair(Play->GetVehicleChannel(), this, Canvas))
 		{
-			DrawUTCrosshair(Driver);
+			DrawUTCrosshair(nullptr); // (Pawn.Weapon: these vehicles have none)
 		}
 	}
 }

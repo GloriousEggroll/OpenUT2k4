@@ -340,11 +340,11 @@ namespace ArenaArtPrivate
 	}
 }
 
-void ArenaArt::FWeaponArt::SetViewFromSource(const FVector& Offset, const FIntVector& Pivot, float DrawScale, float DisplayFOV)
+void ArenaArt::FWeaponArt::SetViewFromSource(const FVector& Offset, const FIntVector& Pivot, float DrawScale, float DisplayFOV, const USkeletalMesh* Model)
 {
 	// The source game draws the view model at EyeLocation + Offset * (90 / DisplayFOV), rotated by the view.
 	ViewOffset = Offset * (90.f / DisplayFOV) * 2.f;
-	ViewRotation = ArenaArtPrivate::SourceRotation(Pivot);
+	ViewRotation = (ArenaArtPrivate::SourceRotation(Pivot).Quaternion() * ArenaRuntimeSkeletal::GetOwnRotation(Model).Inverse()).Rotator();
 	ViewScale = DrawScale;
 	ViewFOV = DisplayFOV;
 }

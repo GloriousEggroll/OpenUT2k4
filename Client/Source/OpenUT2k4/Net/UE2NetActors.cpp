@@ -1,25 +1,32 @@
 #include "UE2NetActors.h"
+#include "UE2NetScriptMovement.h"
 #include "UE2NetScriptVisuals.h"
+#include "UE2NetWorld.h"
 #include "../ArenaONS_PowerNode.h"
 #include "../ArenaHitchLog.h"
 
 #include "../ArenaArt.h"
 #include "../ArenaArtFX.h"
 #include "../ArenaAssets.h"
-#include "../ArenaCharacterAnim.h"
+#include "../ArenaCharacterMovement.h"
 #include "../ArenaContent.h"
 #include "../ArenaFX.h"
 #include "../ArenaDamage.h"
 #include "../ArenaHitBoxes.h"
+#include "../ArenaMover.h"
 #include "../ArenaRuntimeMap.h"
 #include "../ArenaONS_Vehicle.h"
+#include "../ArenaPawnAnim.h"
 #include "../ArenaPlayerState.h"
 #include "../ArenaRagdoll.h"
 #include "../ArenaRuntimeContent.h"
 #include "../ArenaRuntimeSkeletal.h"
+#include "../ArenaScriptEffects.h"
+#include "../ArenaSPData.h"
 #include "../ArenaSounds.h"
 #include "../ArenaTypes.h"
 #include "../ArenaBeams.h"
+#include "../ArenaBakedLight.h"
 #include "../ArenaUE2Effects.h"
 #include "../ArenaUE2World.h"
 #include "../ArenaViewShake.h"
@@ -40,6 +47,7 @@
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
+#include "Engine/SkeletalMeshSocket.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/Texture.h"
 #include "Engine/World.h"
@@ -61,7 +69,7 @@
 #include "UE2NetModWeapons.h"
 #include "UE2NetScriptHUD.h"
 
-bool AUE2NetPawn::bBehindView = true;
+bool AUE2NetPawn::bBehindView = false;
 int32 AUE2NetProjectile::NumEnded = 0;
 double AUE2NetProjectile::SumDistance = 0.0;
 int32 AUE2NetPawn::NumCorrections = 0;
@@ -76,8 +84,8 @@ namespace UE2NetActorsLocal
 	constexpr float Gravity = -950.f * S;
 	/** So far before a wall it meets UE2 leaves an actor, on its way (measured). */
 	constexpr double WallGap = 2.5 * S;
-	/** The player models' feet below the mesh origin (ArenaCharacter.cpp ModelFeetZ). */
-	constexpr float ModelFeetZ = -75.5f;
+	/** Riders are drawn lower than they sit, whichever way the vehicle leans, like everybody else (xPawn.PrePivot). */
+	const FVector RiderOffset(0.0, 0.0, AArenaCharacter::GetBodyOffset(ArenaTuning::CapsuleHalfHeight));
 
 	/** A UT2004 character (System upl player list "Player=" record): mesh and body skin. */
 	struct FCharRecord
@@ -433,6 +441,8 @@ AUE2NetPawn::AUE2NetPawn()
 	// the server's pawn: no local damage, deaths, pickups or volume pain (ArenaDamage, ArenaPickup, ArenaWorldZones
 	// go around TakeDamage); its death comes from the server (NetDie)
 	bNetProxy = true;
+	bStandsLow = false;
+	Rise = 0.0;
 }
 
 void AUE2NetPawn::BeginPlay()
@@ -486,9 +496,22 @@ void AUE2NetPawn::SetBodyShown(bool bShown)
 	{
 		ThirdPersonWeapon->SetHiddenInGame(!bShown);
 	}
+	if (OffhandWeapon)
+	{
+		OffhandWeapon->SetHiddenInGame(!bShown);
+	}
 }
 
 void AUE2NetPawn::SetCharacter(const FString& CharacterName, int32 PlayerId)
+{
+	if (!bCharacterSettled && !CharacterName.IsEmpty())
+	{
+		bCharacterSettled = true;
+		LookLike(CharacterName, PlayerId);
+	}
+}
+
+void AUE2NetPawn::LookLike(const FString& CharacterName, int32 PlayerId)
 {
 	using namespace UE2NetActorsLocal;
 	const ArenaArt::FCharacterModel* NewModel = nullptr;
@@ -499,6 +522,7 @@ void AUE2NetPawn::SetCharacter(const FString& CharacterName, int32 PlayerId)
 		R->BodySkin.Split(TEXT("."), &SkinPkg, &Skin, ESearchCase::IgnoreCase, ESearchDir::FromEnd);
 		FaceSkin = R->FaceSkin;
 	}
+	Record = ArenaSP::FindPlayer(CharacterName);
 	ModelPlayerId = PlayerId;
 	if (bCharacterKnown && NewModel == Model && Skin == CharSkin && SkinPkg == CharSkinPkg)
 	{
@@ -513,6 +537,15 @@ void AUE2NetPawn::SetCharacter(const FString& CharacterName, int32 PlayerId)
 		bModelApplied = false;
 		ApplyModel();
 	}
+}
+
+void AUE2NetPawn::WearModel()
+{
+	if (!bModelApplied && !bCharacterKnown && !bNetMonster)
+	{
+		LookLike(TEXT("Jakob"), ModelPlayerId);
+	}
+	ApplyModel();
 }
 
 void AUE2NetPawn::ApplyModel()
@@ -546,14 +579,9 @@ void AUE2NetPawn::ApplyModel()
 	SkelMesh->SetOverlayMaterial(nullptr);
 	BodySkinMaterial = nullptr;
 	SkelMesh->SetSkeletalMeshAsset(BodyMesh);
-	SkelMesh->SetAnimationMode(EAnimationMode::AnimationBlueprint);
-	SkelMesh->SetAnimInstanceClass(UArenaCharacterAnimInstance::StaticClass());
-	UArenaCharacterAnimInstance* Anim = Cast<UArenaCharacterAnimInstance>(SkelMesh->GetAnimInstance());
-	if (!Anim || !Anim->LoadAnimSet(M->AnimPrefix))
+	if (!Animate(M->AnimPrefix))
 	{
 		UE_LOG(LogUE2Net, Warning, TEXT("UE2NetWorld: player model %s has no usable animations (%s), procedural body"), M->Mesh, M->AnimPrefix);
-		SkelMesh->SetAnimInstanceClass(nullptr);
-		SkelMesh->SetSkeletalMeshAsset(nullptr);
 		SkelMesh->SetVisibility(false);
 		for (UStaticMeshComponent* Part : BodyParts)
 		{
@@ -567,6 +595,7 @@ void AUE2NetPawn::ApplyModel()
 		return;
 	}
 	AppliedModel = M;
+	Record = Record ? Record : ArenaSP::FindPlayerByLook(M->Mesh, M->BodySkin);
 	SkelMesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 	SkelMesh->SetCanEverAffectNavigation(false);
 	SkelMesh->SetGenerateOverlapEvents(false);
@@ -599,6 +628,10 @@ void AUE2NetPawn::ApplyModel()
 		const FString W = WeaponClassName;
 		WeaponClassName.Reset();
 		SetNetWeapon(W);
+	}
+	if (!FirstAction.IsNone())
+	{
+		NetAnimAction(FName(FirstAction));
 	}
 }
 
@@ -648,114 +681,115 @@ int32 AUE2NetPawn::GetNetYaw() const
 	return FMath::RoundToInt32(NetYaw * 65536.f / 360.f);
 }
 
-void AUE2NetPawn::SetNetPosition(const FVector& LocationUU, const FVector& VelocityUU, int32 YawUU, bool bTeleport)
+void AUE2NetPawn::Tell(FNetWord Word)
 {
-	using namespace UE2NetActorsLocal;
 	if (bNetDead)
 	{
 		return; // the ragdoll owns the body now
 	}
-	NetLocation = LocationUU * S;
-	NetVelocity = VelocityUU * S;
-	const uint8 OldPhysics = SimPhysics;
-	SimPhysics = DeriveSimPhysics(VelocityUU);
-	UE_CLOG(SimPhysics != OldPhysics, LogUE2Net, Verbose, TEXT("UE2NetWorld: %s physics %d -> %d (velocity %.0f %.0f %.0f, replicated %d)"),
-		*GetName(), OldPhysics, SimPhysics, VelocityUU.X, VelocityUU.Y, VelocityUU.Z, NetPhysics);
-	if (bHasNetPosition && !bTeleport)
+	NetYaw = Word.Yaw ? float(*Word.Yaw & 0xFFFF) * 360.f / 65536.f : NetYaw;
+	if (!bHasNetPosition || Word.bFirst)
 	{
-		const float Err = float(FVector::Dist(GetActorLocation(), NetLocation));
+		bHasNetPosition |= Word.Place.IsSet();
+		Word.bFirst = true;
+		Words.Reset();
+		Sim.Place = GetActorLocation() / ArenaUE2World::Scale;
+		Take(Word);
+		SmoothYaw = NetYaw;
+		ShowWhereHeIs();
+		return;
+	}
+	if (NetVehicle.IsValid())
+	{
+		// what counts once he gets out again is only the last of it
+		Sim.bGravity = Word.bGravity.Get(Sim.bGravity);
+		Words.Reset();
+	}
+	Word.Time = GetWorld()->GetTimeSeconds();
+	Words.Add(MoveTemp(Word));
+}
+
+void AUE2NetPawn::Take(const FNetWord& Word)
+{
+	constexpr double S = ArenaUE2World::Scale;
+	Sim.bGravity = Word.bGravity.Get(Sim.bGravity);
+	if (Word.Height)
+	{
+		bIsCrouched = Word.bCrouched;
+		CollisionHalfHeight = *Word.Height * S;
+		GetMesh()->SetRelativeLocation(FVector(0.0, 0.0, GetBodyOffset(CollisionHalfHeight)));
+		BodyRoot->SetRelativeLocation(FVector(0.f, 0.f, -CollisionHalfHeight));
+	}
+	Sim.Half = FVector(GetHalfWidth(), GetHalfWidth(), GetHalfHeight()) / S;
+	const FVector Old = Sim.Place;
+	if (AActor* const Base = Word.Place ? Word.Base.Get() : nullptr)
+	{
+		Sim.TakeOn(*Base, *Word.Place, Word.Velocity.GetPtrOrNull());
+	}
+	else if (Word.Base.IsExplicitlyNull())
+	{
+		Sim.Take(*GetWorld(), Word.Place.GetPtrOrNull(), Word.Velocity.GetPtrOrNull(), Word.bFirst);
+	}
+	if (Word.Place && !Word.bFirst)
+	{
+		const float Err = float(FVector::Dist(Old, Sim.Place) * S);
 		++NumCorrections;
 		SumCorrection += Err;
 		MaxCorrection = FMath::Max(MaxCorrection, Err);
 	}
-	NetTime = FPlatformTime::Seconds();
-	NetYaw = float(YawUU & 0xFFFF) * 360.f / 65536.f;
-	if (!bHasNetPosition || bTeleport)
+}
+
+void AUE2NetPawn::ShowWhereHeIs()
+{
+	constexpr double S = ArenaUE2World::Scale;
+	if (AActor* const Old = Carrier.Get(), *const New = Sim.GetBase(); Old != New)
 	{
-		bHasNetPosition = true;
-		SmoothYaw = NetYaw;
-		SetActorLocationAndRotation(NetLocation, FRotator(0.f, NetYaw, 0.f), false, nullptr, ETeleportType::TeleportPhysics);
+		if (Old)
+		{
+			RemoveTickPrerequisiteActor(Old);
+		}
+		if (New && New->IsActorTickEnabled())
+		{
+			AddTickPrerequisiteActor(New);
+		}
+		Carrier = New;
+	}
+	SetActorLocationAndRotation(Sim.Place * S, FRotator(0.f, NetYaw, 0.f), false, nullptr, ETeleportType::TeleportPhysics);
+	if (UCharacterMovementComponent* const Move = GetCharacterMovement())
+	{
+		Move->Velocity = Sim.Velocity * S;
+		Move->MovementMode = Sim.Physics == FUE2NetSimulatedPawn::PHYS_Falling ? MOVE_Falling : Sim.Physics == FUE2NetSimulatedPawn::PHYS_Swimming ? MOVE_Swimming
+			: Sim.Physics == FUE2NetSimulatedPawn::PHYS_Flying ? MOVE_Flying : MOVE_Walking;
 	}
 }
 
-const TCHAR* AUE2NetPawn::GetAnimPrefix() const
+void AUE2NetPawn::SetNetVehicle(AActor* Vehicle)
 {
-	return AppliedModel ? AppliedModel->AnimPrefix : nullptr;
-}
-
-void AUE2NetPawn::SetNetVehicle(AActor* Vehicle, int32 Seat)
-{
-	NetSeat = Vehicle ? Seat : 0;
 	if (NetVehicle.Get() == Vehicle)
 	{
 		return;
 	}
+	if (const AUE2NetVehicle* const Was = Vehicle ? nullptr : Cast<AUE2NetVehicle>(NetVehicle.Get()))
+	{
+		bool bShown = false;
+		SeatLeftIn = Was->GetSeatOf(*this, SeatLeft, bShown) && bShown ? GFrameCounter : 0;
+	}
 	NetVehicle = Vehicle;
-	SetActorHiddenInGame(Vehicle != nullptr);
-	if (!Vehicle && bHasNetPosition)
+	SetActorHiddenInGame(Vehicle != nullptr || bNetHidden);
+	if (Vehicle || (Words.Num() > 0 && GetWorld()->GetTimeSeconds() - Words[0].Time > 0.25))
 	{
-		// out of the vehicle: back to the replicated position (the next PawnPosition corrects it)
-		NetTime = FPlatformTime::Seconds();
-		NetLocation = GetActorLocation();
+		Words.Reset(); // (that was still about his way in)
 	}
+	// (Vehicle.AttachDriver: he has no physics of his own, and gets them back when the server tells where he stands)
+	Sim.Physics = FUE2NetSimulatedPawn::PHYS_None;
+	Sim.Velocity = FVector::ZeroVector;
+	Sim.LeaveBase();
 }
 
-void AUE2NetPawn::SetNetPhysics(uint8 InPhysics)
+void AUE2NetPawn::SetNetHidden(bool bInHidden)
 {
-	NetPhysics = SimPhysics = InPhysics;
-}
-
-uint8 AUE2NetPawn::DeriveSimPhysics(const FVector& VelocityUU) const
-{
-	// UE2 replicates Physics to simulated proxies in the initial bunch only (Actor: bNetInitial): the server never
-	// says when the pawn lands, jumps or enters water. Work it out like the UE2 client: in a water volume it swims;
-	// a clear vertical speed means falling (UE2 physWalking and our movement keep a walking pawn's Velocity.Z at 0;
-	// jumps leave the floor at 300+ UU/s, falls pass 100 within 0.1 s). A small one (the apex of a jump, a pawn
-	// stepping down an edge), or none after a fall, means falling only while there is no floor below.
-	if (NetPhysics == 4)
-	{
-		return 4; // flying (ghost / fly cheats): nothing else turns it on or off
-	}
-	if (const UArenaWorldZoneSubsystem* Zones = UArenaWorldZoneSubsystem::Get(this))
-	{
-		const AArenaPhysicsVolume* Volume = Zones->HasVolumes() ? Zones->GetPhysicsVolumeAt(NetLocation) : nullptr;
-		if (Volume && Volume->bWaterVolume)
-		{
-			return 3;
-		}
-	}
-	const float SpeedZ = FMath::Abs(VelocityUU.Z);
-	if (SpeedZ >= 100.f)
-	{
-		return 2;
-	}
-	if (SpeedZ > 1.f || SimPhysics == 2 || SimPhysics == 3)
-	{
-		FCollisionQueryParams Q(SCENE_QUERY_STAT(UE2NetPawnFloor), false, this);
-		const FVector Down(0.f, 0.f, CollisionHalfHeight + 30.f);
-		if (!GetWorld()->SweepTestByChannel(NetLocation, NetLocation - Down, FQuat::Identity, ECC_Pawn, FCollisionShape::MakeSphere(15.f), Q))
-		{
-			return 2;
-		}
-	}
-	return 1;
-}
-
-void AUE2NetPawn::SetNetCrouched(bool bCrouched, float CollisionHeightUU)
-{
-	using namespace UE2NetActorsLocal;
-	if (bNetDead)
-	{
-		return; // the ragdoll owns the mesh
-	}
-	bIsCrouched = bCrouched;
-	if (CollisionHeightUU > 0.f)
-	{
-		CollisionHalfHeight = CollisionHeightUU * S;
-		// the model's feet stay on the floor: the mesh moves up as the cylinder shrinks
-		GetMesh()->SetRelativeLocation(FVector(0.f, 0.f, -CollisionHalfHeight - ModelFeetZ));
-		BodyRoot->SetRelativeLocation(FVector(0.f, 0.f, -CollisionHalfHeight));
-	}
+	bNetHidden = bInHidden;
+	SetActorHiddenInGame(NetVehicle.IsValid() || bNetHidden);
 }
 
 void AUE2NetPawn::SetNetWeapon(const FString& AttachmentClass)
@@ -770,7 +804,7 @@ void AUE2NetPawn::SetNetWeapon(const FString& AttachmentClass)
 	// (also one without a stock relative: Ballistic Weapons' attachments, the mod's mesh alone)
 	const UE2NetModWeapons::FModAttachment* ModAttachment = AttachmentClass.IsEmpty() ? nullptr : UE2NetModWeapons::FindAttachment(AttachmentClass);
 	WeaponArt = ModAttachment ? &ModAttachment->Art : WeaponClass ? ArenaArt::FindWeaponArt(WeaponClass) : nullptr;
-	AnimEvents.bHeavyWeapon = WeaponArt && WeaponArt->bHeavy;
+	Hold(AttachmentClass, WeaponArt && WeaponArt->bHeavy);
 	USkeletalMesh* WeaponMesh = (bSkeletalBody && !bNetDead && WeaponArt && WeaponArt->ThirdPersonMesh) ? ArenaArt::Load<USkeletalMesh>(WeaponArt->ThirdPersonMesh) : nullptr;
 	if (!WeaponMesh)
 	{
@@ -808,7 +842,25 @@ void AUE2NetPawn::SetNetWeapon(const FString& AttachmentClass)
 	}
 	ArenaArt::PlaceInHand(*ThirdPersonWeapon, *WeaponArt, *GetMesh());
 	ThirdPersonWeapon->SetVisibility(true);
-	++AnimEvents.SwitchCount;
+}
+
+void AUE2NetPawn::SetNetSecond(int32 Channel, const FString& AttachmentClass, const FVector& Place, const FRotator& Rotation, float Scale)
+{
+	UClass* const WeaponClass = UE2NetActorsLocal::WeaponForAttachment(AttachmentClass);
+	const ArenaArt::FWeaponArt* const Its = WeaponClass && bSkeletalBody && !bNetDead ? ArenaArt::FindWeaponArt(WeaponClass) : nullptr;
+	SecondChannel = Channel;
+	HoldSecond(Its && Its->ThirdPersonMesh ? ArenaArt::Load<USkeletalMesh>(Its->ThirdPersonMesh) : nullptr, Place, Rotation, Scale);
+}
+
+bool AUE2NetPawn::LoseNetSecond(int32 Channel)
+{
+	if (!Channel || Channel != SecondChannel)
+	{
+		return false;
+	}
+	SecondChannel = 0;
+	HoldSecond(nullptr);
+	return true;
 }
 
 FVector AUE2NetPawn::GetMuzzleLocation() const
@@ -827,7 +879,7 @@ void AUE2NetPawn::NetFired(uint8 FiringMode, int32 Links, bool bOwnEffects)
 	{
 		return;
 	}
-	++AnimEvents.FireCount;
+	Shoot(WeaponClassName, FiringMode);
 	if (UArenaHeldEffects* Effects = UArenaHeldEffects::Of(this))
 	{
 		Effects->Fire(WeaponClassName, FiringMode, Links, bOwnEffects);
@@ -849,21 +901,20 @@ void AUE2NetPawn::NetFired(uint8 FiringMode, int32 Links, bool bOwnEffects)
 
 void AUE2NetPawn::NetAnimAction(FName Action)
 {
-	if (Action.ToString().StartsWith(TEXT("Weapon_Switch")))
+	UArenaScriptEffects* Effects = bNetDead || !BodyAnim ? nullptr : UArenaScriptEffects::Get(this);
+	if (Effects)
 	{
-		++AnimEvents.SwitchCount;
+		Effects->RunPawn(*this, TEXT("SetAnimAction"), [Action](FUSParms& Parms) { Parms.Name(Action); });
 	}
+	FirstAction = BodyAnim ? NAME_None : Action;
 }
 
-void AUE2NetPawn::NetHit(FName Bone)
+void AUE2NetPawn::SetNetWalking(bool bWalking)
 {
-	if (bNetDead)
+	if (UArenaCharacterMovement* Move = GetArenaMovement())
 	{
-		return;
+		Move->bUE2Walking = bWalking;
 	}
-	++AnimEvents.HitCount;
-	AnimEvents.bHitHead = Bone == TEXT("head");
-	AnimEvents.HitFromDir = GetActorForwardVector();
 }
 
 void AUE2NetPawn::NetDie(const FVector& MomentumUU, const FVector& HitLocationUU, bool bGib, const FString& DamageType)
@@ -874,23 +925,47 @@ void AUE2NetPawn::NetDie(const FVector& MomentumUU, const FVector& HitLocationUU
 	{
 		return;
 	}
+	WearModel(); // (it was not waited long enough for)
+	if (Words.Num() > 0 && !NetVehicle.IsValid())
+	{
+		for (const FNetWord& Word : Words)
+		{
+			Take(Word);
+		}
+		Words.Reset();
+		ShowWhereHeIs();
+	}
+	if (SeatLeftIn == GFrameCounter && GetMesh())
+	{
+		// (Vehicle.DriverDied, ASVehicle.Destroyed_HandleDriver: he falls out of his seat as he sat there)
+		if (BodyAnim)
+		{
+			BodyAnim->Play(0, TEXT("Vehicle_Driving"), 1.f, 0.f, true);
+			TakePose();
+		}
+		SetActorLocation(SeatLeft.GetLocation());
+		GetMesh()->SetWorldLocationAndRotation(SeatLeft.GetLocation() + UE2NetActorsLocal::RiderOffset, SeatLeft.GetRotation());
+	}
 	bNetDead = true;
+	SetHum();
 	if (bNetFrozen && GetMesh())
 	{
 		GetMesh()->bPauseAnims = false; // (a frozen body that is shattered: the ragdoll takes it, still icy)
 	}
 	bDead = true;
-	DeadTime = FPlatformTime::Seconds();
 	const FVector Momentum = MomentumUU * S;
-	const FVector Velocity = NetVelocity;
+	const FVector Velocity = Sim.Velocity * S;
 	const FVector HitLoc = HitLocationUU * S;
 	const FVector FromHit = (GetActorLocation() - HitLoc).GetSafeNormal2D();
-	AnimEvents.DeathPushDir = !Momentum.IsNearlyZero() ? Momentum.GetSafeNormal() : (!FromHit.IsNearlyZero() ? FromHit : -GetActorForwardVector());
-	++AnimEvents.DeathCount;
+	if (BodyAnim)
+	{
+		BodyAnim->Stop(false);
+	}
 	if (ThirdPersonWeapon)
 	{
 		ThirdPersonWeapon->SetVisibility(false);
 	}
+	HoldSecond(nullptr);
 	USkeletalMeshComponent* SkelMesh = GetMesh();
 	if (bSkeletalBody && !bGib)
 	{
@@ -900,8 +975,12 @@ void AUE2NetPawn::NetDie(const FVector& MomentumUU, const FVector& HitLocationUU
 		Blow.Velocity = Velocity;
 		Blow.Momentum = Momentum;
 		Blow.Location = HitLoc;
-		ArenaRagdoll::Drop(*SkelMesh, GetActorLocation(), Blow);
-		return; // else the death animation (bDead) holds its last frame
+		if (!ArenaRagdoll::Drop(*SkelMesh, GetActorLocation(), Blow) && BodyAnim)
+		{
+			// (the death animation, which holds its last frame)
+			BodyAnim->Die(*this, !Momentum.IsNearlyZero() ? Momentum : !FromHit.IsNearlyZero() ? FromHit : -GetActorForwardVector());
+		}
+		return;
 	}
 	const bool bArtGibs = !bGib || (bSkeletalBody && ArenaRagdoll::SpawnGibs(GetWorld(), GetActorLocation(), Velocity + Momentum, static_cast<ArenaRagdoll::EGibKind>(GibKindValue)));
 	if (!bArtGibs)
@@ -929,84 +1008,24 @@ FRotator AUE2NetPawn::GetBaseAimRotation() const
 	return GetViewRotation();
 }
 
-double AUE2NetPawn::GetRoomBehind(const UWorld& World, const FVector& Place, const FRotator& Look, double Distance, const AActor* Seen)
-{
-	using namespace UE2NetActorsLocal;
-	FCollisionQueryParams Q(SCENE_QUERY_STAT(UE2NetBehindView), false, Seen);
-	const FVector End = Place - Look.Vector() * Distance;
-	for (int32 Tries = 0; Tries < 16; ++Tries)
-	{
-		FHitResult Hit;
-		if (!World.SweepSingleByChannel(Hit, Place, End, FQuat::Identity, ECC_Camera, FCollisionShape::MakeBox(FVector(10.0 * S)), Q))
-		{
-			break;
-		}
-		const UPrimitiveComponent* Met = Hit.GetComponent();
-		if (!Met || Met->GetCollisionObjectType() == ECC_WorldStatic)
-		{
-			return FMath::Max(0.0, double(Hit.Distance) - 4.0 * S); // (UE2 stops 4 units before what it meets)
-		}
-		Q.AddIgnoredComponent(Met); // (Trace with bTraceActors false: only the map's geometry counts)
-	}
-	return Distance;
-}
-
 void AUE2NetPawn::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
 {
 	using namespace UE2NetActorsLocal;
 	APawn::CalcCamera(DeltaTime, OutResult);
 	OutResult.bUseFirstPersonParameters = false;
 	const FRotator View = GetViewRotation();
-	AActor* Vehicle = NetVehicle.Get();
-	if (!bBehindView && !bNetDead && !Vehicle)
+	if (!bBehindView)
 	{
-		OutResult.Location = GetActorLocation() + FVector(0.f, 0.f, bIsCrouched ? CrouchedEyeHeight : BaseEyeHeight);
+		// (also when he falls: then the eyes go along with the body)
+		const FBodyInstance* const Pelvis = bNetDead && bSkeletalBody && GetMesh()->IsSimulatingPhysics() ? GetMesh()->GetBodyInstance() : nullptr;
+		OutResult.Location = (Pelvis ? Pelvis->GetUnrealWorldTransform().GetLocation() : GetActorLocation()) + FVector(0.f, 0.f, bIsCrouched ? CrouchedEyeHeight : BaseEyeHeight);
 		OutResult.Rotation = View;
 		return;
 	}
 	APlayerController* Watcher = GetWorld()->GetFirstPlayerController();
 	FRotator Look = Watcher ? Watcher->GetControlRotation() : View;
 	Look.Roll = 0.0;
-	FCollisionQueryParams Q(SCENE_QUERY_STAT(UE2NetBehindView), false, this);
-	FHitResult Hit;
-	if (Vehicle)
-	{
-		FUE2NetScriptHUD* Scripts = FUE2NetScriptHUD::Get();
-		if (bBehindView && NetSeat && Scripts && Scripts->GetWatchedView(NetSeat, Look, OutResult.Location))
-		{
-			OutResult.Rotation = Look;
-			return;
-		}
-		// (without its code: further out than a pawn, above the vehicle)
-		const FBoxSphereBounds B = Vehicle->GetRootComponent() ? Vehicle->GetRootComponent()->Bounds : FBoxSphereBounds(Vehicle->GetActorLocation(), FVector(200.f), 200.f);
-		const FVector Pivot = Vehicle->GetActorLocation() + FVector(0.f, 0.f, 120.f);
-		Q.AddIgnoredActor(Vehicle);
-		TArray<AActor*> Riders;
-		Vehicle->GetAttachedActors(Riders, true, true);
-		Q.AddIgnoredActors(Riders);
-		Look = bBehindView ? Look : View;
-		const FVector Desired = Pivot - Look.Vector() * FMath::Max(600.f, float(B.SphereRadius) * 2.2f);
-		OutResult.Location = GetWorld()->SweepSingleByChannel(Hit, Pivot, Desired, FQuat::Identity, ECC_Camera, FCollisionShape::MakeSphere(12.f), Q) ? Hit.Location : Desired;
-		OutResult.Rotation = Look;
-		return;
-	}
-	// CameraDist (9) times his radius behind him. A fallen body is where its pelvis is.
-	const FBodyInstance* Fallen = bNetDead && bSkeletalBody && GetMesh()->IsSimulatingPhysics() ? GetMesh()->GetBodyInstance() : nullptr;
-	constexpr double Radius = 25.0, Height = 44.0, CrouchHeight = 29.0;
-	const FVector From = (Fallen ? Fallen->GetUnrealWorldTransform().GetLocation() : GetActorLocation()) + FVector(0.0, 0.0, (12.0 + (bIsCrouched ? Height - CrouchHeight : 0.0)) * S);
-	const double Distance = GetRoomBehind(*GetWorld(), From, Look, 9.0 * Radius * S, this);
-	if (!bNetDead || !bEyeKnown || Distance > (10.0 + FMath::Max(Radius, Height)) * S)
-	{
-		bEyeKnown = true;
-		LastEye = From - Look.Vector() * Distance;
-		LastLook = Look;
-	}
-	else if (Watcher)
-	{
-		Watcher->SetControlRotation(LastLook); // (bBlockCloseCamera)
-	}
-	OutResult.Location = LastEye;
-	OutResult.Rotation = LastLook;
+	CalcBehindView(Watcher, Look, bNetDead, OutResult);
 }
 
 void AUE2NetPawn::SetScriptSkins(const TArray<UMaterialInterface*>& Skins)
@@ -1026,6 +1045,26 @@ void AUE2NetPawn::SetScriptSkins(const TArray<UMaterialInterface*>& Skins)
 	if (bCleared && bModelApplied)
 	{
 		ApplyCharacterSkin();
+	}
+}
+
+void AUE2NetPawn::SetScriptUnlit(bool bInUnlit)
+{
+	if (bScriptUnlit != bInUnlit)
+	{
+		bScriptUnlit = bInUnlit;
+		if (UArenaBakedLightSubsystem* Lights = UArenaBakedLightSubsystem::Get(this))
+		{
+			// (the weapon in his hands goes with him: WeaponAttachment.bUseLightingFromBase)
+			for (UMeshComponent* Mesh : TInlineComponentArray<UMeshComponent*>(this))
+			{
+				if (!bInUnlit)
+				{
+					Lights->ClearFullBright(*Mesh);
+				}
+			}
+			Lights->LookAgain(*this);
+		}
 	}
 }
 
@@ -1052,12 +1091,13 @@ void AUE2NetPawn::SetNetStopped(bool bStop)
 		GetMesh()->bPauseAnims = false;
 	}
 	bNetStopped = bStop && !bNetDead;
+	Sim.Velocity = bNetStopped ? FVector::ZeroVector : Sim.Velocity;
 }
 
 void AUE2NetPawn::UpdateIce()
 {
 	USkeletalMeshComponent* SkelMesh = GetMesh();
-	UMaterialInterface* Ice = bNetFrozen ? IceOverlay.Get() : nullptr;
+	UMaterialInterface* Ice = bNetFrozen && ScriptSkins.Num() == 0 ? IceOverlay.Get() : nullptr;
 	if (!SkelMesh || (!Ice && !ShownIce.IsValid()))
 	{
 		return;
@@ -1079,14 +1119,21 @@ void AUE2NetPawn::Tick(float DeltaSeconds)
 	using namespace UE2NetActorsLocal;
 	// ACharacter's tick only: no AArenaCharacter gameplay (combos, regeneration, spawn checks)
 	ACharacter::Tick(DeltaSeconds);
+	ON_SCOPE_EXIT
+	{
+		if (BodyAnim)
+		{
+			BodyAnim->Tick(*this, DeltaSeconds);
+		}
+	};
 	UpdateOverlay();
 	if (bSkeletalBody)
 	{
 		UpdateIce();
 	}
-	if (bNetDead && GetMesh())
+	if (bNetDead)
 	{
-		ArenaRagdoll::Fall(*GetMesh());
+		TickDead(DeltaSeconds);
 	}
 	if (!bScriptSkinsApplied && bModelApplied && bSkeletalBody && GetMesh())
 	{
@@ -1099,10 +1146,10 @@ void AUE2NetPawn::Tick(float DeltaSeconds)
 			}
 		}
 	}
-	// the player model once the PRI named the character (a stock pick when it does not come)
+	// the player model once the PRI named the character (when it does not come, that of xPawn's class)
 	if (!bModelApplied && (bCharacterKnown || GetGameTimeSinceCreation() > 1.f))
 	{
-		ApplyModel();
+		WearModel();
 	}
 	const int32 Team = GetTeam();
 	if (Team != LastTeam && bModelApplied)
@@ -1113,25 +1160,41 @@ void AUE2NetPawn::Tick(float DeltaSeconds)
 		ApplyCharacterSkin();
 	}
 	// first person through this pawn: hide the body and weapon from the viewer
-	const bool bFirstPerson = !bBehindView && !bNetDead && IsViewedInFirstPerson();
+	const bool bFirstPerson = IsViewedInFirstPerson();
 	if (bSkeletalBody)
 	{
-		GetMesh()->SetVisibility(!bFirstPerson && !(bNetDead && !GetMesh()->IsVisible()));
+		GetMesh()->SetOwnerNoSee(bFirstPerson);
 		if (ThirdPersonWeapon)
 		{
 			ThirdPersonWeapon->SetVisibility(!bFirstPerson && !bNetDead && WeaponArt != nullptr);
 		}
+		if (OffhandWeapon)
+		{
+			OffhandWeapon->SetVisibility(!bFirstPerson && bHoldsSecond);
+		}
 	}
 	// the view pitch arrives in 256 steps at the net rate: blend towards it like PlayerController.BlendRot does for
 	// a spectator's TargetViewRotation (24 per second, a jump of more than 4096 UE2 units snaps)
-	const float NetPitch = FRotator::NormalizeAxis(float(ViewPitchByte) * 256.f * 360.f / 65536.f);
-	const float PitchErr = FRotator::NormalizeAxis(NetPitch - SmoothPitch);
-	SmoothPitch = FMath::Abs(PitchErr) > 22.5f ? NetPitch : FRotator::NormalizeAxis(SmoothPitch + PitchErr * FMath::Min(1.f, DeltaSeconds * 24.f));
+	const auto Blend = [DeltaSeconds](float From, float To)
+	{
+		const float Left = FRotator::NormalizeAxis(To - From);
+		return FRotator::NormalizeAxis(FMath::Abs(Left) > 22.5f ? To : From + Left * FMath::Min(1.f, DeltaSeconds * 24.f));
+	};
+	SmoothPitch = Blend(SmoothPitch, float(ViewPitchByte) * 256.f * 360.f / 65536.f);
+	SmoothYaw = Blend(SmoothYaw, NetYaw);
 	AActor* Vehicle = NetVehicle.Get();
 	if (Vehicle && !bNetDead)
 	{
-		SetActorLocation(Vehicle->GetActorLocation());
-		SmoothYaw = NetYaw = Vehicle->GetActorRotation().Yaw;
+		// (Vehicle.AttachDriver: he goes along with his seat)
+		FTransform Seat = Vehicle->GetActorTransform();
+		bool bShown = false;
+		if (const AUE2NetVehicle* const V = Cast<AUE2NetVehicle>(Vehicle))
+		{
+			V->GetSeatOf(*this, Seat, bShown);
+		}
+		SetActorLocation(Seat.GetLocation());
+		SeatRotation = Seat.Rotator();
+		SmoothYaw = NetYaw = SeatRotation.Yaw;
 		return;
 	}
 	if (bNetDead || !bHasNetPosition)
@@ -1140,44 +1203,45 @@ void AUE2NetPawn::Tick(float DeltaSeconds)
 	}
 	if (bNetStopped && bModelApplied && GetMesh() && !GetMesh()->bPauseAnims)
 	{
-		if (GetGameTimeSinceCreation() < 1.f)
-		{
-			// (one who has only just appeared, as our own body does then, is still raising his gun)
-			GetMesh()->TickAnimation(2.f, false);
-			GetMesh()->RefreshBoneTransforms();
-		}
+		TakePose();
 		GetMesh()->bPauseAnims = true;
 	}
-	// extrapolate the last PawnPosition along its velocity (at most 0.3 s), falling pawns with gravity, then ease
-	// the shown location towards it: smooth between the server's updates, no snapping on small corrections
-	const float Age = float(FMath::Min(FPlatformTime::Seconds() - NetTime, 0.3));
-	FVector Target = NetLocation + NetVelocity * Age;
-	FVector Vel = NetVelocity;
-	if (SimPhysics == 2)
+	// he moves on as he did, and only then the server's word counts, as in UT2004's client
+	Sim.Place = GetActorLocation() / S;
+	Sim.Half = FVector(GetHalfWidth(), GetHalfWidth(), GetHalfHeight()) / S;
+	if (!bNetStopped)
 	{
-		Target.Z += 0.5f * Gravity * Age * Age;
-		Vel.Z += Gravity * Age;
+		const uint8 Before = Sim.Physics;
+		Sim.Move(*GetWorld(), DeltaSeconds, [this](const FVector& From, const FVector& To, const FVector& Half, FUE2NetSimulatedPawn::FMet& Out)
+		{
+			double Time = 0.0, Way = 0.0;
+			FVector Normal;
+			const bool bPlayer = ArenaDamage::TracePlayers(GetWorld(), From, To, Half, [this](const AArenaCharacter& Who) { return &Who == this; }, false, Time, Normal) != nullptr;
+			if (bPlayer)
+			{
+				Out.Way = FMath::Max(0.0, Time - 0.001) * FVector::Dist(From, To);
+				Out.Normal = Normal; // (nobody is taken along by him: Who)
+			}
+			bool bMet = bPlayer;
+			for (TActorIterator<AUE2NetVehicle> It(GetWorld()); It; ++It)
+			{
+				if (It->HoldsPlayer(From, To, Half, Way, Normal) && (!bMet || Way < Out.Way))
+				{
+					bMet = true;
+					Out = { Way, Normal, *It };
+				}
+			}
+			return bMet;
+		});
+		UE_CLOG(Sim.Physics != Before, LogUE2Net, Verbose, TEXT("UE2NetWorld: %s physics %d -> %d (speed %.0f %.0f %.0f)"),
+			*GetName(), Before, Sim.Physics, Sim.Velocity.X, Sim.Velocity.Y, Sim.Velocity.Z);
 	}
-	// move along the velocity, then pull the remaining error in (no lag behind a moving target)
-	const FVector Predicted = GetActorLocation() + (Age < 0.3f ? Vel * DeltaSeconds : FVector::ZeroVector);
-	const FVector Err = Target - Predicted;
-	FVector NewLoc;
-	if (Err.SizeSquared() > FMath::Square(400.f))
+	for (const FNetWord& Word : Words)
 	{
-		NewLoc = Target;
+		Take(Word);
 	}
-	else
-	{
-		NewLoc = Predicted + Err * FMath::Min(1.f, DeltaSeconds * 10.f);
-	}
-	SmoothYaw = FMath::FixedTurn(SmoothYaw, NetYaw, FMath::Max(1.f, FMath::Abs(FRotator::NormalizeAxis(NetYaw - SmoothYaw))) * FMath::Min(1.f, DeltaSeconds * 12.f));
-	SetActorLocationAndRotation(NewLoc, FRotator(0.f, SmoothYaw, 0.f));
-	if (UCharacterMovementComponent* Move = GetCharacterMovement())
-	{
-		Move->Velocity = Vel;
-		// UE2 EPhysics: 1 walking, 2 falling, 3 swimming, 4 flying, 11 ladder
-		Move->MovementMode = SimPhysics == 2 ? MOVE_Falling : (SimPhysics == 3 ? MOVE_Swimming : (SimPhysics == 4 || SimPhysics == 11 ? MOVE_Flying : MOVE_Walking));
-	}
+	Words.Reset();
+	ShowWhereHeIs();
 }
 
 // =================================================================================================
@@ -1322,31 +1386,12 @@ AUE2NetProjectile::FHit AUE2NetProjectile::FindHit(const FVector& From, const FV
 	{
 		return Out;
 	}
-	for (TActorIterator<AArenaCharacter> It(GetWorld()); It; ++It)
+	double When = 1.0;
+	FVector Side;
+	if (const AArenaCharacter* Player = ArenaDamage::TracePlayers(GetWorld(), From, To, Extent, [this](const AArenaCharacter& Who) { return &Who == Shooter || &Who == Touched; }, true, When, Side))
 	{
-		const AUE2NetPawn* Net = Cast<AUE2NetPawn>(*It);
-		if (*It == Shooter || *It == Touched || (Net ? Net->IsNetDead() || Net->GetNetVehicle() != nullptr : It->IsHidden() || It->IsDead()))
-		{
-			continue;
-		}
-		// (the way in through the side or an end of an upright cylinder; what starts inside is there already)
-		const double Radius = 25.0 * UE2NetActorsLocal::S + Extent.X, Half = (Net ? Net->GetNetHalfHeight() : It->GetCapsuleComponent()->GetScaledCapsuleHalfHeight()) + Extent.Z;
-		const FVector Off = From - It->GetActorLocation();
-		if (Off.SizeSquared2D() < FMath::Square(Radius) && FMath::Abs(Off.Z) < Half)
-		{
-			Take(0.0, Off.GetSafeNormal(UE_SMALL_NUMBER, FVector::UpVector), *It);
-			continue;
-		}
-		const double A = Way.SizeSquared2D(), B = Off.X * Way.X + Off.Y * Way.Y, C = Off.SizeSquared2D() - FMath::Square(Radius), D = B * B - A * C;
-		if (const double Time = A > 0.0 && D >= 0.0 ? (-B - FMath::Sqrt(D)) / A : -1.0; Time >= 0.0 && FMath::Abs(Off.Z + Way.Z * Time) <= Half)
-		{
-			Take(Time, (Off + Way * Time).GetSafeNormal(), *It);
-		}
-		const double End = Way.Z < 0.0 ? Half : -Half;
-		if (const double Time = Way.Z != 0.0 ? (End - Off.Z) / Way.Z : -1.0; Time >= 0.0 && (Off + Way * Time).SizeSquared2D() <= FMath::Square(Radius))
-		{
-			Take(Time, (Off + Way * Time).GetSafeNormal(), *It);
-		}
+		// (ProcessTouch: Normal(HitLocation - Other.Location))
+		Take(When, (From + Way * When - Player->GetActorLocation()).GetSafeNormal(UE_SMALL_NUMBER, FVector::UpVector), Player);
 	}
 	for (TActorIterator<AUE2NetVehicle> It(GetWorld()); It; ++It)
 	{
@@ -1908,7 +1953,7 @@ void AUE2NetPlaceholder::SetNetLocation(const FVector& LocationUU, const FVector
 {
 	NetLocation = LocationUU * ArenaUE2World::Scale;
 	NetVelocity = VelocityUU * ArenaUE2World::Scale;
-	NetTime = FPlatformTime::Seconds();
+	NetTime = GetWorld()->GetTimeSeconds();
 	if (!bHasNet)
 	{
 		bHasNet = true;
@@ -1922,7 +1967,7 @@ void AUE2NetPlaceholder::SetNetRigidBody(const FVector& LocationUU, const FQuat&
 	bRigidBody = true;
 	NetRotation = Rotation;
 	const FVector NewLocation = LocationUU * ArenaUE2World::Scale;
-	const double Now = FPlatformTime::Seconds();
+	const double Now = GetWorld()->GetTimeSeconds();
 	// the replicated ChassisLinVel is not in UU/s (Karma units); the velocity comes from successive positions
 	const double Dt = Now - NetTime;
 	NetVelocity = (bHasNet && Dt > 0.02 && Dt < 0.5) ? FVector((NewLocation - NetLocation) / Dt).GetClampedToMaxSize(8000.f) : FVector::ZeroVector;
@@ -1942,7 +1987,7 @@ void AUE2NetPlaceholder::Tick(float DeltaSeconds)
 	{
 		return;
 	}
-	const float Age = float(FMath::Min(FPlatformTime::Seconds() - NetTime, 0.3));
+	const float Age = float(FMath::Min(GetWorld()->GetTimeSeconds() - NetTime, 0.3));
 	const FVector Target = NetLocation + NetVelocity * Age;
 	const FVector Cur = GetActorLocation();
 	SetActorLocation((Target - Cur).SizeSquared() > FMath::Square(500.f) ? Target : Cur + (Target - Cur) * FMath::Min(1.f, DeltaSeconds * 10.f));
@@ -2134,9 +2179,21 @@ void AUE2NetVehicle::Setup(const FString& InLabel, const FString& SkeletalMeshPa
 			ArenaHitBoxes::MeetShots(*BaseMesh);
 		}
 	}
+	if (USceneComponent* const Body = bStands ? GetChassisComponent() : nullptr; Body && Body != Root)
+	{
+		Body->SetUsingAbsoluteRotation(true);
+		TurnBody(GetActorRotation());
+	}
 	if (USkinnedMeshComponent* Body = Cast<USkinnedMeshComponent>(GetChassisComponent()))
 	{
 		ArenaHitBoxes::Attach(*Body, HitBoxes);
+	}
+	if (BlocksPlayers())
+	{
+		for (UPrimitiveComponent* const Part : GetShotParts())
+		{
+			ArenaHitBoxes::BlockPlayers(*Part);
+		}
 	}
 	static TSet<FString> Logged;
 	if (!Logged.Contains(Label))
@@ -2245,6 +2302,14 @@ void AUE2NetVehicle::SetTeam(int32 InTeam)
 	}
 }
 
+void AUE2NetVehicle::TurnBody(const FRotator& Rotation)
+{
+	if (USceneComponent* const Body = bStands ? GetChassisComponent() : nullptr; Body && Body != Root)
+	{
+		Body->SetWorldRotation(Rotation);
+	}
+}
+
 void AUE2NetVehicle::SetBodyHidden(bool bInHidden)
 {
 	if (bInHidden != bBodyHidden)
@@ -2289,6 +2354,12 @@ void AUE2NetVehicle::SetSeenFromInside(int32 Seat, bool bHideBody, bool bHideDri
 	}
 }
 
+void AUE2NetVehicle::SetWatched(bool bFromInside)
+{
+	WatchedFrame = GFrameCounter;
+	Drive.bFromInside = bFromInside;
+}
+
 void AUE2NetVehicle::SetWeaponHidden(int32 Key, bool bInHidden)
 {
 	FGun* G = Guns.Find(Key);
@@ -2309,7 +2380,7 @@ void AUE2NetVehicle::SetNetRigidBody(const FVector& LocationUU, const FQuat& Rot
 	NetRotation = Rotation;
 	NetLocation = LocationUU * ArenaUE2World::Scale;
 	NetVelocity = (VelocityUU * ArenaUE2World::Scale).GetClampedToMaxSize(12000.f);
-	NetTime = FPlatformTime::Seconds();
+	NetTime = GetWorld()->GetTimeSeconds();
 	if (!bHasNet)
 	{
 		bHasNet = true;
@@ -2323,13 +2394,36 @@ void AUE2NetVehicle::SetNetLocation(const FVector& LocationUU, const FVector& Ve
 	NetLocation = LocationUU * ArenaUE2World::Scale;
 	NetVelocity = VelocityUU * ArenaUE2World::Scale;
 	NetRotation = Rotation.Quaternion();
-	NetTime = FPlatformTime::Seconds();
+	NetTime = GetWorld()->GetTimeSeconds();
 	if (!bHasNet || bTeleport)
 	{
 		bHasNet = true;
 		SetActorLocationAndRotation(NetLocation, NetRotation);
 		LastYaw = GetActorRotation().Yaw;
 	}
+	else if (!bRigidBody)
+	{
+		// (measured: Assault's turrets are turned from one of the server's updates to the next, without anything in between)
+		SetActorRotation(NetRotation);
+		if (NetVelocity.IsNearlyZero())
+		{
+			SetActorLocation(NetLocation);
+		}
+	}
+}
+
+void AUE2NetVehicle::SetNetFlight(const FVector* LocationUU, const FVector& VelocityUU, const FRotator& Rotation)
+{
+	NetRotation = Rotation.Quaternion();
+	SetActorRotation(NetRotation);
+	FlightWords.Add({ LocationUU ? *LocationUU : TOptional<FVector>(), VelocityUU });
+}
+
+void AUE2NetVehicle::SetOwnFlight(const FVector& LocationUU, const FVector& VelocityUU, const FRotator& Rotation)
+{
+	SetNetLocation(LocationUU, VelocityUU, Rotation, true);
+	FlightWords.Reset();
+	FlownIn = GFrameCounter;
 }
 
 USceneComponent* AUE2NetVehicle::GetChassisComponent() const
@@ -2396,7 +2490,7 @@ void AUE2NetVehicle::SetWeapon(int32 Key, const FString& MeshPath, FName AttachB
 		Guns.Add(Key, G); // no art: the aim and flashes still work from the chassis
 		return;
 	}
-	USceneComponent* Parent = GetChassisComponent();
+	USceneComponent* Parent = bStands ? Root.Get() : GetChassisComponent();
 	const USkinnedMeshComponent* ParentSkin = Cast<USkinnedMeshComponent>(Parent);
 	const FName Socket = (ParentSkin && !AttachBone.IsNone() && ParentSkin->GetBoneIndex(AttachBone) != INDEX_NONE) ? AttachBone : NAME_None;
 	UPoseableMeshComponent* C = MakePoseable(this, Parent, M, Socket);
@@ -2701,10 +2795,44 @@ void AUE2NetVehicle::SetSeat(int32 Key, AUE2NetPawn* Pawn, bool bShow, const FVe
 	}
 	S.Pawn = Pawn;
 	S.bShow = bShow;
-	S.Pos = DrivePosUU * ArenaUE2World::Scale;
+	S.Pos = DrivePosUU;
 	S.Rot = DriveRot;
 	S.WeaponKey = WeaponKey;
 	UpdateSeat(S);
+}
+
+void AUE2NetVehicle::SetGunnerBone(int32 Key, FName Bone)
+{
+	if (FGun* const G = Guns.Find(Key))
+	{
+		G->GunnerBone = Bone;
+	}
+}
+
+USceneComponent* AUE2NetVehicle::GetSeatParent(const FSeat& S, FName& OutBone) const
+{
+	const FGun* const G = S.WeaponKey ? Guns.Find(S.WeaponKey) : nullptr;
+	UPoseableMeshComponent* const C = G ? GetGunComponent(*G) : nullptr;
+	OutBone = C ? ArenaRuntimeSkeletal::FindBone(*C, G->GunnerBone) : FName();
+	return C ? static_cast<USceneComponent*>(C) : Root.Get();
+}
+
+bool AUE2NetVehicle::GetSeatOf(const AUE2NetPawn& Pawn, FTransform& OutPlace, bool& bOutShown) const
+{
+	for (const TPair<int32, FSeat>& P : Seats)
+	{
+		const FSeat& S = P.Value;
+		if (S.Pawn.Get() == &Pawn)
+		{
+			FName Bone;
+			const USceneComponent* const Parent = GetSeatParent(S, Bone);
+			const FTransform At = Bone.IsNone() ? Parent->GetComponentTransform() : Parent->GetSocketTransform(Bone);
+			OutPlace = FTransform(At.GetRotation() * S.Rot.Quaternion(), At.TransformPosition(ArenaRuntimeSkeletal::GetAttachOffset(S.Pos, *Parent, !Bone.IsNone())));
+			bOutShown = S.bShow;
+			return true;
+		}
+	}
+	return false;
 }
 
 void AUE2NetVehicle::UpdateSeat(FSeat& S)
@@ -2722,18 +2850,13 @@ void AUE2NetVehicle::UpdateSeat(FSeat& S)
 		}
 		return;
 	}
-	USceneComponent* Parent = Root;
-	if (const FGun* G = S.WeaponKey ? Guns.Find(S.WeaponKey) : nullptr)
-	{
-		if (UPoseableMeshComponent* C = GetGunComponent(*G))
-		{
-			Parent = C;
-		}
-	}
+	FName Bone;
+	USceneComponent* const Parent = GetSeatParent(S, Bone);
 	if (!Body)
 	{
 		Body = NewObject<USkeletalMeshComponent>(this);
-		Body->SetupAttachment(Parent);
+		Body->SetUsingAbsoluteScale(true); // (guns are drawn smaller than they are made, who mans them isn't)
+		Body->SetupAttachment(Parent, Bone);
 		Body->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 		Body->SetGenerateOverlapEvents(false);
 		Body->SetCanEverAffectNavigation(false);
@@ -2741,11 +2864,13 @@ void AUE2NetVehicle::UpdateSeat(FSeat& S)
 		SeatBodies.Add(Body);
 		S.Body = Body;
 	}
-	else if (Body->GetAttachParent() != Parent)
+	else if (Body->GetAttachParent() != Parent || Body->GetAttachSocketName() != Bone)
 	{
-		Body->AttachToComponent(Parent, FAttachmentTransformRules::KeepRelativeTransform);
+		Body->AttachToComponent(Parent, FAttachmentTransformRules::KeepRelativeTransform, Bone);
 	}
-	Body->SetRelativeLocationAndRotation(S.Pos, S.Rot);
+	Body->SetRelativeLocationAndRotation(ArenaRuntimeSkeletal::GetAttachOffset(S.Pos, *Parent, !Bone.IsNone())
+		+ Parent->GetSocketTransform(Bone).InverseTransformVector(UE2NetActorsLocal::RiderOffset), S.Rot);
+	Body->SetRelativeScale3D(P->GetMesh()->GetComponentScale());
 	if (S.ShownMesh.Get() != BodyMesh)
 	{
 		S.ShownMesh = BodyMesh;
@@ -2755,30 +2880,7 @@ void AUE2NetVehicle::UpdateSeat(FSeat& S)
 		{
 			Body->SetMaterial(i, Src->GetMaterial(i));
 		}
-		UAnimSequence* Seq = ArenaArtVehicles::FindDrivingAnim(BodyMesh);
-		if (!Seq && P->GetAnimPrefix())
-		{
-			// models outside our pool (the 2004 characters): their own animation set's Vehicle_Driving
-			Seq = ArenaArt::Load<UAnimSequence>(FString(P->GetAnimPrefix()) + TEXT("Vehicle_Driving"));
-			if (Seq && Seq->GetSkeleton() != BodyMesh->GetSkeleton())
-			{
-				Seq = nullptr;
-			}
-		}
-		// UE2 (Vehicle.AttachDriver -> PlayAnim(DriveAnim)) leaves the model in its last pose when the mesh has no
-		// DriveAnim: the idle stance, which is what is shown then
-		for (const TCHAR* Fallback : { TEXT("Idle_Rest"), TEXT("Idle_Rifle"), TEXT("Crouch") })
-		{
-			if (Seq || !P->GetAnimPrefix())
-			{
-				break;
-			}
-			Seq = ArenaArt::Load<UAnimSequence>(FString(P->GetAnimPrefix()) + Fallback);
-			if (Seq && Seq->GetSkeleton() != BodyMesh->GetSkeleton())
-			{
-				Seq = nullptr;
-			}
-		}
+		UAnimSequence* const Seq = ArenaArtVehicles::FindDrivingAnim(*P);
 		S.bNoPose = Seq == nullptr; // no animation at all for this model: not drawn (a reference pose would show)
 		if (Seq)
 		{
@@ -2792,7 +2894,7 @@ void AUE2NetVehicle::UpdateSeat(FSeat& S)
 	Body->SetVisibility(!S.bNoPose);
 }
 
-void AUE2NetVehicle::HideBody()
+void AUE2NetVehicle::HideBody(bool bKeepBoxes)
 {
 	if (Humming.IsValid())
 	{
@@ -2818,7 +2920,10 @@ void AUE2NetVehicle::HideBody()
 	}
 	for (UPrimitiveComponent* Part : GetShotParts())
 	{
-		Part->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		if (!bKeepBoxes || Part == BaseMesh || Part == Wreck)
+		{
+			Part->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		}
 	}
 }
 
@@ -2837,6 +2942,29 @@ bool AUE2NetVehicle::FindShot(const FVector& From, const FVector& To, const FVec
 	return ArenaHitBoxes::Find(GetShotParts(), From, To, Extent, OutTime, OutNormal);
 }
 
+bool AUE2NetVehicle::HoldsPlayer(const FVector& From, const FVector& To, const FVector& Half, double& OutWay, FVector& OutNormal) const
+{
+	const double Length = FVector::Dist(From, To);
+	if (bByScript || bGone || Length <= 0.0 || FVector::DistSquared(GetActorLocation(), From) > FMath::Square(3000.0 + Length))
+	{
+		return false;
+	}
+	// (no nearer than that, which also counts for what lies behind the end: ArenaDamage::TraceBox)
+	const double Gap = FMath::Min(4.0 * ArenaUE2World::Scale, Length * 0.1);
+	if (!ArenaHitBoxes::Touch(GetShotParts(), From, To + (To - From) * (Gap / Length), Half, OutWay, OutNormal))
+	{
+		return false;
+	}
+	OutWay = FMath::Max(0.0, OutWay - Gap);
+	return true;
+}
+
+bool AUE2NetVehicle::BlocksPlayers() const
+{
+	static const bool bNone = FParse::Param(FCommandLine::Get(), TEXT("UE2NetNoVehicleBlocks")); // test hook (A/B)
+	return !bByScript && !bNone; // (else the actor of its script does: AUE2NetScriptVisual::SetBlocksPawns)
+}
+
 void AUE2NetVehicle::ShowWreck()
 {
 	if (bDestroyed)
@@ -2845,7 +2973,8 @@ void AUE2NetVehicle::ShowWreck()
 	}
 	bDestroyed = true;
 	Glows.Reset();
-	HideBody();
+	// (what players and shots meet of a wreck are still the boxes of the vehicle, not the triangles of what is seen: measured)
+	HideBody(true);
 	// (still moved by its rigid body)
 	UStaticMesh* WreckMesh = DestroyedMesh.IsEmpty() ? nullptr : ArenaRuntimeContent::LoadStaticMeshByObjectPath(DestroyedMesh);
 	if (!WreckMesh && bRig && Rig.Art && Rig.Art->Wreck)
@@ -2861,7 +2990,10 @@ void AUE2NetVehicle::ShowWreck()
 		Wreck->SetStaticMesh(WreckMesh);
 		Wreck->SetRelativeScale3D(ChassisLook.Scale);
 		Wreck->RegisterComponent();
-		ArenaHitBoxes::MeetShots(*Wreck);
+		if (HitBoxes.Num() == 0 && ArenaHitBoxes::MeetShots(*Wreck) && BlocksPlayers())
+		{
+			ArenaHitBoxes::BlockPlayers(*Wreck);
+		}
 		++NumWrecks;
 	}
 	SetHealth(0.f);
@@ -2942,14 +3074,31 @@ void AUE2NetVehicle::EndPlay(const EEndPlayReason::Type EndPlayReason)
 void AUE2NetVehicle::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
-	if (bHasNet)
+	if (bFlies && GFrameCounter > FlownIn + 1)
+	{
+		constexpr double S = ArenaUE2World::Scale;
+		Sim.Place = GetActorLocation() / S;
+		Sim.Velocity = NetVelocity / S;
+		Sim.Physics = FUE2NetSimulatedPawn::PHYS_Flying;
+		Sim.bGravity = false;
+		Sim.bVehicle = true;
+		Sim.Move(*GetWorld(), DeltaSeconds, [](const FVector&, const FVector&, const FVector&, FUE2NetSimulatedPawn::FMet&) { return false; });
+		for (const FFlightWord& Word : FlightWords)
+		{
+			Sim.Take(*GetWorld(), Word.Place.GetPtrOrNull(), &Word.Velocity, false);
+		}
+		FlightWords.Reset();
+		NetVelocity = Sim.Velocity * S;
+		SetActorLocation(Sim.Place * S);
+	}
+	else if (bHasNet && !bFlies && (bRigidBody || !NetVelocity.IsNearlyZero()))
 	{
 		// extrapolate the last state along its velocity (at most 0.3 s) and ease the shown transform towards it
-		const float Age = float(FMath::Min(FPlatformTime::Seconds() - NetTime, 0.3));
+		const float Age = float(FMath::Min(GetWorld()->GetTimeSeconds() - NetTime, 0.3));
 		const FVector Target = NetLocation + NetVelocity * Age;
 		const FVector Cur = GetActorLocation() + NetVelocity * DeltaSeconds;
 		const FVector NewLoc = (Target - Cur).SizeSquared() > FMath::Square(500.f) ? Target : Cur + (Target - Cur) * FMath::Min(1.f, DeltaSeconds * 10.f);
-		SetActorLocationAndRotation(NewLoc, FQuat::Slerp(GetActorQuat(), NetRotation, FMath::Min(1.f, DeltaSeconds * 10.f)));
+		SetActorLocationAndRotation(NewLoc, bRigidBody ? FQuat::Slerp(GetActorQuat(), NetRotation, FMath::Min(1.f, DeltaSeconds * 10.f)) : GetActorQuat());
 	}
 	for (USceneComponent* C : TArray<USceneComponent*>{ Chassis, BaseMesh, Wreck })
 	{
@@ -2967,11 +3116,19 @@ void AUE2NetVehicle::Tick(float DeltaSeconds)
 	YawRate = FMath::FInterpTo(YawRate, FRotator::NormalizeAxis(R.Yaw - LastYaw) / Dt, DeltaSeconds, 8.f);
 	LastYaw = R.Yaw;
 	const float Forward = float(FVector::DotProduct(NetVelocity, GetActorForwardVector()));
-	// steering from the turn the hull makes (no steering input is replicated to us): tan(angle) = wheelbase * yaw rate /
-	// speed, a 3 m wheelbase
-	const float TargetSteer = FMath::Abs(Forward) > 100.f
-		? FMath::Clamp(FMath::RadiansToDegrees(FMath::Atan(300.f * FMath::DegreesToRadians(YawRate) / Forward)), -30.f, 30.f) : 0.f;
-	SteerDegrees = FMath::FInterpTo(SteerDegrees, TargetSteer, DeltaSeconds, 6.f);
+	if (MaxSteering)
+	{
+		float TurnRate = 0.f;
+		const float Most = MaxSteering(float(NetVelocity.Size() / ArenaUE2World::Scale), TurnRate);
+		SteerDegrees = FMath::FInterpConstantTo(SteerDegrees, -NetSteering * Most, DeltaSeconds, TurnRate);
+	}
+	else
+	{
+		// steering from the turn the hull makes: tan(angle) = wheelbase * yaw rate / speed, a 3 m wheelbase
+		const float TargetSteer = FMath::Abs(Forward) > 100.f
+			? FMath::Clamp(FMath::RadiansToDegrees(FMath::Atan(300.f * FMath::DegreesToRadians(YawRate) / Forward)), -30.f, 30.f) : 0.f;
+		SteerDegrees = FMath::FInterpTo(SteerDegrees, TargetSteer, DeltaSeconds, 6.f);
+	}
 	const float SpinRadius = WheelStates.Num() > 0 ? WheelStates[0].Radius : 50.f;
 	WheelSpin = FMath::Fmod(WheelSpin + Forward * DeltaSeconds / (SpinRadius * 2.f * PI) * 360.f, 360.f);
 	if (!bDestroyed && WheelStates.Num() > 0)
@@ -3055,9 +3212,7 @@ void AUE2NetVehicle::Tick(float DeltaSeconds)
 		}
 		Pose.ForwardSpeed = Forward;
 		Pose.YawRate = YawRate;
-		Pose.Thrust = bDriving ? FMath::Clamp(0.2f + float(NetVelocity.Size()) / 2500.f, 0.f, 1.f) : 0.f;
 		Pose.DeltaSeconds = DeltaSeconds;
-		Pose.Time = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.f;
 		for (const TPair<int32, FGun>& P : Guns)
 		{
 			if (P.Value.RigAim == 1)
@@ -3092,4 +3247,39 @@ void AUE2NetVehicle::Tick(float DeltaSeconds)
 		Now.Pitch = FMath::Max(Now.Pitch, ArenaArtVehicles::GetEnginePitch(UE2Class, NetVelocity.Size()));
 		AArenaAmbientSound::Play(Humming, *Root, Now);
 	}
+	Drive.bDriving = bDriving && !bDestroyed;
+	Drive.bOurs = GFrameCounter - WatchedFrame <= 2;
+	Drive.Steering = SteerDegrees;
+	Drive.YawRate = YawRate;
+	UArenaScriptEffects* Effects = bRunsItself ? nullptr : UArenaScriptEffects::Get(this);
+	if (Effects)
+	{
+		Effects->Drive(*this, Drive);
+	}
+	const FUE2NetScriptHUD* Scripts = bRunsItself ? FUE2NetScriptHUD::Get() : nullptr;
+	if (const TMap<FName, FQuat>* Turns = Effects ? Effects->GetTurns(*this) : Scripts ? Scripts->GetTurns(*this) : nullptr; Turns && !bDestroyed)
+	{
+		TurnBones(*Turns);
+	}
+}
+
+void AUE2NetVehicle::TurnBones(const TMap<FName, FQuat>& Turns)
+{
+	UPoseableMeshComponent* Body = bRig ? Rig.Chassis.Get() : Chassis.Get();
+	const USkinnedAsset* Asset = Body ? Body->GetSkinnedAsset() : nullptr;
+	if (!Asset)
+	{
+		return;
+	}
+	for (const TPair<FName, FQuat>& Turn : Turns)
+	{
+		const USkeletalMeshSocket* Alias = Body->GetBoneIndex(Turn.Key) == INDEX_NONE ? Body->GetSocketByName(Turn.Key) : nullptr;
+		const int32 Bone = Body->GetBoneIndex(Alias ? Alias->BoneName : Turn.Key);
+		if (Body->BoneSpaceTransforms.IsValidIndex(Bone))
+		{
+			Body->BoneSpaceTransforms[Bone].SetRotation(Asset->GetRefSkeleton().GetRefBonePose()[Bone].GetRotation() * Turn.Value);
+		}
+	}
+	Body->MarkRefreshTransformDirty();
+	Body->RefreshBoneTransforms();
 }

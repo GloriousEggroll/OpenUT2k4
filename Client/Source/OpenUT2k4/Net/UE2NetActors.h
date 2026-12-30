@@ -10,8 +10,10 @@
 #include "../ArenaScriptEffects.h"
 #include "../ArenaUE2Looks.h"
 #include "../ArenaUE2World.h"
+#include "../ArenaVehicleDrive.h"
 #include "../ArenaWeaponsExtra.h"
 #include "UE2NetModWeapons.h"
+#include "UE2NetSimulatedPawn.h"
 #include "UE2NetActors.generated.h"
 
 class UStaticMeshComponent;
@@ -43,8 +45,8 @@ namespace UE2NetActors
 
 /**
  * A replicated pawn (xPawn / UnrealPawn): our character body (player model from the PRI's CharacterName, team skin,
- * native animation) moved by the server's PawnPosition with client-side extrapolation and smoothing, the weapon
- * attachment in its hand, and the ragdoll / gibs when the server tears it off.
+ * its script's animation) moved between two words of the server as UT2004's client does it (FUE2NetSimulatedPawn), the
+ * weapon attachments in its hands, and the ragdoll / gibs when the server tears it off.
  */
 UCLASS(NotPlaceable, Transient)
 class OPENUT2K4_API AUE2NetPawn : public AArenaCharacter
@@ -54,32 +56,72 @@ class OPENUT2K4_API AUE2NetPawn : public AArenaCharacter
 public:
 	AUE2NetPawn();
 
-	/** Player model for a UT2004 character name (UPL record: mesh + body skin); falls back to a pick by player id. */
+	/**
+	 * Player model for a UT2004 character name (UPL record: mesh + body skin); falls back to a pick by player id. It is settled
+	 * once per life (xPawn.PostNetReceive), whatever the player chooses meanwhile.
+	 */
 	void SetCharacter(const FString& CharacterName, int32 PlayerId);
-	/** A new PawnPosition (UE2 units: location, velocity; rotation in UE2 units, pitch from ViewPitch). */
-	void SetNetPosition(const FVector& LocationUU, const FVector& VelocityUU, int32 YawUU, bool bTeleport);
-	/** Replicated movement state: UE2 EPhysics, crouching, collision height (UU). */
-	void SetNetPhysics(uint8 InPhysics);
-	void SetNetCrouched(bool bCrouched, float CollisionHeightUU);
+	/** The server's word on him, all of one moment (UE2 units). What it doesn't mention stays as it is. */
+	struct FNetWord
+	{
+		TOptional<FVector> Place, Velocity;
+		/** Place is measured from there: a lift, a vehicle. */
+		TWeakObjectPtr<AActor> Base;
+		/** Rotation.Yaw. */
+		TOptional<int32> Yaw;
+		/** Pawn.bSimulateGravity: he neither swims nor flies. */
+		TOptional<bool> bGravity;
+		/** Half of his size (CollisionHeight), and bIsCrouched. */
+		TOptional<float> Height;
+		bool bCrouched = false;
+		/** He is put there, however far that is. */
+		bool bFirst = false;
+		double Time = 0.0;
+	};
+	/** It counts once he has moved on in this frame as he did before (FUE2NetSimulatedPawn); the first one at once. */
+	void Tell(FNetWord Word);
+	/** Physics, which the server says only once. */
+	void SetNetPhysics(uint8 InPhysics) { Sim.Physics = InPhysics <= FUE2NetSimulatedPawn::PHYS_Flying ? InPhysics : FUE2NetSimulatedPawn::PHYS_None; }
+	/** CollisionRadius (UE2 units): monsters have their own. */
+	void SetNetRadius(float RadiusUU) { CollisionHalfWidth = RadiusUU * ArenaUE2World::Scale; }
 	/** Pawn.ViewPitch (one byte: pitch / 256). */
 	void SetNetViewPitch(uint8 InViewPitch) { ViewPitchByte = InViewPitch; }
 	uint8 GetNetViewPitch() const { return ViewPitchByte; }
+	virtual uint8 GetViewPitch() const override { return ViewPitchByte; }
+	/** Of its rotation: who swims or flies lies along his look (UE2 units). */
+	void SetNetPitch(int32 PitchUU) { NetPitch = PitchUU; }
+	virtual double GetBodyPitch() const override { return double(int16(uint16(uint32(NetPitch)))) * 360.0 / 65536.0; }
 	/** Third-person weapon from the attachment class ("XWeapons.RocketAttachment"); empty hides it. */
 	void SetNetWeapon(const FString& AttachmentClass);
+	const FString& GetNetWeapon() const { return WeaponClassName; }
+	/** The one in the left hand (AssaultAttachment.bDualGun), and where on it (units). Channel: its own. */
+	void SetNetSecond(int32 Channel, const FString& AttachmentClass, const FVector& Place, const FRotator& Rotation, float Scale);
+	/** Whether that channel, which is gone now, was the one in the left hand. */
+	bool LoseNetSecond(int32 Channel);
 	/** The attachment fired (FlashCount changed): fire animation and what flashes. Links: LinkAttachment.Links. bOwnEffects: a mod's
 	 *  attachment, whose script shows it. */
 	void NetFired(uint8 FiringMode, int32 Links = 0, bool bOwnEffects = false);
+	/** Its trigger is let go (FlashCount 0). */
+	void NetFiresNoMore() { StopShooting(); }
 	/** Pawn.AnimAction ("Weapon_Switch", taunts ...). */
 	void NetAnimAction(FName Action);
-	/** HitFxTicker changed: a hit reaction (bone name from HitFx). */
-	void NetHit(FName Bone);
+	/** Pawn.bIsWalking. */
+	void SetNetWalking(bool bWalking);
 	/** bTearOff: the server killed this pawn. Momentum / hit location in UE2 units; bGib for gibbing damage. */
 	void NetDie(const FVector& MomentumUU, const FVector& HitLocationUU, bool bGib, const FString& DamageType = FString());
 	bool IsNetDead() const { return bNetDead; }
-	/** Half the height of UE2's collision cylinder (cm). */
-	float GetNetHalfHeight() const { return CollisionHalfHeight; }
+	virtual float GetHalfHeight() const override { return CollisionHalfHeight; }
+	virtual float GetHalfWidth() const override { return CollisionHalfWidth; }
+	virtual bool IsRemote() const override { return true; }
+	virtual AArenaPhysicsVolume* GetVolume() const override { return IsAlive() ? Sim.GetVolume() : Super::GetVolume(); }
+	virtual bool IsRiding() const override { return !bNetDead && NetVehicle.IsValid(); }
+	virtual FRotator GetBodyRotation() const override { return IsRiding() ? SeatRotation : Super::GetBodyRotation(); }
 	/** One of Invasion's monsters (its class is a SkaarjPack.Monster). */
 	bool bNetMonster = false;
+	/** Its class on the server ("XGame.xPawn"). */
+	FString UE2Class;
+	/** This was the player at this screen. */
+	void SetOwnBody() { Corpse.bOwn = true; }
 	/** A Freeze Tag pawn's replicated bFrozen: the pose stops where it is and Ice is drawn over the body (the mod's
 	 *  client Tick: StopAnimating, skins plus its frost material); false thaws it back. */
 	void SetNetFrozen(bool bFrozen, UMaterialInterface* Ice);
@@ -89,19 +131,19 @@ public:
 	/** Skins a mod's client code gives the pawn (Actor.Skins set by its simulated script: a bright skin, a team skin of
 	 *  its own); null entries keep ours. Applied over the model's materials. */
 	void SetScriptSkins(const TArray<UMaterialInterface*>& Skins);
-	/** Driving a vehicle (Vehicle.Driver): hidden, carried along with the vehicle, the camera behind the vehicle. */
-	void SetNetVehicle(AActor* Vehicle, int32 Seat = 0);
+	/** bUnlit as the code of a mod sets it on the pawn. */
+	void SetScriptUnlit(bool bInUnlit);
+	bool IsUnlit() const { return bScriptUnlit; }
+	/** Driving a vehicle (Vehicle.Driver): in its seat there or hidden, carried along with it. */
+	void SetNetVehicle(AActor* Vehicle);
 	AActor* GetNetVehicle() const { return NetVehicle.Get(); }
-	/** Animation set prefix of the player model in use ("Animations/Pkg/Set_"), null before it is applied. */
-	const TCHAR* GetAnimPrefix() const;
+	/** Actor.bHidden: he sits in a closed vehicle, for example. */
+	void SetNetHidden(bool bInHidden);
 	/** World location of the weapon muzzle (third-person weapon tip, else the eyes). */
 	FVector GetMuzzleLocation() const;
 	/** Camera: behind the pawn (the server's ClientSetBehindView), turned by whoever watches, or first person. */
 	static bool bBehindView;
-	/**
-	 * PlayerController.CalcBehindView: the camera so far behind a place that it looks at, or as far as there is room for a box of 10 units.
-	 */
-	static double GetRoomBehind(const UWorld& World, const FVector& Place, const FRotator& Look, double Distance, const AActor* Seen);
+	virtual bool IsSeenFromBehind(const APlayerController& Viewer) const override { return bBehindView; }
 	/** Which way the server last said that he is turned (65536 units). */
 	int32 GetNetYaw() const;
 	/** Statistics: PawnPosition updates and the distance between the shown and the received location at each one. */
@@ -122,10 +164,9 @@ protected:
 	virtual void PossessedBy(AController* NewController) override {}
 
 	void ApplyModel();
+	/** The same as soon as it has to be shown: a pawn whose player nobody has named looks as xPawn's class says. */
+	void WearModel();
 	void ApplyCharacterSkin();
-	/** Movement state (UE2 EPhysics) from the replicated position: see SimPhysics. */
-	uint8 DeriveSimPhysics(const FVector& VelocityUU) const;
-
 	const ArenaArt::FCharacterModel* Model = nullptr;
 	const ArenaArt::FCharacterModel* AppliedModel = nullptr;
 	int32 ModelPlayerId = 0;
@@ -133,8 +174,11 @@ protected:
 	FString CharSkin;
 	FString CharSkinPkg;
 	FString FaceSkin;
-	bool bCharacterKnown = false;
+	bool bCharacterKnown = false, bCharacterSettled = false;
+	void LookLike(const FString& CharacterName, int32 PlayerId);
 	bool bModelApplied = false;
+	/** What he did before he had a body to do it with. */
+	FName FirstAction;
 	/** Spawned before its PRI named the character: drawn only once the model and its skins are applied (or the
 	 *  stock pick after a second), never first as the bare body or a model without its skin. */
 	bool bAwaitModel = false;
@@ -142,40 +186,40 @@ protected:
 	const ArenaArt::FWeaponArt* WeaponArt = nullptr;
 	FString WeaponClassName;
 
-	// network movement (centimetres)
-	FVector NetLocation = FVector::ZeroVector;
-	FVector NetVelocity = FVector::ZeroVector;
-	double NetTime = 0.0;
+	/** Where he is and how he moves, between two words of the server and at each. */
+	FUE2NetSimulatedPawn Sim;
+	TArray<FNetWord, TInlineAllocator<2>> Words;
+	void Take(const FNetWord& Word);
+	/** What takes him along moves before he does. */
+	TWeakObjectPtr<AActor> Carrier;
+	void ShowWhereHeIs();
 	float NetYaw = 0.f;
+	int32 NetPitch = 0;
 	bool bHasNetPosition = false;
 	bool bNetStopped = false;
-	/** Physics as replicated: UE2 sends it to simulated pawns in the initial bunch only. */
-	uint8 NetPhysics = 1;
-	/**
-	 * Physics shown (extrapolation, animation): NetPhysics at first, then worked out from each PawnPosition, as the
-	 * UE2 client simulates its pawns itself. Without it a pawn first seen falling (every freshly spawned one) runs
-	 * in the falling pose until its channel closes.
-	 */
-	uint8 SimPhysics = 1;
 	uint8 ViewPitchByte = 0;
+	/** Where he looks, for who looks through his eyes (PlayerController.BlendRot); his body turns by itself (FArenaPawnAnim). */
 	float SmoothPitch = 0.f;
 	float SmoothYaw = 0.f;
 	bool bNetDead = false;
-	double DeadTime = 0.0;
+	int32 SecondChannel = 0;
 	float CollisionHalfHeight = 88.f;
+	float CollisionHalfWidth = 50.f;
 	TWeakObjectPtr<AActor> NetVehicle;
-	int32 NetSeat = 0;
-	/** PlayerController.bValidBehindCamera, OldCameraLoc, OldCameraRot: a dead player's camera that would come too near stays there. */
-	bool bEyeKnown = false;
-	FVector LastEye = FVector::ZeroVector;
-	FRotator LastLook = FRotator::ZeroRotator;
+	bool bNetHidden = false;
+	/** How his seat is turned; and where one saw him sit in the one that he has left in that frame. */
+	FRotator SeatRotation = FRotator::ZeroRotator;
+	FTransform SeatLeft;
+	uint64 SeatLeftIn = 0;
+	/** The ice about a frozen body (Freon). */
 	UPROPERTY() TObjectPtr<UMaterialInterface> IceOverlay;
 	bool bNetFrozen = false;
 	UPROPERTY() TArray<TObjectPtr<UMaterialInterface>> ScriptSkins;
 	bool bScriptSkinsApplied = false;
+	bool bScriptUnlit = false;
 	/** What was there before the ice (the team rim of a model without team skins), and the ice while it is on the body. */
 	TWeakObjectPtr<UMaterialInterface> RestOverlay, ShownIce;
-	/** Frozen: the mod puts the ice into the skins, here it is a layer on top of them. */
+	/** Frozen: where the mod's own code doesn't put the ice into the skins, it is a layer on top of them. */
 	void UpdateIce();
 };
 
@@ -422,6 +466,18 @@ public:
 	FString UE2Class = TEXT("Engine.Vehicle");
 	/** It moves by Karma (its class says PHYS_Karma; a stationary turret or a space fighter doesn't). */
 	bool bKarma = false;
+	/** A pawn that flies (its class says PHYS_Flying: Assault's space fighters): SetNetFlight. */
+	bool bFlies = false;
+	/**
+	 * A gun that stands by itself (ONSStationaryWeaponPawn). The gun is an actor of its own that stays as it was put up; the pawn behind it, of which one
+	 * sees nothing until it is all that is left, is turned like its gunner looks: TurnBody.
+	 */
+	bool bStands = false;
+	void TurnBody(const FRotator& Rotation);
+	/** How UE2 lights it, by its class; and the gun of one that stands, which isn't attached to it. */
+	FArenaActorLook Light, GunLight;
+	/** What one sees of it now. */
+	const FArenaActorLook& GetLight() const { return bStands && !bDestroyed ? GunLight : Light; }
 	/** Its script draws it (the turrets, sentinels and fighters of Assault: FUE2NetScriptHUD::DrawsClass), this is only where it is. */
 	bool bByScript = false;
 	/** ONSVehicle's behind-view camera (UE2 units): TPCamDistance, TPCamLookat (in the vehicle's frame), TPCamWorldOffset. */
@@ -442,10 +498,26 @@ public:
 	virtual FVector GetVelocity() const override { return NetVelocity; }
 	/** Vehicles without a rigid body state: Location / Velocity / Rotation. */
 	void SetNetLocation(const FVector& LocationUU, const FVector& VelocityUU, const FRotator& Rotation, bool bTeleport);
+	/** One that flies goes on as the server has told last, however long ago that was (FUE2NetSimulatedPawn). LocationUU null: it said nothing of its place. */
+	void SetNetFlight(const FVector* LocationUU, const FVector& VelocityUU, const FRotator& Rotation);
+	/** CollisionRadius, CollisionHeight (UE2 units). */
+	void SetNetSize(float RadiusUU, float HeightUU) { Sim.Half = FVector(RadiusUU, RadiusUU, HeightUU); }
+	/** Our player flies it himself: there it is (UE2 units), whatever the server has told last. Said in every frame. */
+	void SetOwnFlight(const FVector& LocationUU, const FVector& VelocityUU, const FRotator& Rotation);
 	/** Vehicle.bDriving (engine sound, thruster glow). */
 	void SetDriving(bool bInDriving) { bDriving = bInDriving; }
 	/** Shadow and headlights of the class. */
 	FArenaVehicleLook VehicleLook;
+	/** How it is driven, as its state tells (SCarState, CopterState ...): the rest of it is added in Tick. */
+	FArenaDrive Drive;
+	/** ONSWheeledCraft: how far its wheels turn at most (degrees) at a speed (UE2 units), and how fast. Unset: it has none that turn. */
+	TFunction<float(float Speed, float& OutTurnRate)> MaxSteering;
+	/** ServerSteering (-1 .. 1, to the left). */
+	float NetSteering = 0.f;
+	/** The code of its class runs in the server's script world here (FUE2NetScriptHUD::RunsClass), which asks for Drive. */
+	bool bRunsItself = false;
+	/** Our player drives it, and looks out of it or at it from behind: told in every frame. */
+	void SetWatched(bool bFromInside);
 	/** SCarState.ServerBrake > 0, ServerGear == 0. */
 	bool bBrakes = false, bReverses = false;
 	FArenaVehicleState GetState() const { return { bDriving, Team, bBrakes, bReverses }; }
@@ -463,6 +535,8 @@ public:
 	USceneComponent* GetBodyComponent() const { return GetChassisComponent(); }
 	/** Where a shot meets it on its way (0 .. 1). */
 	bool FindShot(const FVector& From, const FVector& To, const FVector& Extent, double& OutTime, FVector& OutNormal) const;
+	/** It is in the way of a player of that size (half of his box, cm), who gets so far. */
+	bool HoldsPlayer(const FVector& From, const FVector& To, const FVector& Half, double& OutWay, FVector& OutNormal) const;
 	USceneComponent* GetWeaponComponent(int32 Key) const;
 	/** The weapon's Actor.bHidden (a destroyed stationary turret hides its gun). */
 	void SetWeaponHidden(int32 Key, bool bInHidden);
@@ -496,6 +570,10 @@ public:
 	 * the vehicle. Null pawn: empty seat.
 	 */
 	void SetSeat(int32 Key, class AUE2NetPawn* Pawn, bool bShow, const FVector& DrivePosUU, const FRotator& DriveRot, int32 WeaponKey);
+	/** Where one of those who sit in it is, and how he is turned; and whether one sees him there. False: he doesn't sit in it. */
+	bool GetSeatOf(const class AUE2NetPawn& Pawn, FTransform& OutPlace, bool& bOutShown) const;
+	/** ONSWeapon.GunnerAttachmentBone: what of it carries the one who mans it. */
+	void SetGunnerBone(int32 Key, FName Bone);
 	/** A wheel of the class (UE2 SVehicleWheel: BoneName, WheelRadius in UU, SteerType 0 fixed / 1 steered / 2 inverted). */
 	struct FNetWheel
 	{
@@ -507,6 +585,8 @@ public:
 	void SetWheels(const TArray<FNetWheel>& InWheels);
 	/** bDestroyAppearance: only its wreck is left (DestroyedVehicleMesh). */
 	void ShowWreck();
+	/** Whether players are held by it here, not by something that its script has made. */
+	bool BlocksPlayers() const;
 	bool IsDestroyedAppearance() const { return bDestroyed; }
 	/** ONSVehicle.ClientVehicleExplosion: it (or its wreck) explodes; bGone: and nothing is left of it. */
 	void NetExplosion(bool bGone);
@@ -535,6 +615,7 @@ protected:
 		int32 YawBone = INDEX_NONE;
 		int32 PitchBone = INDEX_NONE;
 		FName FireBone;
+		FName GunnerBone;
 		float FireOffset = 0.f;
 		FVector Target = FVector::ZeroVector;
 		bool bHasTarget = false;
@@ -563,6 +644,7 @@ protected:
 		TWeakObjectPtr<class AUE2NetPawn> Pawn;
 		TWeakObjectPtr<USkeletalMeshComponent> Body;
 		int32 WeaponKey = 0;
+		/** Vehicle.DrivePos (units), DriveRot. */
 		FVector Pos = FVector::ZeroVector;
 		FRotator Rot = FRotator::ZeroRotator;
 		bool bShow = false;
@@ -593,7 +675,11 @@ protected:
 	/** Turns a gun towards its aim for one frame. */
 	void TurnGun(FGun& G, float DeltaSeconds) const;
 	void PoseGun(UPoseableMeshComponent* C, int32 YawBone, int32 PitchBone, float Yaw, float Pitch) const;
+	/** Bones of its body that the code of its class turns (SetBoneRotation). */
+	void TurnBones(const TMap<FName, FQuat>& Turns);
 	FVector GetMuzzle(const FGun& G, FVector& OutDir) const;
+	/** What one is fastened to there: the vehicle, or that bone of the gun he mans. */
+	USceneComponent* GetSeatParent(const FSeat& Seat, FName& OutBone) const;
 	void UpdateSeat(FSeat& Seat);
 	/** Look.Skins, then RedSkin / BlueSkin of the team on the first slot (ONSVehicle / ONSWeapon team skins). */
 	void ApplySkins(UMeshComponent* C, const UE2NetModWeapons::FLook& Look);
@@ -617,6 +703,7 @@ protected:
 	bool bBodyHidden = false;
 	/** What our player, who sits in it, does not see (SetSeenFromInside). */
 	bool bHiddenFromInside = false;
+	uint64 WatchedFrame = 0;
 	int32 SeatHiddenFromInside = 0;
 	void ShowBody();
 	FString Label;
@@ -629,6 +716,16 @@ protected:
 	FVector NetVelocity = FVector::ZeroVector;
 	double NetTime = 0.0;
 	bool bHasNet = false;
+	/** The frame in which SetOwnFlight said last where it is. */
+	uint64 FlownIn = 0;
+	/** One that flies, and what the server has said of it since it moved last. */
+	FUE2NetSimulatedPawn Sim;
+	struct FFlightWord
+	{
+		TOptional<FVector> Place;
+		FVector Velocity;
+	};
+	TArray<FFlightWord, TInlineAllocator<2>> FlightWords;
 	float WheelSpin = 0.f;
 	float LastYaw = 0.f;
 	float YawRate = 0.f;
@@ -636,7 +733,7 @@ protected:
 	bool bDestroyed = false;
 	/** Nothing is left of it. */
 	bool bGone = false;
-	void HideBody();
+	void HideBody(bool bKeepBoxes = false);
 	TArray<UPrimitiveComponent*, TInlineAllocator<4>> GetShotParts() const;
 	/** What glows on it (0) and its weapons. */
 	UPROPERTY(Transient) TMap<int32, FArenaOverlay> Glows;

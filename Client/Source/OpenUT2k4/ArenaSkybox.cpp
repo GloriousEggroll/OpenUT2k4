@@ -1,5 +1,6 @@
 #include "ArenaSkybox.h"
 #include "StaticMeshSceneProxy.h"
+#include "ArenaDecorations.h"
 #include "ArenaMovingMesh.h"
 #include "ArenaBakedLight.h"
 #include "ArenaEmitters.h"
@@ -118,6 +119,10 @@ const AArenaSkybox* AArenaSkybox::SkyOf(const UPrimitiveComponent& Comp)
 	{
 		return Mesh->Sky.Get();
 	}
+	if (const UArenaDecorationsComponent* Grown = Cast<UArenaDecorationsComponent>(&Comp))
+	{
+		return Grown->GetSky();
+	}
 	const UArenaMovingMeshComponent* Moving = Cast<UArenaMovingMeshComponent>(&Comp);
 	return Moving ? Moving->Sky.Get() : nullptr;
 }
@@ -227,6 +232,10 @@ void AArenaSkybox::AddSkyPrimitive(UPrimitiveComponent* Comp)
 		else if (UArenaMovingMeshComponent* Moving = Cast<UArenaMovingMeshComponent>(Comp))
 		{
 			Moving->Sky = this;
+		}
+		else if (UArenaDecorationsComponent* Grown = Cast<UArenaDecorationsComponent>(Comp))
+		{
+			Grown->SetSky(this);
 		}
 		else if (UArenaParticleComponent* Particles = Cast<UArenaParticleComponent>(Comp))
 		{

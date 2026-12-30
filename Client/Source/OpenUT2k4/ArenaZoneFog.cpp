@@ -63,6 +63,9 @@ void UArenaZoneFogSubsystem::SetLevelFog(const TSharedPtr<FJsonObject>& Props)
 	Props->TryGetNumberField(TEXT("DistanceFogEnd"), End);
 	LevelFogStart = float(Start * ArenaUE2World::Scale);
 	LevelFogEnd = float(End * ArenaUE2World::Scale);
+	double Blend = 1.0;
+	Props->TryGetNumberField(TEXT("DistanceFogBlendTime"), Blend);
+	LevelFogBlendTime = float(Blend);
 	const TSharedPtr<FJsonObject>* Color = nullptr;
 	if (Props->TryGetObjectField(TEXT("DistanceFogColor"), Color) && Color && Color->IsValid())
 	{
@@ -186,15 +189,40 @@ void UArenaZoneFogSubsystem::Tick(float DeltaTime)
 	C->SetSkyAtmosphereAmbientContributionColorScale(FMath::Lerp(BaseSkyAmbient, FLinearColor::Black, W));
 }
 
+UArenaZoneFogSubsystem::FUE2Fog UArenaZoneFogSubsystem::FUE2Fog::Between(const FUE2Fog& From, const FUE2Fog& To, float Share)
+{
+	const bool bFrom = From.Color.A > 0.f, bTo = To.Color.A > 0.f;
+	if (Share >= 1.f || (!bFrom && !bTo))
+	{
+		return To;
+	}
+	// clear air is fog that begins and ends far away, in the colour of the other side
+	constexpr float Far = 65536.f * ArenaUE2World::Scale;
+	FUE2Fog Fog;
+	Fog.Color = !bFrom ? To.Color : !bTo ? From.Color : FMath::Lerp(From.Color, To.Color, Share);
+	Fog.Start = FMath::Lerp(bFrom ? From.Start : Far, bTo ? To.Start : Far, Share);
+	Fog.End = FMath::Lerp(bFrom ? From.End : Far, bTo ? To.End : Far, Share);
+	return Fog;
+}
+
+/**
+ * How UT2004 changes its fog (measured with strongly coloured zones): from the zone the view comes into on, colour,
+ * start and end move in a straight line to that zone's within its DistanceFogBlendTime. They start from the last zone
+ * whose fog was reached in full, so who goes on to a third zone before that sees the first one's again, and who goes
+ * back has it at once. A volume's own fog (water, lava) is there and gone at once, the zones' change waits meanwhile.
+ */
 void UArenaZoneFogSubsystem::TickBaked(UArenaBakedLightSubsystem& Baked, float DeltaTime)
 {
-	constexpr float FogBlendTime = 1.f;
 	UWorld* World = GetWorld();
 	const UArenaWorldZoneSubsystem* Zones = UArenaWorldZoneSubsystem::Get(World);
 	const APlayerController* PC = World->GetFirstPlayerController();
 	if (!Zones || !PC || !PC->PlayerCameraManager)
 	{
 		return;
+	}
+	if (!bBakedStarted && PC->PlayerCameraManager->GetCameraCacheTime() <= 0.f)
+	{
+		return; // (the camera has no place yet: the first one counts as reached)
 	}
 	const auto MakeFog = [](bool bOn, const FColor& Color, float Start, float End)
 	{
@@ -222,41 +250,47 @@ void UArenaZoneFogSubsystem::TickBaked(UArenaBakedLightSubsystem& Baked, float D
 	}
 	const FVector Camera = PC->PlayerCameraManager->GetCameraLocation();
 	const AArenaPhysicsVolume* Volume = Zones->GetPhysicsVolumeAt(Camera);
-	const AArenaZoneInfo* Zone = Zones->GetZoneAt(Camera);
-	const FUE2Fog Goal = Volume && Volume->bDistanceFog ? MakeFog(true, Volume->DistanceFogColor, Volume->DistanceFogStart, Volume->DistanceFogEnd)
-		: Zone ? MakeFog(Zone->bDistanceFog, Zone->DistanceFogColor, Zone->DistanceFogStart, Zone->DistanceFogEnd)
-		: MakeFog(bLevelFog, LevelFogColor, LevelFogStart, LevelFogEnd);
-	if (!bBakedStarted || Goal.Color != BakedGoal.Color || Goal.Start != BakedGoal.Start || Goal.End != BakedGoal.End)
+	FUE2Fog Fog;
+	if (Volume && Volume->bDistanceFog)
 	{
-#if !UE_BUILD_SHIPPING
-		static const bool bReport = FParse::Param(FCommandLine::Get(), TEXT("ZoneFogReport"));
-		if (bReport)
-		{
-			UE_LOG(LogOpenUT2k4, Log, TEXT("ZoneFog: camera %s in zone %d (%s): colour %s, %.0f to %.0f cm"), *Camera.ToCompactString(), Zones->GetZoneNumberAt(Camera),
-				Volume && Volume->bDistanceFog ? *Volume->GetName() : Zone ? *Zone->UE2Name : TEXT("level"), *Goal.Color.ToString(), Goal.Start, Goal.End);
-		}
-#endif
-		BakedFrom = BakedFog;
-		BakedGoal = Goal;
-		BakedBlend = bBakedStarted ? 0.f : 1.f;
-	}
-	else if (BakedBlend >= 1.f)
-	{
-		return;
-	}
-	bBakedStarted = true;
-	BakedBlend = FMath::Min(1.f, BakedBlend + DeltaTime / FogBlendTime);
-	if (BakedGoal.Color.A > 0.f && BakedFrom.Color.A > 0.f)
-	{
-		BakedFog.Color = FMath::Lerp(BakedFrom.Color, BakedGoal.Color, BakedBlend);
-		BakedFog.Start = FMath::Lerp(BakedFrom.Start, BakedGoal.Start, BakedBlend);
-		BakedFog.End = FMath::Lerp(BakedFrom.End, BakedGoal.End, BakedBlend);
+		Fog = MakeFog(true, Volume->DistanceFogColor, Volume->DistanceFogStart, Volume->DistanceFogEnd);
 	}
 	else
 	{
-		// from or to clear air
-		BakedFog = BakedGoal.Color.A > 0.f ? BakedGoal : BakedFrom;
-		BakedFog.Color.A = FMath::Lerp(BakedFrom.Color.A, BakedGoal.Color.A, BakedBlend);
+		const AArenaZoneInfo* Zone = Zones->GetZoneAt(Camera); // (none: the LevelInfo's)
+		if (!bBakedStarted || BakedZone != Zone)
+		{
+			BakedZone = Zone;
+			BakedClock = 0.f;
+			BakedGoal = Zone ? MakeFog(Zone->bDistanceFog, Zone->DistanceFogColor, Zone->DistanceFogStart, Zone->DistanceFogEnd)
+				: MakeFog(bLevelFog, LevelFogColor, LevelFogStart, LevelFogEnd);
+			BakedReached = bBakedStarted ? BakedReached : BakedGoal;
+			bBakedStarted = true;
+#if !UE_BUILD_SHIPPING
+			static const bool bReport = FParse::Param(FCommandLine::Get(), TEXT("ZoneFogReport"));
+			if (bReport)
+			{
+				UE_LOG(LogOpenUT2k4, Log, TEXT("ZoneFog: camera %s in zone %d (%s): colour %s, %.0f to %.0f cm, in %.1f s"), *Camera.ToCompactString(), Zones->GetZoneNumberAt(Camera),
+					Zone ? *Zone->UE2Name : TEXT("level"), *BakedGoal.Color.ToString(), BakedGoal.Start, BakedGoal.End, Zone ? Zone->DistanceFogBlendTime : LevelFogBlendTime);
+			}
+#endif
+		}
+		else
+		{
+			BakedClock += DeltaTime;
+		}
+		const float Time = Zone ? Zone->DistanceFogBlendTime : LevelFogBlendTime;
+		const float Share = BakedClock < Time ? BakedClock / Time : 1.f;
+		Fog = FUE2Fog::Between(BakedReached, BakedGoal, Share);
+		if (Share >= 1.f)
+		{
+			BakedReached = BakedGoal;
+		}
 	}
-	Baked.SetFog(false, BakedFog.Color, BakedFog.Start, BakedFog.End);
+	if (!bBakedShown || !(Fog == BakedFog))
+	{
+		bBakedShown = true;
+		BakedFog = Fog;
+		Baked.SetFog(false, Fog.Color, Fog.Start, Fog.End);
+	}
 }

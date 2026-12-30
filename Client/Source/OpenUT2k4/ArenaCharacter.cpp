@@ -10,22 +10,32 @@
 #include "ArenaAssets.h"
 #include "ArenaWeapon.h"
 #include "ArenaWeaponHand.h"
+#include "ArenaWeaponPrefs.h"
 #include "ArenaFlag.h"
 #include "ArenaCarryable.h"
 #include "ArenaGameMode.h"
 #include "ArenaGameRules.h"
 #include "ArenaGameState.h"
+#include "ArenaLocalMessages.h"
+#include "ArenaMessages.h"
+#include "ArenaPlaceView.h"
 #include "ArenaPlayerState.h"
 #include "ArenaPlayerController.h"
 #include "ArenaBotController.h"
 #include "ArenaArt.h"
 #include "ArenaCharacterAnim.h"
 #include "ArenaCharacterMovement.h"
+#include "ArenaEmitters.h"
 #include "ArenaFX.h"
+#include "ArenaPawnAnim.h"
 #include "ArenaRagdoll.h"
 #include "ArenaScriptEffects.h"
+#include "ArenaScriptHUD.h"
 #include "ArenaTranslocator.h"
+#include "ArenaUE2World.h"
+#include "ArenaWeaponEffects.h"
 #include "ArenaWeapons.h"
+#include "ArenaWorldZones.h"
 #include "Camera/CameraComponent.h"
 #include "Camera/CameraTypes.h"
 #include "Engine/SkeletalMesh.h"
@@ -41,13 +51,13 @@
 #include "GameFramework/WorldSettings.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "Engine/DamageEvents.h"
 #include "TimerManager.h"
+#include "UScript/UScriptCore.h"
 
 namespace ArenaCharacterArt
 {
-	/** The player models stand with their feet this far below the mesh origin (bind pose, ~183 cm tall, facing +X). */
-	static constexpr float ModelFeetZ = -75.5f;
 	/** xPawn.ShieldHitMat: what glows on a body while armour or the spawn protection takes hits. */
 	static const TCHAR* const ShieldGlow = TEXT("XGameShaders.PlayerShaders.PlayerShieldSh");
 	/** Deaths below this health gib instead of ragdolling / playing the death animation. */
@@ -103,7 +113,7 @@ AArenaCharacter::AArenaCharacter(const FObjectInitializer& ObjectInitializer)
 	// Player model (optional art, see SetupSkeletalBody). ACharacter keeps the mesh at this offset when crouching.
 	GetMesh()->SetVisibility(false);
 	GetMesh()->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-	GetMesh()->SetRelativeLocation(FVector(0.f, 0.f, -ArenaTuning::CapsuleHalfHeight - ArenaCharacterArt::ModelFeetZ));
+	GetMesh()->SetRelativeLocation(FVector(0.0, 0.0, GetBodyOffset(ArenaTuning::CapsuleHalfHeight) + EvenRise));
 	GetMesh()->SetRelativeRotation(FRotator::ZeroRotator);
 
 	Camera = CreateDefaultSubobject<UCameraComponent>(TEXT("Camera"));
@@ -160,7 +170,7 @@ void AArenaCharacter::PossessedBy(AController* NewController)
 			ShowDeparture(GetActorLocation());
 		}
 	}
-	if (Weapons.Num() == 0)
+	if (Weapons.Num() == 0 && ArmsItself())
 	{
 		GiveDefaultInventory();
 	}
@@ -190,6 +200,7 @@ void AArenaCharacter::EndPlay(const EEndPlayReason::Type EndPlayReason)
 		CarriedObject = nullptr;
 	}
 	ClearInventory();
+	SetHum();
 	Super::EndPlay(EndPlayReason);
 }
 
@@ -325,15 +336,29 @@ void AArenaCharacter::Tick(float DeltaSeconds)
 	Super::Tick(DeltaSeconds);
 
 	TickArtDebug(DeltaSeconds);
+	UpdateRise();
 	TickViewUE2(DeltaSeconds);
 	UpdateOverlay();
+	if (!bDead && GetWeaponInHands() != ShownWeapon.Get())
+	{
+		UpdateThirdPersonWeapon();
+		if (UArenaScriptEffects* Effects = BodyAnim && ShownWeapon.IsValid() ? UArenaScriptEffects::Get(this) : nullptr)
+		{
+			Effects->RunPawn(*this, TEXT("SetAnimAction"), [](FUSParms& Parms) { Parms.Name(TEXT("Weapon_Switch")); });
+		}
+	}
+	if (bShootsOn && !(CurrentWeapon && (CurrentWeapon->IsFiring(0) || CurrentWeapon->IsFiring(1))))
+	{
+		StopShooting();
+	}
+	if (!bTurnedOff && BodyAnim)
+	{
+		BodyAnim->Tick(*this, DeltaSeconds);
+	}
 
 	if (bDead)
 	{
-		if (GetMesh())
-		{
-			ArenaRagdoll::Fall(*GetMesh());
-		}
+		TickDead(DeltaSeconds);
 		return;
 	}
 
@@ -487,7 +512,8 @@ bool AArenaCharacter::GiveShield(float Amount, float MaxAmount)
 void AArenaCharacter::AwardAdrenaline(float Amount)
 {
 	// Controller.AwardAdrenaline: Adrenaline = clamp(Adrenaline + Amount, 0, AdrenalineMax), also during a combo
-	if (bDead)
+	const AArenaGameMode* const Mode = GetWorld()->GetAuthGameMode<AArenaGameMode>();
+	if (bDead || (Mode && Mode->GetRules() && !Mode->GetRules()->HasAdrenaline()))
 	{
 		return;
 	}
@@ -497,6 +523,26 @@ void AArenaCharacter::AwardAdrenaline(float Amount)
 		return;
 	}
 	GiveAdrenaline(Amount);
+}
+
+void AArenaCharacter::AwardAdrenaline(const AController* To, float Amount)
+{
+	AArenaCharacter* Body = To ? Cast<AArenaCharacter>(To->GetPawn()) : nullptr;
+	if (To && !Body)
+	{
+		for (TActorIterator<AArenaCharacter> It(To->GetWorld()); It && !Body; ++It)
+		{
+			Body = It->RemoteController.Get() == To ? *It : nullptr;
+		}
+	}
+	if (Body && !Body->bDead)
+	{
+		Body->AwardAdrenaline(Amount);
+	}
+	else if (AArenaPlayerState* const Info = To ? To->GetPlayerState<AArenaPlayerState>() : nullptr)
+	{
+		Info->KeptAdrenaline = FMath::Clamp(Info->KeptAdrenaline + Amount, 0.f, ArenaTuning::MaxAdrenaline);
+	}
 }
 
 bool AArenaCharacter::GiveAdrenaline(float Amount)
@@ -513,6 +559,9 @@ bool AArenaCharacter::GiveAdrenaline(float Amount)
 		{
 			PC->AddCenterMessage(TEXT("Adrenaline full - combo ready"), FLinearColor(0.4f, 1.f, 0.3f), 2.f);
 		}
+		// (UnrealPlayer.AwardAdrenaline)
+		using ArenaMessages::FValue;
+		ArenaMessages::Call(GetWorld(), ArenaMessages::FTo::One(GetController()), TEXT("ClientDelayedAnnouncementNamed"), { FValue::Name(TEXT("Adrenalin")), FValue::Byte(15) });
 	}
 	return true;
 }
@@ -521,6 +570,11 @@ void AArenaCharacter::GiveDoubleDamage(float Duration)
 {
 	// xPawn.EnableUDamage: UDamageTime = max(UDamageTime, now + 30) (a second pack restarts it, doesn't add)
 	DoubleDamageEndTime = FMath::Max(DoubleDamageEndTime, GetWorld()->GetTimeSeconds() + Duration);
+}
+
+void AArenaCharacter::SetDoubleDamage(float Seconds)
+{
+	DoubleDamageEndTime = GetWorld()->GetTimeSeconds() + Seconds;
 }
 
 bool AArenaCharacter::HasDoubleDamage() const
@@ -541,7 +595,12 @@ float AArenaCharacter::GetDamageScale() const
 float AArenaCharacter::GetRefireScale() const
 {
 	// WeaponFire.StartBerserk: FireRate x 0.75
-	return ActiveCombo == EArenaCombo::Berserk ? 0.75f : 1.f;
+	return SuperBerserk > 1.f ? 1.f / SuperBerserk : IsBerserk() ? 0.75f : 1.f;
+}
+
+bool AArenaCharacter::IsBerserk() const
+{
+	return SuperBerserk <= 1.f && (ArenaUE2World::IsUE2NetWorld(GetWorld()) ? bNetBerserk : ActiveCombo == EArenaCombo::Berserk);
 }
 
 void AArenaCharacter::ShowArrival(bool bStarts)
@@ -557,6 +616,16 @@ void AArenaCharacter::ShowArrival(bool bStarts)
 		AArenaTransEffect::Spawn(GetWorld(), Effect.Location, GetTeam(), false);
 		ArenaAssets::PlaySoundAt(this, TEXT("S_Respawn"), GetActorLocation(), 0.6f);
 	}
+}
+
+void AArenaCharacter::ThrowOut()
+{
+	constexpr float EjectMomentum = 1000.f * float(ArenaUE2World::Scale);
+	const float Way = FMath::FRandRange(0.f, UE_TWO_PI);
+	LaunchCharacter(FVector(0.2f * FMath::Cos(Way), 0.2f * FMath::Sin(Way), 1.f) * EjectMomentum, true, true);
+	SpawnTime = GetWorld()->GetTimeSeconds();
+	bFiredSinceSpawn = false;
+	ShowArrival(false);
 }
 
 void AArenaCharacter::ShowDeparture(const FVector& Before)
@@ -642,11 +711,12 @@ bool AArenaCharacter::GiveWeapon(TSubclassOf<AArenaWeapon> WeaponClass)
 		PendingAmmo.Remove(WeaponClass.Get());
 	}
 
-	Weapons.Sort([](const AArenaWeapon& A, const AArenaWeapon& B) { return A.Slot < B.Slot; });
+	// (Pawn.AddInventory: of those in the same group the better one comes first)
+	Weapons.StableSort([this](const AArenaWeapon& A, const AArenaWeapon& B) { return A.Slot != B.Slot ? A.Slot < B.Slot : RateWeapon(A) > RateWeapon(B); });
 
 	// Auto-switch to a better weapon unless we're holding fire
 	const bool bHoldingFire = CurrentWeapon && (CurrentWeapon->IsFiring(0) || CurrentWeapon->IsFiring(1));
-	if (!CurrentWeapon || (!bHoldingFire && NewWeapon->Priority > CurrentWeapon->Priority))
+	if (!CurrentWeapon || (!bHoldingFire && RateWeapon(*NewWeapon) > RateWeapon(*CurrentWeapon)))
 	{
 		SwitchToWeapon(NewWeapon);
 	}
@@ -667,7 +737,7 @@ bool AArenaCharacter::GiveAmmo(TSubclassOf<AArenaWeapon> WeaponClass, int32 Amou
 		}
 		const bool bWasEmpty = !Existing->HasAmmo();
 		Existing->AddAmmo(Amount);
-		if (bWasEmpty && CurrentWeapon && Existing->Priority > CurrentWeapon->Priority)
+		if (bWasEmpty && CurrentWeapon && RateWeapon(*Existing) > RateWeapon(*CurrentWeapon))
 		{
 			SwitchToWeapon(Existing);
 		}
@@ -695,13 +765,18 @@ void AArenaCharacter::SwitchToWeapon(AArenaWeapon* Weapon)
 	{
 		PutDown = CurrentWeapon->GetTimeToPutDown();
 		CurrentWeapon->Unequip();
-		++AnimEvents.SwitchCount;
 	}
 	CurrentWeapon = Weapon;
 	// UE2: the old weapon's PutDownTime, then the new one's BringUpTime before it can fire
 	CurrentWeapon->EquipDelay = PutDown;
 	CurrentWeapon->Equip();
-	UpdateThirdPersonWeapon();
+	for (uint8 Button = 0; Button < 2; ++Button)
+	{
+		if (bFireButton[Button])
+		{
+			StartFire(GetFireMode(Button)); // (as soon as it is up)
+		}
+	}
 	if (IsPlayerControlled() && !CurrentWeapon->HasSelectSound())
 	{
 		ArenaAssets::PlaySoundAt(this, TEXT("S_WeaponSwitch"), GetActorLocation(), 0.5f);
@@ -782,7 +857,7 @@ void AArenaCharacter::SwitchToBestWeapon()
 	AArenaWeapon* Best = nullptr;
 	for (AArenaWeapon* W : Weapons)
 	{
-		if (W && W->HasAmmo() && (!Best || W->Priority > Best->Priority))
+		if (W && W->HasAmmo() && (!Best || RateWeapon(*W) > RateWeapon(*Best)))
 		{
 			Best = W;
 		}
@@ -834,6 +909,40 @@ void AArenaCharacter::StopFire(uint8 Mode)
 	{
 		CurrentWeapon->StopFire(Mode);
 	}
+}
+
+void AArenaCharacter::UnPossessed()
+{
+	// (whoever leaves for a vehicle lets go of the buttons)
+	bFireButton[0] = bFireButton[1] = false;
+	Super::UnPossessed();
+}
+
+uint8 AArenaCharacter::GetFireMode(uint8 Button) const
+{
+	return CurrentWeapon && ArenaWeaponPrefs::SwapsFire(ArenaWeaponHand::UE2WeaponClass(CurrentWeapon->GetClass())) ? 1 - Button : Button;
+}
+
+void AArenaCharacter::PressFire(uint8 Button)
+{
+	bFireButton[Button] = true;
+	StartFire(GetFireMode(Button));
+}
+
+void AArenaCharacter::ReleaseFire(uint8 Button)
+{
+	bFireButton[Button] = false;
+	StopFire(GetFireMode(Button));
+	if (!bFireButton[1 - Button])
+	{
+		StopFire(1 - GetFireMode(Button)); // (swapped since it was pressed)
+	}
+}
+
+float AArenaCharacter::RateWeapon(const AArenaWeapon& Weapon) const
+{
+	const int32 Chosen = IsPlayerControlled() ? ArenaWeaponPrefs::GetPriority(ArenaWeaponHand::UE2WeaponClass(Weapon.GetClass())) : -1;
+	return Chosen >= 0 ? float(Chosen) : Weapon.Priority;
 }
 
 void AArenaCharacter::ClearInventory()
@@ -1173,7 +1282,14 @@ bool AArenaCharacter::DoDoubleJumpUE2()
 	++JumpCurrentCount;
 	RecordTakeoff();
 	++MoveRecord.DoubleJumps;
-	ArenaAssets::PlaySoundAt(this, TEXT("S_Jump"), GetActorLocation(), 0.35f, 1.15f);
+	if (!StepInputOverride) // (what has been seen and heard already is only calculated once more)
+	{
+		if (UArenaScriptEffects* Effects = UArenaScriptEffects::Get(this))
+		{
+			Effects->RunPawn(*this, TEXT("PlayDoubleJump"));
+		}
+		Cry(uint8(UArenaScriptEffects::ECry::DoubleJump), TEXT("S_Jump"));
+	}
 	return true;
 }
 
@@ -1201,7 +1317,10 @@ bool AArenaCharacter::DoJumpUE2(bool bUpdating)
 		JumpCurrentCount = 1;
 		RecordTakeoff();
 		++MoveRecord.Jumps;
-		ArenaAssets::PlaySoundAt(this, TEXT("S_Jump"), GetActorLocation(), 0.3f, 1.f);
+		if (!bUpdating)
+		{
+			Cry(uint8(UArenaScriptEffects::ECry::Jump), TEXT("S_Jump"));
+		}
 		return true;
 	}
 	return false;
@@ -1326,9 +1445,14 @@ bool AArenaCharacter::PerformDodgeUE2(const FVector& Dir, const FVector& Cross, 
 	++(bWallDodge ? MoveRecord.WallDodges : MoveRecord.Dodges);
 
 	LastDodgeTime = GetWorld()->GetTimeSeconds();
-	++AnimEvents.DodgeCount;
-	AnimEvents.DodgeDir = Dir;
-	ArenaAssets::PlaySoundAt(this, TEXT("S_Dodge"), GetActorLocation(), 0.7f);
+	if (!StepInputOverride)
+	{
+		if (bWallDodge && BodyAnim)
+		{
+			BodyAnim->DodgeOff(*this, Dir);
+		}
+		Cry(uint8(UArenaScriptEffects::ECry::Dodge), TEXT("S_Dodge"));
+	}
 	return true;
 }
 
@@ -1395,7 +1519,7 @@ FVector AArenaCharacter::TakeMomentumUE2(const FVector& Momentum, bool bSelf)
 	{
 		return FVector::ZeroVector;
 	}
-	FVector Push = Momentum;
+	FVector Push = Momentum * (100.f / FMath::Max(GetUE2Mass(), 1.f));
 	const UCharacterMovementComponent* CM = GetCharacterMovement();
 	if (CM && CM->IsMovingOnGround())
 	{
@@ -1417,6 +1541,7 @@ void AArenaCharacter::Landed(const FHitResult& Hit)
 
 	// Pawn.Landed
 	TakeFallingDamageUE2();
+	LastDamager = nullptr;
 	// xPawn.Landed
 	MultiJumpRemaining = GetMaxMultiJump();
 	// Pawn.Landed: landing faster than 200 UU/s dips the view (PlayerController.bLandingShake)
@@ -1425,9 +1550,9 @@ void AArenaCharacter::Landed(const FHitResult& Hit)
 		bViewJustLanded = true;
 	}
 	ViewOldZ = GetActorLocation().Z;
-	if (ImpactSpeed > 600.f)
+	if (!bDead && !IsHidden() && !StepInputOverride)
 	{
-		ArenaAssets::PlaySoundAt(this, TEXT("S_Land"), GetActorLocation(), FMath::Clamp(ImpactSpeed / 2000.f, 0.3f, 1.f));
+		Cry(uint8(UArenaScriptEffects::ECry::Land), TEXT("S_Land"), FMath::Min(1.f, 0.3f * ImpactSpeed / FMath::Max(CM->JumpZVelocity, 1.f)));
 	}
 	// UnrealPlayer.PlayerWalking.NotifyLanded: landing from a dodge stops you (10% of the speed is kept) and the
 	// next dodge waits for the double-click timer.
@@ -1474,7 +1599,7 @@ void AArenaCharacter::TickViewUE2(float DeltaSeconds)
 		return;
 	}
 	const UCharacterMovementComponent* CM = GetCharacterMovement();
-	const float Z = GetActorLocation().Z;
+	const float Z = GetActorLocation().Z + Rise;
 	if (!bViewInit)
 	{
 		bViewInit = true;
@@ -1484,7 +1609,7 @@ void AArenaCharacter::TickViewUE2(float DeltaSeconds)
 	if (!IsPlayerControlled() || bDead || !CM)
 	{
 		ViewOldZ = Z;
-		Camera->SetRelativeLocation(FVector(0.f, 0.f, ViewEyeHeight));
+		Camera->SetRelativeLocation(FVector(0.0, 0.0, ViewEyeHeight + Rise));
 		return;
 	}
 	const float Dt = FMath::Max(DeltaSeconds, 0.f);
@@ -1500,7 +1625,15 @@ void AArenaCharacter::TickViewUE2(float DeltaSeconds)
 	else if (CM->IsMovingOnGround())
 	{
 		const float Speed2D = CM->Velocity.Size();
+		const float Before = ViewBobTime;
 		ViewBobTime += Speed2D < 20.f ? 0.2f * Dt : Dt * (0.3f + 0.7f * Speed2D / FMath::Max(1.f, CM->MaxWalkSpeed));
+		// UnrealPawn.CheckBob: twice in a turn of the bob he hears himself step
+		const auto Steps = [](float Time) { return int32(0.5f * UE_PI + 9.f * Time / UE_PI); };
+		UArenaScriptEffects* Effects = Speed2D >= 20.f && Steps(Before) != Steps(ViewBobTime) ? UArenaScriptEffects::Get(this) : nullptr;
+		if (Effects && !bIsCrouched && !GetArenaMovement()->bUE2Walking && IsViewedInFirstPerson())
+		{
+			Effects->Step(*this);
+		}
 		ViewWalkBob = Y * ArenaTuning::ViewBob * Speed2D * FMath::Sin(8.f * ViewBobTime);
 		ViewAppliedBob *= 1.f - FMath::Min(1.f, 16.f * Dt);
 		ViewWalkBob.Z = ViewAppliedBob;
@@ -1570,7 +1703,7 @@ void AArenaCharacter::TickViewUE2(float DeltaSeconds)
 	ViewOldZ = Z;
 
 	// Pawn.EyePosition = EyeHeight + WalkBob (the camera follows the pawn's yaw: Y is its local right)
-	Camera->SetRelativeLocation(FVector(0.f, FVector::DotProduct(ViewWalkBob, Y), ViewEyeHeight + ViewWalkBob.Z));
+	Camera->SetRelativeLocation(FVector(0.0, FVector::DotProduct(ViewWalkBob, Y), ViewEyeHeight + ViewWalkBob.Z + Rise));
 }
 
 void AArenaCharacter::PlaceGun(const FRotator& View, const FVector& Shake)
@@ -1612,7 +1745,18 @@ void AArenaCharacter::ActivateCombo(EArenaCombo Combo)
 	{
 		ComboEndTime = GetWorld()->GetTimeSeconds() + GetComboDuration(Combo);
 		UArenaMatchStats::RecordCombo(GetWorld(), GetController());
-		ArenaAssets::PlaySoundAt(this, TEXT("S_Combo"), GetActorLocation());
+		// xPlayer.ServerDoCombo, Combo.PostBeginPlay
+		static const TCHAR* const Classes[] = { nullptr, TEXT("XGame.ComboSpeed"), TEXT("XGame.ComboDefensive"), TEXT("XGame.ComboInvis"), TEXT("XGame.ComboBerserk") };
+		const TCHAR* const Class = Classes[static_cast<int32>(Combo)];
+		ArenaMessages::Send(GetWorld(), TEXT("XGame.ComboMessage"), 0, nullptr, nullptr, ArenaMessages::FValue::Asset(Class), ArenaMessages::FTo::One(GetController()));
+		if (USoundBase* const Sound = ArenaRuntimeContent::LoadSoundByObjectPath(ArenaSP::GetStockValue(Class, TEXT("ActivateSound"))))
+		{
+			ArenaSounds::Play(GetWorld(), Sound, GetActorLocation(), 2.f * ArenaSounds::DefaultVolume);
+		}
+		else
+		{
+			ArenaAssets::PlaySoundAt(this, TEXT("S_Combo"), GetActorLocation());
+		}
 		if (AArenaPlayerController* PC = Cast<AArenaPlayerController>(GetController()))
 		{
 			static const TCHAR* Names[] = { TEXT(""), TEXT("Speed"), TEXT("Booster"), TEXT("Invisible"), TEXT("Berserk") };
@@ -1657,9 +1801,19 @@ void AArenaCharacter::UpdateMovementForCombo()
 
 FVector AArenaCharacter::GetHeadLocation() const
 {
-	const float HalfHeight = GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
-	// a scaled head's centre moves up with it (Pawn.IsHeadShot: HeadHeight 6 UU x HeadScale above the bone)
-	return GetActorLocation() + FVector(0.f, 0.f, HalfHeight * 0.82f + 12.f * (HeadScale - 1.f));
+	constexpr double HeadHeight = 6.0 * ArenaUE2World::Scale;
+	const USkeletalMeshComponent* const Body = bSkeletalBody ? GetMesh() : nullptr;
+	const FName Bone = Body ? ArenaRuntimeSkeletal::FindBone(*Body, FName(TEXT("Bip01 Head"))) : NAME_None;
+	if (Bone.IsNone())
+	{
+		return GetPlace() + FVector(0.0, 0.0, 0.7 * GetHalfHeight() + HeadHeight * (HeadScale - 1.f));
+	}
+	if (!Body->WasRecentlyRendered(0.1f))
+	{
+		TakePose();
+	}
+	const FTransform Head = Body->GetSocketTransform(Bone);
+	return Head.GetLocation() + Head.GetUnitAxis(EAxis::X) * HeadHeight * HeadScale;
 }
 
 bool AArenaCharacter::CheckShieldReflect(const FVector& HitLocation, FVector& OutRefNormal, int32 AmmoDrain)
@@ -1672,8 +1826,7 @@ bool AArenaCharacter::IsHeadshotUE2(const FVector& HitLocation, const FVector& R
 {
 	// Pawn.IsHeadShot: distance from the head centre to the segment HitLocation + Ray x 2 x (CollisionHeight +
 	// CollisionRadius), compared with HeadRadius 9 UU (18 cm)
-	float Radius = 0.f, HalfHeight = 0.f;
-	GetCapsuleComponent()->GetScaledCapsuleSize(Radius, HalfHeight);
+	const float Radius = GetHalfWidth(), HalfHeight = GetHalfHeight();
 	const FVector Head = GetHeadLocation();
 	const FVector M = RayDir.GetSafeNormal() * (2.f * HalfHeight + 2.f * Radius);
 	FVector Diff = Head - HitLocation;
@@ -1683,13 +1836,7 @@ bool AArenaCharacter::IsHeadshotUE2(const FVector& HitLocation, const FVector& R
 		const float DotMM = FVector::DotProduct(M, M);
 		Diff -= (T < DotMM ? T / DotMM : 1.f) * M;
 	}
-	return Diff.Size() < 18.f * HeadScale;
-}
-
-bool AArenaCharacter::IsHeadshot(const FVector& HitLocation) const
-{
-	const float HalfHeight = GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
-	return HitLocation.Z > GetActorLocation().Z + HalfHeight * 0.62f;
+	return Diff.Size() < GetHeadRadius() * HeadScale;
 }
 
 float AArenaCharacter::TakeDamage(float DamageAmount, FDamageEvent const& DamageEvent, AController* EventInstigator, AActor* DamageCauser)
@@ -1711,21 +1858,24 @@ float AArenaCharacter::ReceiveArenaDamage(float Damage, AController* InstigatorC
 	// UE2 Pawn.TakeDamage: the current weapon adjusts the damage first (ShieldGun alt fire)
 	FVector Momentum = Info.Momentum;
 	const bool bFell = Info.WeaponName == TEXT("Fell");
-	const bool bWorldDamage = bFell || Info.WeaponName == TEXT("Drowned") || (!InstigatorController && !DamageCauser);
+	// What armour doesn't stop (drowning, the Redeemer, ion cannons ...) and what hits no particular place says the kind of damage
+	const FString Type = ArenaDamage::GetDamageType(DamageCauser, Info);
+	const auto Is = [&Type](const TCHAR* Flag) { return !ArenaSP::GetStockValue(Type, Flag).Equals(TEXT("False"), ESearchCase::IgnoreCase); };
+	const bool bArmorStops = Info.WeaponName != TEXT("Drowned") && Is(TEXT("bArmorStops"));
 	// ShieldGun.AdjustPlayerDamage skips damage armour doesn't stop (except falls) and the owner's own shield blast
 	const bool bOwnShieldBlast = bSelfDamage && DamageCauser == CurrentWeapon;
-	if (CurrentWeapon && (bFell || !bWorldDamage) && !bOwnShieldBlast)
+	if (CurrentWeapon && (bFell || (bArmorStops && Is(TEXT("bLocationalHit")))) && !bOwnShieldBlast)
 	{
 		Damage = CurrentWeapon->AdjustPlayerDamage(Damage, InstigatorController, Info.HitLocation, Momentum, bFell);
-	}
-	// UnrealGame.DeathMatch.ReduceDamage: offline, a human player's self damage is halved at skill (difficulty) 3 and below.
-	if (bSelfDamage && GM && IsPlayerControlled() && GM->GetBotSkill() <= 3 && GetNetMode() == NM_Standalone)
-	{
-		Damage = FMath::FloorToFloat(Damage * 0.5f);
 	}
 	if (GM)
 	{
 		Damage = GM->ModifyDamage(Damage, InstigatorController, this);
+	}
+	// (DeathMatch.ReduceDamage comes last, after the game's own rules, and every step makes a whole number)
+	if (const float Share = ArenaDamage::GetSkillScale(InstigatorController, *this); Share != 1.f)
+	{
+		Damage = FMath::FloorToFloat(FMath::FloorToFloat(Damage) * Share);
 	}
 
 	// Momentum is applied even when damage is cancelled (e.g. team mates pushing, self boosts)
@@ -1737,9 +1887,9 @@ float AArenaCharacter::ReceiveArenaDamage(float Damage, AController* InstigatorC
 		return 0.f;
 	}
 
-	// UE2 damage is whole numbers; armour (xPawn.ShieldAbsorb) stops weapon damage, not falls / drowning / world damage
+	// UE2 damage is whole numbers; armour: xPawn.ShieldAbsorb
 	Damage = FMath::FloorToFloat(Damage);
-	if (!bWorldDamage && Damage > 0.f)
+	if (bArmorStops && Damage > 0.f)
 	{
 		Damage = ShieldAbsorbUE2(Damage);
 	}
@@ -1749,30 +1899,36 @@ float AArenaCharacter::ReceiveArenaDamage(float Damage, AController* InstigatorC
 	VelocityBeforeHit = OldVelocity;
 	LastHitMomentum = Push;
 	LastHitPlace = Info.HitLocation.IsZero() ? GetActorLocation() : Info.HitLocation;
-	LastDamageType = ArenaDamage::GetDamageType(DamageCauser, Info);
+	LastDamageType = Type;
 	if (InstigatorController && InstigatorController != GetController())
 	{
 		LastDamager = InstigatorController;
 	}
 	bLastHitHeadshot = Info.bHeadshot;
+	UE_LOG(LogOpenUT2k4, Verbose, TEXT("Damage: %s -> %s %d [%s]"), InstigatorController ? *UArenaScriptEffects::GetClassOf(InstigatorController->GetPawn() ? *InstigatorController->GetPawn() : *this) : TEXT("None"),
+		*UArenaScriptEffects::GetClassOf(*this), int32(Damage), *LastDamageType);
 
 	const FVector FromLocation = DamageCauser ? DamageCauser->GetActorLocation()
 		: (InstigatorController && InstigatorController->GetPawn() ? InstigatorController->GetPawn()->GetActorLocation() : GetActorLocation());
 
-	++AnimEvents.HitCount;
-	AnimEvents.bHitHead = Info.bHeadshot;
+	++HitCount;
 	{
 		FVector From = (FromLocation - GetActorLocation()).GetSafeNormal2D();
 		if (From.IsNearlyZero())
 		{
 			From = Info.Momentum.IsNearlyZero() ? GetActorForwardVector() : -Info.Momentum.GetSafeNormal2D();
 		}
-		AnimEvents.HitFromDir = From;
+		HitFromDir = From;
 	}
 
 	if (AArenaPlayerController* PC = Cast<AArenaPlayerController>(GetController()))
 	{
 		PC->NotifyTookDamage(FromLocation, Damage);
+		if (UArenaScriptHUD* const Scripts = Health > 0.f ? UArenaScriptHUD::Get(this) : nullptr)
+		{
+			const APawn* const By = InstigatorController ? InstigatorController->GetPawn() : nullptr; // (UnrealPlayer.NotifyTakeHit)
+			Scripts->ShowHit(By ? By->GetActorLocation() : LastHitPlace, Damage, LastDamageType);
+		}
 	}
 	else if (AArenaBotController* Bot = Cast<AArenaBotController>(GetController()))
 	{
@@ -1782,6 +1938,7 @@ float AArenaCharacter::ReceiveArenaDamage(float Damage, AController* InstigatorC
 	ShowWound(Damage, InstigatorController, DamageCauser, Info);
 	if (Health > 0.f)
 	{
+		OnHurt(InstigatorController, Damage);
 		// Pawn.TakeDamage -> Controller.NotifyTakeHit -> UnrealPlayer.DamageShake(actualDamage) (survived hits only)
 		ArenaViewShake::DamageShake(GetController(), int32(Damage));
 	}
@@ -1789,7 +1946,7 @@ float AArenaCharacter::ReceiveArenaDamage(float Damage, AController* InstigatorC
 	{
 		Die(InstigatorController, DamageCauser, Info.WeaponName);
 	}
-	else if (LastHitTime - LastHurtSoundTime > 0.3f)
+	else if (!bWoundShown && LastHitTime - LastHurtSoundTime > 0.3f)
 	{
 		LastHurtSoundTime = LastHitTime;
 		ArenaAssets::PlaySoundAt(this, TEXT("S_Hurt"), GetActorLocation(), 0.8f);
@@ -1801,7 +1958,7 @@ void AArenaCharacter::ShowWound(float Damage, const AController* By, const AActo
 {
 	UArenaScriptEffects* Effects = UArenaScriptEffects::Get(this);
 	bWoundShown = false;
-	if (!Effects || Damage <= 0.f)
+	if (!Effects || Damage <= 0.f || KilledSeat.IsSet()) // (nothing has hit who dies with his vehicle)
 	{
 		return;
 	}
@@ -1829,6 +1986,14 @@ void AArenaCharacter::ShowWound(float Damage, const AController* By, const AActo
 	}
 }
 
+void AArenaCharacter::StrikeBody(const FString& DamageType, const FVector& Way, const FVector& Location)
+{
+	if (bDead && GetMesh() && !Corpse.IsDissolving())
+	{
+		ArenaRagdoll::Strike(*GetMesh(), DamageType, Way, Location);
+	}
+}
+
 FString AArenaCharacter::GetGibGroup() const
 {
 	return ArenaRagdoll::GetGibGroup(static_cast<ArenaRagdoll::EGibKind>(GibKindValue));
@@ -1839,20 +2004,32 @@ void AArenaCharacter::SetOverlay(const FString& Material, float Seconds, bool bO
 	Overlay.Set(Material, Seconds, bOverride, GetWorld()->GetTimeSeconds());
 }
 
+void AArenaCharacter::SetWeaponOverlay(bool bView, const FString& Material, float Seconds)
+{
+	const double Now = GetWorld()->GetTimeSeconds();
+	(bView ? WeaponOverlay : CarriedOverlay).Set(Material, Seconds, true, Now);
+	if (!bView)
+	{
+		SecondOverlay.Set(Material, Seconds, true, Now); // (AssaultAttachment.SetOverlayMaterial)
+	}
+}
+
 void AArenaCharacter::UpdateOverlay()
 {
 	const double Now = GetWorld()->GetTimeSeconds();
-	Overlay.Show(bSkeletalBody ? GetMesh() : nullptr, Now);
-	// xPawn.SetWeaponOverlay
+	Overlay.Show(bSkeletalBody || bCustomBody ? GetMesh() : nullptr, Now);
+	// xPawn.SetWeaponOverlay (a server says it itself)
 	const float Doubled = bDead ? 0.f : GetDoubleDamageRemaining();
-	if (Doubled > 0.f || WeaponOverlay.IsOn() || CarriedOverlay.IsOn())
+	if (!ArenaUE2World::IsUE2NetWorld(GetWorld()) && (Doubled > 0.f || WeaponOverlay.IsOn() || CarriedOverlay.IsOn()))
 	{
 		static const FString Material(TEXT("XGameShaders.PlayerShaders.WeaponUDamageShader"));
 		WeaponOverlay.Set(Material, Doubled, true, Now);
 		CarriedOverlay.Set(Material, Doubled, true, Now);
+		SecondOverlay.Set(Material, Doubled, true, Now);
 	}
 	WeaponOverlay.Show(CurrentWeapon ? CurrentWeapon->GetViewMesh() : nullptr, Now);
 	CarriedOverlay.Show(ThirdPersonWeapon, Now);
+	SecondOverlay.Show(bHoldsSecond ? OffhandWeapon : nullptr, Now);
 }
 
 void AArenaCharacter::DieGibbed(AController* Killer, const FString& WeaponName)
@@ -1861,6 +2038,7 @@ void AArenaCharacter::DieGibbed(AController* Killer, const FString& WeaponName)
 	{
 		Health = FMath::Min(Health, -1000.f);
 		bLastHitHeadshot = false;
+		LastDamageType = ArenaLocalMessages::GetDamageType(WeaponName, false);
 		Die(Killer, nullptr, WeaponName);
 	}
 }
@@ -1870,6 +2048,7 @@ void AArenaCharacter::Suicide()
 	if (!bDead)
 	{
 		Health = 0.f;
+		LastDamageType = TEXT("Engine.Suicided");
 		Die(GetController(), nullptr, TEXT("Suicide"));
 	}
 }
@@ -1901,9 +2080,8 @@ void AArenaCharacter::FellOutOfWorld(const UDamageType& DmgType)
 	if (!bDead)
 	{
 		Health = 0.f;
-		// Credit the last person who hit us recently (knocked off a ledge)
-		AController* Killer = (LastDamager.IsValid() && GetWorld()->GetTimeSeconds() - LastHitTime < 5.f) ? LastDamager.Get() : GetController();
-		Die(Killer, nullptr, TEXT("the void"));
+		LastDamageType = TEXT("Engine.fell");
+		Die(nullptr, nullptr, TEXT("the void"));
 	}
 	SetActorHiddenInGame(true);
 	SetLifeSpan(0.5f);
@@ -1917,13 +2095,37 @@ void AArenaCharacter::Die(AController* Killer, AActor* DamageCauser, const FStri
 	{
 		return;
 	}
+	const FTransform* const Sat = KilledSeat.IsSet() ? KilledSeat->Place.GetPtrOrNull() : nullptr;
+	if (Sat && GetMesh())
+	{
+		// (Vehicle.Destroyed_HandleDriver: he falls out of his seat as he sat there)
+		if (BodyAnim)
+		{
+			BodyAnim->Play(0, TEXT("Vehicle_Driving"), 1.f, 0.f, true);
+			TakePose();
+		}
+		SetActorLocation(Sat->GetLocation() - FVector(0.0, 0.0, GetBodyOffset(ArenaTuning::CapsuleHalfHeight)), false, nullptr, ETeleportType::TeleportPhysics);
+		GetMesh()->SetWorldLocationAndRotation(Sat->GetLocation(), Sat->GetRotation(), false, nullptr, ETeleportType::TeleportPhysics);
+	}
 	bDead = true;
+	SetHum();
 	Health = FMath::Min(Health, 0.f);
+	if (const AController* const Its = GetController() ? GetController() : RemoteController.Get())
+	{
+		// (Controller.PawnDied: a combo that was going on takes it all)
+		AwardAdrenaline(Its, ActiveCombo == EArenaCombo::None ? Adrenaline : 0.f);
+	}
 	ActiveCombo = EArenaCombo::None;
+	// Pawn.Died: who falls to his death after a hit has been killed by the one who hit him
+	if ((!Killer || Killer == GetController()) && LastDamager.IsValid() && LastDamageType.Equals(TEXT("Engine.fell"), ESearchCase::IgnoreCase))
+	{
+		Killer = LastDamager.Get();
+	}
 
+	bDiedCarrying = CarriedFlag || CarriedObject;
 	if (CarriedFlag)
 	{
-		CarriedFlag->Drop(GetController());
+		CarriedFlag->Drop(GetController(), Killer);
 		CarriedFlag = nullptr;
 	}
 	if (CarriedObject)
@@ -1940,13 +2142,8 @@ void AArenaCharacter::Die(AController* Killer, AActor* DamageCauser, const FStri
 		GM->Killed(Killer, MyController, this, WeaponName, bLastHitHeadshot);
 	}
 
-	ArenaAssets::PlaySoundAt(this, TEXT("S_Death"), GetActorLocation());
 	ClearInventory();
-
-	// Which way the killing blow pushes the body (drives the death animation / ragdoll impulse)
 	const bool bRecentHit = GetWorld()->GetTimeSeconds() - LastHitTime < 0.5f;
-	AnimEvents.DeathPushDir = bRecentHit ? -AnimEvents.HitFromDir : -GetActorForwardVector();
-	++AnimEvents.DeathCount;
 
 	// Collision: stop blocking players and shots
 	UCapsuleComponent* Capsule = GetCapsuleComponent();
@@ -1958,12 +2155,42 @@ void AArenaCharacter::Die(AController* Killer, AActor* DamageCauser, const FStri
 	USkeletalMeshComponent* SkelMesh = GetMesh();
 	// Pawn.Died: some kinds of damage leave nothing but gibs. Of the others the hit's own code has torn off what it would (ShowWound).
 	UArenaScriptEffects* Effects = UArenaScriptEffects::Get(this);
-	const ArenaRagdoll::FThrow Throw = Effects && bRecentHit ? Effects->GetDeathThrow(LastDamageType) : ArenaRagdoll::FThrow();
-	const bool bGib = Health <= -1000.f || Throw.bBursts || (!bWoundShown && Health <= ArenaCharacterArt::CVarGibHealth.GetValueOnGameThread());
+	const ArenaRagdoll::FThrow Throw = Effects && bRecentHit ? Effects->GetDeathThrow(KilledSeat.IsSet() ? FString(TEXT("Engine.DamRanOver")) : LastDamageType) : ArenaRagdoll::FThrow();
+	const bool bGib = !KilledSeat.IsSet() && (Health <= -1000.f || Throw.bBursts || (!bWoundShown && Health <= ArenaCharacterArt::CVarGibHealth.GetValueOnGameThread()));
+	const bool bVanishes = KilledSeat.IsSet() && KilledSeat->bGone && bSkeletalBody;
 	// The killing blow's push is already in the velocity (TakeMomentumUE2 runs before the damage).
 	const FVector KillMomentum = FVector::ZeroVector;
+	if (BodyAnim)
+	{
+		BodyAnim->Stop(false);
+	}
+	if (bVanishes)
+	{
+	}
+	else if (!Effects)
+	{
+		ArenaAssets::PlaySoundAt(this, TEXT("S_Death"), GetActorLocation());
+	}
+	else if (!bGib)
+	{
+		// (state Dying of Pawn. What is torn to pieces at once is heard by the code that does it)
+		FTimerHandle Handle;
+		GetWorldTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(this, [this]()
+		{
+			if (UArenaScriptEffects* Its = UArenaScriptEffects::Get(this))
+			{
+				Its->RunPawnAsGame(*this, TEXT("PlayDyingSound"));
+			}
+		}), 0.2f, false);
+	}
 
-	if (HandleDeathBody(bGib, Velocity + KillMomentum))
+	if (bVanishes)
+	{
+		GetCharacterMovement()->DisableMovement();
+		GetCharacterMovement()->StopMovementImmediately();
+		SkelMesh->SetVisibility(false);
+	}
+	else if (HandleDeathBody(bGib, Velocity + KillMomentum))
 	{
 		// subclass body (Invasion monsters)
 	}
@@ -1980,6 +2207,12 @@ void AArenaCharacter::Die(AController* Killer, AActor* DamageCauser, const FStri
 			Blow.Momentum = LastHitMomentum;
 			Blow.Location = LastHitPlace;
 		}
+		if (KilledSeat.IsSet())
+		{
+			Blow.Velocity = KilledSeat->Velocity;
+			Blow.Momentum = KilledSeat->Velocity * 0.25;
+			Blow.Location = GetActorLocation();
+		}
 		if (ArenaRagdoll::Drop(*SkelMesh, GetActorLocation(), Blow))
 		{
 			Move->DisableMovement();
@@ -1992,6 +2225,10 @@ void AArenaCharacter::Die(AController* Killer, AActor* DamageCauser, const FStri
 		else
 		{
 			// Death animation, holding its last frame. The capsule keeps falling to the floor on its own.
+			if (BodyAnim)
+			{
+				BodyAnim->Die(*this, bRecentHit ? -HitFromDir : -GetActorForwardVector());
+			}
 			Move->bRunPhysicsWithNoController = true;
 			Move->Velocity.X *= 0.35f;
 			Move->Velocity.Y *= 0.35f;
@@ -2050,18 +2287,106 @@ void AArenaCharacter::Die(AController* Killer, AActor* DamageCauser, const FStri
 	{
 		ThirdPersonWeapon->SetVisibility(false);
 	}
-	if (OffhandWeapon)
-	{
-		OffhandWeapon->SetVisibility(false);
-	}
+	HoldSecond(nullptr);
 
 	ArenaRagdoll::DebugNotifyDeath(this, WeaponName + (bGib ? TEXT(", gibbed") : TEXT("")));
 	DetachFromControllerPendingDestroy();
-	if (APlayerController* PC = Cast<APlayerController>(MyController))
+	if (AArenaPlayerController* PC = Cast<AArenaPlayerController>(MyController))
 	{
-		PC->SetViewTarget(this);
+		PC->SeeDeath(*this);
 	}
-	SetLifeSpan(6.f);
+	Corpse.bOwn = MyController && MyController->IsA<APlayerController>() && MyController->IsLocalController();
+	if (GetNetMode() != NM_Standalone)
+	{
+		SetLifeSpan(14.f); // (what his player sees of it is for each one's own game to say: TickDead)
+	}
+}
+
+AArenaPhysicsVolume* AArenaCharacter::GetVolume() const
+{
+	const UArenaWorldZoneSubsystem* Zones = UArenaWorldZoneSubsystem::Get(this);
+	return Zones ? Zones->GetPhysicsVolumeAt(GetPlace()) : nullptr;
+}
+
+FVector AArenaCharacter::GetPlace() const
+{
+	const USkeletalMeshComponent* Body = bDead ? GetMesh() : nullptr;
+	const FBodyInstance* Pelvis = Body && Body->IsSimulatingPhysics() ? Body->GetBodyInstance() : nullptr;
+	return Pelvis ? Pelvis->GetUnrealWorldTransform().GetLocation() : GetActorLocation() + FVector(0.0, 0.0, Rise);
+}
+
+FVector AArenaCharacter::GetPawnViewLocation() const
+{
+	return Super::GetPawnViewLocation() + FVector(0.0, 0.0, Rise);
+}
+
+void AArenaCharacter::UpdateRise()
+{
+	const UCharacterMovementComponent* const Move = GetCharacterMovement();
+	if (!bStandsLow || bDead || !Move)
+	{
+		return;
+	}
+	double NewRise = Rise;
+	if (Move->IsMovingOnGround() && Move->CurrentFloor.IsWalkableFloor()) // (in the air it stays as it was)
+	{
+		constexpr double Gap = 5.9 * ArenaUE2World::Scale, TerrainGap = 2.5 * ArenaUE2World::Scale, Most = 40.0 * ArenaUE2World::Scale;
+		static const FName Terrain(TEXT("ArenaUE2Terrain"));
+		const FHitResult& Floor = Move->CurrentFloor.HitResult;
+		const FVector N = Floor.ImpactNormal, Off = Floor.ImpactPoint - GetActorLocation();
+		const UArenaWorldZoneSubsystem* const Zones = Floor.GetActor() && Floor.GetActor()->ActorHasTag(Terrain) ? UArenaWorldZoneSubsystem::Get(GetWorld()) : nullptr;
+		if (FHitResult Ground; Zones && Zones->MeetsTerrain(GetActorLocation(), GetActorLocation() - FVector(0.0, 0.0, GetHalfHeight() + Most), Ground))
+		{
+			// (what it walks on there is a copy that lies lower)
+			NewRise = FMath::Clamp(Ground.ImpactPoint.Z - GetActorLocation().Z + GetHalfHeight() + TerrainGap, -Most, Most);
+		}
+		else
+		{
+			const double Below = Off.Z + (Off.X * N.X + Off.Y * N.Y) / N.Z; // (the floor right under its middle)
+			NewRise = FMath::Clamp(Below + GetHalfHeight() + GetHalfWidth() * (FMath::Abs(N.X) + FMath::Abs(N.Y)) / N.Z + Gap, bCustomBody ? -Most : 0.0, Most);
+		}
+	}
+	StandAt(NewRise);
+}
+
+void AArenaCharacter::StandAt(double NewRise)
+{
+	Rise = NewRise;
+	if ((bSkeletalBody || bCustomBody) && !IsRiding())
+	{
+		const FVector Old = GetMesh()->GetRelativeLocation();
+		const double Z = GetMeshHeight() + Rise;
+		if (!FMath::IsNearlyEqual(Old.Z, Z, 0.05))
+		{
+			GetMesh()->SetRelativeLocation(FVector(Old.X, Old.Y, Z));
+		}
+	}
+}
+
+void AArenaCharacter::TickDead(float DeltaSeconds)
+{
+	if (GetMesh() && !bTurnedOff)
+	{
+		GetMesh()->OnComponentHit.AddUniqueDynamic(this, &AArenaCharacter::OnBodyHit);
+		ArenaRagdoll::Fall(*GetMesh());
+	}
+	if (!bBodyGone && !IsRunningDedicatedServer() && !Corpse.Tick(*this, DeltaSeconds))
+	{
+		bBodyGone = true;
+		SetActorHiddenInGame(true);
+		if (GetNetMode() == NM_Standalone && !bNetProxy)
+		{
+			Destroy();
+		}
+	}
+}
+
+void AArenaCharacter::OnBodyHit(UPrimitiveComponent* Own, AActor* Other, UPrimitiveComponent* Theirs, FVector Impulse, const FHitResult& Hit)
+{
+	if (UArenaScriptEffects* Effects = UArenaScriptEffects::Get(this))
+	{
+		Effects->Strike(*this, Hit.ImpactPoint, ArenaRagdoll::GetImpact(*GetMesh(), Hit), Hit.ImpactNormal);
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -2077,19 +2402,20 @@ void AArenaCharacter::SetupSkeletalBody()
 	const APlayerState* PS = GetPlayerState();
 	// a named character (single player rosters) first, else the pool's pick for the player id
 	const ArenaArt::FCharacterModel* Model = PS ? ArenaArt::FindCharacterOverride(PS->GetPlayerName()) : nullptr;
+	Record = Model ? ArenaSP::FindPlayer(PS->GetPlayerName()) : nullptr;
 	if (!Model)
 	{
 		// the player's chosen character (?Character=, Settings > Player): its mesh and skin from the .upl record
 		const AArenaPlayerState* APS = Cast<AArenaPlayerState>(PS);
-		if (const ArenaSP::FPlayerRecord* Rec = APS && !APS->CharacterName.IsEmpty() ? ArenaSP::FindPlayer(APS->CharacterName) : nullptr)
-		{
-			Model = ArenaArt::FindCharacterModelForMesh(Rec->Mesh, Rec->BodySkin);
-		}
+		Record = APS && !APS->CharacterName.IsEmpty() ? ArenaSP::FindPlayer(APS->CharacterName) : nullptr;
+		Model = Record ? ArenaArt::FindCharacterModelForMesh(Record->Mesh, Record->BodySkin) : nullptr;
 	}
 	if (!Model)
 	{
 		Model = ArenaArt::PickCharacterModel(PS ? PS->GetPlayerId() : int32(GetUniqueID()));
+		Record = nullptr;
 	}
+	Record = Record || !Model ? Record : ArenaSP::FindPlayerByLook(Model->Mesh, Model->BodySkin);
 	USkeletalMesh* BodyMesh = Model ? ArenaArt::Load<USkeletalMesh>(Model->Mesh) : nullptr;
 	if (!BodyMesh)
 	{
@@ -2098,15 +2424,10 @@ void AArenaCharacter::SetupSkeletalBody()
 
 	USkeletalMeshComponent* SkelMesh = GetMesh();
 	SkelMesh->SetSkeletalMeshAsset(BodyMesh);
-	SkelMesh->SetAnimationMode(EAnimationMode::AnimationBlueprint);
-	SkelMesh->SetAnimInstanceClass(UArenaCharacterAnimInstance::StaticClass());
-	UArenaCharacterAnimInstance* Anim = Cast<UArenaCharacterAnimInstance>(SkelMesh->GetAnimInstance());
-	if (!Anim || !Anim->LoadAnimSet(Model->AnimPrefix))
+	if (!Animate(Model->AnimPrefix))
 	{
 		// A model without its animations would T-pose: stay procedural.
 		UE_LOG(LogOpenUT2k4, Warning, TEXT("Player model %s has no usable animations, using the procedural body"), Model->Mesh);
-		SkelMesh->SetAnimInstanceClass(nullptr);
-		SkelMesh->SetSkeletalMeshAsset(nullptr);
 		return;
 	}
 
@@ -2235,39 +2556,24 @@ void AArenaCharacter::ApplyBodySkin()
 
 void AArenaCharacter::UpdateThirdPersonWeapon()
 {
+	const AArenaWeapon* Weapon = GetWeaponInHands();
+	ShownWeapon = Weapon;
 	// a net mod weapon's art (its stand-in's, or a script weapon's own attachment: Net/UE2NetModWeapons.h), else ours
-	const ArenaArt::FWeaponArt* Art = CurrentWeapon ? (CurrentWeapon->GetArt() ? CurrentWeapon->GetArt() : ArenaArt::FindWeaponArt(CurrentWeapon->GetClass())) : nullptr;
-	AnimEvents.bHeavyWeapon = Art && Art->bHeavy;
+	const ArenaArt::FWeaponArt* Art = Weapon ? (Weapon->GetArt() ? Weapon->GetArt() : ArenaArt::FindWeaponArt(Weapon->GetClass())) : nullptr;
+	Hold(GetAttachment(), Art && Art->bHeavy);
 
 	USkeletalMesh* WeaponMesh = (bSkeletalBody && !bDead && Art && Art->ThirdPersonMesh) ? ArenaArt::Load<USkeletalMesh>(Art->ThirdPersonMesh) : nullptr;
-	// UE2 AssaultRifle.AttachToPawn (bDualMode): a second attachment on 'bip01 l hand', rolled 180 degrees at
-	// (40, -3, -7) UU, both at DrawScale 0.3
-	static const FName OffhandBone(TEXT("bip01-l-hand")); // imported name of UE2 'bip01 l hand'
-	const AWeap_Carbine* DualRifle = Cast<AWeap_Carbine>(CurrentWeapon);
-	const bool bOffhand = WeaponMesh && DualRifle && DualRifle->IsDualMode() && GetMesh() && GetMesh()->DoesSocketExist(OffhandBone);
-	if (bOffhand && !OffhandWeapon)
+	const AWeap_Carbine* DualRifle = Cast<AWeap_Carbine>(Weapon);
+	if (WeaponMesh && DualRifle && DualRifle->IsDualMode())
 	{
-		OffhandWeapon = NewObject<USkeletalMeshComponent>(this, TEXT("OffhandWeapon"));
-		OffhandWeapon->SetupAttachment(GetMesh(), OffhandBone);
-		OffhandWeapon->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-		OffhandWeapon->SetGenerateOverlapEvents(false);
-		OffhandWeapon->SetCanEverAffectNavigation(false);
-		OffhandWeapon->SetOwnerNoSee(GetMesh()->bOwnerNoSee);
-		OffhandWeapon->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::OnlyTickPoseWhenRendered;
-		OffhandWeapon->RegisterComponent();
+		// AssaultRifle.AttachToPawn: the game's side puts it there, by the model that is in use there; so who plays the classic one in an own game
+		// has it elsewhere
+		const bool bClassic = Weapon->GetClassic() && !ArenaUE2World::IsUE2NetWorld(GetWorld());
+		HoldSecond(WeaponMesh, bClassic ? FVector(20.0, -10.0, -5.0) : FVector(40.0, -3.0, -7.0), bClassic ? FRotator(0.f, 180.f, 0.f) : FRotator(0.f, 0.f, 180.f), Art->HandScale);
 	}
-	if (OffhandWeapon)
+	else
 	{
-		if (bOffhand)
-		{
-			if (OffhandWeapon->GetSkeletalMeshAsset() != WeaponMesh)
-			{
-				OffhandWeapon->SetSkeletalMeshAsset(WeaponMesh);
-			}
-			OffhandWeapon->SetRelativeLocationAndRotation(ArenaRuntimeSkeletal::GetAttachOffset(FVector(40.0, -3.0, -7.0), *GetMesh(), true), FRotator(0.f, 0.f, 180.f));
-			OffhandWeapon->SetRelativeScale3D(FVector(Art->HandScale));
-		}
-		OffhandWeapon->SetVisibility(bOffhand && !IsInvisible());
+		HoldSecond(nullptr);
 	}
 	if (!WeaponMesh)
 	{
@@ -2293,7 +2599,7 @@ void AArenaCharacter::UpdateThirdPersonWeapon()
 		ThirdPersonWeapon->SetSkeletalMeshAsset(WeaponMesh);
 	}
 	ThirdPersonWeapon->EmptyOverrideMaterials();
-	const TArray<UMaterialInterface*>& TPSkins = CurrentWeapon->GetNetStandIn().ThirdPersonSkins;
+	const TArray<UMaterialInterface*>& TPSkins = Weapon->GetNetStandIn().ThirdPersonSkins;
 	for (int32 i = 0; i < TPSkins.Num(); ++i)
 	{
 		if (TPSkins[i])
@@ -2311,9 +2617,159 @@ void AArenaCharacter::UpdateThirdPersonWeapon()
 	}
 }
 
+void AArenaCharacter::HoldSecond(USkeletalMesh* Gun, const FVector& Place, const FRotator& Rotation, double Scale)
+{
+	const FName Hand = Gun && GetMesh() ? ArenaRuntimeSkeletal::FindBone(*GetMesh(), TEXT("bip01 l hand")) : NAME_None;
+	bHoldsSecond = !Hand.IsNone();
+	if (!bHoldsSecond)
+	{
+		if (OffhandWeapon)
+		{
+			OffhandWeapon->SetVisibility(false);
+		}
+		return;
+	}
+	if (!OffhandWeapon)
+	{
+		OffhandWeapon = NewObject<USkeletalMeshComponent>(this, TEXT("OffhandWeapon"));
+		OffhandWeapon->SetupAttachment(GetMesh(), Hand);
+		OffhandWeapon->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		OffhandWeapon->SetGenerateOverlapEvents(false);
+		OffhandWeapon->SetCanEverAffectNavigation(false);
+		OffhandWeapon->SetOwnerNoSee(GetMesh()->bOwnerNoSee);
+		OffhandWeapon->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::OnlyTickPoseWhenRendered;
+		OffhandWeapon->RegisterComponent();
+	}
+	if (OffhandWeapon->GetSkeletalMeshAsset() != Gun)
+	{
+		OffhandWeapon->SetSkeletalMeshAsset(Gun);
+	}
+	OffhandWeapon->SetRelativeLocationAndRotation(ArenaRuntimeSkeletal::GetAttachOffset(Place, *GetMesh(), true), Rotation);
+	OffhandWeapon->SetRelativeScale3D(FVector(Scale));
+	OffhandWeapon->SetVisibility(!IsInvisible());
+}
+
+TOptional<FRotator> AArenaCharacter::GetArmRotation() const
+{
+	if (!bHoldsSecond || bDead)
+	{
+		return {};
+	}
+	// where he looks as long as he shoots; AimAlpha gets smaller by twice itself a second, and from a half on it goes aside
+	FRotator Out = GetBodyRotation();
+	const double Aim = FMath::Exp(-2.0 * (GetWorld()->GetTimeSeconds() - ArmShotAt));
+	Out.Yaw += FMath::Max(0.0, 1.0 - 2.0 * Aim) * 4500.0 * 360.0 / 65536.0;
+	return Out;
+}
+
+double AArenaCharacter::GetBodyPitch() const
+{
+	const UCharacterMovementComponent* const Move = GetCharacterMovement();
+	return Move && (Move->IsSwimming() || Move->IsFlying()) ? FRotator::NormalizeAxis(GetBaseAimRotation().Pitch) : 0.0;
+}
+
+uint8 AArenaCharacter::GetViewPitch() const
+{
+	return uint8(FMath::FloorToInt32(GetBaseAimRotation().Pitch * 65536.0 / 360.0 + 0.01) >> 8);
+}
+
+void AArenaCharacter::TakePose() const
+{
+	if (USkeletalMeshComponent* const Body = GetMesh(); Body && Body->IsRegistered() && BodyAnim && !bDead && !Body->bPauseAnims)
+	{
+		Body->TickAnimation(0.f, false);
+		Body->RefreshBoneTransforms();
+	}
+}
+
+bool AArenaCharacter::Animate(const FString& AnimPrefix, const FString& Kind)
+{
+	USkeletalMeshComponent* Mesh3P = GetMesh();
+	const USkeletalMesh* Model = Mesh3P->GetSkeletalMeshAsset();
+	BodyAnim = BodyAnim ? BodyAnim : MakeShared<FArenaPawnAnim>();
+	if (Model && BodyAnim->SetAnims(AnimPrefix, Model->GetSkeleton(), Kind))
+	{
+		Mesh3P->SetAnimationMode(EAnimationMode::AnimationBlueprint);
+		Mesh3P->SetAnimInstanceClass(UArenaCharacterAnimInstance::StaticClass());
+		TakePose();
+		return true;
+	}
+	BodyAnim.Reset();
+	Mesh3P->SetAnimInstanceClass(nullptr);
+	Mesh3P->SetSkeletalMeshAsset(nullptr);
+	return false;
+}
+
+void AArenaCharacter::SetRecord(const FString& CharacterName)
+{
+	Record = ArenaSP::FindPlayer(CharacterName);
+}
+
+FString AArenaCharacter::GetAttachment() const
+{
+	const AArenaWeapon* Weapon = ShownWeapon.Get();
+	const ArenaWeaponEffects::FRules* Rules = Weapon ? ArenaWeaponEffects::FindRules(*Weapon) : nullptr;
+	return Rules ? Rules->Attachment : FString();
+}
+
+void AArenaCharacter::Hold(const FString& Attachment, bool bHeavy)
+{
+	const ArenaWeaponEffects::FHeldRules* Rules = Attachment.IsEmpty() ? nullptr : ArenaWeaponEffects::FindHeldRules(Attachment);
+	if (BodyAnim)
+	{
+		BodyAnim->SetHeavy(Rules ? Rules->bHeavy : bHeavy);
+	}
+}
+
+void AArenaCharacter::Shoot(const FString& Attachment, uint8 Mode)
+{
+	ArmShotAt = GetWorld()->GetTimeSeconds();
+	const ArenaWeaponEffects::FHeldRules* Rules = Attachment.IsEmpty() ? nullptr : ArenaWeaponEffects::FindHeldRules(Attachment);
+	UArenaScriptEffects* Effects = BodyAnim && Rules ? UArenaScriptEffects::Get(this) : nullptr;
+	if (Effects)
+	{
+		bShootsOn |= Rules->bRapid[Mode != 0];
+		Effects->RunPawn(*this, TEXT("StartFiring"), [&](FUSParms& Parms) { Parms.Bool(Rules->bHeavy).Bool(Rules->bRapid[Mode != 0]); });
+	}
+}
+
+void AArenaCharacter::StopShooting()
+{
+	bShootsOn = false;
+	if (UArenaScriptEffects* Effects = BodyAnim ? UArenaScriptEffects::Get(this) : nullptr)
+	{
+		Effects->RunPawn(*this, TEXT("StopFiring"));
+	}
+}
+
 void AArenaCharacter::NotifyWeaponFired(uint8 Mode)
 {
-	++AnimEvents.FireCount;
+	++ShotCount;
+	Shoot(GetAttachment(), Mode);
+}
+
+void AArenaCharacter::Cry(uint8 What, const TCHAR* Ours, float Volume)
+{
+	UArenaScriptEffects* Effects = UArenaScriptEffects::Get(this);
+	if (!Effects || !Effects->Cry(*this, UArenaScriptEffects::ECry(What), Volume))
+	{
+		ArenaAssets::PlaySoundAt(this, Ours, GetActorLocation(), 0.5f);
+	}
+}
+
+bool AArenaCharacter::IsRiding() const
+{
+	return !bDead && GetCharacterMovement() && GetCharacterMovement()->MovementMode == MOVE_None;
+}
+
+float AArenaCharacter::GetGroundSpeed() const
+{
+	return GetCharacterMovement()->MaxWalkSpeed / float(ArenaUE2World::Scale);
+}
+
+float AArenaCharacter::GetHalfHeight() const
+{
+	return GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
 }
 
 bool AArenaCharacter::GetThirdPersonMuzzle(FVector& OutLocation) const
@@ -2342,15 +2798,93 @@ bool AArenaCharacter::IsViewedInFirstPerson() const
 		const APlayerController* PC = It->Get();
 		if (PC && PC->IsLocalController() && PC->GetViewTarget() == this)
 		{
-			return true;
+			return !IsSeenFromBehind(*PC);
 		}
 	}
 	return false;
 }
 
+bool AArenaCharacter::IsViewTarget() const
+{
+	return AArenaPlaceView::GetWatched(GetWorld()) == this;
+}
+
+void AArenaCharacter::SetHum(const ArenaSounds::FHum& Now)
+{
+	Humming = Now;
+	if (GetRootComponent() && (Hum.IsValid() || !Now.Sound.IsEmpty()))
+	{
+		AArenaAmbientSound::Play(Hum, *GetRootComponent(), Now);
+	}
+}
+
+bool AArenaCharacter::IsSeenFromBehind(const APlayerController& Viewer) const
+{
+	const AArenaPlayerController* const Player = Cast<AArenaPlayerController>(&Viewer);
+	return !bNetProxy && (bDead || Viewer.GetPawn() != this || (Player && Player->IsBehindView()));
+}
+
+void AArenaCharacter::CalcBehindView(APlayerController* Viewer, const FRotator& Look, bool bFallen, FMinimalViewInfo& OutResult)
+{
+	constexpr double Unit = ArenaUE2World::Scale, Radius = 25.0, Height = 44.0, CrouchHeight = 29.0;
+	// (a fallen body is where its pelvis is)
+	const FBodyInstance* const Pelvis = bFallen && bSkeletalBody && GetMesh()->IsSimulatingPhysics() ? GetMesh()->GetBodyInstance() : nullptr;
+	// (PlayerCalcView: one's own living pawn isn't lifted when it crouches)
+	const bool bLifted = bIsCrouched && !(Viewer && Viewer->GetPawn() == this);
+	const FVector From = AArenaPlaceView::GetPivot(Pelvis ? Pelvis->GetUnrealWorldTransform().GetLocation() : GetActorLocation() + FVector(0.0, 0.0, Rise)) + FVector(0.0, 0.0, bLifted ? (Height - CrouchHeight) * Unit : 0.0);
+	const double Distance = AArenaPlaceView::GetRoomBehind(*GetWorld(), From, Look, AArenaPlaceView::CameraDist * Radius * Unit, this);
+	if (!bFallen || !bEyeKnown || Distance > (10.0 + FMath::Max(Radius, Height)) * Unit)
+	{
+		bEyeKnown = true;
+		LastEye = From - Look.Vector() * Distance;
+		LastLook = Look;
+	}
+	else if (Viewer)
+	{
+		Viewer->SetControlRotation(LastLook);
+	}
+	OutResult.Location = LastEye;
+	OutResult.Rotation = LastLook;
+	OutResult.bUseFirstPersonParameters = false;
+}
+
+void AArenaCharacter::TurnOff()
+{
+	StoppedRotation = GetBodyRotation();
+	bTurnedOff = true;
+	bUseControllerRotationYaw = false;
+	StopFire(0);
+	StopFire(1);
+	SetHum();
+	USkeletalMeshComponent* const SkelMesh = GetMesh();
+	TakePose();
+	if (SkelMesh && SkelMesh->IsSimulatingPhysics())
+	{
+		SkelMesh->SetAllPhysicsLinearVelocity(FVector::ZeroVector);
+		SkelMesh->SetAllPhysicsAngularVelocityInDegrees(FVector::ZeroVector);
+		SkelMesh->PutAllRigidBodiesToSleep();
+	}
+	else if (SkelMesh)
+	{
+		SkelMesh->bPauseAnims = true;
+	}
+	if (UCharacterMovementComponent* const Move = GetCharacterMovement(); Move && !bDead)
+	{
+		Move->StopMovementImmediately();
+		Move->DisableMovement();
+	}
+}
+
 void AArenaCharacter::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
 {
 	Super::CalcCamera(DeltaTime, OutResult);
+
+	if (APlayerController* const Viewer = GetWorld()->GetFirstPlayerController(); Viewer && Viewer->GetViewTarget() == this && IsSeenFromBehind(*Viewer))
+	{
+		const FRotator Look = Viewer->GetControlRotation();
+		CalcBehindView(Viewer, FRotator(Look.Pitch, Look.Yaw, 0.0), bDead, OutResult);
+		return;
+	}
 
 	const int32 Behind = ArenaCharacterArt::CVarBehindView.GetValueOnGameThread();
 	if (Behind == 0)
@@ -2379,25 +2913,6 @@ void AArenaCharacter::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
 
 void AArenaCharacter::TickArtDebug(float DeltaSeconds)
 {
-	// Behind view shows the body to its owner too.
-	const int32 Behind = ArenaCharacterArt::CVarBehindView.GetValueOnGameThread();
-	if (Behind != AppliedBehindView)
-	{
-		AppliedBehindView = Behind;
-		if (bSkeletalBody)
-		{
-			GetMesh()->SetOwnerNoSee(Behind == 0);
-			if (ThirdPersonWeapon)
-			{
-				ThirdPersonWeapon->SetOwnerNoSee(Behind == 0);
-			}
-			if (OffhandWeapon)
-			{
-				OffhandWeapon->SetOwnerNoSee(Behind == 0);
-			}
-		}
-	}
-
 	if (ArenaCharacterArt::CVarDebugArt.GetValueOnGameThread() >= 2 && bSkeletalBody)
 	{
 		// Bone check: the head / foot positions move with the animation (ref pose would stay constant)

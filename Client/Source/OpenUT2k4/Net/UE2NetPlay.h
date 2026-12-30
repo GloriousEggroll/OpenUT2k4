@@ -4,6 +4,9 @@
 #include "Engine/EngineBaseTypes.h"
 #include "Components/CapsuleComponent.h"
 #include "../ArenaCharacter.h"
+#include "../ArenaUE2World.h"
+#include "../ArenaPlaceView.h"
+#include "UE2NetScriptHUD.h"
 #include "UE2NetPlay.generated.h"
 
 class APlayerController;
@@ -34,22 +37,24 @@ public:
 };
 
 /**
- * A camera at a place without a body of ours. For a player who was killed in a vehicle: that from behind and above as long as it is there,
- * then the place from where he saw it last. At the end of a match: what of the map the server shows (the winners' flag base, a power core).
+ * What a player sees who looks at a vehicle, a gunner's seat or a guided warhead without sitting in it: a spectator who follows who does, from behind or
+ * through that one's eyes, and who was killed in it, from behind and above. When it is gone he stays where he saw it from last.
  */
 UCLASS(NotPlaceable, Transient)
-class AUE2NetLostSeat : public AActor
+class AUE2NetSeatView : public AArenaPlaceView
 {
 	GENERATED_BODY()
 
 public:
-	AUE2NetLostSeat();
+	/** What the spectator follows. 0: what our player was killed in (FUE2NetScriptHUD::KeepWatching). */
 	int32 Channel = 0;
-	/** So far behind where this actor is; 0: just there. */
-	double Distance = 0.0;
-	/** It looks where this actor does (PlayerController.bFixedCamera), not where the player does. */
-	bool bFixed = false;
 	virtual void CalcCamera(float DeltaTime, struct FMinimalViewInfo& OutResult) override;
+	virtual void EndViewTarget(class APlayerController* PC) override;
+
+private:
+	/** He looks out of that one, which then isn't all there to be seen. */
+	void LookOutOf(class AUE2NetVehicle* Vehicle, bool bHidesBody);
+	TWeakObjectPtr<class AUE2NetVehicle> Inside;
 };
 
 /**
@@ -67,6 +72,8 @@ public:
 	AUE2NetLocalPawn(const FObjectInitializer& ObjectInitializer);
 	/** Dodges are relative to the view (the body stays unrotated: its box is axis-aligned). */
 	virtual float GetMovementYaw() const override;
+	/** (its body is higher while it walks, see OnMovementModeChanged) */
+	virtual float GetHalfHeight() const override { return bIsCrouched ? ArenaTuning::CrouchedHalfHeight : ArenaTuning::CapsuleHalfHeight; }
 
 	virtual float TakeDamage(float DamageAmount, struct FDamageEvent const& DamageEvent, AController* EventInstigator, AActor* DamageCauser) override { return 0.f; }
 	virtual void FellOutOfWorld(const class UDamageType& DmgType) override {}
@@ -77,6 +84,8 @@ public:
 	/** Driving (UE2 PlayerDriving): the vehicle the camera stays behind; our body is hidden and does not move. */
 	TWeakObjectPtr<AActor> DrivenVehicle;
 	virtual void CalcCamera(float DeltaTime, struct FMinimalViewInfo& OutResult) override;
+	virtual const AActor* AsViewTarget() const override;
+	virtual void HumWith(const ArenaSounds::FHum& Now) override;
 	/** Adds a weapon of our inventory (view model and HUD) without the local default inventory or auto switching: our
 	 *  WeaponClass standing in for the server's UE2Class (a mod weapon gets the mod's own assets, Net/UE2NetModWeapons.h). */
 	class AArenaWeapon* EnsureNetWeapon(UClass* WeaponClass, const FString& UE2Class);
@@ -92,6 +101,8 @@ public:
 	void ApplyNetCollision();
 	/** Set while a server correction sets the movement mode: no lift on "landing". */
 	bool bNoLandingLift = false;
+	/** The server's copy of us stands so much higher (UU) on this floor: so do our eyes, and from there we leave it. */
+	void StandAtServers(double HigherUU) { StandAt(HigherUU * ArenaUE2World::Scale); }
 
 protected:
 	virtual void PossessedBy(AController* NewController) override;
@@ -141,6 +152,15 @@ public:
 	int32 GetAcknowledgedPawnChannel() const { return DrivingChannel ? DrivingChannel : AckedPawnChannel; }
 	/** The vehicle (or gunner's seat) we sit in, 0: none. */
 	int32 GetVehicleChannel() const { return DrivingChannel; }
+	/** Our own xPawn, on foot or in a vehicle. */
+	int32 GetOwnPawnChannel() const { return OwnPawnChannel; }
+	/** What we look through: our vehicle or seat, our pawn, or its body; 0: we have none (we spectate). */
+	int32 GetViewChannel() const { return DrivingChannel ? DrivingChannel : OwnPawnChannel ? OwnPawnChannel : CorpseChannel; }
+	/**
+	 * state PlayerSpaceFlying: the seat is a fighter of Assault's, and flies on for DeltaSeconds. Look: how far (degrees) the player would turn his
+	 * view meanwhile. False: he sits in nothing of the kind.
+	 */
+	bool Fly(float DeltaSeconds, const FRotator& Look);
 	/** That is our own body, on foot or in a vehicle. */
 	bool IsOwnBody(int32 Channel) const { return Channel != 0 && Channel == OwnPawnChannel; }
 	/** True while we play (a pawn, dead or waiting to respawn) rather than spectate. */
@@ -149,7 +169,7 @@ public:
 	bool HasSpawned() const { return Spawns > 0; }
 	/** The prediction tick and the local controller's PlayerTick share one timeout transition. */
 	void RequestShortTimeout();
-	bool IsFireHeld(bool bAlt) const { return bFireHeld[bAlt ? 1 : 0]; }
+	bool IsFireHeld(bool bAlt) const { return bButtonHeld[bAlt ? 1 : 0]; }
 	/** Fire asked the server to start us (ServerReStartPlayer) since our last pawn: before the match begins that is our
 	 *  ready signal (PlayerController.ServerReStartPlayer: bReadyToPlay while bWaitingToStartMatch). */
 	bool HasRequestedRestart() const { return RestartsRequested > Spawns; }
@@ -171,12 +191,15 @@ public:
 	/** Our pawn, or after we died on foot its body. */
 	AArenaCharacter* GetOwnBody() const;
 	/** He is dead and still looks at what is left of him, or of his vehicle. */
-	bool IsLookingAtRemains() const { return !LocalPawn.IsValid() && Remains.IsValid(); }
+	bool IsLookingAtRemains() const;
+	bool HasBody() const { return LocalPawn.IsValid(); }
 	/** Input of the local player while on the server; true when handled (the local game must not act on it). */
 	bool HandleInput(APlayerController* PC, EInput Input, int32 Value = 0);
 
 	// console / script commands
 	void Say(const FString& Text, bool bTeam);
+	/** He begins to write, or is done (PlayerController.Typing): the server shows it to the others. */
+	void SetTyping(bool bTyping);
 	void ChangeTeam(int32 Team);
 	void Ready();
 	/** UTComp's NotReady (warmup); nothing on stock servers (3369 has no "not ready" call). */
@@ -187,6 +210,8 @@ public:
 	int32 GetCurrentWeaponChannel() const { return CurrentWeaponChannel; }
 	/** That of Pawn.Weapon. */
 	int32 GetWeaponInHands() const { return PutDown.bOn ? PutDown.Channel : CurrentWeaponChannel; }
+	/** Its class on the server ("XWeapons.ShockRifle", a mod's); empty: none. */
+	FString GetWeaponClass() const;
 	void Suicide();
 	void Use();
 	void RequestRestart();
@@ -197,10 +222,16 @@ public:
 	/** The match (or only the round) is over: PlayerController's states GameEnded and RoundEnded. */
 	void EndMatch(bool bRound);
 	bool IsMatchOver() const { return bMatchOver; }
+	/** The state our PlayerController is in on the server, as far as it said (ClientGotoState, LongClientAdjustPosition); none: that of our pawn. */
+	FName GetServerState() const { return ServerState; }
 	/** The server shows a place of the map: from so far behind it, and turned as it says or as we want. */
-	void ShowPlace(const FVector& Place, const FRotator& Look, double Distance, bool bFixed);
+	void ShowPlace(const FVector& Place, const FRotator& Look, double Distance, bool bFixed, const FString& Camera);
 	/** Our predicted pawn (null while dead, waiting or spectating). */
 	AUE2NetLocalPawn* GetLocalPawn() const { return LocalPawn.Get(); }
+	/** Where it is as the server counts it (Pawn.Location, UU). */
+	FVector GetOwnPlace() const;
+	/** The Redeemer's missile that we steer, and its channel. */
+	const class AArenaGuidedWarhead* GetWarhead(int32& Channel) const;
 	/** The first-person view model of our weapon of that channel (what client code of mods attaches to the gun goes there), else null. */
 	class USceneComponent* GetScriptWeaponComponent(int32 WeaponChannel) const;
 
@@ -247,6 +278,7 @@ private:
 		int32 Group = 0;
 		/** GroupOffset: its place within the group for the mouse wheel. */
 		int32 Offset = 0;
+		/** Its priority if the player has none for it (GetPriority). */
 		float Priority = 0.f;
 		int32 Ammo = 0;
 		/** AmmoCharge[1]: only a gun whose modes use two kinds has some (the assault rifle's grenades). */
@@ -254,20 +286,48 @@ private:
 		int32 AmmoChannel = 0;
 		/** NextFireTime of its modes when it was put down. */
 		float NextFire[2] = { 0.f, 0.f };
+		/** What glows on it, and the world's time until which it does (Actor.OverlayMaterial, OverlayTimer). */
+		FString Glow;
+		double GlowEnd = 0.0;
 	};
 
+	/** Controller.RateWeapon: the greater the better; as the player has set it (Settings > Weapons). */
+	static float GetPriority(const FWeaponInfo& Weapon);
 	void PreActorTick(UWorld* InWorld, ELevelTick TickType, float DeltaSeconds);
 	void PostActorTick(UWorld* InWorld, ELevelTick TickType, float DeltaSeconds);
 	void RecordMove(float DeltaSeconds);
 	void SendMoves(bool bForce);
+	/** ReplicateMove: too little time has gone by since the last one was sent (PendingMove). */
+	bool CanMoveWait(float TimeStamp) const;
+	/** Bytes per second between us and the server, as both sides want it. */
+	int32 GetNetSpeed() const;
 	void SendSpectatorMove(float DeltaSeconds);
 	// driving (UE2 PlayerController.PlayerDriving: ServerDrive, Vehicle.VehicleFire / VehicleCeaseFire)
 	bool IsVehicleChannel(int32 Channel) const;
 	void EnterVehicle(int32 Channel);
+	/** Our pawn is in the vehicle we drive: out of sight and out of the way. */
+	void SeatOwnPawn();
+	/**
+	 * Who starts in a vehicle, like the attackers of AS-MotherShip, is only told of the vehicle (ASGameInfo.PossessPawn): the body the server had made
+	 * for him before is its driver.
+	 */
+	void TakeDriver();
 	void ExitVehicle(bool bToFoot);
 	void SendDrive();
+	/** State PlayerTurreting: a gunner, or who sits in a turret of Assault, moves nothing but where he looks. */
+	void SendTurretMove();
+	void SendFlight();
+	/** The fighter is seen where its script has it. */
+	void ShowFlight();
+	/** Controller.ClientSetLocation (Place in units) and ClientSetRotation (none): the server puts us somewhere, turned like that (UT2004 angles). */
+	void PutUs(const FVector* Place, const FIntVector& Rotation);
 	/** Level.TimeDilation of the server: how fast its game runs (GameInfo.SetGameSpeed: 1.1 x GameSpeed). */
 	void SetTimeDilation(float Dilation) const;
+	/**
+	 * PlayerController.MaxResponseTime, in game seconds: a frame moves our pawn for this long at most, though the clock goes on by all of it. The
+	 * server moves the pawn no further by one move either, and by itself while it hears nothing: after a longer frame its correction moves us on.
+	 */
+	float GetMoveLimit() const;
 	/** The gun we fire in a vehicle turns towards what we look at: the server tells its driver nothing of that. */
 	void AimOwnGun() const;
 	void TickFireEffects();
@@ -347,9 +407,14 @@ private:
 	TArray<FRocketMove> RocketMoves;
 	int32 RocketMovesSent = 0;
 	int32 WarheadAdjustments = 0;
+	/** Those of the fighter that the server has not answered yet; that of a gunner which waits for the next one. */
+	TArray<FUE2NetScriptHUD::FSeatMove> SeatMoves;
+	int32 SeatMovesSent = 0, SeatCorrections = 0;
+	double SeatErrors = 0.0, WorstSeatError = 0.0;
 	float LastDriveSend = -1.f;
+	float NextDriveSend = 0.f;
 	FVector4f LastDriveInput = FVector4f(0.f, 0.f, 0.f, 0.f);
-	int32 LastDriveView = 0;
+	bool bDriveSkipped = false;
 	int32 DriveUpdates = 0;
 	int32 VehicleEntries = 0;
 	int32 LadderEntries = 0;
@@ -359,7 +424,6 @@ private:
 	int32 DeadPawnChannel = 0;
 	/** That one, if we show its body (Remains): we died on foot. */
 	int32 CorpseChannel = 0;
-	float ViewHeldUntil = -1.f;
 	TWeakObjectPtr<AActor> Remains;
 	FName ServerState;
 	bool bReadySent = false;
@@ -387,6 +451,8 @@ private:
 	 * Learned from the server's corrections while walking; ClientLoc and corrections are shifted by it.
 	 */
 	float ZOffset = 0.f;
+	/** The offset of the floor our last move ended on (FMove::SlopeZ). */
+	float SlopeNow = 0.f;
 	/**
 	 * On slopes and stairs our capsule rests at another height than the server's cylinder: a learned difference per
 	 * floor steepness class (the floor normal's Z in steps of 0.02), from corrections that differ only in height.
@@ -414,10 +480,27 @@ private:
 		bool bByScript = false;
 	};
 	FPutDown PutDown;
-	/** Killed in a vehicle: the world layer has our body (it was seated), but we go on looking at the vehicle (state Dead). */
-	void DieInVehicle(int32 VehicleChannel);
+	/**
+	 * Weapons that came before their pawn was known (Weapon.ClientWeaponSet, state PendingClientWeaponSet): each asks again
+	 * every 0.05 s, the last one given first (measured). So it is up at once, and a better one follows it.
+	 */
+	struct FWaitingWeapon
+	{
+		int32 Channel = 0;
+		bool bPossiblySwitch = false;
+		float Next = 0.f;
+	};
+	TArray<FWaitingWeapon> WaitingWeapons;
+	void SetWeapon(int32 WeaponChannel, bool bPossiblySwitch);
+	void TickWaitingWeapons();
+	/**
+	 * Killed in a vehicle (state Dead). The world layer has our body (it was seated); we go on looking at the vehicle, unless he fell out of that alone or
+	 * is what it leaves behind. bSeatGone: it was our seat that left the world, and we with it, as far as the server told us.
+	 */
+	void DieInVehicle(int32 VehicleChannel, bool bSeatGone = false);
 	/** Our pawn stays, but we are not in it any more (Freon freezes it, the match is over): it is shown as those of the others are. */
 	void LetGoOfPawn();
+	void SetServerState(FName State);
 	/** The one in the hands goes down for so long, then this one comes. */
 	void ShowWeaponChange(int32 WeaponChannel, float Seconds, bool bByScript);
 	/** Pawn.ChangedWeapon: the old gun is down, ServerChangedWeapon. */
@@ -432,13 +515,33 @@ private:
 	float WeaponReadyAt = 0.f;
 	double LastSpawnRealTime = 0.0;
 	bool bMatchOver = false;
-	TWeakObjectPtr<AUE2NetLostSeat> MapCamera;
 	/** Since when our pawn looks unpossessed (Tick: let go of it after a moment). */
 	double UnpossessedSince = 0.0;
 	double NextIgnoreRefresh = 0.0;
 	double LastRestartRequest = 0.0;
+	/** The player's Fire and Alt-Fire (Controller.bFire, bAltFire). */
+	bool bButtonHeld[2] = { false, false };
+	/** The fire modes these buttons hold; in a vehicle the buttons themselves. */
 	bool bFireHeld[2] = { false, false };
+	/** The buttons of the chosen weapon are swapped: Fire is its second mode (MapButtons). */
+	bool bButtonsSwapped = false;
+	/** Weapon.ExchangeFireModes, as the player has set it for the chosen weapon. What is held goes along. */
+	void MapButtons();
+	void StartFireMode(uint8 Mode);
+	void StopFireMode(uint8 Mode);
+	/** No button is held any more. */
+	void DropButtons();
+	/** WeaponFire.NextFireTime. */
 	float NextFireEffect[2] = { 0.f, 0.f };
+public:
+	/** How long this mode of the weapon in the hands has been held; negative: it isn't. */
+	float GetHoldTime(uint8 Mode) const;
+private:
+	/** Weapon.ReadyToFire. */
+	bool IsReadyToFire(uint8 Mode, float Now) const;
+	/** Weapon.StartBerserk, CheckSuperBerserk: what the server says about it, looked up now and then. */
+	void UpdateBerserk(AUE2NetLocalPawn& Pawn, bool bByScript, float Now);
+	float NextBerserkLook = 0.f;
 	/** The weapon whose hold effects TickFireEffects drives (AArenaWeapon::SetNetFireHeld). */
 	TWeakObjectPtr<class AArenaWeapon> NetFireWeapon;
 	/** A charge released by itself (the shield gun hit someone): no new charge until the button comes up. */
@@ -479,6 +582,8 @@ private:
 	/** Scripted movement input: forward / right axes (-1..1) and a turn rate (degrees per second). */
 	FVector2D ScriptMove = FVector2D::ZeroVector;
 	float ScriptTurn = 0.f;
+	/** A fighter's stick: aTurn, aLookUp and aUp. */
+	FVector ScriptStick = FVector::ZeroVector;
 	bool bScriptFire[2] = { false, false };
 	/** Scripted route: way points (cm) walked in order, looping. */
 	TArray<FVector> ScriptRoute;

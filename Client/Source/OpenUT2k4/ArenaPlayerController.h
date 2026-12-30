@@ -7,6 +7,7 @@
 #include "ArenaZoom.h"
 #include "ArenaPlayerController.generated.h"
 
+class AArenaCharacter;
 class UInputAction;
 class UInputMappingContext;
 struct FInputActionValue;
@@ -66,15 +67,19 @@ public:
 	// ---------------- API ----------------
 	/**
 	 * While above 0 the message adders below keep their messages to themselves: a UT2004 server's own script HUD shows
-	 * them (Net/UE2NetScriptHUD.h feeds its message lists), our HUD only when that HUD falls back.
+	 * them (Net/UE2NetScriptHUD.h feeds its message lists), our HUD only when that HUD falls back. The same goes for
+	 * our own games, where UT2004's HUD gets its messages from ArenaMessages.h.
 	 */
 	static int32 MessageDisplayHold;
+	bool IsQuiet() const;
 	void AddKillMessage(APlayerState* Killer, APlayerState* Victim, const FString& WeaponName, bool bHeadshot);
 	/** A kill by a killer with no player state (an automatic turret): named killer, ready-made console line. */
 	void AddNamedKillMessage(const FString& KillerName, APlayerState* Victim, const FString& WeaponName, const FString& ConsoleText);
 	/** A line in the console message area (UT2004 HUD.AddTextMessage: chat, server messages, kill lines from a server). */
 	void AddConsoleLine(const FString& Text, const FColor& Color);
 	void AddCenterMessage(const FString& Text, const FLinearColor& Color, float Duration = 3.f);
+	/** What our client itself has to say: always shown. */
+	void AddNotice(const FString& Text, const FLinearColor& Color, float Duration = 3.f);
 	/**
 	 * A UT2004 local message (ArenaLocalMessages.h): text, colour, font size, lifetime and uniqueness as the stock
 	 * message class has them. Name1 / Name2 are the class's RelatedPRI_1 / RelatedPRI_2 (may be null).
@@ -107,9 +112,33 @@ public:
 	/** Damage indicators: world source locations with timestamps */
 	struct FDamageIndicator { FVector From; float Time; float Damage; };
 	const TArray<FDamageIndicator>& GetDamageIndicators() const { return DamageIndicators; }
+	/** Whether our own HUD shows the scoreboard: that, and after the match. */
 	bool IsScoreboardVisible() const;
-	/** Shows / hides the scoreboard as if the key were held (test hooks). */
-	void SetScoreboardHeld(bool bHeld) { bScoreboardHeld = bHeld; }
+	/** HUD.bShowScoreBoard: the key's doing (HUD.ShowScores), or that of an own game's state Dead. */
+	bool ShowsScores() const { return bShowScores; }
+	void SetShowScores(bool bShow) { bShowScores = bShow; }
+
+	// ---- what one sees without a body (states Dead, GameEnded and RoundEnded) ----
+	/** PlayerController.bBehindView in our own games: one's own pawn is seen from behind, too. */
+	bool IsBehindView() const { return bBehindView; }
+	/** FindGoodView: down from above, the way that one looked; one can turn only after so many seconds (bFrozen). */
+	void LookDown(float HoldSeconds);
+	bool IsViewHeld() const;
+	/** Own games: one's own death. */
+	void SeeDeath(AArenaCharacter& Body);
+	/**
+	 * Own games: one has died in that vehicle of UT2004's class, of which this is left. LookAt, Above: what the camera looks at, in its frame and above
+	 * that; From: how far away it was (0: at once as far as it will be). Look: where to, otherwise down.
+	 */
+	void SeeWreck(const AActor& Its, const FString& Class, const FVector& LookAt, const FVector& Above, double From, const FRotator* Look = nullptr);
+	/** Own games: one is out of the game, and looks at somebody else from now on (from behind), whatever body that one has. */
+	void Watch(APlayerState& Other);
+	/** Own games: a match or a round is over, and that is what is shown (null: what one sees already). */
+	void SeeEnd(const AActor* Focus);
+	/** The same through a camera of the map (FArenaMapCamera). */
+	void SeeEnd(const FString& Camera);
+	/** A place of the map from so far behind it (0: from there). Fixed: just the way that Look says. Camera: the map's camera that it is, if it is one. */
+	void ShowPlace(const FVector& Place, const FRotator& Look, double Distance, bool bFixed, const FString& Camera = FString());
 	bool IsPauseMenuOpen() const { return bPauseMenuOpen; }
 	int32 GetPauseMenuSelection() const { return PauseMenuSelection; }
 	// ---- the angle of the view and its zoom (ArenaZoom.h) ----
@@ -156,6 +185,7 @@ public:
 
 	virtual void SetupInputComponent() override;
 	virtual void PlayerTick(float DeltaTime) override;
+	virtual void UpdateRotation(float DeltaTime) override;
 	using APlayerController::InputKey;
 	virtual bool InputKey(const FInputKeyEventArgs& Params) override;
 	/** Console commands we do not know go to a UT2004 server mod's exec functions (UTComp's "mymenu"): Net/UE2NetModMenus.h. */
@@ -213,6 +243,8 @@ protected:
 	void OnGamepadLook(const FInputActionValue& Value);
 	/** True if pawn input should be ignored (pause menu open / match over). */
 	bool IsPawnInputBlocked() const;
+	/** Fire, for one who is dead: he wants to live again. */
+	bool AskToGoOn();
 	class AArenaCharacter* GetArenaCharacter() const;
 	void AddMappingContextToSubsystem();
 	void ExpireMessages();
@@ -246,7 +278,23 @@ protected:
 	float PickupMessageTime = -100.f;
 	float LastHitEnemyTime = -100.f;
 	bool bLastHitHeadshot = false;
-	bool bScoreboardHeld = false;
+	bool bShowScores = false;
+	bool bBehindView = false;
+	/** The view is held until then (seconds of the world); 0: one is alive. */
+	float ViewHeldUntil = 0.f;
+	/** Own games' state Dead: when the scoreboard shows by itself, or when to look again whether the body lies still. */
+	float ScoresDue = 0.f;
+	bool bLiesStill = false;
+	/** Where the one that is seen was last (Controller.Location of one who has died): that is seen when nothing is left of the body. */
+	FVector LastPlace = FVector::ZeroVector;
+	TWeakObjectPtr<APlayerState> Watched;
+	void TickDeath();
+	void BeginEnd();
+	/** The turn that the view gets with one's death (xPlayer.PawnDied): Place, Yaw and Speed of the pawn. */
+	void TurnAway(const FVector& Place, double Yaw, double Speed);
+	UPROPERTY(Transient) TObjectPtr<class AArenaPlaceView> PlaceView;
+	/** When the scoreboard's key was pressed (real seconds). */
+	double ScoresPressedAt = 0.0;
 	bool bPauseMenuOpen = false;
 	int32 PauseMenuSelection = 0;
 	bool bPauseSettingsOpen = false;

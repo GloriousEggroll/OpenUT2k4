@@ -115,9 +115,13 @@ struct FArenaONS_VehicleSpec
 	/** deg / s */
 	float YawRate = 100.f;
 	float JumpSpeed = 0.f;
+	/** Seconds from one jump to the next (ONSHoverBike.JumpDelay). */
+	float JumpDelay = 3.f;
 	float VerticalSpeed = 0.f;
-	float CameraDistance = 600.f;
+	/** What the camera looks at (from the middle of the box, turning with the vehicle), how far above that and how far behind it is. */
+	FVector CameraLookAt = FVector::ZeroVector;
 	float CameraHeight = 180.f;
+	float CameraDistance = 600.f;
 	float RespawnTime = 15.f;
 	int32 NumSeats = 1;
 	/** Turret slew rate (deg / s) and pitch limits. */
@@ -200,8 +204,31 @@ public:
 	FString GetVehicleName() const { return GetSpec().Name; }
 	int32 GetTeam() const { return Team; }
 	float GetHealth() const { return Health; }
+	float GetMaxHealth() const { return MaxHealth; }
 	float GetHealthFraction() const;
 	bool IsDestroyedVehicle() const { return bWrecked; }
+	/** What the map's factory makes of it (ASVehicleFactory.VehicleSpawned). */
+	struct FMapRules
+	{
+		/** 0: that of its class. */
+		float Health = 0.f;
+		/** LinkHealMult: how much of what link beams give it mends it; 0: nothing does. */
+		float LinkHeal = 0.35f;
+		/** Nobody can hurt it before somebody has driven it. */
+		bool bProtected = false;
+		/** When it is lost those in it are thrown out alive. */
+		bool bEjects = false;
+		/** Who destroys it gets 5 points. */
+		bool bScores = false;
+		/** Only its team gets in (bTeamLocked), until somebody has got in (bEnterringUnlocks). */
+		bool bLocked = true;
+		bool bUnlocks = true;
+	};
+	/** After InitVehicle. */
+	void SetMapRules(const FMapRules& New);
+	/** A link beam of that team mends it; Mend: by so much, false: there is nothing to mend (Vehicle.TeamLink, HealDamage). */
+	bool CanMend(int32 ByTeam) const { return MapRules.LinkHeal > 0.f && !bWrecked && Health > 0.f && ByTeam >= 0 && Team == ByTeam; }
+	bool Mend(int32 Amount, AController* Healer);
 	/** The chassis of the art model, null with the procedural one. */
 	const UMeshComponent* GetBodyMesh() const;
 	struct FArenaVehicleState GetState() const;
@@ -209,7 +236,11 @@ public:
 	float GetGunHeat(int32 Seat, uint8 FireMode) const;
 	const FArenaONS_GunSpec* FindGun(int32 Seat, uint8 FireMode, int32* OutIndex = nullptr) const;
 	bool IsLocked() const { return bLocked; }
+	/** Where the one in that seat sits, if he is to be seen. */
+	TOptional<FVector> GetRiderPlace(int32 Seat) const { return Seat >= 0 && Seat < int32(UE_ARRAY_COUNT(ArtRig.Riders)) ? ArtRig.Riders[Seat].GetSeat() : TOptional<FVector>(); }
 	float GetSpeed() const;
+	/** When it jumped last (the time of the world). */
+	float GetLastJumpTime() const { return LastJumpTime; }
 	AArenaONS_VehicleFactory* GetFactory() const { return Factory.Get(); }
 
 	// ---- seats ----
@@ -228,6 +259,10 @@ public:
 	/** Leave a seat: the character is placed safely beside the vehicle and repossessed. Returns it. */
 	AArenaCharacter* LeaveSeat(int32 Seat, bool bForced = false);
 	void EjectAll();
+	/** The match or the round is over: it stands still where it is, with who sits in it. */
+	virtual void TurnOff() override;
+	/** The camera goes farther back (1) or nearer (-1), and stays there for all of its kind (Vehicle.NextWeapon, PrevWeapon). */
+	void MoveCamera(int32 Way);
 	/** Seat pawn (1) access. */
 	AArenaONS_VehicleSeat* GetSeatPawn() const { return SeatPawn; }
 
@@ -249,6 +284,8 @@ public:
 	/** Its trigger is let go, or it is too hot. */
 	void CeaseFire(int32 GunIndex);
 	void UpdateTurretAim(const FRotator& AimRotation, float DeltaSeconds, bool bPassengerTurret);
+	/** The gun of that seat shoots where he looks (ONSWeapon.bCorrectAim): it neither turns there still nor is that beyond its limits. */
+	bool IsOnTarget(int32 Seat) const;
 	FVector GetTurretPivot(bool bPassengerTurret) const;
 	/** Turret aim relative to the hull (pitch, yaw), the main or the rear / passenger turret (hosting: the guns' aim for UE2 clients). */
 	FRotator GetTurretAim(bool bPassengerTurret) const { return bPassengerTurret ? FRotator(RearTurretPitch, RearTurretYaw, 0.f) : FRotator(TurretPitch, TurretYaw, 0.f); }
@@ -279,6 +316,10 @@ protected:
 	void BuildModel();
 	UStaticMeshComponent* AddPart(USceneComponent* Parent, UStaticMesh* Mesh, const FVector& Loc, const FRotator& Rot, const FVector& SizeCm, UMaterialInterface* Material, bool bShadow = true);
 	void UpdateTeamLook();
+	/** Where its driver sees it from (ONSVehicle.SpecialCalcBehindView). */
+	void UpdateCamera(float DeltaSeconds);
+	/** How far behind it that is (cm), and is to be: TPCamDistance, DesiredTPCamDistance. */
+	double CameraDistance = 600.0, CameraGoal = 600.0;
 	/** Imported / replacement model (ArenaArtVehicles); false keeps the procedural model. */
 	bool BuildArtModel();
 	void PlayArtSound(const TCHAR* Path, const FVector& Location, float Volume = 1.f);
@@ -302,6 +343,8 @@ protected:
 	UPROPERTY(Replicated) EArenaONS_VehicleType VehicleType = EArenaONS_VehicleType::Dustrunner;
 	UPROPERTY(Replicated) int32 Team = ArenaTeam::None;
 	UPROPERTY(Replicated) float Health = 300.f;
+	UPROPERTY(Replicated) float MaxHealth = 300.f;
+	FMapRules MapRules;
 	UPROPERTY(Replicated) float Heat[4] = { 0.f, 0.f, 0.f, 0.f };
 	UPROPERTY(Replicated) bool bLocked = true;
 	UPROPERTY(Replicated) TObjectPtr<AArenaONS_VehicleSeat> SeatPawn;
@@ -326,9 +369,15 @@ protected:
 	float TurretPitch = 0.f;
 	float RearTurretYaw = 180.f;
 	float RearTurretPitch = 0.f;
+	/** The turret, and that of the passenger, point where they shall. */
+	bool bTurretThere[2] = { false, false };
 	float EnterTime = -100.f;
 	float LastBoostTime = -100.f;
 	float LastJumpTime = -100.f;
+	/** It has just jumped; the code of its class of UT2004 shows how it is driven. */
+	bool bJustJumped = false, bScriptDrives = false;
+	/** Its dust, its exhaust, its trails. */
+	void ShowDriving();
 	float GroundedFraction = 0.f;
 	FVector AvgGroundNormal = FVector::UpVector;
 	float FlippedTime = 0.f;
@@ -336,6 +385,7 @@ protected:
 	float WheelSpin = 0.f;
 	TArray<float> WheelCompression;
 	bool bWrecked = false;
+	bool bTurnedOff = false;
 	bool bModelBuilt = false;
 	/** What its fire has taken from its health and not yet been counted. */
 	float FireDamage = 0.f;
@@ -347,6 +397,8 @@ protected:
 	void UpdateFire(float DeltaSeconds);
 	TWeakObjectPtr<AController> LastDamager;
 	FString LastDamageWeapon;
+	/** UT2004's kind of the damage that it took last: those inside die of it, too. */
+	FString LastDamageType;
 	float LastDamageTime = -100.f;
 	bool bWasDriven = false;
 
@@ -509,7 +561,25 @@ namespace ArenaONS
 	void HideRider(AArenaCharacter* Char, USceneComponent* AttachTo, const FVector& RelLocation, TMap<TWeakObjectPtr<AActor>, bool>& OutHidden);
 	/** Restore a rider at a world location. */
 	void RestoreRider(AArenaCharacter* Char, const FVector& Location, float Yaw, const TMap<TWeakObjectPtr<AActor>, bool>& Hidden);
-	/** Safe exit location next to a vehicle box (falls back to above it). */
+	/** What somebody gets out of. */
+	struct FExit
+	{
+		/** UT2004's class of the vehicle, and of the gunner's seat (empty: he drives it). */
+		FString Vehicle;
+		FString Seat;
+		/** Where it is for UT2004, and how fast. */
+		FVector Location = FVector::ZeroVector;
+		FRotator Rotation = FRotator::ZeroRotator;
+		FVector Velocity = FVector::ZeroVector;
+		/** Where he was when he got in. */
+		FVector Entered = FVector::ZeroVector;
+		const FString& GetClass() const { return Seat.IsEmpty() ? Vehicle : Seat; }
+	};
+	/** Where UT2004 lets him out: the middle of his body (PlaceExitingDriver of Vehicle and of ONSWeaponPawn). False: there is no room for him. */
+	bool FindExit(const FExit& From, const AArenaCharacter& Who, FCollisionQueryParams Query, FVector& OutPlace);
+	/** Whether UT2004's own class says where one gets out of it. */
+	bool KnowsExits(const FExit& From);
+	/** A place next to a vehicle's box, else above it: for one that UT2004 doesn't know, and for who must get out where there is no room. */
 	FVector FindExitLocation(const AArenaONS_Vehicle* Vehicle, const AActor* IgnoreActor);
 	/** Gun firing from a muzzle location (projectile or hitscan). What a hitscan shot hits, or where it ends (TraceEnd) without. */
 	FHitResult FireGunShot(AArenaONS_Vehicle* Vehicle, const FArenaONS_GunSpec& Gun, AController* Instigator, const FVector& Muzzle, const FVector& Dir);

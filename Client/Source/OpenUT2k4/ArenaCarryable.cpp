@@ -190,6 +190,8 @@ bool AArenaCarryable::PickUp(AArenaCharacter* Character)
 		return false;
 	}
 	Carrier = Character;
+	LastHolder = Character->GetController();
+	bTakenFromHome = CarryState == EArenaCarryState::Home;
 	Character->CarriedObject = this;
 	CarryState = EArenaCarryState::Carried;
 	FlightVelocity = FVector::ZeroVector;

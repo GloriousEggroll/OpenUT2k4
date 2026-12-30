@@ -5,6 +5,7 @@
 #include "UScriptBridge.h"
 #include "UScriptRuntime.h"
 #include "UScriptPresentation.h"
+#include "../ArenaHits.h"
 #include "../ArenaWorldZones.h"
 #include "../Net/UE2NetModMenus.h"
 
@@ -440,6 +441,18 @@ bool FUSWorld::DestroyActor(FUSObject* Actor)
 	return true;
 }
 
+FUSObject* FUSWorld::GetHitMaterial(const FHitResult& Hit)
+{
+	const int32 Surface = ArenaHits::GetSurfaceAt(Hit);
+	if (FUSObject* const* Known = Surfaces.Find(Surface))
+	{
+		return *Known;
+	}
+	FUSObject* Material = ConstructObject(FUSRuntime::Get().FindClass(TEXT("Engine.Texture")), FUSRuntime::Get().GetTransientPackage());
+	USValues::Put<uint8>(Material, TEXT("SurfaceType"), uint8(Surface));
+	return Surfaces.Add(Surface, Material);
+}
+
 FUSObject* FUSWorld::GetWater(const AActor& Native, FUSObject* LevelInfo)
 {
 	if (const AArenaPhysicsVolume* Volume = Cast<AArenaPhysicsVolume>(&Native); Volume && !Volume->UE2Name.IsEmpty())
@@ -463,6 +476,13 @@ FUSObject* FUSWorld::GetWater(const AActor& Native, FUSObject* LevelInfo)
 		}
 	}
 	return Fluid;
+}
+
+bool FUSWorld::HearsUpClose(const FUSObject& Actor, bool bAttenuate) const
+{
+	const FUSObject* const Player = bAttenuate ? nullptr : const_cast<FUSWorld*>(this)->GetLocalPlayerController();
+	const FUSObject* const Seen = Player ? USValues::Read<FUSObject*>(Player, TEXT("ViewTarget"), nullptr) : nullptr;
+	return Seen && (Seen == &Actor || USValues::Read<FUSObject*>(&Actor, TEXT("Owner"), nullptr) == Seen);
 }
 
 #endif // OPENUT2K4_USCRIPT_ENABLED

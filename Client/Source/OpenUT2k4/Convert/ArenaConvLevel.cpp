@@ -6,6 +6,7 @@
 #include "ArenaConvExporter.h"
 #include "ArenaConverter.h"
 #include "ArenaConvGltf.h"
+#include "ArenaConvImage.h"
 #include "HAL/FileManager.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
@@ -17,15 +18,25 @@ namespace ArenaConvLevelLocal
 	// 6: "collision_only" BSP primitives (invisible solid surfaces: invisible walls and floors)
 	// 7: static meshes re-exported with their "collision_model" primitive
 	// 8: sky (FakeBackdrop) surfaces as "collision_only" + "fake_backdrop" primitives
-	// 11: inverted terrain sectors with no saved BSP leaf coverage
+	// 11: sectors of inverted terrains that no light reaches
 	// 12: UT2004's baked light: "lighting" (lighting.bin), "lightmap" + TEXCOORD_1 of BSP primitives, "baked_light" /
 	//     "ambient" / "unlit" of actors and terrains; class defaults of lights and projectors
 	// 13: "pre_pivot" and "skins" of actors also from their class, pickup bases at the scale they have in the game;
 	//     "index" and "matrix" of terrain layers; meshes with a second UV set and render_radius
 	// 17: sky surfaces of levels without a sky zone are drawn
 	// 21: "nodes" of BSP primitives that may be see-through
+	// 22: "decorations" of terrains
 	constexpr int32 SchemaVersion = ArenaConverterVersions::MapSchemaVersion;
 	constexpr int32 DT_Mesh = 2, DT_StaticMesh = 8;
+
+	/** A square of quads of a terrain (TerrainSector). */
+	struct FTerrainSector
+	{
+		int32 X = 0, Y = 0, Width = 0, Height = 0;
+		/** The lights UnrealEd found to reach a vertex of it, or to have a chance to. */
+		TArray<FConvRef> Lights;
+		bool bLit = false;
+	};
 
 	enum : uint32
 	{
@@ -480,6 +491,14 @@ private:
 	void AddPendingLights(FConvObject* O, const FConvStaticMeshData& Mesh, const TArray<FPendingLight>& Lights, TArray<uint8>& Colors);
 	/** Baked vertex colours of a terrain (TerrainInfo), row by row like its height map. */
 	FConvJson BakedTerrainLight(FConvObject* O);
+	/**
+	 * What grows and lies on a terrain (TerrainInfo.DecoLayers: grass, bushes, stones), null without any. UT2004 strews it by
+	 * chance, but the same way every time; ArenaDecorations.cpp does it after it. The maps of the layers are stored in lighting.bin
+	 * as UT2004 reads them: a byte for each vertex of the height map, for colours three. Size: that of the height map.
+	 */
+	FConvJson Decorations(FConvObject* O, const FIntPoint& Size, const TArray<ArenaConvLevelLocal::FTerrainSector>& Sectors);
+	enum class EDecorationMap : uint8 { Density, Scale, Color };
+	FConvJson DecorationMap(const FConvProp* Texture, EDecorationMap Kind, const FIntPoint& Size);
 	/** Appends to lighting.bin (4 byte aligned) and returns the offset. */
 	int64 AddLight(const void* Data, int64 Size);
 	/**
@@ -2026,73 +2045,79 @@ FConvJson FConvMapExporter::Volume(FConvObject* O, const FConvJson& Rec)
 
 namespace ArenaConvLevelLocal
 {
-	/**
-	 * TerrainSector stores a list of BSP leaf coverage bitmaps after its grid rectangle and FBox. An inverted
-	 * terrain's QuadVisibilityBitmap can keep quads in sectors that never appear in any BSP leaf. Treat those
-	 * sectors as empty only when the saved sector list has at least one valid nonempty coverage map.
-	 */
-	FConvJson EmptyTerrainSectors(FConvObject& Terrain)
+	/** None when one of them can't be read. */
+	TArray<FTerrainSector> ReadTerrainSectors(FConvObject& Terrain)
 	{
-		FConvJson Empty = FConvJson::Array();
+		TArray<FTerrainSector> Out;
 		const TArray<int32>* Children = Terrain.Pkg->Children(Terrain.Ei);
-		if (!Children)
-		{
-			return Empty;
-		}
-		bool bHasLeafCoverage = false;
-		for (int32 Index : *Children)
+		for (const int32 Index : Children ? *Children : TArray<int32>())
 		{
 			if (Terrain.Pkg->ExportClassName(Index) != TEXT("TerrainSector"))
 			{
 				continue;
 			}
 			FConvReader Reader = Terrain.Pkg->GetObject(Index)->NativeReader();
+			FTerrainSector& Sector = Out.AddDefaulted_GetRef();
 			const int32 Owner = Reader.Index();
-			const int32 Width = Reader.I32(), Height = Reader.I32();
-			const int32 X = Reader.I32(), Y = Reader.I32();
+			Sector.Width = Reader.I32();
+			Sector.Height = Reader.I32();
+			Sector.X = Reader.I32();
+			Sector.Y = Reader.I32();
 			Reader.Skip(6 * sizeof(float) + sizeof(uint8)); // native FBox
-			const int32 NumLeaves = Reader.Index();
-			if (Reader.bError || Owner != Terrain.Ei + 1 || Width <= 0 || Height <= 0 || Width > 256 || Height > 256
-				|| X < 0 || Y < 0 || NumLeaves < 0 || NumLeaves > Reader.Remaining() / 2)
+			const int32 NumLights = Reader.Index();
+			if (Reader.bError || Owner != Terrain.Ei + 1 || Sector.Width <= 0 || Sector.Height <= 0 || Sector.Width > 256 || Sector.Height > 256
+				|| Sector.X < 0 || Sector.Y < 0 || NumLights < 0 || NumLights > Reader.Remaining() / 2)
 			{
-				return FConvJson::Array();
+				return {};
 			}
-			const int32 MaskBytes = ((Width + 1) * (Height + 1) + 7) / 8;
-			bool bCovered = false;
-			for (int32 Leaf = 0; Leaf < NumLeaves; ++Leaf)
+			// (a bit for each vertex)
+			const int32 MaskBytes = ((Sector.Width + 1) * (Sector.Height + 1) + 7) / 8;
+			for (int32 Light = 0; Light < NumLights; ++Light)
 			{
-				const int32 LeafIndex = Reader.Index();
+				FConvRef& Ref = Sector.Lights.AddDefaulted_GetRef();
+				Ref.Pkg = Terrain.Pkg;
+				Ref.Index = Reader.Index();
 				const int32 Size = Reader.Index();
-				if (LeafIndex < 0 || Size != MaskBytes)
-				{
-					return FConvJson::Array();
-				}
-				const uint8* Mask = Reader.Bytes(Size);
+				const uint8* Mask = Ref.Index >= 0 && Size == MaskBytes ? Reader.Bytes(Size) : nullptr;
 				if (!Mask)
 				{
-					return FConvJson::Array();
+					return {};
 				}
 				for (int32 Byte = 0; Byte < Size; ++Byte)
 				{
-					bCovered |= Mask[Byte] != 0;
+					Sector.bLit |= Mask[Byte] != 0;
 				}
 			}
 			if (Reader.Remaining() != 0)
 			{
-				return FConvJson::Array();
-			}
-			bHasLeafCoverage |= bCovered;
-			if (!bCovered)
-			{
-				FConvJson Rect = FConvJson::Array();
-				Rect.Add(X);
-				Rect.Add(Y);
-				Rect.Add(Width);
-				Rect.Add(Height);
-				Empty.Add(Rect);
+				return {};
 			}
 		}
-		return bHasLeafCoverage ? MoveTemp(Empty) : FConvJson::Array();
+		return Out;
+	}
+
+	/**
+	 * [x, y, width, height] of the sectors no light reaches: an inverted terrain's QuadVisibilityBitmap can keep quads outside
+	 * of the level, where it isn't seen in UT2004. None when nothing is lit.
+	 */
+	FConvJson UnlitTerrainSectors(const TArray<FTerrainSector>& Sectors)
+	{
+		FConvJson Unlit = FConvJson::Array();
+		bool bAnyLit = false;
+		for (const FTerrainSector& Sector : Sectors)
+		{
+			bAnyLit |= Sector.bLit;
+			if (!Sector.bLit)
+			{
+				FConvJson Rect = FConvJson::Array();
+				Rect.Add(Sector.X);
+				Rect.Add(Sector.Y);
+				Rect.Add(Sector.Width);
+				Rect.Add(Sector.Height);
+				Unlit.Add(Rect);
+			}
+		}
+		return bAnyLit ? MoveTemp(Unlit) : FConvJson::Array();
 	}
 }
 
@@ -2131,6 +2156,124 @@ namespace ArenaConvLevelLocal
 		}
 		return Size > 0.0 ? MoveTemp(Out) : FConvJson();
 	}
+}
+
+FConvJson FConvMapExporter::DecorationMap(const FConvProp* Texture, EDecorationMap Kind, const FIntPoint& Size)
+{
+	using ArenaConvImage::ETexFormat;
+	if (!Texture || !Texture->IsRef() || !Texture->Ref.IsSet()) return FConvJson();
+	const int32 Channels = Kind == EDecorationMap::Color ? 3 : 1;
+	TArray<uint8> Values;
+	Values.SetNumZeroed(Size.X * Size.Y * Channels);
+	// (UT2004 reads densities from the alpha of RGBA8 or the red of a palette, sizes and colours from RGBA8 only; anything else is 0)
+	FConvImage Image;
+	int32 Format = 0;
+	const bool bRead = Ex.ReadTexture(Texture->Ref.Load(), Image, Format) && Image.Channels == 4;
+	const bool bRgba = Format == int32(ETexFormat::RGBA8);
+	if (bRead && (bRgba || (Format == int32(ETexFormat::P8) && Kind == EDecorationMap::Density)))
+	{
+		const int32 First = Kind == EDecorationMap::Density && bRgba ? 3 : 0;
+		for (int32 y = 0; y < Size.Y; ++y)
+		{
+			for (int32 x = 0; x < Size.X; ++x)
+			{
+				const int64 Texel = int64(y) * Image.H / Size.Y * Image.W + int64(x) * Image.W / Size.X;
+				FMemory::Memcpy(&Values[(y * Size.X + x) * Channels], &Image.Pixels[Texel * 4 + First], Channels);
+			}
+		}
+	}
+	return FConvJson(AddLight(Values.GetData(), Values.Num()));
+}
+
+FConvJson FConvMapExporter::Decorations(FConvObject* O, const FIntPoint& Size, const TArray<ArenaConvLevelLocal::FTerrainSector>& Sectors)
+{
+	const FConvProp* All = O->Prop(TEXT("DecoLayers"));
+	if (!All || !All->IsArray() || Size.X < 2 || Size.Y < 2 || int64(Size.X) * Size.Y > 1 << 24) return FConvJson();
+	const auto Range = [](const FConvProp& Of, double Scale)
+	{
+		FConvJson Out = FConvJson::Array();
+		for (const TCHAR* End : { TEXT("Min"), TEXT("Max") })
+		{
+			const double Value = Of.IsStruct() ? Of.Get(End).Num() * Scale : 0.0;
+			Out.Add(FConvJson::RoundTo(FMath::IsFinite(Value) ? Value : 0.0, 6));
+		}
+		return Out;
+	};
+	FConvJson Layers = FConvJson::Array();
+	bool bBySun = false;
+	for (int32 i = 0; i < All->A.Num(); ++i)
+	{
+		const FConvProp& V = All->A[i];
+		const FConvProp* Mesh = V.IsStruct() ? V.Find(TEXT("StaticMesh")) : nullptr;
+		const FConvProp* Density = V.IsStruct() ? V.Find(TEXT("DensityMap")) : nullptr;
+		if (!Mesh || RefJ(Mesh).IsNull() || !Density || RefJ(Density).IsNull() || !V.Get(TEXT("ShowOnTerrain")).Truthy()) continue;
+		Dep(Mesh->Ref);
+		FConvJson L = FConvJson::Object();
+		L.Set(TEXT("index"), i);
+		L.Set(TEXT("static_mesh"), RefJ(Mesh));
+		L.Set(TEXT("density"), DecorationMap(Density, EDecorationMap::Density, Size));
+		L.Set(TEXT("scale_map"), DecorationMap(V.Find(TEXT("ScaleMap")), EDecorationMap::Scale, Size));
+		L.Set(TEXT("color_map"), DecorationMap(V.Find(TEXT("ColorMap")), EDecorationMap::Color, Size));
+		const FConvProp& Scale = V.Get(TEXT("ScaleMultiplier"));
+		FConvJson Scales = FConvJson::Array();
+		for (const TCHAR* Axis : { TEXT("X"), TEXT("Y"), TEXT("Z") }) Scales.Add(Range(Scale.IsStruct() ? Scale.Get(Axis) : FConvProp::NoneValue(), 1.0));
+		L.Set(TEXT("scale"), Scales);
+		L.Set(TEXT("fade"), Range(V.Get(TEXT("FadeoutRadius")), S));
+		L.Set(TEXT("density_multiplier"), Range(V.Get(TEXT("DensityMultiplier")), 1.0));
+		L.Set(TEXT("max_per_quad"), V.Get(TEXT("MaxPerQuad")).Int());
+		L.Set(TEXT("seed"), V.Get(TEXT("Seed")).Int());
+		L.Set(TEXT("draw_order"), V.Get(TEXT("DrawOrder")).Int());
+		L.Set(TEXT("detail"), V.Get(TEXT("DetailMode")).Int());
+		const TPair<const TCHAR*, const TCHAR*> Switches[] = { { TEXT("align"), TEXT("AlignToTerrain") }, { TEXT("random_yaw"), TEXT("RandomYaw") },
+			{ TEXT("on_invisible"), TEXT("ShowOnInvisibleTerrain") }, { TEXT("lit_by_sun"), TEXT("LitDirectional") }, { TEXT("no_terrain_light"), TEXT("DisregardTerrainLighting") } };
+		for (const auto& Switch : Switches) L.Set(Switch.Key, V.Get(Switch.Value).Truthy());
+		bBySun |= V.Get(TEXT("LitDirectional")).Truthy();
+		Layers.Add(L);
+	}
+	if (Layers.A.Num() == 0) return FConvJson();
+	const int32 SectorSize = FMath::Max(1, (int32)GN(O, TEXT("TerrainSectorSize"), 16));
+	FConvJson D = FConvJson::Object();
+	D.Set(TEXT("sector_size"), SectorSize);
+	D.Set(TEXT("offset"), FConvJson::RoundTo(GN(O, TEXT("DecoLayerOffset"), 0.0) * S, 4));
+	// (the first layer tells for all of them, whether it is one of those above or not)
+	D.Set(TEXT("near_sectors_first"), All->A[0].IsStruct() && All->A[0].Get(TEXT("DrawOrder")).Int() == 2);
+	if (bBySun)
+	{
+		// the directions to the suns, and which of them light which sector (bits), row by row
+		const FIntPoint Num(Size.X / SectorSize, Size.Y / SectorSize);
+		TArray<int32> Found, Masks;
+		Masks.SetNumZeroed(Num.X * Num.Y);
+		FConvJson Suns = FConvJson::Array();
+		for (const ArenaConvLevelLocal::FTerrainSector& Sector : Sectors)
+		{
+			const int32 Place = Sector.Y / SectorSize * Num.X + Sector.X / SectorSize;
+			for (const FConvRef& Ref : Sector.Lights)
+			{
+				int32 Sun = Found.Find(Ref.Index);
+				if (Sun == INDEX_NONE)
+				{
+					constexpr int32 LE_Sunlight = 20;
+					FConvObject* Light = Ref.IsSet() ? Ref.Load() : nullptr;
+					if (!Light || (int32)GN(Light, TEXT("LightEffect"), 0) != LE_Sunlight || Found.Num() >= 31) continue;
+					Sun = Found.Add(Ref.Index);
+					static const int32 None[3] = { 0, 0, 0 };
+					const FConvProp* Turn = G(Light, TEXT("Rotation"));
+					double Rows[3][3];
+					RotRows(Turn && Turn->Kind == FConvProp::EKind::Rotator ? Turn->R : None, Rows);
+					FConvJson Direction = FConvJson::Array();
+					for (int32 i = 0; i < 3; ++i) Direction.Add(FConvJson::RoundTo(-Rows[0][i], 6));
+					Suns.Add(Direction);
+				}
+				if (Sector.X / SectorSize < Num.X && Masks.IsValidIndex(Place)) Masks[Place] |= 1 << Sun;
+			}
+		}
+		FConvJson BySector = FConvJson::Array();
+		for (const int32 Mask : Masks) BySector.Add(Mask);
+		D.Set(TEXT("suns"), Suns);
+		D.Set(TEXT("sector_suns"), BySector);
+	}
+	D.Set(TEXT("layers"), Layers);
+	return D;
 }
 
 FConvJson FConvMapExporter::Terrain(FConvObject* O, const FConvJson& Rec)
@@ -2177,9 +2320,15 @@ FConvJson FConvMapExporter::Terrain(FConvObject* O, const FConvJson& Rec)
 	if (!Baked.IsNull()) D.Set(TEXT("baked_light"), Baked);
 	const FConvJson Ambient = ZoneAmbient(O);
 	if (!Ambient.IsNull()) D.Set(TEXT("ambient"), Ambient);
+	const TArray<ArenaConvLevelLocal::FTerrainSector> Sectors = ArenaConvLevelLocal::ReadTerrainSectors(*O);
 	if (GB(O, TEXT("Inverted"), false))
 	{
-		D.Set(TEXT("empty_bsp_sectors"), ArenaConvLevelLocal::EmptyTerrainSectors(*O));
+		D.Set(TEXT("unlit_sectors"), ArenaConvLevelLocal::UnlitTerrainSectors(Sectors));
+	}
+	if (FConvObject* Heights = bHm ? Hm->Ref.Load() : nullptr)
+	{
+		const FConvJson Grown = Decorations(O, Ex.TextureSize(Heights), Sectors);
+		if (!Grown.IsNull()) D.Set(TEXT("decorations"), Grown);
 	}
 	D.Set(TEXT("note"), TEXT("UE2 terrain: vertex(x,y) = location + ((x - W/2) * sx, (y - H/2) * sy, (h - 32767) * sz / 256); quads split along (x,y)-(x+1,y+1), the other diagonal where EdgeTurnBitmap is set; heightmap is a 16-bit PNG"));
 	return D;
@@ -2884,10 +3033,10 @@ bool FConvMapExporter::Run()
 	Doc.Set(TEXT("level_info"), Level);
 	Doc.Set(TEXT("kill_z"), KillZ);
 	Doc.Set(TEXT("bsp"), BspInfo);
-	if (bBspLight || LitMeshes + LitTerrains > 0)
+	if (bBspLight || LitMeshes + LitTerrains > 0 || LightBin.Num() > 0)
 	{
 		// lighting.bin: "ALT1", then the blobs the map refers to by file offset, 4 byte aligned: the mips of "atlases"
-		// (DXT blocks) and the vertex colours of "baked_light" (R, G, B, A bytes per vertex)
+		// (DXT blocks), the vertex colours of "baked_light" (R, G, B, A bytes per vertex) and the maps of "decorations"
 		FConvJson Lt = FConvJson::Object();
 		Lt.Set(TEXT("file"), TEXT("lighting.bin"));
 		Lt.Set(TEXT("size"), LightBin.Num());

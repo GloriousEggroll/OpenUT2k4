@@ -10,6 +10,7 @@
 #include "../ArenaCharacter.h"
 #include "../ArenaPlayerState.h"
 #include "../ArenaPickup.h"
+#include "../ArenaPlaceView.h"
 #include "../ArenaWeapons.h"
 #include "../ArenaWeaponsExtra.h"
 #include "../ArenaTranslocator.h"
@@ -17,6 +18,7 @@
 #include "../ArenaUE2World.h"
 #include "../ArenaWorldZones.h"
 #include "../ArenaZoneFog.h"
+#include "../ArenaMessages.h"
 #include "../ArenaPlayerController.h"
 #include "ArenaScriptActor.h"
 #include "../ArenaRuntimeContent.h"
@@ -211,18 +213,6 @@ namespace
 		return false;
 	}
 
-	FString GameClassForMode(const FString& ModeId)
-	{
-		static const TMap<FString, FString> M = {
-			{ TEXT("DM"), TEXT("XGame.xDeathMatch") }, { TEXT("TDM"), TEXT("XGame.xTeamGame") }, { TEXT("CTF"), TEXT("XGame.xCTFGame") },
-			{ TEXT("BR"), TEXT("XGame.xBombingRun") }, { TEXT("DOM"), TEXT("XGame.xDoubleDom") },
-			{ TEXT("LMS"), TEXT("BonusPack.xLastManStandingGame") }, { TEXT("MUT"), TEXT("BonusPack.xMutantGame") },
-			{ TEXT("INV"), TEXT("SkaarjPack.Invasion") }, { TEXT("AS"), TEXT("UT2k4Assault.ASGameInfo") },
-			{ TEXT("ONS"), TEXT("Onslaught.ONSOnslaughtGame") } };
-		const FString* S = M.Find(ModeId.ToUpper());
-		return S ? *S : FString(TEXT("XGame.xDeathMatch"));
-	}
-
 	FUSObject* CallObjectFunction(FUSObject* Obj, const TCHAR* Name, TFunctionRef<void(FUSParms&)> Fill, TFunctionRef<void(FUSParms&)> Read)
 	{
 		FUSFunction* F = Obj ? USVM::FindFunction(Obj, Name) : nullptr;
@@ -243,7 +233,11 @@ namespace
 // =============================================================================================
 
 FUSVector USUnits::ToUE2(const FVector& V) { return FUSVector(V * (1.0 / ArenaUE2World::Scale)); }
-FVector USUnits::FromUE2(const FUSVector& V) { return V.ToFVector() * ArenaUE2World::Scale; }
+FVector USUnits::FromUE2(const FUSVector& V)
+{
+	const FVector Place = V.ToFVector() * ArenaUE2World::Scale;
+	return Place.ContainsNaN() ? FVector::ZeroVector : Place; // (a script may have divided by zero)
+}
 FUSRotator USUnits::ToUE2(const FRotator& R)
 {
 	auto C = [](double Deg) { return int32(FMath::RoundToInt(Deg * 65536.0 / 360.0)) & 0xFFFF; };
@@ -270,6 +264,22 @@ bool USActors::CallEvent(FUSObject* Obj, const TCHAR* Name)
 	return true;
 }
 
+bool USActors::CallBound(FUSObject* Obj, const TCHAR* Delegate, TFunctionRef<void(FUSParms&)> Fill)
+{
+	// (UE2 names a delegate's variable __OnClick__Delegate)
+	const FUSProperty* P = Obj && Obj->Data ? Obj->FindProperty(FName(*FString::Printf(TEXT("__%s__Delegate"), Delegate))) : nullptr;
+	const FUSDelegate Bound = P && P->Type == EUSType::Delegate ? *reinterpret_cast<const FUSDelegate*>(Obj->Data + P->Offset) : FUSDelegate();
+	FUSFunction* F = Bound.Object && Bound.Object->Data && !Bound.Object->IsPendingKill() && !Bound.FunctionName.IsNone() ? USVM::FindFunction(Bound.Object, Bound.FunctionName) : nullptr;
+	if (!F)
+	{
+		return false;
+	}
+	FUSParms Parms(F);
+	Fill(Parms);
+	Parms.Call(Bound.Object);
+	return true;
+}
+
 void USActors::BeginPlay(FUSObject* Actor)
 {
 	static const TCHAR* const Events[] = { TEXT("PreBeginPlay"), TEXT("BeginPlay"), TEXT("PostBeginPlay"), TEXT("SetInitialState"), TEXT("PostNetBeginPlay") };
@@ -283,34 +293,31 @@ void USActors::BeginPlay(FUSObject* Actor)
 	}
 }
 
-void USActors::TickTimer(FUSObject* Actor, float DeltaSeconds)
+bool USActors::TickTimer(FUSObject* Actor, float DeltaSeconds)
 {
 	const FUSEngineProps& P = USProps();
 	float* Rate = P.TimerRate.Ptr<float>(Actor);
 	float* Counter = P.TimerCounter.Ptr<float>(Actor);
 	if (!Rate || !Counter || *Rate <= 0.f)
 	{
-		return;
+		return false;
 	}
 	*Counter += DeltaSeconds;
-	if (*Counter >= *Rate)
+	if (*Counter < *Rate)
 	{
-		*Counter -= *Rate * FMath::Max(1, int32(*Counter / *Rate));
-		if (!P.bTimerLoop.Get<uint32>(Actor))
-		{
-			*Rate = 0.f;
-		}
-		CallEvent(Actor, TEXT("Timer"));
+		return false;
 	}
+	*Counter -= *Rate * FMath::Max(1, int32(*Counter / *Rate)); // (once a frame, however often it would have gone off)
+	if (!P.bTimerLoop.Get<uint32>(Actor))
+	{
+		*Rate = 0.f;
+	}
+	CallEvent(Actor, TEXT("Timer"));
+	return true;
 }
 
-void USActors::Tick(FUSObject* Actor, float DeltaSeconds)
+bool USActors::Tick(FUSObject* Actor, float DeltaSeconds)
 {
-	TickTimer(Actor, DeltaSeconds);
-	if (Actor->IsPendingKill())
-	{
-		return;
-	}
 	if (const FUSEngineProps& P = USProps(); P.OverlayMaterial.Get<FUSObject*>(Actor))
 	{
 		// what glows on it (SetOverlayMaterial) does so for that long
@@ -328,6 +335,47 @@ void USActors::Tick(FUSObject* Actor, float DeltaSeconds)
 		Parms.Call(Actor);
 	}
 	USVM::ProcessState(Actor, DeltaSeconds);
+	return !Actor->IsPendingKill() && TickTimer(Actor, DeltaSeconds);
+}
+
+bool USActors::Age(FUSObject* Actor, float DeltaSeconds)
+{
+	float* const Life = USProps().LifeSpan.Ptr<float>(Actor);
+	if (!Life || *Life <= 0.f)
+	{
+		return true; // (0: for ever)
+	}
+	*Life -= DeltaSeconds;
+	if (*Life > 0.f || !Actor->World)
+	{
+		return true;
+	}
+	Actor->World->DestroyActor(Actor);
+	return !Actor->IsPendingKill();
+}
+
+bool USActors::FRound::Run(const TArray<FUSObject*>& Of, TFunctionRef<void(FUSObject*)> Do)
+{
+	int32 First = Of.Num();
+	while (First > 0 && !Had.Contains(Of[First - 1]))
+	{
+		--First; // (who is new stands at the end)
+	}
+	constexpr int32 MaxRuns = 50; // (one that makes its like in its first Tick would go on for ever)
+	if (First == Of.Num() || ++NumRuns > MaxRuns)
+	{
+		return false;
+	}
+	const int32 Begin = Had.Num();
+	Had.Append(Of.GetData() + First, Of.Num() - First); // (the list itself changes meanwhile)
+	for (int32 i = Begin; i < Had.Num(); ++i)
+	{
+		if (!Had[i]->IsPendingKill())
+		{
+			Do(Had[i]);
+		}
+	}
+	return true;
 }
 
 void USActors::AnimEnd(FUSObject* Actor)
@@ -412,7 +460,7 @@ void USActors::AnimEvent(FUSObject* Actor, const FArenaAnimNotify& Event)
 		FVector At = USUnits::FromUE2(P.Location.Get<FUSVector>(Actor));
 		World->GetPresentationLocation(Actor, At);
 		ArenaSounds::PlayOfAnimation(World->GetPresentationWorld(), ArenaRuntimeContent::LoadSoundByObjectPath(Its.Str(TEXT("Sound"))), At,
-			float(Its.Num(TEXT("Volume"), 1.0)), float(Its.Num(TEXT("Radius"))), World->HearsAllUpClose());
+			float(Its.Num(TEXT("Volume"), 1.0)), float(Its.Num(TEXT("Radius"))), World->HearsUpClose(*Actor));
 	}
 	else if (Event.Class == TEXT("AnimNotify_Trigger"))
 	{
@@ -468,13 +516,19 @@ namespace
 	}
 }
 
-void USActors::InstanceSubobjects(FUSObject* Actor, FName ArrayName)
+void USActors::InstanceSubobjects(FUSObject* Actor, FName Name)
 {
-	int32 Stride = 0;
-	const FUSScriptArray* Items = GetObjects(Actor, ArrayName, Stride);
-	for (int32 i = 0; Items && Actor->World && Items->Data && i < Items->Num; ++i)
+	const FUSProperty* P = Actor && Actor->Data && Actor->World ? Actor->FindProperty(Name) : nullptr;
+	int32 Stride = 0, Num = 1;
+	uint8* First = P && P->Type == EUSType::Object ? Actor->Data + P->Offset : nullptr;
+	if (const FUSScriptArray* Items = P ? GetObjects(Actor, Name, Stride) : nullptr)
 	{
-		FUSObject*& Item = *reinterpret_cast<FUSObject**>(Items->Data + i * Stride);
+		First = Items->Data;
+		Num = Items->Num;
+	}
+	for (int32 i = 0; First && i < Num; ++i)
+	{
+		FUSObject*& Item = *reinterpret_cast<FUSObject**>(First + i * Stride);
 		const FUSObject* Saved = Item && Item->World != Actor->World ? ReadSaved(Item) : nullptr;
 		FUSObject* Copy = Saved ? Actor->World->ConstructObject(Saved->Class, Actor, NAME_None) : nullptr;
 		if (!Copy)
@@ -532,10 +586,38 @@ TArray<FUSObject*> USValues::ReadObjects(const FUSObject* O, FName Name)
 	return Out;
 }
 
+void USValues::PutObjects(FUSObject* O, FName Name, TConstArrayView<FUSObject*> Objects)
+{
+	int32 Stride = 0;
+	FUSScriptArray* Items = const_cast<FUSScriptArray*>(GetObjects(O, Name, Stride));
+	if (!Items || Stride != int32(sizeof(FUSObject*)))
+	{
+		return;
+	}
+	if (Objects.Num() > Items->Max)
+	{
+		Items->Data = static_cast<uint8*>(FMemory::Realloc(Items->Data, int64(Objects.Num()) * Stride, 16)); // (as the VM does: execLet)
+		Items->Max = Objects.Num();
+	}
+	Items->Num = Objects.Num();
+	FMemory::Memcpy(Items->Data, Objects.GetData(), int64(Objects.Num()) * Stride);
+}
+
 FUSEngineProps& USProps()
 {
 	static FUSEngineProps P;
 	return P;
+}
+
+FString USGameClassOf(const FString& ModeId)
+{
+	static const TMap<FString, FString> Classes = {
+		{ TEXT("DM"), TEXT("XGame.xDeathMatch") }, { TEXT("TDM"), TEXT("XGame.xTeamGame") }, { TEXT("CTF"), TEXT("XGame.xCTFGame") },
+		{ TEXT("BR"), TEXT("XGame.xBombingRun") }, { TEXT("DOM"), TEXT("XGame.xDoubleDom") }, { TEXT("LMS"), TEXT("BonusPack.xLastManStandingGame") },
+		{ TEXT("MUT"), TEXT("BonusPack.xMutantGame") }, { TEXT("INV"), TEXT("SkaarjPack.Invasion") }, { TEXT("AS"), TEXT("UT2k4Assault.ASGameInfo") },
+		{ TEXT("ONS"), TEXT("Onslaught.ONSOnslaughtGame") } };
+	const FString* const Class = Classes.Find(ModeId.ToUpper());
+	return Class ? *Class : FString(TEXT("XGame.xDeathMatch"));
 }
 
 void FUSEngineProps::LinkController(FUSObject* LevelInfo, FUSObject* C, bool bAdd) const
@@ -637,14 +719,18 @@ void FUSEngineProps::SetFogAt(FUSObject* LevelInfo, const FVector& Eye) const
 
 FUSObject* FUSEngineProps::PhysicsVolumeAt(FUSObject* LevelInfo, const FVector& Point) const
 {
+	UWorld* Scene = LevelInfo && LevelInfo->World ? LevelInfo->World->GetPresentationWorld() : nullptr;
+	const UArenaWorldZoneSubsystem* Zones = Scene ? Scene->GetSubsystem<UArenaWorldZoneSubsystem>() : nullptr;
+	return PhysicsVolumeOf(LevelInfo, Zones ? Zones->GetPhysicsVolumeAt(Point) : nullptr);
+}
+
+FUSObject* FUSEngineProps::PhysicsVolumeOf(FUSObject* LevelInfo, const AArenaPhysicsVolume* Volume) const
+{
 	// A point outside the map's brushes belongs to this level's default
 	// volume. The entry level and the playing level have different defaults.
 	FUSWorld* World = LevelInfo ? LevelInfo->World : nullptr;
 	FUSObject* Default = PhysicsVolume.Get<FUSObject*>(LevelInfo);
 	if (!World || (World->GetClientLevel() && World->GetClientLevel()->Entry == LevelInfo)) return Default;
-	UWorld* Scene = World->GetPresentationWorld();
-	const UArenaWorldZoneSubsystem* Zones = Scene ? Scene->GetSubsystem<UArenaWorldZoneSubsystem>() : nullptr;
-	const AArenaPhysicsVolume* Volume = Zones ? Zones->GetPhysicsVolumeAt(Point) : nullptr;
 	if (Volume && !Volume->UE2Name.IsEmpty())
 	{
 		const FName Name(*Volume->UE2Name, FNAME_Find);
@@ -669,6 +755,8 @@ void FUSEngineProps::Resolve()
 	FUSClass* Mutator = RT.FindClass(TEXT("Engine.Mutator"));
 	FUSClass* GameRules = RT.FindClass(TEXT("Engine.GameRules"));
 	FUSClass* Pawn = RT.FindClass(TEXT("Engine.Pawn"));
+	FUSClass* Vehicle = RT.FindClass(TEXT("Engine.Vehicle"));
+	FUSClass* TeamInfo = RT.FindClass(TEXT("Engine.TeamInfo"));
 	FUSClass* XPawn = RT.FindClass(TEXT("XGame.xPawn"));
 	FUSClass* UPawn = RT.FindClass(TEXT("UnrealGame.UnrealPawn"));
 	FUSClass* Controller = RT.FindClass(TEXT("Engine.Controller"));
@@ -725,6 +813,11 @@ void FUSEngineProps::Resolve()
 	}
 	HeadScale.Resolve(Pawn, TEXT("HeadScale"));
 	ShieldStrength.Resolve(Pawn, TEXT("ShieldStrength"));
+	bIsCrouched.Resolve(Pawn, TEXT("bIsCrouched")); CrouchHeight.Resolve(Pawn, TEXT("CrouchHeight")); DrivenVehicle.Resolve(Pawn, TEXT("DrivenVehicle"));
+	bNoTeamBeacon.Resolve(Pawn, TEXT("bNoTeamBeacon")); bScriptPostRender.Resolve(Pawn, TEXT("bScriptPostRender"));
+	VehicleTeam.Resolve(Vehicle, TEXT("Team")); bDriving.Resolve(Vehicle, TEXT("bDriving")); bTeamLocked.Resolve(Vehicle, TEXT("bTeamLocked"));
+	VehicleBeacon.Resolve(Vehicle, TEXT("TeamBeaconTexture")); VehicleBeaconBorder.Resolve(Vehicle, TEXT("TeamBeaconBorderMaterial"));
+	VehicleNoEntry.Resolve(Vehicle, TEXT("NoEntryTexture"));
 
 	ControllerPawn.Resolve(Controller, TEXT("Pawn")); ControllerPRI.Resolve(Controller, TEXT("PlayerReplicationInfo"));
 	NextController.Resolve(Controller, TEXT("NextController")); bIsPlayer.Resolve(Controller, TEXT("bIsPlayer"));
@@ -733,6 +826,7 @@ void FUSEngineProps::Resolve()
 
 	PlayerName.Resolve(PRI, TEXT("PlayerName")); Score.Resolve(PRI, TEXT("Score")); Deaths.Resolve(PRI, TEXT("Deaths"));
 	PRITeam.Resolve(PRI, TEXT("Team")); PlayerID.Resolve(PRI, TEXT("PlayerID")); bBot.Resolve(PRI, TEXT("bBot")); Kills.Resolve(PRI, TEXT("Kills"));
+	bOnlySpectator.Resolve(PRI, TEXT("bOnlySpectator")); TeamIndex.Resolve(TeamInfo, TEXT("TeamIndex"));
 	Gravity.Resolve(PV, TEXT("Gravity"));
 	InventoryType.Resolve(Pickup, TEXT("InventoryType"));
 	if (Weapon)
@@ -835,7 +929,7 @@ bool FUSGameWorld::Init(const FString& ModeId, FString& OutError)
 		LocalClient = ConstructObject(LoadClass(TEXT("Engine.Client")));
 	}
 	FUSClass* LevelClass = LoadClass(TEXT("Engine.LevelInfo"));
-	FUSClass* GameClass = LoadClass(*GameClassForMode(ModeId));
+	FUSClass* GameClass = LoadClass(*USGameClassOf(ModeId));
 	if (!GameClass)
 	{
 		GameClass = LoadClass(TEXT("XGame.xDeathMatch"));
@@ -1069,6 +1163,7 @@ bool FUSGameWorld::DestroyActor(FUSObject* A)
 		CallEvent(A, TEXT("Destroyed"));
 		P.NotifyOwner(A, TEXT("LostChild"));
 	}
+	USActors::SetBase(A, nullptr);
 	P.bDeleteMe.Set<uint32>(A, 1u);
 	if (FUSActorLink* L = GetLink(A))
 	{
@@ -1152,6 +1247,13 @@ AActor* FUSGameWorld::GetLinkedActor(FUSObject* Obj) const
 {
 	FUSActorLink* L = GetLink(Obj);
 	return L ? L->Actor.Get() : nullptr;
+}
+
+bool FUSGameWorld::HearsUpClose(const FUSObject& Actor, bool bAttenuate) const
+{
+	// (its objects of players don't know what those look at)
+	const AActor* const Seen = bAttenuate ? nullptr : AArenaPlaceView::GetWatched(World.Get());
+	return Seen && (GetLinkedActor(const_cast<FUSObject*>(&Actor)) == Seen || GetLinkedActor(USValues::Read<FUSObject*>(&Actor, TEXT("Owner"), nullptr)) == Seen);
 }
 
 void FUSGameWorld::LinkController(FUSObject* C, bool bAdd)
@@ -1332,7 +1434,7 @@ void FUSGameWorld::Pull(FUSObject* Obj)
 			DestroyActor(Obj);
 			return;
 		}
-		P.Location.Set<FUSVector>(Obj, USUnits::ToUE2(Ch->GetActorLocation()));
+		P.Location.Set<FUSVector>(Obj, USUnits::ToUE2(Ch->GetPlace()));
 		P.Rotation.Set<FUSRotator>(Obj, USUnits::ToUE2(Ch->GetActorRotation()));
 		P.Velocity.Set<FUSVector>(Obj, USUnits::ToUE2(Ch->GetVelocity()));
 		const int32 H = FMath::CeilToInt(Ch->Health);
@@ -1518,21 +1620,20 @@ void FUSGameWorld::PullAll()
 
 void FUSGameWorld::PushAll()
 {
-	// Level.TimeDilation (GameInfo.SetGameSpeed): UT2004 runs at 1.1 by default
+	// Level.TimeDilation (GameInfo.SetGameSpeed)
 	if (const float* TD = USProps().TimeDilation.Ptr<float>(Level))
 	{
 		if (LastTimeDilation == 0.f)
 		{
 			LastTimeDilation = *TD;
-			DefaultTimeDilation = *TD > 0.f ? *TD : 1.1f;
 		}
 		else if (*TD != LastTimeDilation && *TD > 0.f)
 		{
 			LastTimeDilation = *TD;
 			if (AWorldSettings* WS = World.IsValid() ? World->GetWorldSettings() : nullptr)
 			{
-				WS->SetTimeDilation(*TD / DefaultTimeDilation);
-				UE_LOG(LogUScript, Log, TEXT("UScript: game speed %.2f (Level.TimeDilation %.2f)"), *TD / DefaultTimeDilation, *TD);
+				WS->SetTimeDilation(*TD);
+				UE_LOG(LogUScript, Log, TEXT("UScript: Level.TimeDilation %.2f"), *TD);
 			}
 		}
 	}
@@ -1573,61 +1674,20 @@ void FUSGameWorld::Tick(float DeltaTime)
 		TimeSeconds = *T;
 	}
 	// script actors only: proxies mirror game actors and do not run their own UT2004 behaviour
-	TArray<FUSObject*> Actors = GetActors();
-	for (FUSObject* A : Actors)
+	USActors::FRound Round;
+	while (Round.Run(GetActors(), [&](FUSObject* A)
 	{
-		if (A->IsPendingKill() || A == Level || A == Game || A == GRI)
+		if (A == Level || A == Game || A == GRI || (A->Link && !static_cast<FUSActorLink*>(A->Link)->bRunsScript))
 		{
-			continue;
+			return;
 		}
-		if (A->Link && !static_cast<FUSActorLink*>(A->Link)->bRunsScript)
+		Stats.Timers += USActors::Tick(A, DeltaTime) ? 1 : 0;
+		if (!A->IsPendingKill())
 		{
-			continue;
+			USActors::Age(A, DeltaTime);
 		}
-		float* Rate = P.TimerRate.Ptr<float>(A);
-		float* Counter = P.TimerCounter.Ptr<float>(A);
-		if (Rate && Counter && *Rate > 0.f)
-		{
-			*Counter += DeltaTime;
-			if (*Counter >= *Rate)
-			{
-				const int32 Ticks = FMath::Max(1, int32(*Counter / *Rate));
-				*Counter -= *Rate * Ticks;
-				if (!P.bTimerLoop.Get<uint32>(A))
-				{
-					*Rate = 0.f;
-				}
-				CallEvent(A, TEXT("Timer"));
-				++Stats.Timers;
-			}
-		}
-		if (A->IsPendingKill())
-		{
-			continue;
-		}
-		if (A->Class->bHasTick)
-		{
-			if (FUSFunction* F = USVM::FindFunction(A, TEXT("Tick")))
-			{
-				FUSParms Parms(F);
-				Parms.Float(DeltaTime);
-				Parms.Call(A);
-			}
-		}
-		USVM::ProcessState(A, DeltaTime);
-		if (float* Life = P.LifeSpan.Ptr<float>(A))
-		{
-			if (*Life > 0.f)
-			{
-				*Life -= DeltaTime;
-				if (*Life <= 0.f)
-				{
-					*Life = 0.f;
-					CallEvent(A, TEXT("Expired"));
-					DestroyActor(A);
-				}
-			}
-		}
+	}))
+	{
 	}
 	PushAll();
 	CleanupDestroyed();
@@ -2354,7 +2414,8 @@ void ArenaUScriptHooks::ScriptActorDamage(AActor* Body, float Damage, AControlle
 }
 
 // ---------------------------------------------------------------------------------------------
-// Script functions replaced by the bridge (registered like natives; the loader swaps them in)
+// Natives of the bridge, and what stands for script functions in our own games (registered like
+// natives; the loader keeps both: FUSFunction::InOwnGames)
 // ---------------------------------------------------------------------------------------------
 
 namespace USBridgeOverrides
@@ -2413,6 +2474,27 @@ namespace USBridgeOverrides
 	US_NATIVE(TriggerEvent) { EventImpl(Self, Stack, true); }
 	US_NATIVE(UntriggerEvent) { EventImpl(Self, Stack, false); }
 
+	/** What an argument of a message stands for in our game. */
+	ArenaMessages::FValue ToValue(const FUSGameWorld& W, FUSObject* O)
+	{
+		using ArenaMessages::FValue;
+		static const FName Info(TEXT("TeamInfo"));
+		return !O ? FValue() : (O->Flags & USF_Field) || !O->World ? FValue::Asset(O->GetPathName())
+			: O->IsA(Info) ? FValue::Team(USValues::Read<int32>(O, TEXT("TeamIndex"), 0)) : FValue::Actor(W.GetLinkedActor(O));
+	}
+
+	/** Hands the call to UT2004's HUD of the player (all: null), and to those who have joined. False: that HUD isn't there. */
+	bool Forward(FUSGameWorld* W, FUSObject* ControllerProxy, const TCHAR* Function, TArray<ArenaMessages::FValue> Values)
+	{
+		const UWorld* const World = W ? W->GetUWorld() : nullptr;
+		if (!ArenaMessages::IsUsed(World))
+		{
+			return false;
+		}
+		ArenaMessages::Call(World, ControllerProxy ? ArenaMessages::FTo::One(Cast<AController>(W->GetLinkedActor(ControllerProxy))) : ArenaMessages::FTo(), Function, Values);
+		return true;
+	}
+
 	void ShowTo(FUSGameWorld* W, FUSObject* ControllerProxy, const FString& Text)
 	{
 		if (Text.IsEmpty() || !W)
@@ -2439,7 +2521,11 @@ namespace USBridgeOverrides
 		USP_GET_NAME_OPTX(Type, NAME_None);
 		USP_GET_FLOAT_OPTX(Life, 0.f);
 		USP_FINISH;
-		ShowTo(GWOf(Self), Self, S);
+		using ArenaMessages::FValue;
+		if (!Forward(GWOf(Self), Self, TEXT("ClientMessage"), { FValue::Text(S), FValue::Name(Type) }))
+		{
+			ShowTo(GWOf(Self), Self, S);
+		}
 	}
 
 	/** PlayerController.ResetInput: UE2 clears the PlayerInput buttons and axes; ours is releasing the pressed keys. */
@@ -2451,6 +2537,14 @@ namespace USBridgeOverrides
 		{
 			PC->FlushPressedKeys();
 		}
+	}
+
+	/** PlayerController.ReceiveLocalizedMessage for one or for all. */
+	bool ForwardLocalized(FUSGameWorld* W, FUSObject* ControllerProxy, FUSObject* MessageClass, int32 Switch, FUSObject* PRI1, FUSObject* PRI2, FUSObject* Opt)
+	{
+		using ArenaMessages::FValue;
+		return W && MessageClass && Forward(W, ControllerProxy, TEXT("ReceiveLocalizedMessage"),
+			{ FValue::Asset(MessageClass->GetPathName()), FValue::Int(Switch), ToValue(*W, PRI1), ToValue(*W, PRI2), ToValue(*W, Opt) });
 	}
 
 	FString LocalMessageString(FUSObject* MessageClass, int32 Switch, FUSObject* PRI1, FUSObject* PRI2, FUSObject* Opt)
@@ -2476,7 +2570,10 @@ namespace USBridgeOverrides
 		USP_GET_OBJECT_OPTX(PRI2, nullptr);
 		USP_GET_OBJECT_OPTX(Opt, nullptr);
 		USP_FINISH;
-		ShowTo(GWOf(Self), Self, LocalMessageString(MessageClass, Switch, PRI1, PRI2, Opt));
+		if (!ForwardLocalized(GWOf(Self), Self, MessageClass, Switch, PRI1, PRI2, Opt))
+		{
+			ShowTo(GWOf(Self), Self, LocalMessageString(MessageClass, Switch, PRI1, PRI2, Opt));
+		}
 	}
 
 	US_NATIVE(GetLocalPlayerController)
@@ -2499,7 +2596,17 @@ namespace USBridgeOverrides
 		USP_GET_STR(Msg);
 		USP_GET_NAME_OPTX(Type, NAME_None);
 		USP_FINISH;
-		ShowTo(GWOf(Self), nullptr, Msg);
+		// (BroadcastHandler.Broadcast: in the name of the pawn or the controller it comes from)
+		using ArenaMessages::FValue;
+		FUSGameWorld* const W = GWOf(Self);
+		const AActor* const From = W && Sender ? W->GetLinkedActor(Sender) : nullptr;
+		const AController* const Player = Cast<AController>(From);
+		const APawn* const Pawn = Cast<APawn>(From);
+		const APlayerState* const Info = Player ? Player->PlayerState.Get() : Pawn ? Pawn->GetPlayerState() : nullptr;
+		if (!Forward(W, nullptr, TEXT("TeamMessage"), { FValue::Actor(Info), FValue::Text(Msg), FValue::Name(Type) }))
+		{
+			ShowTo(W, nullptr, Msg);
+		}
 	}
 
 	US_NATIVE(BroadcastLocalized)
@@ -2511,7 +2618,10 @@ namespace USBridgeOverrides
 		USP_GET_OBJECT_OPTX(PRI2, nullptr);
 		USP_GET_OBJECT_OPTX(Opt, nullptr);
 		USP_FINISH;
-		ShowTo(GWOf(Self), nullptr, LocalMessageString(MessageClass, Switch, PRI1, PRI2, Opt));
+		if (!ForwardLocalized(GWOf(Self), nullptr, MessageClass, Switch, PRI1, PRI2, Opt))
+		{
+			ShowTo(GWOf(Self), nullptr, LocalMessageString(MessageClass, Switch, PRI1, PRI2, Opt));
+		}
 	}
 }
 

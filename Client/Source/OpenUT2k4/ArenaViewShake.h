@@ -13,8 +13,8 @@ class UWorld;
  * ClientDamageShake, WeaponShakeView). The shake state lives in the player's camera manager, which runs ViewShake
  * every unpaused frame and adds ShakeRot to the view rotation and ShakeOffset (along the view axes) to the view
  * location while the player looks through its own pawn or vehicle (PlayerController.CalcFirstPersonView,
- * Vehicle.SpecialCalcFirstPersonView / SpecialCalcBehindView). Bots and spectators of other players get none. The gun goes along with
- * the offset (AArenaCharacter::PlaceGun).
+ * Vehicle.SpecialCalcFirstPersonView / SpecialCalcBehindView), or watches a vehicle (Vehicle.SpectatorSpecialCalcView: SeesVehicle).
+ * Bots and spectators of players on foot get none. The gun goes along with the offset (AArenaCharacter::PlaceGun).
  *
  * Callers (all UT2004's): every weapon shot (WeaponFire.ShakeView / ONSWeapon.ShakeView through WeaponShakeView, gated
  * by the "Weapons Shake View" setting and scaled by 1 - ZoomLevel), damage taken (UnrealPlayer.NotifyTakeHit ->
@@ -58,6 +58,8 @@ namespace ArenaViewShake
 	 * PlayerController's ambient shake. Approximation: UE2 does this in native code.
 	 */
 	OPENUT2K4_API void ProximityShake(UWorld* World, const AActor* Source, const FVector& Location, float Radius, const FVector& OffsetMag, float Freq);
+	/** The view that is being computed is that of who watches a vehicle from behind: it shakes, too. */
+	OPENUT2K4_API void SeesVehicle(const UWorld* World);
 	/** Current shake of a player (tests): rotation in degrees (pitch, yaw, roll) and offset in cm. */
 	OPENUT2K4_API bool GetCurrentShake(const AController* Controller, FRotator& OutRot, FVector& OutOffset);
 }
@@ -85,6 +87,8 @@ public:
 	float ViewFOV43 = 0.f;
 	/** The same for arena.UE2View (development). */
 	float ReferenceFOV43 = 0.f;
+	/** ArenaViewShake::SeesVehicle, for this frame. */
+	bool bSeesVehicle = false;
 	virtual float GetFOVAngle() const override;
 	/** The field of view of this world's player (horizontal on a 4:3 screen). */
 	static double GetFOV43(const UWorld* World);

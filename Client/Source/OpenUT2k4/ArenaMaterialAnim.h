@@ -74,6 +74,9 @@ struct FArenaMaterialAnim
 		FVector4f A = FVector4f(1.f, 1.f, 1.f, 1.f), B = FVector4f(1.f, 1.f, 1.f, 1.f);
 		double Period = 1, Phase = 0;
 		bool bSine = false;
+
+		/** How much of B is seen at a time. */
+		float GetAlpha(double Time) const;
 	};
 
 	/** Outermost modifier (the first applied to the coordinates) first. Empty: the transform does not move. */

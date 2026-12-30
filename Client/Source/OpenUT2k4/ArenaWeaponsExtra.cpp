@@ -104,7 +104,7 @@ void AWeap_WarheadLauncher::FireProjectile(uint8 Mode, float ChargeAlpha)
 	const FCollisionShape Shape = FCollisionShape::MakeSphere(24.f * UU);
 	if (World->OverlapBlockingTestByChannel(Start, FQuat::Identity, ECC_WorldStatic, Shape, Q))
 	{
-		Start = ArenaOwner->GetActorLocation();
+		Start = ArenaOwner->GetPlace();
 		if (World->OverlapBlockingTestByChannel(Start, FQuat::Identity, ECC_WorldStatic, Shape, Q))
 		{
 			if (!UArenaScriptEffects::SpawnAt(this, TEXT("XEffects.SmallRedeemerExplosion"), GetPlace(), FRotator::ZeroRotator, ArenaOwner))
@@ -171,6 +171,7 @@ AWeap_OrbitalDesignator::AWeap_OrbitalDesignator()
 	FArenaFireMode& A = FireModes[1];
 	A.FireType = EArenaFireType::Zoom;    // PainterZoom
 	A.RefireTime = 0.1f;
+	FireModes[0].bBerserkRate = false;
 }
 
 float AWeap_OrbitalDesignator::GetBotRating(float DistanceToEnemy) const
@@ -450,6 +451,7 @@ AWeap_SeekerLauncher::AWeap_SeekerLauncher()
 	FArenaFireMode& A = FireModes[1];
 	A.FireType = EArenaFireType::Zoom; // ONSAVRiLAltFire: zoom / follow while locked
 	A.RefireTime = 0.1f;
+	FireModes[0].bBerserkRate = false;
 }
 
 bool AWeap_SeekerLauncher::CanLockOnTo(const AActor* Other) const
@@ -487,7 +489,7 @@ void AWeap_SeekerLauncher::UpdateLock()
 	if (const AArenaBotController* B = BotOf(ArenaOwner))
 	{
 		AArenaONS_Vehicle* Focus = B->GetEnemy() ? ArenaONS::GetRiddenVehicle(B->GetEnemy()) : nullptr;
-		const FVector BotEye = ArenaOwner->GetActorLocation() + FVector(0.f, 0.f, ArenaOwner->BaseEyeHeight);
+		const FVector BotEye = ArenaOwner->GetPawnViewLocation();
 		FHitResult Hit;
 		FCollisionQueryParams BQ(SCENE_QUERY_STAT(ArenaSeekerBotLock), false, ArenaOwner);
 		if (Focus)
@@ -612,7 +614,7 @@ void AWeap_SeekerLauncher::Follow(float DeltaSeconds)
 	{
 		return;
 	}
-	const FVector Place = ArenaOwner->GetActorLocation();
+	const FVector Place = ArenaOwner->GetPlace();
 	FVector To = HomingTarget->GetActorLocation() - Place;
 	if (const AActor* Other = NetState.AlternateTarget.Get())
 	{

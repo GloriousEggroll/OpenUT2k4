@@ -140,7 +140,8 @@ Measured with test classes on UT2004's own server and client (OldUnreal 3374), b
   nothing here yet.
 * `SetPhysics(PHYS_None)` stops an actor at once. What is based on an actor goes along with it, by `SetLocation` too. A
   `PHYS_Trailer` actor follows its owner only while it has no base.
-* `Trace` with an extent sweeps a box and reports a place 4 units before the surface; without one it is 0.5 units.
+* `Trace` with an extent sweeps a box and reports a place 4 units before the surface, or a tenth of the trace's length if that is
+  less; without one it is 0.5 units.
 * `%` gives a float, and `Spawn` sets the `Tag` to the name of the class.
 * `PlaySound` through a slot ends what the same actor plays in that slot (`ArenaSounds.h` has the exact rules).
 

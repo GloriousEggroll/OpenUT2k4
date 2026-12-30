@@ -130,6 +130,8 @@ public:
 		OutRate = Rate;
 		OutSerial = NetMoveSerial;
 	}
+	/** Where the map has it, before it has ever moved. */
+	FTransform GetFirstPose() const;
 	FVector GetNetLocation() const { return CurLoc; }
 	FRotator GetNetRotation() const { return CurRot; }
 	/** Open (all keys forward) / close (back to key 0). */

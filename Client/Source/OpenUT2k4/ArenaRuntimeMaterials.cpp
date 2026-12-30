@@ -980,7 +980,7 @@ namespace ArenaRuntimeMaterials
 		{
 			return I;
 		}
-		if (!FindByObjectPath(TEXT("materials"), Path).IsEmpty())
+		if (!FindByObjectPath(TEXT("materials"), Path).IsEmpty() || Graph().FindAdded(Path).IsValid())
 		{
 			FResolver Resolver;
 			I.Res = Resolver.Resolve(Path);
@@ -1201,6 +1201,16 @@ UMaterialInterface* ArenaRuntimeMaterials::BuildFrom(FMaterialInfo Info, const F
 		Info.Blend = TEXT("translucent");
 		Info.Program.Blend = FArenaMaterialProgram::EBlend::Alpha;
 	}
+	const bool bDecorationCover = EnumHasAnyFlags(Variant, ArenaRuntimeContent::EMaterialVariant::DecorationCover);
+	const bool bDecoration = bDecorationCover || EnumHasAnyFlags(Variant, ArenaRuntimeContent::EMaterialVariant::Decoration);
+	if (bDecoration)
+	{
+		Info.Blend = TEXT("translucent");
+		if (Info.Program.Blend != FArenaMaterialProgram::EBlend::Invisible)
+		{
+			Info.Program.Blend = FArenaMaterialProgram::EBlend::Alpha;
+		}
+	}
 	if (!Info.bFound && !ObjectPath.IsEmpty() && ObjectPath != TEXT("None"))
 	{
 		UE_LOG(LogOpenUT2k4, Verbose, TEXT("RuntimeContent: material %s not in the cache, using a plain default"), *ObjectPath);
@@ -1219,10 +1229,11 @@ UMaterialInterface* ArenaRuntimeMaterials::BuildFrom(FMaterialInfo Info, const F
 	const FString Blend = bMakeTranslucent ? FString(TEXT("additive")) : Program.bValid ? FString(Program.MasterName()).ToLower() : Info.Blend;
 	const bool bLit = Blend == TEXT("opaque") || Blend == TEXT("masked") || Blend == TEXT("translucent");
 	const bool bLayered = Program.bValid && !Program.bPlain;
-	UMaterialInterface* Master = GetMaster(MasterFor(Blend) + (bLayered ? TEXT("Layers") : TEXT("")) + (bTwoSided ? TEXT("_2S") : TEXT("")));
+	UMaterialInterface* Master = GetMaster(bDecoration ? FString(TEXT("M_ImportedDecoration")) + (bDecorationCover ? TEXT("Cover") : TEXT("")) + (bLayered ? TEXT("Layers") : TEXT(""))
+		: MasterFor(Blend) + (bLayered ? TEXT("Layers") : TEXT("")) + (bTwoSided ? TEXT("_2S") : TEXT("")));
 
 	const FString Name = AssetName(ObjectPath.Replace(TEXT("|"), TEXT("_"))) + (bForce2S && !Info.bTwoSided ? TEXT("_2S") : TEXT("")) + (bForceUnlit && !Info.bUnlit ? TEXT("_U") : TEXT(""))
-		+ (bMakeTranslucent ? TEXT("_T") : TEXT(""));
+		+ (bMakeTranslucent ? TEXT("_T") : TEXT("")) + (bDecorationCover ? TEXT("_DC") : bDecoration ? TEXT("_D") : TEXT(""));
 	UMaterialInstanceDynamic* MID = UMaterialInstanceDynamic::Create(Master, AssetOuter(), MakeUniqueObjectName(AssetOuter(), UMaterialInstanceDynamic::StaticClass(), FName(*Name)));
 	if (!MID)
 	{
@@ -1354,6 +1365,17 @@ namespace ArenaRuntimeMaterials
 		}
 		return !N.IsValid() ? FString() : Combiner.IsEmpty() ? N->Path : Combiner;
 	}
+}
+
+void ArenaRuntimeContent::AddMaterial(const FString& Path, const TSharedRef<FJsonObject>& Record)
+{
+	ArenaRuntimeMaterials::Graph().Add(Path, Record);
+}
+
+bool ArenaRuntimeContent::HasMaterial(const FString& Path)
+{
+	return !Path.IsEmpty() && (ArenaRuntimeMaterials::Graph().FindAdded(Path).IsValid() || !FindCacheFileByObjectPath(TEXT("materials"), Path, TEXT(".json")).IsEmpty()
+		|| !FindCacheFileByObjectPath(TEXT("textures"), Path, TEXT(".json")).IsEmpty());
 }
 
 UMaterialInterface* ArenaRuntimeContent::MakeOverlayMaterial(const FString& Path, const UMaterialInterface* Skin, FName& OutFade)
@@ -1565,6 +1587,33 @@ FIntPoint ArenaRuntimeContent::GetMaterialSize(const FString& ObjectPath)
 	const FString Texture = GetInfo(ObjectPath).Texture;
 	const FNodePtr N = Texture.IsEmpty() ? nullptr : Graph().Node(Texture, true);
 	return N.IsValid() ? FIntPoint(N->W, N->H) : FIntPoint::ZeroValue;
+}
+
+int32 ArenaRuntimeContent::GetSurfaceType(const FString& ObjectPath)
+{
+	using namespace ArenaRuntimeMaterials;
+	static TMap<FString, int32> Known;
+	if (const int32* Surface = Known.Find(ObjectPath))
+	{
+		return *Surface;
+	}
+	static const TCHAR* const Kinds[][3] = { { TEXT("materials"), TEXT("properties"), TEXT("SurfaceType") }, { TEXT("textures"), TEXT("material_hints"), TEXT("surface_type") } };
+	double Surface = 0.0;
+	for (const auto& Kind : Kinds)
+	{
+		const FString File = FindByObjectPath(Kind[0], ObjectPath);
+		const TSharedPtr<FJsonObject> Data = File.IsEmpty() ? nullptr : LoadJson(File + TEXT(".json"));
+		const TSharedPtr<FJsonObject>* Its = nullptr;
+		if (Data.IsValid())
+		{
+			if (Data->TryGetObjectField(Kind[1], Its) && Its->IsValid())
+			{
+				(*Its)->TryGetNumberField(Kind[2], Surface);
+			}
+			break;
+		}
+	}
+	return Known.Add(ObjectPath, FMath::Clamp(int32(Surface), 0, 255));
 }
 
 UMaterialInstanceDynamic* ArenaRuntimeContent::CreateProjectorMaterial(const FString& ObjectPath, const FString& MasterName, UObject* Outer)
@@ -1781,6 +1830,7 @@ UMaterialInterface* ArenaRuntimeContent::LoadLightMappedMaterial(const FString& 
 		return Material;
 	}
 	MID->SetTextureParameterValue(TEXT("LightMap"), LightMap);
+	ArenaRuntimePrivate::RememberSource(MID, GetSourcePath(Material));
 	Cache.Add(Key, MID);
 	return MID;
 }

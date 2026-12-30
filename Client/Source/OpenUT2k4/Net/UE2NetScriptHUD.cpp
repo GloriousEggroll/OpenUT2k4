@@ -3,21 +3,26 @@
 
 #include "UE2NetModMenus.h"
 #include "../ArenaArt.h"
-#include "../ArenaCanvasBlend.h"
 #include "../ArenaContent.h"
+#include "../ArenaDamage.h"
 #include "../ArenaEmitters.h"
 #include "../ArenaHUD.h"
 #include "../ArenaHudFonts.h"
+#include "../ArenaPawnAnim.h"
 #include "../ArenaRuntimeContent.h"
 #include "../ArenaRuntimeMap.h"
+#include "../ArenaScriptPlayer.h"
 #include "../ArenaUserSettings.h"
 #include "../ArenaViewShake.h"
+#include "../ArenaChat.h"
+#include "../ArenaWeaponPrefs.h"
 #include "../Convert/ArenaConvPackage.h"
 #include "../UScript/ArenaUScript.h"
 #include "../UScript/UScriptBridge.h"
 #include "../UScript/UScriptCanvas.h"
 #include "../UScript/UScriptCore.h"
 #include "../UScript/UScriptGUI.h"
+#include "../UScript/UScriptMap.h"
 #include "../UScript/UScriptRuntime.h"
 #include "../UScript/UScriptWorld.h"
 #include "../UScript/UScriptPresentation.h"
@@ -25,6 +30,7 @@
 #include "Algo/Find.h"
 #include "Animation/AnimSequence.h"
 #include "CanvasItem.h"
+#include "CollisionQueryParams.h"
 #include "Camera/PlayerCameraManager.h"
 #include "Dom/JsonObject.h"
 #include "Engine/Canvas.h"
@@ -34,6 +40,7 @@
 #include "Engine/Texture2D.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "UObject/StrongObjectPtr.h"
+#include "Engine/StaticMeshActor.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/HUD.h"
@@ -66,11 +73,6 @@ namespace UE2NetScriptHUDLocal
 
 	// ERenderStyle
 	constexpr uint8 STY_Normal = 1;
-	constexpr uint8 STY_Masked = 2;
-	constexpr uint8 STY_Translucent = 3;
-	constexpr uint8 STY_Modulated = 4;
-	constexpr uint8 STY_Alpha = 5;
-	constexpr uint8 STY_Additive = 6;
 	// ENetRole
 	constexpr uint8 UE2_ROLE_SimulatedProxy = 2;
 	constexpr uint8 UE2_ROLE_AutonomousProxy = 3;
@@ -157,23 +159,6 @@ namespace UE2NetScriptHUDLocal
 		OutName = Key;
 	}
 
-	/** Text without the UE2 colour codes (ESC R G B). */
-	FString StripColourCodes(const FString& S)
-	{
-		FString Out;
-		Out.Reserve(S.Len());
-		for (int32 i = 0; i < S.Len(); ++i)
-		{
-			if (S[i] == 27)
-			{
-				i += 3;
-				continue;
-			}
-			Out.AppendChar(S[i]);
-		}
-		return Out;
-	}
-
 	TSharedPtr<FJsonObject> ReadJson(const FString& File)
 	{
 		FString Text;
@@ -184,26 +169,6 @@ namespace UE2NetScriptHUDLocal
 		}
 		return Root;
 	}
-
-	/** A material as the canvas draws it: its texture and how it is blended, turned or scaled. */
-	struct FMatInfo
-	{
-		/** Weak: the content cache owns it (a freed texture is resolved again rather than drawn from freed memory) */
-		TWeakObjectPtr<UTexture2D> Texture;
-		/** UE2 size (texels of TextureCoords / U V) */
-		float W = 0.f, H = 0.f;
-		/** FinalBlend FrameBufferBlending (-1: none, the canvas Style decides) */
-		int32 FrameBlend = -1;
-		/** TexRotator: 0 fixed rotation (Yaw), 1 turning (Yaw per second), 2 oscillating */
-		int32 RotType = -1;
-		float RotYaw = 0.f;
-		/** TexScaler / TexRotator offsets are applied around the texture centre (approximation) */
-		float UScale = 1.f, VScale = 1.f;
-		/** FadeColor in a Combiner: brightness pulse period (0: none) */
-		float FadePeriod = 0.f;
-		bool bResolved = false;
-		double RetryAt = 0.0;
-	};
 }
 
 using namespace UE2NetScriptHUDLocal;
@@ -316,6 +281,12 @@ public:
 	virtual bool GetPresentationBone(FUSObject* Actor, FName Bone, FTransform& OutTransform) override
 	{
 		return PresentationBone && PresentationBone(Actor, Bone, OutTransform);
+	}
+
+	TFunction<const AActor*(FUSObject*)> PresentationActor;
+	virtual const AActor* GetPresentationActor(FUSObject* Actor) override
+	{
+		return PresentationActor ? PresentationActor(Actor) : nullptr;
 	}
 
 	TFunction<FUSObject*(const AActor&)> MirrorOf;
@@ -461,6 +432,7 @@ public:
 		USActors::CallEvent(Actor, TEXT("EndState"));
 		USActors::CallEvent(Actor, TEXT("Destroyed"));
 		P.NotifyOwner(Actor, TEXT("LostChild"));
+		USActors::SetBase(Actor, nullptr);
 		P.bDeleteMe.Set<uint32>(Actor, 1u);
 		if (OnDestroyed)
 		{
@@ -483,465 +455,23 @@ public:
 };
 
 // =================================================================================================
-// Canvas backend: our UCanvas with UT2004's fonts and the content cache's textures
-// =================================================================================================
-
-class FUE2NetCanvasBackend : public IUSCanvasBackend
-{
-public:
-	UCanvas* Canvas = nullptr;
-	APlayerController* PC = nullptr;
-	float Time = 0.f;
-	int32 MissingTextures = 0;
-
-	virtual void DrawTile(FUSObject* Material, float X, float Y, float XL, float YL, float U, float V, float UL, float VL, const FColor& Color, uint8 Style) override
-	{
-		const FMatInfo& M = Resolve(Material);
-		UTexture2D* Tex = M.Texture.Get();
-		if (!Canvas || !Tex || M.W <= 0.f || M.H <= 0.f || XL == 0.f || YL == 0.f || Color.A == 0)
-		{
-			return;
-		}
-		const FTexture* Res = Tex->GetResource();
-		if (!Res)
-		{
-			return;
-		}
-		// mirrored tiles: UE2 flips through a negative size or a negative UL / VL
-		if (XL < 0.f)
-		{
-			X += XL;
-			XL = -XL;
-			U += UL;
-			UL = -UL;
-		}
-		if (YL < 0.f)
-		{
-			Y += YL;
-			YL = -YL;
-			V += VL;
-			VL = -VL;
-		}
-		FVector2D UV0(U / M.W, V / M.H), UV1((U + UL) / M.W, (V + VL) / M.H);
-		if (M.UScale != 1.f || M.VScale != 1.f)
-		{
-			// TexScaler about the centre
-			const FVector2D Mid = (UV0 + UV1) * 0.5;
-			UV0 = Mid + (UV0 - Mid) / FVector2D(M.UScale, M.VScale);
-			UV1 = Mid + (UV1 - Mid) / FVector2D(M.UScale, M.VScale);
-		}
-		FColor C = Color;
-		if (M.FadePeriod > 0.f)
-		{
-			// a Combiner with a FadeColor (HUD pulses): the brightness goes up and down with the period
-			const float S = 0.5f + 0.5f * FMath::Cos(PI * Time / M.FadePeriod);
-			C = FColor(uint8(C.R * S), uint8(C.G * S), uint8(C.B * S), C.A);
-		}
-		FCanvasTileItem Item(FVector2D(X, Y), Res, FVector2D(XL, YL), UV0, UV1, FLinearColor(C));
-		SetBlend(Item, M, C, Style);
-		if (M.RotType >= 0)
-		{
-			float Deg = M.RotYaw * 360.f / 65536.f;
-			if (M.RotType == 1)
-			{
-				Deg = FMath::Fmod(Time * Deg, 360.f);
-			}
-			else if (M.RotType == 2)
-			{
-				Deg = FMath::Sin(Time) * Deg;
-			}
-			Item.Rotation = FRotator(0.f, Deg, 0.f);
-			Item.PivotPoint = FVector2D(0.5f, 0.5f);
-		}
-		Canvas->DrawItem(Item);
-	}
-
-	virtual void DrawText(FUSObject* Font, const FString& Text, float X, float Y, float ScaleX, float ScaleY, const FColor& Color, uint8 Style) override
-	{
-		UFont* F = FontFor(Font);
-		if (!Canvas || !F || Text.IsEmpty() || Color.A == 0)
-		{
-			return;
-		}
-		ScaleX = ScaleX > 0.f ? ScaleX : 1.f;
-		ScaleY = ScaleY > 0.f ? ScaleY : 1.f;
-		const ESimpleElementBlendMode Blend = (Style == STY_Translucent || Style == STY_Additive) ? SE_BLEND_Additive : SE_BLEND_Translucent;
-		float RunX = FMath::RoundToFloat(X);
-		FColor RunColor = Color;
-		FString Run;
-		auto Flush = [&]()
-		{
-			if (Run.IsEmpty())
-			{
-				return;
-			}
-			FCanvasTextItem Item(FVector2D(RunX, FMath::RoundToFloat(Y)), FText::FromString(Run), F, FLinearColor(RunColor));
-			Item.Scale = FVector2D(ScaleX, ScaleY);
-			Item.BlendMode = Blend;
-			Canvas->DrawItem(Item);
-			RunX += float(F->GetStringSize(*Run)) * ScaleX;
-			Run.Reset();
-		};
-		for (int32 i = 0; i < Text.Len(); ++i)
-		{
-			if (Text[i] == 27 && i + 3 < Text.Len())
-			{
-				Flush();
-				// UE2 colour codes: ESC R G B (a 0 byte is sent as 1)
-				RunColor = FColor(uint8(Text[i + 1]), uint8(Text[i + 2]), uint8(Text[i + 3]), Color.A);
-				i += 3;
-				continue;
-			}
-			Run.AppendChar(Text[i]);
-		}
-		Flush();
-	}
-
-	virtual void TextSize(FUSObject* Font, const FString& Text, float ScaleX, float ScaleY, float& OutXL, float& OutYL) override
-	{
-		OutXL = OutYL = 0.f;
-		UFont* F = FontFor(Font);
-		if (!F)
-		{
-			return;
-		}
-		ScaleX = ScaleX > 0.f ? ScaleX : 1.f;
-		ScaleY = ScaleY > 0.f ? ScaleY : 1.f;
-		const FString Plain = StripColourCodes(Text);
-		OutXL = Plain.IsEmpty() ? 0.f : float(F->GetStringSize(*Plain)) * ScaleX;
-		OutYL = float(FontHeight(Font, F)) * ScaleY;
-	}
-
-	virtual bool MaterialSize(FUSObject* Material, int32& OutU, int32& OutV) override
-	{
-		const FMatInfo& M = Resolve(Material);
-		OutU = int32(M.W);
-		OutV = int32(M.H);
-		return M.W > 0.f && M.H > 0.f;
-	}
-
-	virtual FUSVector WorldToScreen(const FUSVector& World) override
-	{
-		FVector2D Screen(0.0, 0.0);
-		if (!PC)
-		{
-			return FUSVector();
-		}
-		const FVector Loc = USUnits::FromUE2(World);
-		FVector CamLoc;
-		FRotator CamRot;
-		PC->GetPlayerViewPoint(CamLoc, CamRot);
-		const bool bFront = FVector::DotProduct(Loc - CamLoc, CamRot.Vector()) > 0.0;
-		PC->ProjectWorldLocationToScreen(Loc, Screen, true);
-		return FUSVector(float(Screen.X), float(Screen.Y), bFront ? 1.f : 0.f);
-	}
-
-	virtual void GetCamera(FUSVector& OutLocation, FUSRotator& OutRotation) override
-	{
-		if (!PC)
-		{
-			return;
-		}
-		FVector CamLoc;
-		FRotator CamRot;
-		PC->GetPlayerViewPoint(CamLoc, CamRot);
-		OutLocation = USUnits::ToUE2(CamLoc);
-		OutRotation = USUnits::ToUE2(CamRot);
-	}
-
-	virtual void DrawLine(float X1, float Y1, float X2, float Y2, const FColor& Color) override
-	{
-		if (Canvas)
-		{
-			FCanvasLineItem Line(FVector2D(X1, Y1), FVector2D(X2, Y2));
-			Line.SetColor(FLinearColor(Color));
-			Line.BlendMode = SE_BLEND_Translucent;
-			Canvas->DrawItem(Line);
-		}
-	}
-
-	virtual void DrawRect(float X, float Y, float W, float H, const FColor& Color) override
-	{
-		if (Canvas && W > 0.f && H > 0.f && Color.A > 0)
-		{
-			FCanvasTileItem Item(FVector2D(X, Y), FVector2D(W, H), FLinearColor(Color));
-			Item.BlendMode = SE_BLEND_Translucent;
-			Canvas->DrawItem(Item);
-		}
-	}
-
-	/** UE2 size of a texture or material placeholder (fills Texture.USize / VSize when script reads them). */
-	void InitPlaceholder(FUSObject* Obj)
-	{
-		if (!Obj->IsA(FName(TEXT("Material"))))
-		{
-			return;
-		}
-		// Converted textures can be resized. Prefer each original UE2 dimension
-		// and clamp, and consult the renderer only for unavailable values.
-		auto FillMissing = [&](const TCHAR* Key, bool bWidth)
-		{
-			if (FUSProperty* P = Obj->FindProperty(FName(Key)); P && P->Type == EUSType::Int)
-			{
-				int32& Value = *reinterpret_cast<int32*>(Obj->Data + P->Offset);
-				if (Value <= 0)
-				{
-					const FMatInfo& M = Resolve(Obj);
-					Value = int32(bWidth ? M.W : M.H);
-				}
-			}
-		};
-		FillMissing(TEXT("USize"), true);
-		FillMissing(TEXT("UClamp"), true);
-		FillMissing(TEXT("VSize"), false);
-		FillMissing(TEXT("VClamp"), false);
-	}
-
-	FString Describe() const
-	{
-		int32 Ok = 0;
-		for (const TPair<FUSObject*, FMatInfo>& KV : Materials)
-		{
-			Ok += KV.Value.Texture.IsValid() ? 1 : 0;
-		}
-		return FString::Printf(TEXT("%d of %d materials, %d of %d fonts"), Ok, Materials.Num(), Fonts.Num() - MissingFonts, Fonts.Num());
-	}
-
-private:
-	TMap<FUSObject*, FMatInfo> Materials;
-	/** Weak: the fonts belong to the content cache (a freed one is looked up again). */
-	TMap<FUSObject*, TPair<TWeakObjectPtr<UFont>, int32>> Fonts;
-	int32 MissingFonts = 0;
-
-	static void SetBlend(FCanvasTileItem& Item, const FMatInfo& M, const FColor& Color, uint8 Style)
-	{
-		// a FinalBlend's own frame buffer blending (FB_Overwrite 0, Modulate 1, AlphaBlend 2, AlphaModulate_MightNotFogCorrectly 3,
-		// Translucent 4, Darken 5, Brighten 6, Invisible 7) decides; plain textures follow the canvas style
-		using namespace ArenaCanvasBlend;
-		if (M.FrameBlend == 1 || (M.FrameBlend < 0 && Style == STY_Modulated))
-		{
-			Set(Item, EBlend::Modulate, M.Texture.Get(), Color);
-		}
-		else if (M.FrameBlend == 5 || M.FrameBlend == 6)
-		{
-			Set(Item, M.FrameBlend == 5 ? EBlend::Darken : EBlend::Brighten, M.Texture.Get(), Color);
-		}
-		else
-		{
-			const bool bAdds = M.FrameBlend == 4 || (M.FrameBlend < 0 && (Style == STY_Translucent || Style == STY_Additive));
-			Item.BlendMode = bAdds ? SE_BLEND_Additive : SE_BLEND_Translucent;
-		}
-	}
-
-	/** The content cache's json of a texture or material (converted from its package first when only a mod has it). */
-	static TSharedPtr<FJsonObject> FindJson(const FString& Path, const FString& ClassName, bool& bOutTexture, bool bConvert)
-	{
-		FString File = ArenaRuntimeContent::FindCacheFileByObjectPath(TEXT("textures"), Path, TEXT(".json"));
-		bOutTexture = !File.IsEmpty();
-		if (File.IsEmpty())
-		{
-			File = ArenaRuntimeContent::FindCacheFileByObjectPath(TEXT("materials"), Path, TEXT(".json"));
-		}
-		if (File.IsEmpty() && bConvert && UE2NetModContent::EnsureConverted(Path, ClassName))
-		{
-			return FindJson(Path, ClassName, bOutTexture, false);
-		}
-		return ReadJson(File);
-	}
-
-	const FMatInfo& Resolve(FUSObject* Mat)
-	{
-		static FMatInfo None;
-		if (!Mat)
-		{
-			return None;
-		}
-		FMatInfo& M = Materials.FindOrAdd(Mat);
-		if (M.bResolved && (M.Texture.IsValid() || (M.Texture.IsExplicitlyNull() && FPlatformTime::Seconds() < M.RetryAt)))
-		{
-			return M;
-		}
-		M = FMatInfo();
-		M.bResolved = true;
-		M.RetryAt = FPlatformTime::Seconds() + 10.0;
-		const FString Path = Mat->GetPathName();
-		const FString ClassName = Mat->Class ? Mat->Class->GetName() : FString(TEXT("Texture"));
-		bool bTexture = false;
-		TSharedPtr<FJsonObject> J = FindJson(Path, ClassName, bTexture, true);
-		if (!J.IsValid())
-		{
-			UE_LOG(LogUE2Net, Log, TEXT("UE2NetScriptHUD: material %s (%s) is not in the content cache"), *Path, *ClassName);
-			return M;
-		}
-		FString TexPath = Path;
-		if (bTexture)
-		{
-			M.W = float(J->GetNumberField(TEXT("width")));
-			M.H = float(J->GetNumberField(TEXT("height")));
-		}
-		else
-		{
-			if (!J->TryGetStringField(TEXT("base_texture"), TexPath) || TexPath.IsEmpty())
-			{
-				UE_LOG(LogUE2Net, Log, TEXT("UE2NetScriptHUD: material %s (%s) has no texture"), *Path, *ClassName);
-				return M;
-			}
-			const TArray<TSharedPtr<FJsonValue>>* Size = nullptr;
-			if (J->TryGetArrayField(TEXT("base_texture_size"), Size) && Size->Num() == 2)
-			{
-				M.W = float((*Size)[0]->AsNumber());
-				M.H = float((*Size)[1]->AsNumber());
-			}
-			const TSharedPtr<FJsonObject>* Props = nullptr;
-			J->TryGetObjectField(TEXT("properties"), Props);
-			FString Cls;
-			J->TryGetStringField(TEXT("class"), Cls);
-			// the chain from the material down to its texture: FinalBlend blending, TexRotator / TexScaler, Combiner pulses
-			const TArray<TSharedPtr<FJsonValue>>* Chain = nullptr;
-			if (J->TryGetArrayField(TEXT("resolve_chain"), Chain))
-			{
-				for (const TSharedPtr<FJsonValue>& Link : *Chain)
-				{
-					const TSharedPtr<FJsonObject> L = Link->AsObject();
-					FString LinkClass, LinkPath;
-					if (!L.IsValid() || !L->TryGetStringField(TEXT("class"), LinkClass) || !L->TryGetStringField(TEXT("path"), LinkPath))
-					{
-						continue;
-					}
-					bool bLinkTex = false;
-					const TSharedPtr<FJsonObject> LJ = LinkPath == Path ? J : FindJson(LinkPath, LinkClass, bLinkTex, false);
-					const TSharedPtr<FJsonObject>* LP = nullptr;
-					if (!LJ.IsValid() || !LJ->TryGetObjectField(TEXT("properties"), LP))
-					{
-						continue;
-					}
-					if (LinkClass == TEXT("FinalBlend") && M.FrameBlend < 0)
-					{
-						double FB = 2.0;
-						(*LP)->TryGetNumberField(TEXT("FrameBufferBlending"), FB);
-						M.FrameBlend = int32(FB);
-					}
-					else if (LinkClass == TEXT("TexRotator") && M.RotType < 0)
-					{
-						double Type = 0.0;
-						(*LP)->TryGetNumberField(TEXT("TexRotationType"), Type);
-						M.RotType = int32(Type);
-						const TSharedPtr<FJsonObject>* Rot = nullptr;
-						if ((*LP)->TryGetObjectField(TEXT("Rotation"), Rot))
-						{
-							M.RotYaw = float((*Rot)->GetNumberField(TEXT("Yaw")));
-						}
-					}
-					else if (LinkClass == TEXT("TexScaler"))
-					{
-						double US = 1.0, VS = 1.0;
-						(*LP)->TryGetNumberField(TEXT("UScale"), US);
-						(*LP)->TryGetNumberField(TEXT("VScale"), VS);
-						M.UScale = US != 0.0 ? float(US) : 1.f;
-						M.VScale = VS != 0.0 ? float(VS) : 1.f;
-					}
-					else if (LinkClass == TEXT("Combiner") && M.FadePeriod <= 0.f)
-					{
-						// Material2 a FadeColor: the pulse
-						FString M2;
-						if ((*LP)->TryGetStringField(TEXT("Material2"), M2))
-						{
-							bool bT = false;
-							const TSharedPtr<FJsonObject> FJ = FindJson(M2, TEXT("FadeColor"), bT, false);
-							FString FC;
-							const TSharedPtr<FJsonObject>* FP = nullptr;
-							if (FJ.IsValid() && FJ->TryGetStringField(TEXT("class"), FC) && FC == TEXT("FadeColor") && FJ->TryGetObjectField(TEXT("properties"), FP))
-							{
-								double Period = 0.0;
-								(*FP)->TryGetNumberField(TEXT("FadePeriod"), Period);
-								M.FadePeriod = float(Period);
-							}
-						}
-					}
-				}
-			}
-		}
-		M.Texture = ArenaRuntimeContent::LoadTextureByObjectPath(TexPath);
-		if (M.Texture.IsValid() && M.W > 0.f)
-		{
-			UE_LOG(LogUE2Net, Log, TEXT("UE2NetScriptHUD: material %s (%s): %s %.0f x %.0f%s"), *Path, *ClassName, *TexPath, M.W, M.H,
-				M.FrameBlend >= 0 ? *FString::Printf(TEXT(", blending %d"), M.FrameBlend) : TEXT(""));
-		}
-		else
-		{
-			++MissingTextures;
-			UE_LOG(LogUE2Net, Log, TEXT("UE2NetScriptHUD: texture %s of %s could not be loaded"), *TexPath, *Path);
-		}
-		return M;
-	}
-
-	UFont* FontFor(FUSObject* Font)
-	{
-		if (!Font)
-		{
-			// UE2 logs "DrawText: No font" and draws nothing; the HUD always sets one
-			return ArenaHudFonts::Get(7);
-		}
-		if (const TPair<TWeakObjectPtr<UFont>, int32>* Hit = Fonts.Find(Font))
-		{
-			if (UFont* Cached = Hit->Key.Get())
-			{
-				return Cached;
-			}
-			Fonts.Remove(Font);
-		}
-		const FString Path = Font->GetPathName();
-		UFont* F = ArenaRuntimeContent::LoadFontByObjectPath(Path);
-		if (!F && UE2NetModContent::EnsureConverted(Path, TEXT("Font")))
-		{
-			F = ArenaRuntimeContent::LoadFontByObjectPath(Path);
-		}
-		int32 Height = ArenaRuntimeContent::GetFontCellHeight(Path);
-		if (!F)
-		{
-			++MissingFonts;
-			UE_LOG(LogUE2Net, Log, TEXT("UE2NetScriptHUD: font %s is not in the content cache (a HUD font is used)"), *Path);
-			F = ArenaHudFonts::Get(6);
-			Height = ArenaHudFonts::NominalHeight(6);
-		}
-		Fonts.Add(Font, TPair<TWeakObjectPtr<UFont>, int32>(F, Height));
-		return F;
-	}
-
-	int32 FontHeight(FUSObject* Font, UFont* F)
-	{
-		const TPair<TWeakObjectPtr<UFont>, int32>* Hit = Font ? Fonts.Find(Font) : nullptr;
-		if (Hit && Hit->Value > 0)
-		{
-			return Hit->Value;
-		}
-		return F ? FMath::RoundToInt(F->GetMaxCharHeight()) : 0;
-	}
-};
-
-// =================================================================================================
 // FImpl
 // =================================================================================================
 
-struct FUE2NetScriptHUD::FImpl
+struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 {
 	FUE2NetConnection& Connection;
 	TWeakObjectPtr<UWorld> World;
 	TUniquePtr<FUE2NetMirrorWorld> Script;
-	FUE2NetCanvasBackend Backend;
 	bool bReady = false;
 	bool bResumeFixedStep = false;
-	/** -UE2ScriptHUD: 1 mod classes (default), 2 stock classes too, 0 off */
-	int32 Mode = 1;
+	/** -UE2ScriptHUD: 2 all classes (default), 1 only those of mods, 0 off */
+	int32 Mode = 2;
 
 	TMap<int32, FUSObject*> Mirrors;
 	/** Channel -> (owner channel, property key) of references to a channel not open yet. */
 	TMultiMap<int32, TPair<int32, FString>> PendingRefs;
 	TMap<uint64, FUSObject*> StaticRefs;
-	FUSObject* Level = nullptr;
-	FUSObject* CanvasObj = nullptr;
-	FUSObject* PlayerObj = nullptr;
-	FUSObject* InteractionMaster = nullptr;
 	FUSObject* GRI = nullptr;
 	int32 PCChannel = 0;
 	bool bPCInitialised = false;
@@ -988,6 +518,8 @@ struct FUE2NetScriptHUD::FImpl
 		bool bGun = false;
 		/** One of the server's that is drawn as its script has it, like what is spawned here (a turret of Assault, a lasting effect). */
 		bool bShows = false;
+		/** A vehicle: tells it how it is driven. */
+		TSharedPtr<FArenaVehicleDriver> Driver;
 	};
 	TMap<FUSObject*, FClientRun> ClientRuns;
 	// The controller receives mod calls and PlayerTick. UE2NetPlay owns movement prediction.
@@ -1006,7 +538,7 @@ struct FUE2NetScriptHUD::FImpl
 	TArray<TWeakObjectPtr<AActor>> FlownLeft;
 	/** The sparks above the map's pickup bases (xPickUpBase.myEmitter), which our level has made. */
 	TMap<FUSObject*, TWeakObjectPtr<AActor>> Sparks;
-	bool bSparksKnown = false;
+	bool bSparksKnown = false, bBasesSettled = false;
 	/** What AddModInteractions has made. */
 	TArray<FUSObject*> OwnInteractions;
 	TUniquePtr<FUE2NetScriptVisuals> Visuals;
@@ -1027,7 +559,7 @@ struct FUE2NetScriptHUD::FImpl
 		FString M;
 		if (FParse::Value(FCommandLine::Get(), TEXT("UE2ScriptHUD="), M))
 		{
-			Mode = M.Equals(TEXT("all"), ESearchCase::IgnoreCase) ? 2 : (M == TEXT("0") || M.Equals(TEXT("off"), ESearchCase::IgnoreCase) ? 0 : 1);
+			Mode = M == TEXT("0") || M.Equals(TEXT("off"), ESearchCase::IgnoreCase) ? 0 : M.Equals(TEXT("mods"), ESearchCase::IgnoreCase) ? 1 : 2;
 		}
 		bLogFrames = FParse::Param(FCommandLine::Get(), TEXT("UE2ScriptHUDLog"));
 		{
@@ -1043,11 +575,7 @@ struct FUE2NetScriptHUD::FImpl
 		}
 		FUSRuntime& RT = FUSRuntime::Get();
 		FUSClass* LevelClass = RT.FindClass(TEXT("Engine.LevelInfo"));
-		FUSClass* CanvasClass = RT.FindClass(TEXT("Engine.Canvas"));
-		// a Viewport, as the local player's is (Pawn.IsLocallyControlled: Viewport(PlayerController(Controller).Player) != None)
-		FUSClass* PlayerClass = RT.FindClass(TEXT("Engine.Viewport"));
-		PlayerClass = PlayerClass ? PlayerClass : RT.FindClass(TEXT("Engine.Player"));
-		if (!LevelClass || !CanvasClass || !RT.ActorClass)
+		if (!LevelClass || !RT.FindClass(TEXT("Engine.Canvas")) || !RT.ActorClass)
 		{
 			UE_LOG(LogUE2Net, Warning, TEXT("UE2NetScriptHUD: the stock Engine classes are missing: server HUDs are not run"));
 			return;
@@ -1139,11 +667,19 @@ struct FUE2NetScriptHUD::FImpl
 		USProps().Level.Set<FUSObject*>(Level, Level);
 		USProps().XLevel.Set<FUSObject*>(Level, Script->XLevel);
 		USProps().NetMode.Set<uint8>(Level, UE2_NM_Client);
+		// (LevelInfo.PreBeginPlay; mods take the materials for their skins out of it)
+		SetObj(Level, TEXT("ObjectPool"), Script->ConstructObject(RT.FindClass(TEXT("Engine.ObjectPool")), Script->XLevel));
 		FUSWorld::FClientLevel& Travel = Script->Travel;
 		Travel.Map = Connection.GetMapName();
 		Travel.Host = Connection.GetSettings().Host;
 		Travel.Port = Connection.GetSettings().Port;
 		Travel.RemoteAddress = Connection.GetRemoteAddress();
+		Travel.Player.Add(TEXT("Name"), Connection.GetSettings().PlayerName);
+		Travel.Player.Add(TEXT("Class"), TEXT("Engine.Pawn"));
+		for (const TCHAR* Option : { TEXT("Character"), TEXT("Team") })
+		{
+			Travel.Player.Add(Option, UGameplayStatics::ParseOption(Connection.GetSettings().ExtraOptions, Option));
+		}
 		FUSObject* EntryPackage = RT.GetContentPackage(TEXT("Entry"));
 		FUSObject* EntryLevel = Script->ConstructObject(RT.FindClass(TEXT("Engine.Level")), EntryPackage, TEXT("MyLevel"));
 		Travel.Entry = Script->ConstructObject(LevelClass, EntryPackage, TEXT("LevelInfo0"));
@@ -1194,14 +730,8 @@ struct FUE2NetScriptHUD::FImpl
 		{
 			*reinterpret_cast<float*>(Level->Data + P->Offset) = 1.1f;
 		}
-		CanvasObj = Script->ConstructObject(CanvasClass, nullptr, FName(TEXT("Canvas0")));
-		// The viewport belongs to the client that also owns the interaction master.
-		FUSObject* Client = Script->ConstructObject(RT.FindClass(TEXT("Engine.Client")), nullptr, TEXT("Client0"));
-		if (FUSObject* Engine = Script->ConstructObject(RT.FindClass(TEXT("Engine.GameEngine")), nullptr, TEXT("GameEngine0")))
+		if (FUSObject* Engine = MakeViewport(*Script, EntryLevel))
 		{
-			SetObj(Engine, TEXT("Client"), Client);
-			SetObj(Engine, TEXT("GLevel"), Script->XLevel);
-			SetObj(Engine, TEXT("GEntry"), EntryLevel);
 			if (FUSProperty* URL = Engine->FindProperty(TEXT("LastURL")); URL && URL->Type == EUSType::Struct && URL->Struct)
 			{
 				uint8* Data = Engine->Data + URL->Offset;
@@ -1218,21 +748,8 @@ struct FUE2NetScriptHUD::FImpl
 				SetField(TEXT("Map"), EUSType::Str, Travel.Map);
 				SetField(TEXT("Valid"), EUSType::Int, int32(!Travel.Map.IsEmpty()));
 			}
-			if (FUSProperty* Sound = Engine->FindProperty(TEXT("UseSound")); Sound && Sound->Type == EUSType::Bool)
-			{
-				*reinterpret_cast<uint32*>(Engine->Data + Sound->Offset) = GEngine && GEngine->UseSound();
-			}
 		}
-		PlayerObj = PlayerClass ? Script->ConstructObject(PlayerClass, Client, FName(TEXT("Viewport0"))) : nullptr;
-		Script->BindLocalViewport(PlayerObj, CanvasObj);
 		Script->BindNetwork(Connection);
-		if (FUSClass* IMClass = RT.FindClass(TEXT("Engine.InteractionMaster")); IMClass && PlayerObj)
-		{
-			InteractionMaster = Script->ConstructObject(IMClass, nullptr, FName(TEXT("InteractionMaster0")));
-			SetObj(InteractionMaster, TEXT("Client"), Client);
-			SetObj(PlayerObj, TEXT("InteractionMaster"), InteractionMaster);
-		}
-		InitCanvasFonts();
 		Script->bMakeNames = FParse::Param(FCommandLine::Get(), TEXT("MakeNames"));
 		{
 			FString C;
@@ -1276,6 +793,11 @@ struct FUE2NetScriptHUD::FImpl
 			}
 			return false;
 		};
+		Script->PresentationActor = [this](FUSObject* A) -> const AActor*
+		{
+			const USceneComponent* C = ComponentOf(A);
+			return C ? C->GetOwner() : nullptr;
+		};
 		Script->PresentationBone = [this](FUSObject* A, FName Bone, FTransform& Out)
 		{
 			USceneComponent* C = NativePartOf(A);
@@ -1284,13 +806,15 @@ struct FUE2NetScriptHUD::FImpl
 			{
 				return false;
 			}
-			Out = ArenaRuntimeSkeletal::GetBoneFrame(*C, C->DoesSocketExist(Bone) ? Bone : NAME_None);
+			Out = ArenaRuntimeSkeletal::GetBoneFrame(*C, Bone);
 			return true;
 		};
 		Script->PresentationBoneScale = [this](FUSObject* A, FName Bone, float Scale)
 		{
 			USceneComponent* C = NativePartOf(A);
-			if (USkinnedMeshComponent* Mesh = Cast<USkinnedMeshComponent>(C ? C : DrawnPartOf(A)); Mesh && Mesh->GetBoneIndex(Bone) != INDEX_NONE)
+			USkinnedMeshComponent* Mesh = Cast<USkinnedMeshComponent>(C ? C : DrawnPartOf(A));
+			Bone = Mesh ? ArenaRuntimeSkeletal::FindBone(*Mesh, Bone) : NAME_None;
+			if (Mesh && Mesh->GetBoneIndex(Bone) != INDEX_NONE)
 			{
 				// (only whether it is there at all: no stock code asks for a size in between, except for heads)
 				Scale > 0.f ? Mesh->UnHideBoneByName(Bone) : Mesh->HideBoneByName(Bone, PBO_None);
@@ -1327,26 +851,17 @@ struct FUE2NetScriptHUD::FImpl
 		Script->MirrorOf = [this](const AActor& Native) -> FUSObject*
 		{
 			const FUE2NetWorld* NW = FUE2NetWorld::Get();
+			const FUE2NetPlay* Play = FUE2NetPlay::Get();
 			FUSObject* const* Mirror = NW ? Mirrors.Find(NW->FindChannelOf(&Native)) : nullptr;
-			return Mirror && *Mirror && !(*Mirror)->IsPendingKill() ? *Mirror : nullptr;
+			FUSObject* Its = Mirror ? *Mirror : Play && Play->GetLocalPawn() == &Native ? GetObj(GetPC(), TEXT("Pawn")) : nullptr;
+			return Its && !Its->IsPendingKill() ? Its : nullptr;
 		};
 		Script->OnDestroyed = [this](FUSObject* A) { Forget(A); };
 		Script->RemoteFilter = [this](FUSObject* A, FUSFunction* F) { return IsServerCall(A, F); };
 		Script->RemoteSend = [this](FUSObject* A, FUSFunction* F, uint8* Parms) { SendServerCall(A, F, Parms); };
-		RT.PlaceholderInit = [this](FUSObject* Obj) { Backend.InitPlaceholder(Obj); };
+		Backend.Serve();
 		RT.ConsoleCommandHook = [this](FUSObject* Self, const FString& Cmd, FString& Out) { return ScriptConsoleCommand(Self, Cmd, Out); };
 		ModBinds = RT.GetUserConfigSection(ModBindsSection);
-		RT.ContentObjectExists = [](const FString& Path, const FString& ClassName)
-		{
-			const TCHAR* Kind = ClassName == TEXT("Font") ? TEXT("fonts") : (ClassName == TEXT("Sound") ? TEXT("sounds") : nullptr);
-			if (Kind)
-			{
-				return !ArenaRuntimeContent::FindCacheFileByObjectPath(Kind, Path, TEXT(".json")).IsEmpty();
-			}
-			if (ClassName != TEXT("Texture") && ClassName != TEXT("Material")) return false;
-			return !ArenaRuntimeContent::FindCacheFileByObjectPath(TEXT("textures"), Path, TEXT(".json")).IsEmpty()
-				|| (ClassName == TEXT("Material") && !ArenaRuntimeContent::FindCacheFileByObjectPath(TEXT("materials"), Path, TEXT(".json")).IsEmpty());
-		};
 		// LevelInfo.Title (not replicated; the scoreboards show it): the converted map's title, else its name
 		{
 			FString Title = Connection.GetMapName();
@@ -1400,87 +915,15 @@ struct FUE2NetScriptHUD::FImpl
 		USCanvas::SetBackend(nullptr);
 		if (bReady)
 		{
-			FUSRuntime::Get().PlaceholderInit = nullptr;
-			FUSRuntime::Get().ContentObjectExists = nullptr;
+			Backend.StopServing();
 			FUSRuntime::Get().ConsoleCommandHook = nullptr;
 			Gui.Reset();
-			ClearDefaultsRefs();
+			ClearDefaultsRefs(*Script);
 		}
 		Script.Reset();
 	}
 
-	/**
-	 * Script code may keep this world's objects in class defaults (default.X = ...; HUD fonts are placeholders, but a mod
-	 * can store its settings object or an actor): those references are cleared before the world goes, like UE2 garbage
-	 * collection would.
-	 */
-	void ClearDefaultsRefs()
-	{
-		for (FUSObject* O : Script->GetObjects())
-		{
-			O->Flags |= USF_PendingKill;
-		}
-		for (const TPair<FName, FUSLinker*>& KV : FUSRuntime::Get().Linkers)
-		{
-			FUSLinker* L = KV.Value;
-			for (int32 Ei = 0; L && Ei < L->NumExports(); ++Ei)
-			{
-				FUSClass* C = L->IsTopLevelClass(Ei) ? static_cast<FUSClass*>(L->GetExport(Ei)) : nullptr;
-				if (!C || !C->IsLoaded() || C->Defaults.Num() < C->PropertiesSize)
-				{
-					continue;
-				}
-				for (FUSProperty* P : C->RefProps)
-				{
-					for (int32 i = 0; i < P->ArrayDim; ++i)
-					{
-						P->CleanupRefs(C->Defaults.GetData() + P->Offset + i * P->ElementSize);
-					}
-				}
-			}
-		}
-	}
-
 	// ---- properties --------------------------------------------------------------------------------
-
-	static void SetObj(FUSObject* O, const TCHAR* Name, FUSObject* V)
-	{
-		if (FUSProperty* P = O ? O->FindProperty(FName(Name)) : nullptr)
-		{
-			if ((P->Type == EUSType::Object || P->Type == EUSType::Class) && O->Data)
-			{
-				*reinterpret_cast<FUSObject**>(O->Data + P->Offset) = V;
-			}
-		}
-	}
-
-	static FUSObject* GetObj(FUSObject* O, const TCHAR* Name)
-	{
-		FUSProperty* P = O ? O->FindProperty(FName(Name)) : nullptr;
-		return (P && (P->Type == EUSType::Object || P->Type == EUSType::Class) && O->Data) ? *reinterpret_cast<FUSObject**>(O->Data + P->Offset) : nullptr;
-	}
-
-	void InitCanvasFonts()
-	{
-		// UCanvas::Init: TinyFont / SmallFont / MedFont from the localized names; Font starts as the small font
-		for (const TCHAR* Key : { TEXT("TinyFont"), TEXT("SmallFont"), TEXT("MedFont") })
-		{
-			FString Name;
-			const FString NameKey = FString(Key) + TEXT("Name");
-			if (FUSProperty* NP = CanvasObj->FindProperty(FName(*NameKey)))
-			{
-				Name = *reinterpret_cast<FString*>(CanvasObj->Data + NP->Offset);
-			}
-			if (!Name.IsEmpty())
-			{
-				SetObj(CanvasObj, Key, FUSRuntime::Get().FindObject(Name));
-			}
-		}
-		if (!GetObj(CanvasObj, TEXT("SmallFont")))
-		{
-			SetObj(CanvasObj, TEXT("SmallFont"), FUSRuntime::Get().FindObject(TEXT("UT2003Fonts.FontEurostile9")));
-		}
-	}
 
 	FUSObject* ResolveRef(const FUE2ObjectRef& R, int32 OwnerChannel, const FString& Key)
 	{
@@ -1545,90 +988,27 @@ struct FUE2NetScriptHUD::FImpl
 		return Result;
 	}
 
-	// Load the client side of MyLevel's actor table. No map events run here.
-	// The level can refer forward to any actor, so establish the identities
-	// first and then load their saved fields using this world's bindings.
+	/** What the map itself has in its level. No event of it runs here. */
 	void LoadMapActors(FUSLinker& L, int32 PackageIndex)
 	{
-		FConvPackage& Map = *L.Pkg;
-		const TArray<int32> Levels = Map.ExportsOfClass({ TEXT("Level") });
-		if (Levels.IsEmpty() || !Script->XLevel) return;
-		FConvObject* LevelObject = Map.GetObject(Levels[0]);
-		if (!LevelObject) return;
-		FConvReader Reader = LevelObject->NativeReader();
-		const int32 Count = Reader.I32();
-		Reader.I32(); // capacity
-		if (Reader.bError || Count < 0 || Count > Reader.Remaining()) return;
-		TArray<int32> Indices;
-		TBitArray<> Seen(false, Map.Exports.Num());
-		for (int32 I = 0; I < Count && !Reader.bError; ++I)
+		const TMap<int32, FUSObject*> Actors = USMap::LoadActors(*Script, *Level, L, true, [](const FUSClass& C) { return !IsDeniedPackage(C.GetPackageName().ToString()); });
+		for (const TPair<int32, FUSObject*>& Item : Actors)
 		{
-			const int32 Ref = Reader.Index();
-			if (Ref > 0 && Map.Exports.IsValidIndex(Ref - 1) && !Seen[Ref - 1])
+			StaticRefs.Add((uint64(uint32(PackageIndex)) << 32) | uint32(Item.Key), Item.Value);
+			if (Item.Value && Item.Value != Level && Item.Value != Script->XLevel)
 			{
-				Seen[Ref - 1] = true;
-				Indices.Add(Ref - 1);
+				FUE2NetMirrorWorld::NoScriptShadows(Item.Value);
+				++MapCopies;
 			}
 		}
-		if (Reader.bError) return;
-		FUSEngineProps& P = USProps();
-		FUSObject* Volume = P.PhysicsVolume.Get<FUSObject*>(Level);
-		TMap<int32, FUSObject*> Bindings;
-		Bindings.Add(Levels[0], Script->XLevel);
-		int64 RemainingBytes = 128 * 1024 * 1024;
-		for (int32 Ei : Indices)
+		// ONSPowerCore.PostBeginPlay: which nodes are linked, as the map has it (Onslaught's HUD goes from one to the next)
+		for (const TPair<int32, FUSObject*>& Item : Actors)
 		{
-			if (Bindings.Contains(Ei)) continue;
-			FUSObject*& Obj = Bindings.Add(Ei, nullptr);
-			const FConvExport& Export = Map.Exports[Ei];
-			if ((Export.Flags & (USFlags::RF_LoadForClient | USFlags::RF_NotForClient)) != USFlags::RF_LoadForClient) continue;
-			FUSClass* C = L.GetExportClass(Ei);
-			if (!C || IsDeniedPackage(C->GetPackageName().ToString()) || !C->EnsureLoaded() || !C->IsChildOf(RTActor())) continue;
-			if (C == Level->Class) Obj = Level;
-			else if (Volume && C == Volume->Class) Obj = Volume;
-			else
+			if (Item.Value && ChainHas(Item.Value->Class, TEXT("ONSPowerCore")))
 			{
-				const int64 Size = sizeof(FUSObject) + int64(C->PropertiesSize);
-				if (Size > RemainingBytes) continue;
-				RemainingBytes -= Size;
-				Obj = Script->ConstructObject(C, Level->Outer, FName(*Export.Name));
+				USActors::CallEvent(Item.Value, TEXT("SetupPowerLinks"));
 			}
 		}
-		FUSPropRef ClientAuthority;
-		ClientAuthority.Resolve(RTActor(), TEXT("bClientAuthoritative"));
-		for (const auto& Item : Bindings)
-		{
-			FUSObject* O = Item.Value;
-			if (!O) continue;
-			O->Linker = &L;
-			O->ExportIndex = Item.Key;
-			if (O == Level || O == Script->XLevel || O == Volume) continue;
-			if (!L.LoadInstanceProperties(Item.Key, O, &Bindings)
-				|| (!P.bStatic.Get<uint32>(O) && !P.bNoDelete.Get<uint32>(O) && !ChainHas(O->Class, TEXT("xEmitter"))))
-			{
-				Script->MarkPendingKill(O);
-				continue;
-			}
-			O->ObjectFlags = (Map.Exports[Item.Key].Flags & USFlags::RF_LoadMask) | USFlags::RF_HasStack;
-			O->InitIdentityFields();
-			P.Level.Set<FUSObject*>(O, Level);
-			P.XLevel.Set<FUSObject*>(O, Script->XLevel);
-			P.SetInitialVolume(O, Volume);
-			if (!ClientAuthority.Get<uint32>(O))
-			{
-				const uint8 Role = P.Role.Get<uint8>(O);
-				P.Role.Set<uint8>(O, P.RemoteRole.Get<uint8>(O));
-				P.RemoteRole.Set<uint8>(O, Role);
-			}
-			FUE2NetMirrorWorld::NoScriptShadows(O);
-			++MapCopies;
-		}
-		for (const auto& Item : Bindings)
-		{
-			const uint64 Key = (uint64(uint32(PackageIndex)) << 32) | uint32(Item.Key);
-			StaticRefs.Add(Key, Item.Value && !Item.Value->IsPendingKill() ? Item.Value : nullptr);
-		}
-		Script->CleanupDestroyed();
 	}
 
 	FUSObject* MapActorCopy(const FUE2ObjectRef& R)
@@ -1816,7 +1196,8 @@ struct FUE2NetScriptHUD::FImpl
 		const bool bController = bClientCode && !PCChannel && ChainHas(A.Class, TEXT("PlayerController"))
 			&& Connection.FindPlayerControllerChannel() == A.Channel;
 		const bool bFlies = IsFlownByScript(A) || IsDropped(A);
-		const bool bRun = bController || (bClientCode && O != Level && (bFlies || ShouldRunClient(A.Class)));
+		const bool bHangs = HangsOnDrawn(A);
+		const bool bRun = bController || (bClientCode && O != Level && (bFlies || bHangs || ShouldRunClient(A.Class)));
 		if (bRun)
 		{
 			if (bController)
@@ -1830,7 +1211,7 @@ struct FUE2NetScriptHUD::FImpl
 				FClientRun& Run = ClientRuns.Add(O);
 				Run.bMirrored = true;
 				Run.bGun = IsGun(A.Class);
-				Run.bShows = bFlies || (!A.bStatic && IsDrawnByScript(A.Class));
+				Run.bShows = bFlies || bHangs || (!A.bStatic && IsDrawnByScript(A.Class));
 				++ClientStarted;
 				OwnEmitters(O);
 				if (ChainHas(A.Class, TEXT("Info")))
@@ -1852,6 +1233,10 @@ struct FUE2NetScriptHUD::FImpl
 		for (const TPair<FString, FUE2NetValue>& KV : A.Properties)
 		{
 			WriteKey(O, A, KV.Key);
+		}
+		if (bHangs)
+		{
+			HangOnBase(*O);
 		}
 		// references to this channel that arrived before it opened
 		TArray<TPair<int32, FString>> Waiting;
@@ -1883,11 +1268,18 @@ struct FUE2NetScriptHUD::FImpl
 			P.bTimerLoop.Set<uint32>(O, 1u);
 			P.TimerCounter.Set<float>(O, 0.f);
 			Script->TimerOnly.AddUnique(O);
+			if (ChainHas(A.Class, TEXT("ASGameReplicationInfo")))
+			{
+				USActors::CallEvent(O, TEXT("SetupAssaultObjectivePriority")); // (its PostNetBeginPlay: the order of the objectives)
+			}
 		}
 		if (ChainHas(A.Class, TEXT("PlayerReplicationInfo")))
 		{
 			bPRIsDirty = true;
 		}
+		TellLinks(O);
+		TellVoice(O);
+		TellCharge(O);
 		bool bCalledPostNetBeginPlay = false;
 		if (bRun)
 		{
@@ -1914,7 +1306,7 @@ struct FUE2NetScriptHUD::FImpl
 
 	/**
 	 * xPickUpBase.PostBeginPlay (the map's own events don't run here): each base knows its sparks, so that a mutator's client code
-	 * can take them away. (Such a mutator also hides the bases themselves; a level that is running goes on showing them, being static.)
+	 * can take them away.
 	 */
 	void FindSparks()
 	{
@@ -1947,6 +1339,31 @@ struct FUE2NetScriptHUD::FImpl
 				P.Location.Set<FUSVector>(Emitter, USUnits::ToUE2(It->GetActorLocation()));
 				SetObj(Base, TEXT("myEmitter"), Emitter);
 				Sparks.Add(Emitter, *It);
+			}
+		}
+	}
+
+	/**
+	 * Client code of mods also hides the bases themselves. A level goes on showing them, being static, but for those that were hidden
+	 * before its first frame: by what the server has our controller do first of all (WS3SPN's ClientKillBases).
+	 */
+	void SettleBases()
+	{
+		bBasesSettled = true;
+		TSet<FName> Hidden;
+		for (const TPair<uint64, FUSObject*>& KV : StaticRefs)
+		{
+			if (KV.Value && !KV.Value->IsPendingKill() && ChainHas(KV.Value->Class, TEXT("xPickUpBase")) && USValues::Read<uint32>(KV.Value, TEXT("bHidden"), 0u) != 0)
+			{
+				Hidden.Add(KV.Value->Name);
+			}
+		}
+		for (TActorIterator<AStaticMeshActor> It(World.Get()); It && Hidden.Num() > 0; ++It)
+		{
+			const int32 Tag = It->Tags.Find(ArenaRuntimeMap::PickupBaseTag);
+			if (Tag != INDEX_NONE && It->Tags.IsValidIndex(Tag + 1) && Hidden.Contains(It->Tags[Tag + 1]))
+			{
+				It->SetActorHiddenInGame(true);
 			}
 		}
 	}
@@ -2034,12 +1451,18 @@ struct FUE2NetScriptHUD::FImpl
 	/**
 	 * A pickup that somebody has just let drop (a dead player's weapon; those of the map and of its bases never fall). The server
 	 * says once from where and how fast: the client lets it fall, lie, and go in a cloud of sparks (UTWeaponPickup.ClientTrigger).
+	 * Or one that a mutator has put where the map has none.
 	 */
 	static bool IsDropped(const FUE2NetActor& A)
 	{
+		if (A.bStatic || !ChainHas(A.Class, TEXT("Pickup")))
+		{
+			return false;
+		}
 		constexpr int32 PHYS_Falling = 2;
-		const FUE2NetValue* Physics = A.bStatic || !ChainHas(A.Class, TEXT("Pickup")) ? nullptr : A.Properties.Find(TEXT("Physics"));
-		return Physics && Physics->I == PHYS_Falling;
+		const FUE2NetValue* const Physics = A.Properties.Find(TEXT("Physics"));
+		const FUE2NetWorld* const Shown = FUE2NetWorld::Get();
+		return (Physics && Physics->I == PHYS_Falling) || (Shown && !Shown->FindPickup(A));
 	}
 
 	/**
@@ -2068,6 +1491,28 @@ struct FUE2NetScriptHUD::FImpl
 		const FString Pkg = C ? C->GetPackageName().ToString() : FString();
 		return C && !IsDeniedPackage(Pkg) && (!IsStockPackage(Pkg) || ChainHas(C, TEXT("Mutator")))
 			&& !ChainHas(C, TEXT("Controller")) && !ChainHas(C, TEXT("HUD"));
+	}
+
+	/** A short effect whose Base is drawn as its script has it: it goes with that. */
+	bool HangsOnDrawn(const FUE2NetActor& A) const
+	{
+		const FUE2NetValue* const Base = A.bStatic ? nullptr : A.Properties.Find(TEXT("Base"));
+		FUSObject* const* const Carrier = Base && Base->Obj.Channel > 0 ? Mirrors.Find(Base->Obj.Channel) : nullptr;
+		const FClientRun* const Run = Carrier ? ClientRuns.Find(*Carrier) : nullptr;
+		return Run && Run->bShows && !Run->bOff && FUE2NetWorld::IsShortEffect(A.Class);
+	}
+
+	/** (measured: it stays as far from its Base as the place the server has told is from where that is here now) */
+	static void HangOnBase(FUSObject& O)
+	{
+		const FUSEngineProps& P = USProps();
+		const auto FrameOf = [&P](FUSObject* Of) { return FTransform(USUnits::FromUE2(P.Rotation.Get<FUSRotator>(Of)), USUnits::FromUE2(P.Location.Get<FUSVector>(Of))); };
+		if (FUSObject* const Base = P.Base.Get<FUSObject*>(&O); Base && Base->Data && !Base->IsPendingKill())
+		{
+			const FTransform Beside = FrameOf(&O).GetRelativeTransform(FrameOf(Base));
+			USValues::Put(&O, TEXT("RelativeLocation"), USUnits::ToUE2(Beside.GetLocation()));
+			USValues::Put(&O, TEXT("RelativeRotation"), USUnits::ToUE2(Beside.Rotator()));
+		}
 	}
 
 	/** The native component that shows a mirrored actor (its channel's), else null. */
@@ -2230,6 +1675,9 @@ struct FUE2NetScriptHUD::FImpl
 	{
 		SeatObj = O == SeatObj ? nullptr : SeatObj;
 		SeatEntered = O == SeatEntered ? nullptr : SeatEntered;
+		LostSeat = O == LostSeat ? nullptr : LostSeat;
+		SeatLeft = O == SeatLeft ? nullptr : SeatLeft;
+		Followed = O == Followed ? nullptr : Followed;
 		if (Visuals && Visuals->SeenFrom == O)
 		{
 			Visuals->SeenFrom = nullptr;
@@ -2262,6 +1710,13 @@ struct FUE2NetScriptHUD::FImpl
 		{
 			Forget(O);
 		}
+		for (const FUSObject* const O : { static_cast<const FUSObject*>(SeatObj), SeatEntered, static_cast<const FUSObject*>(LostSeat), static_cast<const FUSObject*>(SeatLeft) })
+		{
+			if (O && O->IsPendingKill())
+			{
+				ForgetSeat(O); // (what was torn off is in neither list)
+			}
+		}
 		PurgeClientRuns();
 	}
 
@@ -2291,13 +1746,39 @@ struct FUE2NetScriptHUD::FImpl
 		}
 	}
 
-	/** A mirror gets the place of what shows it: a pawn's or vehicle's own (not its mesh's), or that part's. */
-	static void PlaceAsShown(FUSObject* O, const USceneComponent& C)
+	/** A mirror gets the place of what shows it: a pawn's or vehicle's own (not its mesh's), with how it moves, or that part's. */
+	void PlaceAsShown(FUSObject* O, const USceneComponent& C)
 	{
 		const AActor* Owner = C.GetOwner();
 		const bool bActorPlace = Owner && (&C == Owner->GetRootComponent() || (C.IsA<USkeletalMeshComponent>() && Cast<ACharacter>(Owner)));
-		USProps().Location.Set<FUSVector>(O, USUnits::ToUE2(bActorPlace ? Owner->GetActorLocation() : C.GetComponentLocation()));
-		USProps().Rotation.Set<FUSRotator>(O, USUnits::ToUE2(bActorPlace ? Owner->GetActorRotation() : C.GetComponentRotation()));
+		const AArenaCharacter* const Figure = bActorPlace ? Cast<AArenaCharacter>(Owner) : nullptr;
+		const FUE2NetPlay* const Play = Figure && !Figure->IsRemote() ? FUE2NetPlay::Get() : nullptr;
+		// (our own pawn: the server's count of its place; a pawn's Rotation is its body's: Pawn.FaceRotation)
+		USProps().Location.Set<FUSVector>(O, Play && Play->GetLocalPawn() == Figure ? FUSVector(Play->GetOwnPlace())
+			: USUnits::ToUE2(bActorPlace ? Owner->GetActorLocation() : C.GetComponentLocation()));
+		USProps().Rotation.Set<FUSRotator>(O, USUnits::ToUE2(Figure ? Figure->GetBodyRotation() : bActorPlace ? Owner->GetActorRotation() : C.GetComponentRotation()));
+		if (bActorPlace && IsPawn(*O))
+		{
+			USProps().Velocity.Set<FUSVector>(O, USUnits::ToUE2(Owner->GetVelocity()));
+			if (Figure)
+			{
+				USProps().Physics.Set<uint8>(O, Figure->IsRiding() ? 0 : FArenaPawnAnim::GetPhysics(*Figure));
+				if (Figure->IsRemote())
+				{
+					USProps().PhysicsVolume.Set<FUSObject*>(O, USProps().PhysicsVolumeOf(Level, Figure->GetVolume()));
+					USProps().Acceleration.Set<FUSVector>(O, FUSVector(Figure->GetVelocity().GetSafeNormal())); // (measured: UE2's client makes that of others' speed)
+				}
+			}
+		}
+		const AUE2NetVehicle* const Vehicle = Cast<AUE2NetVehicle>(Owner);
+		if (Vehicle && Vehicle->GetBodyComponent() == &C)
+		{
+			USProps().Velocity.Set<FUSVector>(O, USUnits::ToUE2(Vehicle->GetVelocity()));
+		}
+		if (Vehicle && Vehicle->bFlies && IsPawn(*O))
+		{
+			USProps().Acceleration.Set<FUSVector>(O, FUSVector(Vehicle->GetVelocity().GetSafeNormal()));
+		}
 	}
 
 	/** UE2 moves the replicated actors itself: their mirrors get where ours show them. */
@@ -2310,22 +1791,45 @@ struct FUE2NetScriptHUD::FImpl
 				SyncClientLocation(KV.Key, KV.Value);
 			}
 		}
-		// the pawns whose own code does not run here: that of others looks for them (Pawn.PawnPosition is where they are)
+		// the pawns and the movers whose own code does not run here: that of others looks for them (Pawn.PawnPosition is where the pawns are)
 		for (const TPair<FUSObject*, int32>& KV : ChannelOf)
 		{
-			bool* bPawn = PawnClasses.Find(KV.Key->Class);
-			bPawn = bPawn ? bPawn : &PawnClasses.Add(KV.Key->Class, ChainHas(KV.Key->Class, TEXT("Pawn")));
-			const USceneComponent* C = *bPawn && !KV.Key->IsPendingKill() && !ClientRuns.Contains(KV.Key) ? ComponentOf(KV.Key) : nullptr;
+			const USceneComponent* C = (IsPawn(*KV.Key) || IsMover(*KV.Key)) && !KV.Key->IsPendingKill() && !ClientRuns.Contains(KV.Key) ? ComponentOf(KV.Key) : nullptr;
 			if (C)
 			{
 				PlaceAsShown(KV.Key, *C);
-				USProps().Velocity.Set<FUSVector>(KV.Key, USUnits::ToUE2(C->GetOwner() ? C->GetOwner()->GetVelocity() : FVector::ZeroVector));
+			}
+			else if (IsPawn(*KV.Key) && !KV.Key->IsPendingKill())
+			{
+				PlaceSeat(KV.Key);
 			}
 		}
 	}
 
-	/** Which classes are pawns. */
-	TMap<FUSClass*, bool> PawnClasses;
+	/** A gunner's seat goes along with its gun, at its very place (ONSWeaponPawn.AttachToVehicle), turned like the vehicle unless somebody turns it. */
+	void PlaceSeat(FUSObject* Seat)
+	{
+		FUSObject* const Vehicle = GetObj(Seat, TEXT("VehicleBase"));
+		const USceneComponent* const Gun = Vehicle ? ComponentOf(GetObj(Seat, TEXT("Gun"))) : nullptr;
+		if (Gun)
+		{
+			USProps().Location.Set<FUSVector>(Seat, USUnits::ToUE2(Gun->GetComponentLocation()));
+			if (Seat != SeatObj)
+			{
+				USProps().Rotation.Set<FUSRotator>(Seat, USProps().Rotation.Get<FUSRotator>(Vehicle));
+			}
+		}
+	}
+
+	/** Which classes are pawns, and which are movers. */
+	TMap<FUSClass*, bool> PawnClasses, MoverClasses;
+	static bool IsOf(const FUSObject& O, const TCHAR* Kind, TMap<FUSClass*, bool>& Classes)
+	{
+		const bool* Known = Classes.Find(O.Class);
+		return Known ? *Known : Classes.Add(O.Class, ChainHas(O.Class, Kind));
+	}
+	bool IsPawn(const FUSObject& O) { return IsOf(O, TEXT("Pawn"), PawnClasses); }
+	bool IsMover(const FUSObject& O) { return IsOf(O, TEXT("Mover"), MoverClasses); }
 
 	void SyncClientLocation(FUSObject* O, const FClientRun& Run)
 	{
@@ -2333,6 +1837,10 @@ struct FUE2NetScriptHUD::FImpl
 		AActor* Owner = C ? C->GetOwner() : nullptr;
 		if (!C)
 		{
+			if (IsPawn(*O))
+			{
+				PlaceSeat(O);
+			}
 			SyncRenderTime(O, Run.bShows ? DrawnPartOf(O) : nullptr);
 			return;
 		}
@@ -2348,7 +1856,7 @@ struct FUE2NetScriptHUD::FImpl
 		{
 			Owner->SetActorRotation(USUnits::FromUE2(USProps().Rotation.Get<FUSRotator>(O))); // (nobody else knows it: TurnSeat)
 		}
-		else
+		else if (!IsFlown(O) && !(O == SeatLeft && SeatLeftIn == GFrameCounter && FliesItself(O))) // (shot down, it falls on from how he flew it)
 		{
 			PlaceAsShown(O, *C);
 		}
@@ -2386,6 +1894,50 @@ struct FUE2NetScriptHUD::FImpl
 				Left.Value->Destroy();
 			}
 		}
+	}
+
+	/** Our own pawn, and what it hums as its object says: the server's word, or that of a mod's weapon. */
+	FUSObject* OwnHumOf = nullptr;
+	ArenaSounds::FHum OwnHum;
+
+	/**
+	 * Pawn.AmbientSound is one value for all: what a weapon of ours says (AArenaWeapon::Hum) is written there as its script
+	 * does it, and stays until somebody else says something. The server doesn't repeat a SoundVolume it has sent before: when
+	 * the weapon hums again, it does so with the usual one that its end has left there.
+	 */
+	void OwnWeaponHums(const ArenaSounds::FHum& Now)
+	{
+		const FUE2NetPlay* const Play = FUE2NetPlay::Get();
+		FUSObject* const O = Play ? MirrorOfChannel(Play->GetOwnPawnChannel()) : nullptr;
+		FUSObject* const Sound = O && !Now.Sound.IsEmpty() ? FUSRuntime::Get().FindObject(Now.Sound) : nullptr;
+		if (!O || !O->Data || O->IsPendingKill() || (!Sound && !Now.Sound.IsEmpty()))
+		{
+			return;
+		}
+		const FUSObject* const Usual = O->Class->GetDefaultObject();
+		SetObj(O, TEXT("AmbientSound"), Sound);
+		USValues::Put<uint8>(O, TEXT("SoundVolume"), Sound ? Now.Volume : USValues::Read<uint8>(Usual, TEXT("SoundVolume"), 255));
+		USValues::Put<float>(O, TEXT("SoundRadius"), Sound ? Now.Radius : USValues::Read<float>(Usual, TEXT("SoundRadius"), 160.f));
+		OwnHumOf = O;
+		OwnHum = FUE2NetScriptVisuals::GetHum(*O);
+	}
+
+	/** Our pawn hums what its object says. */
+	void SyncOwnHum()
+	{
+		const FUE2NetPlay* const Play = FUE2NetPlay::Get();
+		AUE2NetLocalPawn* const Own = Play && !Play->GetVehicleChannel() ? Play->GetLocalPawn() : nullptr;
+		FUSObject* const O = Own ? MirrorOfChannel(Play->GetOwnPawnChannel()) : nullptr;
+		if (O)
+		{
+			const ArenaSounds::FHum Now = FUE2NetScriptVisuals::GetHum(*O);
+			if (O == OwnHumOf ? !(Now == OwnHum) : !Now.Sound.IsEmpty())
+			{
+				Own->SetHum(Now);
+			}
+			OwnHum = Now;
+		}
+		OwnHumOf = O;
 	}
 
 	/**
@@ -2596,7 +2148,6 @@ struct FUE2NetScriptHUD::FImpl
 	/** One frame of the mirrored client-code actors (the ones spawned on our side tick with the local actors). */
 	void TickMirroredClients(float DeltaSeconds)
 	{
-		FUSEngineProps& P = USProps();
 		TArray<FUSObject*> Run;
 		for (const TPair<FUSObject*, FClientRun>& KV : ClientRuns)
 		{
@@ -2609,47 +2160,90 @@ struct FUE2NetScriptHUD::FImpl
 		{
 			RunGuarded(A, [&]()
 			{
-				TickActor(A, DeltaSeconds, P);
+				DriveVehicle(A, DeltaSeconds);
+				TickActor(A, DeltaSeconds);
 			});
 		}
 	}
 
-	/** An actor's timer, Tick and state code (UE2 client). */
-	void TickActor(FUSObject* A, float DeltaSeconds, FUSEngineProps& P)
+	/** What UT2004's physics does to a vehicle besides moving it. */
+	void DriveVehicle(FUSObject* A, float DeltaSeconds)
 	{
-		// Actor.LifeSpan of our own client-side actors (a replicated actor's is the server's)
-		if (const FClientRun* R = ClientRuns.Find(A); R && !R->bMirrored)
+		const USceneComponent* Shown = ChainHas(A->Class, TEXT("Vehicle")) ? ComponentOf(A) : nullptr;
+		const AUE2NetVehicle* Native = Shown ? Cast<AUE2NetVehicle>(Shown->GetOwner()) : nullptr;
+		FClientRun* R = Native ? ClientRuns.Find(A) : nullptr;
+		if (!R)
 		{
-			if (float* Life = P.LifeSpan.Ptr<float>(A); Life && *Life > 0.f)
-			{
-				*Life -= DeltaSeconds;
-				if (*Life <= 0.f)
-				{
-					*Life = 0.f;
-					if (USVM::FindFunction(A, TEXT("Expired")))
-					{
-						USActors::CallEvent(A, TEXT("Expired"));
-					}
-					if (!A->IsPendingKill())
-					{
-						Script->DestroyActor(A);
-					}
-					return;
-				}
-			}
+			return;
 		}
+		if (!R->Driver)
+		{
+			R->Driver = MakeShared<FArenaVehicleDriver>();
+		}
+		const TSharedPtr<FArenaVehicleDriver> Driver = R->Driver; // (its code may spawn actors, which are added to the map)
+		Driver->Step(*A, Native->Drive, *Native, DeltaSeconds, [A](const TCHAR* Event) { USActors::CallEvent(A, Event); });
+	}
+
+	/** An actor's Tick, state code and timer, its life span and its movement (UE2 client). */
+	void TickActor(FUSObject* A, float DeltaSeconds)
+	{
 		USActors::Tick(A, DeltaSeconds);
+		// (Actor.LifeSpan of our own client-side actors: a replicated actor's is the server's)
+		if (const FClientRun* R = A->IsPendingKill() ? nullptr : ClientRuns.Find(A); R && !R->bMirrored && !USActors::Age(A, DeltaSeconds))
+		{
+			return;
+		}
 		if (const FClientRun* R = ClientRuns.Find(A); R && !R->bNativeBody && !A->IsPendingKill() && !Flown.Contains(A) && (!R->bMirrored || (R->bShows && !ComponentOf(A))))
 		{
 			UE2NetScriptMovement::Move(A, DeltaSeconds, Script->GetPresentationWorld(), Level);
 		}
 	}
 
+	/**
+	 * The state our player is in (Dead, GameEnded, Spectating ...): scripts ask for it by PlayerController.IsDead, IsSpectating and
+	 * Object.IsInState. The server decides it, and what the states do is our play layer's part, so none of their code runs here.
+	 */
+	void SyncPlayerState(FUSObject* PC, const FUE2NetPlay& Play)
+	{
+		FName State = Play.GetServerState();
+		if (State.IsNone())
+		{
+			// (Controller.EnterStartState)
+			const FName* Land = PropPtr<FName>(GetObj(PC, TEXT("Pawn")), TEXT("LandMovementState"));
+			State = Land ? *Land : NAME_None;
+		}
+		if (PC != PlayerStateOf || State != PlayerState)
+		{
+			PlayerStateOf = PC;
+			PlayerState = State;
+			USVM::PutState(PC, State);
+			UE_LOG(LogUE2Net, Verbose, TEXT("UE2NetScriptHUD: our player is in state %s (the server's %s; found %s)"), *State.ToString(), *Play.GetServerState().ToString(),
+				PC->StateFrame && PC->StateFrame->StateNode ? *PC->StateFrame->StateNode->GetPathName() : TEXT("none"));
+		}
+	}
+	const FUSObject* PlayerStateOf = nullptr;
+	FName PlayerState;
+
 	/** Feed the controller the last input sampled by the local UE player. */
 	void RunPlayerTick(FUSObject* PC, float DeltaSeconds, FUSEngineProps& P, FUE2NetPlay& Play)
 	{
+		// (our play layer moves the player: PlayerMove and the like of the states stay out)
+		const bool bOurState = PC->StateFrame && PC->StateFrame->StateNode && PC->StateFrame->StateNode->Name == PlayerState;
+		FUSState* const Was = bOurState ? PC->StateFrame->StateNode : nullptr;
+		if (Was)
+		{
+			PC->StateFrame->StateNode = PC->Class;
+		}
+		ON_SCOPE_EXIT
+		{
+			if (Was && PC->StateFrame && PC->StateFrame->StateNode == PC->Class)
+			{
+				PC->StateFrame->StateNode = Was;
+			}
+		};
 		APlayerController* Native = World.IsValid() ? World->GetFirstPlayerController() : nullptr;
 		UpdateViewTarget(PC, Native);
+		BlendTargetView(PC, DeltaSeconds);
 		FUSObject* Pawn = GetObj(PC, TEXT("Pawn"));
 		const int32 Acknowledged = Play.GetAcknowledgedPawnChannel();
 		if (Pawn && Acknowledged && ChannelOf.FindRef(Pawn) == Acknowledged)
@@ -2657,7 +2251,7 @@ struct FUE2NetScriptHUD::FImpl
 			SetObj(PC, TEXT("AcknowledgedPawn"), Pawn);
 			if (const AUE2NetLocalPawn* Local = Play.GetLocalPawn(); Play.IsOwnPawnChannel(Acknowledged) && Local && Pawn->IsA(TEXT("Pawn")))
 			{
-				P.PhysicsVolume.Set<FUSObject*>(Pawn, P.PhysicsVolumeAt(Level, Local->GetActorLocation()));
+				P.PhysicsVolume.Set<FUSObject*>(Pawn, P.PhysicsVolumeAt(Level, FVector(Play.GetOwnPlace()) * ArenaUE2World::Scale));
 				P.HeadVolume.Set<FUSObject*>(Pawn, P.PhysicsVolumeAt(Level, Local->GetPawnViewLocation()));
 			}
 		}
@@ -2673,6 +2267,10 @@ struct FUE2NetScriptHUD::FImpl
 				Input = FRotator(0, View.Yaw, 0).UnrotateVector(Controlled->GetLastMovementInputVector());
 				P.Location.Set<FUSVector>(PC, USUnits::ToUE2(Controlled->GetActorLocation()));
 				P.Velocity.Set<FUSVector>(PC, USUnits::ToUE2(Controlled->GetVelocity()));
+			}
+			else if (const AUE2NetSeatView* const Place = Cast<AUE2NetSeatView>(Native->GetViewTarget()))
+			{
+				P.Location.Set<FUSVector>(PC, USUnits::ToUE2(Place->GetActorLocation())); // (that of the camera: Vehicle.SpectatorSpecialCalcView, or the server's word)
 			}
 		}
 		auto SetByte = [PC](FName Name, uint8 Value)
@@ -2711,6 +2309,10 @@ struct FUE2NetScriptHUD::FImpl
 	{
 		FUSObject* PC = GetPC();
 		FUE2NetPlay* Play = FUE2NetPlay::Get();
+		if (PC && PC->Data && Play)
+		{
+			SyncPlayerState(PC, *Play);
+		}
 		if (!bClientCode || !PC || !PC->Data || !bPCInitialised || bOpeningPC || !Play || DeltaSeconds <= 0.f) return;
 		RunGuarded(PC, [&]()
 		{
@@ -2724,169 +2326,12 @@ struct FUE2NetScriptHUD::FImpl
 		});
 	}
 
-	/** Skins of mirrored mod pawns their client code set, by object (the skin keys last applied). */
+	/** Skins of mirrored mod pawns their client code set, by object (the paths last applied). */
 	TMap<FUSObject*, TArray<FString>> PawnSkins;
-	/** Tinted instances made for run-time skins, by skin key (kept for the session: a key's look never changes). */
-	TMap<FString, TStrongObjectPtr<UMaterialInterface>> TintedSkins;
-
-	/**
-	 * A pawn skin as we show it: a content material ("Pkg.Group.Name") times a colour. UE2 materials that a mod's code
-	 * makes at run time (new class'Combiner' ...) are followed to the content material under them:
-	 *  - Combiner CO_Add of a material and itself (UTComp's bright skins): the material twice as bright
-	 *  - Combiner CO_Add / CO_Multiply of a material and a ConstantColor (UTComp's coloured skins): plus / times the colour
-	 *  - Combiner CO_Add of a material and another texture (Freon's frozen body: the ice): the material (the ice is our
-	 *    pawn's frozen overlay)
-	 *  - ColorModifier: its material times its Color; Shader / FinalBlend / Modifier: their Diffuse / Material
-	 *  - ConstantColor alone: a plain material of that colour
-	 */
-	struct FPawnSkin
-	{
-		FString Path;
-		FLinearColor Tint = FLinearColor::White;
-		FLinearColor Add = FLinearColor::Black;
-
-		bool IsPlain() const { return Tint.Equals(FLinearColor::White, 1e-3f) && Add.Equals(FLinearColor::Black, 1e-3f); }
-		FString Key() const
-		{
-			return IsPlain() ? Path : FString::Printf(TEXT("%s|%.3f,%.3f,%.3f|%.3f,%.3f,%.3f"), *Path, Tint.R, Tint.G, Tint.B, Add.R, Add.G, Add.B);
-		}
-	};
-
-	static FUSObject* ObjectProp(const FUSObject* O, const TCHAR* Name)
-	{
-		FUSProperty* P = O && O->Data ? O->FindProperty(Name) : nullptr;
-		return P && P->Type == EUSType::Object ? *reinterpret_cast<FUSObject* const*>(O->Data + P->Offset) : nullptr;
-	}
-
-	static FLinearColor ColorProp(const FUSObject* O, const TCHAR* Name)
-	{
-		FUSProperty* P = O && O->Data ? O->FindProperty(Name) : nullptr;
-		if (!P || P->Type != EUSType::Struct || P->ElementSize < 4)
-		{
-			return FLinearColor::White;
-		}
-		// UE2 Color: B, G, R, A bytes
-		const uint8* C = O->Data + P->Offset;
-		return FLinearColor(C[2] / 255.f, C[1] / 255.f, C[0] / 255.f, 1.f);
-	}
-
-	/** True for a material object the mod's code made (new class'Combiner' ...), as opposed to a package's. */
-	static bool IsRunTimeMaterial(const FUSObject* O)
-	{
-		return O && O->World && !(O->Flags & USF_Placeholder) && O->Data;
-	}
-
-	static bool ResolvePawnSkin(const FUSObject* M, FPawnSkin& Out, int32 Depth = 0)
-	{
-		if (!M || Depth > 8)
-		{
-			return false;
-		}
-		if (!IsRunTimeMaterial(M))
-		{
-			Out.Path = M->GetPathName();
-			return true;
-		}
-		const FUSClass* C = M->Class;
-		if (ChainHas(C, TEXT("Combiner")))
-		{
-			const FUSObject* M1 = ObjectProp(M, TEXT("Material1"));
-			const FUSObject* M2 = ObjectProp(M, TEXT("Material2"));
-			FUSProperty* OpProp = M->FindProperty(TEXT("CombineOperation"));
-			const uint8 Op = OpProp ? M->Data[OpProp->Offset] : 0;
-			enum { CO_Use_Color_From_Material1, CO_Use_Color_From_Material2, CO_Multiply, CO_Add };
-			if (Op == CO_Use_Color_From_Material2)
-			{
-				Swap(M1, M2);
-			}
-			if (!M1 || (ChainHas(M1->Class, TEXT("ConstantColor")) && M2 && !ChainHas(M2->Class, TEXT("ConstantColor"))))
-			{
-				Swap(M1, M2);
-			}
-			if (!ResolvePawnSkin(M1, Out, Depth + 1))
-			{
-				return false;
-			}
-			if (M2 && M2 != M1 && IsRunTimeMaterial(M2) && ChainHas(M2->Class, TEXT("ConstantColor")) && (Op == CO_Add || Op == CO_Multiply))
-			{
-				const FLinearColor K = ColorProp(M2, TEXT("Color"));
-				if (Op == CO_Add)
-				{
-					Out.Add += K * Out.Tint;
-				}
-				else
-				{
-					Out.Tint *= K;
-					Out.Add *= K;
-				}
-			}
-			else if (Op == CO_Add && M2)
-			{
-				FPawnSkin Other;
-				if (M2 == M1 || (ResolvePawnSkin(M2, Other, Depth + 1) && Other.Path.Equals(Out.Path, ESearchCase::IgnoreCase)))
-				{
-					// the material added to itself
-					Out.Tint *= 2.f;
-					Out.Add *= 2.f;
-				}
-			}
-			return true;
-		}
-		if (ChainHas(C, TEXT("ConstantColor")))
-		{
-			Out.Path.Reset();
-			Out.Tint = ColorProp(M, TEXT("Color"));
-			return true;
-		}
-		if (ChainHas(C, TEXT("ColorModifier")))
-		{
-			if (!ResolvePawnSkin(ObjectProp(M, TEXT("Material")), Out, Depth + 1))
-			{
-				return false;
-			}
-			const FLinearColor K = ColorProp(M, TEXT("Color"));
-			Out.Tint *= K;
-			Out.Add *= K;
-			return true;
-		}
-		if (ChainHas(C, TEXT("Shader")))
-		{
-			return ResolvePawnSkin(ObjectProp(M, TEXT("Diffuse")), Out, Depth + 1);
-		}
-		return ResolvePawnSkin(ObjectProp(M, TEXT("Material")), Out, Depth + 1);
-	}
-
-	/** Our material for a pawn skin; null (the pawn keeps its own skin) when the content does not have it. */
-	UMaterialInterface* PawnSkinMaterial(const FPawnSkin& Skin)
-	{
-		if (Skin.IsPlain())
-		{
-			return Skin.Path.IsEmpty() ? nullptr : UE2NetModWeapons::LoadSkins({ Skin.Path })[0];
-		}
-		const FString Key = Skin.Key();
-		if (TStrongObjectPtr<UMaterialInterface>* Hit = TintedSkins.Find(Key))
-		{
-			return Hit->Get();
-		}
-		UMaterialInterface* Base = Skin.Path.IsEmpty() ? ArenaRuntimeContent::LoadMaterialByObjectPath(FString()) : UE2NetModWeapons::LoadSkins({ Skin.Path })[0];
-		UMaterialInstanceDynamic* MID = Base ? ArenaRuntimeContent::CreateMaterialInstance(Base, GetTransientPackage()) : nullptr;
-		if (MID)
-		{
-			// UE2 adds the colour (Combiner CO_Add): shown as the material brightened towards it, plus a little glow
-			FLinearColor Was = FLinearColor::White;
-			MID->GetVectorParameterValue(FHashedMaterialParameterInfo(TEXT("Tint")), Was);
-			const FLinearColor Tint = Skin.Tint + Skin.Add * 2.f;
-			MID->SetVectorParameterValue(TEXT("Tint"), FLinearColor(Was.R * Tint.R, Was.G * Tint.G, Was.B * Tint.B, 1.f));
-			UE_LOG(LogUE2Net, Log, TEXT("UE2NetScriptHUD: pawn skin %s"), *Key);
-		}
-		TintedSkins.Add(Key, TStrongObjectPtr<UMaterialInterface>(MID));
-		return MID;
-	}
 
 	/**
 	 * A mod pawn's client code setting its Skins (a bright skin, a mod's team skins, Freon's frozen body, the character the
-	 * mod picks): shown on our pawn. The materials its code makes at run time are shown as the content material under
-	 * them (ResolvePawnSkin); a skin the content does not have leaves our pawn's own.
+	 * mod picks) and bUnlit: shown on our pawn. A skin the content does not have leaves our pawn's own.
 	 */
 	void SyncPawnSkins()
 	{
@@ -2894,47 +2339,19 @@ struct FUE2NetScriptHUD::FImpl
 		for (const TPair<FUSObject*, FClientRun>& KV : ClientRuns)
 		{
 			FUSObject* O = KV.Key;
-			if (!NW || !KV.Value.bMirrored || !O || O->IsPendingKill() || !RTPawn() || !O->Class->IsChildOf(RTPawn()))
-			{
-				continue;
-			}
-			TArray<FPawnSkin> Skins;
-			if (FUSProperty* P = O->FindProperty(TEXT("Skins")); P && P->Type == EUSType::Array && P->Inner && P->Inner->Type == EUSType::Object)
-			{
-				const FUSScriptArray& Arr = *reinterpret_cast<const FUSScriptArray*>(O->Data + P->Offset);
-				for (int32 i = 0; i < Arr.Num && Arr.Data; ++i)
-				{
-					const FUSObject* M = *reinterpret_cast<FUSObject* const*>(Arr.Data + i * P->Inner->ElementSize);
-					FPawnSkin S;
-					FString Pkg;
-					if (!ResolvePawnSkin(M, S) || (!S.Path.IsEmpty() && (!S.Path.Split(TEXT("."), &Pkg, nullptr) || IsStockPackage(Pkg) || UE2NetModWeapons::IsStockClass(S.Path))))
-					{
-						S = FPawnSkin();
-					}
-					Skins.Add(S);
-				}
-			}
-			TArray<FString> Keys;
-			for (const FPawnSkin& S : Skins)
-			{
-				Keys.Add(S.Path.IsEmpty() && S.IsPlain() ? FString() : S.Key());
-			}
-			TArray<FString>& Last = PawnSkins.FindOrAdd(O);
-			if (Keys == Last)
-			{
-				continue;
-			}
-			Last = Keys;
-			const int32* Ch = ChannelOf.Find(O);
+			const int32* Ch = NW && KV.Value.bMirrored && O && !O->IsPendingKill() && RTPawn() && O->Class->IsChildOf(RTPawn()) ? ChannelOf.Find(O) : nullptr;
 			AUE2NetPawn* Pawn = Ch ? Cast<AUE2NetPawn>(NW->GetNativeActor(*Ch)) : nullptr;
-			if (Pawn)
+			if (!Pawn)
 			{
-				TArray<UMaterialInterface*> Materials;
-				for (int32 i = 0; i < Skins.Num(); ++i)
-				{
-					Materials.Add(Keys[i].IsEmpty() ? nullptr : PawnSkinMaterial(Skins[i]));
-				}
-				Pawn->SetScriptSkins(Materials);
+				continue;
+			}
+			const uint32* bUnlit = PropPtr<uint32>(O, TEXT("bUnlit"));
+			Pawn->SetScriptUnlit(bUnlit && *bUnlit != 0);
+			TArray<FString> Skins = FUE2NetScriptVisuals::GetSkins(O);
+			if (TArray<FString>& Last = PawnSkins.FindOrAdd(O); Skins != Last)
+			{
+				Pawn->SetScriptSkins(UE2NetModWeapons::LoadSkins(Skins));
+				Last = MoveTemp(Skins);
 			}
 		}
 		for (auto It = PawnSkins.CreateIterator(); It; ++It)
@@ -3040,6 +2457,20 @@ struct FUE2NetScriptHUD::FImpl
 			FUSParms P(F);
 			P.Object(PC).Int(Switch ? Switch->I : 0).Object(Obj(TEXT("RelatedPRI_1"))).Object(Obj(TEXT("RelatedPRI_2"))).Object(Obj(TEXT("OptionalObject")));
 			P.Call(DO);
+		}
+		else if (Function == TEXT("PlayStartupMessage"))
+		{
+			// (UnrealPlayer: the message class StartupMessage, received like those above)
+			const FUE2NetValue* Stage = Param(TEXT("StartupStage"));
+			FUSFunction* F = USVM::FindFunction(PC, TEXT("PlayStartupMessage"));
+			if (!F || !Stage)
+			{
+				return false;
+			}
+			TGuardValue<FUSObject*> GA(DeliveringActor, PC);
+			TGuardValue<FUSFunction*> GF(DeliveringFunction, F);
+			TGuardValue<bool> Scope(Script->bClientScope, true);
+			FUSParms(F).Byte(uint8(Stage->I)).Call(PC);
 		}
 		else if (Function == TEXT("ClientMessage") || Function == TEXT("TeamMessage"))
 		{
@@ -3299,22 +2730,119 @@ struct FUE2NetScriptHUD::FImpl
 		return Gun && !Gun->IsPendingKill() ? Gun : nullptr;
 	}
 
-	/** ONSVehicle.ClientRegisterVehicleWeapon: the server tells the driver of a vehicle which guns it has. */
-	bool RegisterGun(const FUE2NetActor& A, const FUSFunction* Function, const TArray<TPair<FName, FUE2NetValue>>& Params)
+	/** Whoever drives this pawn has his voice from now on (xPawn.PostNetReceive: Setup). Of one whose pawn never was here nothing is heard. */
+	void TellVoice(FUSObject* Pawn)
 	{
-		FUSObject* Vehicle = Function->Name == TEXT("ClientRegisterVehicleWeapon") ? MirrorOfChannel(A.Channel) : nullptr;
-		FUSFunction* F = Vehicle && !ClientRuns.Contains(Vehicle) ? USVM::FindFunction(Vehicle, Function->Name) : nullptr;
+		if (Pawn && Pawn->Data && RTPawn() && Pawn->Class->IsChildOf(RTPawn()))
+		{
+			FUSObject* const PRI = GetObj(Pawn, TEXT("PlayerReplicationInfo"));
+			FUSObject* const Vehicle = PRI ? nullptr : GetObj(Pawn, TEXT("DrivenVehicle"));
+			GiveVoice(Vehicle ? GetObj(Vehicle, TEXT("PlayerReplicationInfo")) : PRI);
+		}
+	}
+
+	/** The voice of a player: what SpeciesType.Setup gives him when his pawn puts its figure on. */
+	void GiveVoice(FUSObject* PRI)
+	{
+		FUSObject** const Voice = PRI && PRI->Data ? PropPtr<FUSObject*>(PRI, TEXT("VoiceType")) : nullptr;
+		if (!Voice || *Voice)
+		{
+			return;
+		}
+		const FUSProperty* const Rec = PRI->FindProperty(TEXT("Rec"));
+		const FUSStruct* const Record = Rec && Rec->Type == EUSType::Struct ? Rec->Struct : nullptr;
+		const auto Member = [&](const TCHAR* Name) -> const uint8*
+		{
+			const FUSProperty* P = Record ? Record->FindPropertyByName(Name) : nullptr;
+			return P ? PRI->Data + Rec->Offset + P->Offset : nullptr;
+		};
+		const auto Text = [](const uint8* At) { return At ? *reinterpret_cast<const FString*>(At) : FString(); };
+		if (Text(Member(TEXT("DefaultName"))).IsEmpty())
+		{
+			USActors::CallEvent(PRI, TEXT("UpdateCharacter"));
+		}
+		const FString* const Own = PropPtr<FString>(PRI, TEXT("VoiceTypeName"));
+		const FString Names[] = { Own ? *Own : FString(), Text(Member(TEXT("VoiceClassName"))) };
+		FUSRuntime& RT = FUSRuntime::Get();
+		for (const FString& Name : Names)
+		{
+			*Voice = *Voice || Name.IsEmpty() ? *Voice : RT.FindClass(Name);
+		}
+		if (!*Voice)
+		{
+			// (SpeciesType.GetVoiceType)
+			const uint8* const At = Member(TEXT("Species"));
+			FUSObject* const Species = At ? *reinterpret_cast<FUSObject* const*>(At) : nullptr;
+			const FUSObject* const Default = Species && (Species->Flags & USF_Field) ? static_cast<FUSClass*>(Species)->GetDefaultObject() : nullptr;
+			const bool bFemale = Text(Member(TEXT("Sex"))).Equals(TEXT("Female"), ESearchCase::IgnoreCase);
+			const FString Its = Default ? USValues::Read<FString>(Default, bFemale ? TEXT("FemaleVoice") : TEXT("MaleVoice")) : FString();
+			*Voice = Its.IsEmpty() ? nullptr : RT.FindClass(Its);
+		}
+	}
+
+	/**
+	 * What a server tells an actor that otherwise runs none of its code here: the driver of a vehicle which guns it has
+	 * (ONSVehicle.ClientRegisterVehicleWeapon), a player of Onslaught which nodes are linked (its HUD listens: OnReceiveLink),
+	 * and our own player what only his HUD and the announcers make known (whoever has won, text amid the screen, voices).
+	 */
+	bool RunKnownCall(const FUE2NetActor& A, const FUSFunction* Function, const TArray<TPair<FName, FUE2NetValue>>& Params)
+	{
+		static const FName Known[] = { TEXT("ClientRegisterVehicleWeapon"), TEXT("ClientPrepareToReceivePowerLinks"), TEXT("ClientReceivePowerLink"), TEXT("ClientRemovePowerLink") };
+		static const FName OfPlayer[] = { TEXT("PlayWinMessage"), TEXT("SetProgressMessage"), TEXT("ClearProgressMessages"), TEXT("SetProgressTime"),
+			TEXT("ClientUpdateFlagHolder"), TEXT("PlayAnnouncement"), TEXT("PlayStatusAnnouncement"), TEXT("PlayRewardAnnouncement"), TEXT("QueueAnnouncement"),
+			TEXT("ClientDelayedAnnouncement"), TEXT("ClientDelayedAnnouncementNamed"), TEXT("ClientVoiceMessage"), TEXT("ClientSetUDamageTime"),
+			TEXT("ClientDamageShake") }; // (what it does to the view is taken over by SyncShake)
+		const bool bOfPlayer = MakeArrayView(OfPlayer).Contains(Function->Name);
+		FUSObject* O = bOfPlayer || MakeArrayView(Known).Contains(Function->Name) ? MirrorOfChannel(A.Channel) : nullptr;
+		if (bOfPlayer && O != GetPC() && O != GetObj(GetPC(), TEXT("Pawn")))
+		{
+			return false;
+		}
+		FUSFunction* F = O && (bOfPlayer || !ClientRuns.Contains(O)) ? USVM::FindFunction(O, Function->Name) : nullptr;
 		if (!F)
 		{
 			return false; // (that of a mod runs its own code)
 		}
+		if (Function->Name == TEXT("ClientVoiceMessage"))
+		{
+			for (const TPair<int32, FUSObject*>& M : Mirrors)
+			{
+				TellVoice(M.Value); // (a PRI can come after its pawn)
+			}
+		}
 		FUSParms Args(F);
 		UnpackArguments(A.Channel, Function, F, Params, Args);
-		TGuardValue<FUSObject*> GA(DeliveringActor, Vehicle);
+		TGuardValue<FUSObject*> GA(DeliveringActor, O);
 		TGuardValue<FUSFunction*> GF(DeliveringFunction, F);
-		TGuardValue<bool> Scope(Script->bClientScope, true);
-		Args.Call(Vehicle);
+		TGuardValue<bool> Scope(Script->bClientScope, bOfPlayer || Function->Name == Known[0]); // (its guns show themselves)
+		Args.Call(O);
 		return true;
+	}
+
+	/** The HUD's part of UnrealPlayer.NewClientPlayTakeHit: the side that the damage came from. */
+	void ShowHit(const TArray<TPair<FName, FUE2NetValue>>& Params)
+	{
+		FUSObject* const PC = GetPC();
+		FUSObject* const Hud = GetHud();
+		FUSObject* const Pawn = PC ? GetObj(PC, TEXT("Pawn")) : nullptr;
+		FUSFunction* const F = Hud && Pawn ? USVM::FindFunction(Hud, TEXT("DisplayHit")) : nullptr;
+		FVector3f Attack = FVector3f::ZeroVector, Hit = FVector3f::ZeroVector;
+		int32 Damage = 0;
+		FUSObject* Type = nullptr;
+		for (const TPair<FName, FUE2NetValue>& P : Params)
+		{
+			if (P.Key == TEXT("AttackLoc")) Attack = FVector3f(P.Value.V);
+			else if (P.Key == TEXT("HitLoc")) Hit = FVector3f(P.Value.V);
+			else if (P.Key == TEXT("Damage")) Damage = P.Value.I;
+			else if (P.Key == TEXT("damageType")) Type = ResolveRef(P.Value.Obj, 0, FString());
+		}
+		if (!F || Damage <= 0)
+		{
+			return;
+		}
+		const FUSVector& At = USProps().Location.Get<FUSVector>(Pawn);
+		const FVector3f Dir = (Attack.IsZero() ? Hit : Attack - FVector3f(At.X, At.Y, At.Z)).GetSafeNormal();
+		FUSParms(F).Vector({ Dir.X, Dir.Y, Dir.Z }).Int(Damage).Object(Type).Call(Hud);
 	}
 
 	/** The weapon that somebody in this seat has in his hands (the turrets of Assault: ASVehicle.DefaultWeaponClassName), if it runs its own code. */
@@ -3394,38 +2922,6 @@ struct FUE2NetScriptHUD::FImpl
 		FUSObject* W = MirrorOfChannel(Channel);
 		const FClientRun* R = W ? ClientRuns.Find(W) : nullptr;
 		return R && !R->bOff && ChainHas(W->Class, TEXT("Weapon")) && !ChainHas(W->Class, TEXT("WeaponAttachment"));
-	}
-
-	static FUSObject* FireModeOf(FUSObject* W, int32 Fm)
-	{
-		FUSProperty* P = W ? W->FindProperty(TEXT("FireMode")) : nullptr;
-		if (!P || P->Type != EUSType::Object || Fm >= P->ArrayDim)
-		{
-			return nullptr;
-		}
-		FUSObject* F = *reinterpret_cast<FUSObject**>(W->Data + P->Offset + Fm * P->ElementSize);
-		return F && F->Data ? F : nullptr;
-	}
-
-	template <typename T>
-	static T* PropPtr(FUSObject* O, const TCHAR* Name)
-	{
-		FUSProperty* P = O && O->Data ? O->FindProperty(FName(Name)) : nullptr;
-		return P && P->ElementSize >= int32(sizeof(T)) ? reinterpret_cast<T*>(O->Data + P->Offset) : nullptr;
-	}
-
-	/** Calls a script function of Obj with up to one int / float / object parameter (events and plain functions). */
-	static bool CallWith(FUSObject* Obj, const TCHAR* Name, TFunctionRef<void(FUSParms&)> Fill)
-	{
-		FUSFunction* F = Obj ? USVM::FindFunction(Obj, FName(Name)) : nullptr;
-		if (!F)
-		{
-			return false;
-		}
-		FUSParms P(F);
-		Fill(P);
-		P.Call(Obj);
-		return true;
 	}
 
 	/** What UE2's client sets up for a weapon of ours (ClientWeaponSet, the fire modes' PostBeginPlay). */
@@ -3895,9 +3391,11 @@ struct FUE2NetScriptHUD::FImpl
 				return false;
 			}
 		}
-		if (O && O == SeatObj && Function->Name == TEXT("FixPCRotation"))
+		if (O && (O == SeatObj || (O == SeatLeft && SeatLeftIn == GFrameCounter)) && Function->Name == TEXT("FixPCRotation"))
 		{
-			// he gets out of the vehicle from which he looked out, relative to that: he goes on looking the same way
+			// He gets out of the vehicle from which he looked out, relative to that: he goes on looking the same way. (Vehicle.UnPossessed: it comes
+			// right after ClientKDriverLeave. The turrets of Assault have it too, though who sits there looks as they point: it turns him once more.)
+			TGuardValue<FUSObject*> Sits(SeatObj, O);
 			return RunInSeat(A.Channel, [this](FUSObject* Seat, FUSObject* PC)
 			{
 				CallWith(Seat, TEXT("FixPCRotation"), [PC](FUSParms& Args) { Args.Object(PC); });
@@ -3911,6 +3409,7 @@ struct FUE2NetScriptHUD::FImpl
 		{
 			return false;
 		}
+		FindSparks();
 		FUSParms Args(F);
 		UnpackArguments(A.Channel, Function, F, Params, Args);
 		{
@@ -3925,6 +3424,8 @@ struct FUE2NetScriptHUD::FImpl
 		else if (F->Name == TEXT("ClientKDriverLeave") && O == SeatObj)
 		{
 			SeatObj = nullptr;
+			SeatLeft = O;
+			SeatLeftIn = GFrameCounter;
 		}
 		return true;
 	}
@@ -3946,41 +3447,6 @@ struct FUE2NetScriptHUD::FImpl
 
 	static FUSClass* RTActor() { return FUSRuntime::Get().ActorClass; }
 	static FUSClass* RTPawn() { return FUSRuntime::Get().PawnClass; }
-
-	void InitWeaponFires(FUSObject* Weapon)
-	{
-		FUSProperty* Classes = Weapon->FindProperty(TEXT("FireModeClass"));
-		FUSProperty* ModeProp = Weapon->FindProperty(TEXT("FireMode"));
-		if (!Classes || !ModeProp || Classes->Type != EUSType::Class || ModeProp->Type != EUSType::Object)
-		{
-			return;
-		}
-		for (int32 i = 0; i < FMath::Min(Classes->ArrayDim, ModeProp->ArrayDim); ++i)
-		{
-			FUSObject* C = *reinterpret_cast<FUSObject**>(Weapon->Data + Classes->Offset + i * Classes->ElementSize);
-			FUSObject*& FireObj = *reinterpret_cast<FUSObject**>(Weapon->Data + ModeProp->Offset + i * ModeProp->ElementSize);
-			if (FireObj || !C || !(C->Flags & USF_Field))
-			{
-				continue;
-			}
-			FireObj = Script->ConstructObject(static_cast<FUSClass*>(C), Weapon, NAME_None);
-			if (FireObj) FireObj->InitExecution();
-			SetObj(FireObj, TEXT("Weapon"), Weapon);
-			SetObj(FireObj, TEXT("Level"), Level);
-			if (FUSProperty* TM = FireObj ? FireObj->FindProperty(TEXT("ThisModeNum")) : nullptr)
-			{
-				FireObj->Data[TM->Offset] = uint8(i);
-			}
-			// InitWeaponFires also gives the weapon its ammo classes (Weapon.AmmoClass[i] = FireMode[i].AmmoClass)
-			FUSProperty* WAmmo = Weapon->FindProperty(TEXT("AmmoClass"));
-			FUSObject* FireAmmo = GetObj(FireObj, TEXT("AmmoClass"));
-			if (WAmmo && WAmmo->Type == EUSType::Class && i < WAmmo->ArrayDim && FireAmmo)
-			{
-				FUSObject*& Slot = *reinterpret_cast<FUSObject**>(Weapon->Data + WAmmo->Offset + i * WAmmo->ElementSize);
-				Slot = Slot ? Slot : FireAmmo;
-			}
-		}
-	}
 
 	void NotifyReceive(FUSObject* O, uint32 OldTrigger)
 	{
@@ -4050,7 +3516,11 @@ struct FUE2NetScriptHUD::FImpl
 		FUSObject* const* Hit = Mirrors.Find(A.Channel);
 		if (!Hit)
 		{
-			Open(A);
+			// (not for one whose copy has left the channel: TearOff)
+			if (const FUE2NetValue* const Torn = A.Properties.Find(TEXT("bTearOff")); !Torn || Torn->I == 0)
+			{
+				Open(A);
+			}
 			return;
 		}
 		// SetNetMode runs once per bunch. A replicated bNetOwner overrides the
@@ -4089,6 +3559,18 @@ struct FUE2NetScriptHUD::FImpl
 			}
 		}
 		if (Changed.IsEmpty()) return;
+		if (Changed.Contains(TEXT("DefenderTeamIndex")) || Changed.Contains(TEXT("CoreStage")))
+		{
+			TellLinks(*Hit);
+		}
+		if (Changed.Contains(TEXT("PlayerReplicationInfo")) || Changed.Contains(TEXT("DrivenVehicle")))
+		{
+			TellVoice(*Hit);
+		}
+		if (Changed.Contains(TEXT("Owner")))
+		{
+			TellCharge(*Hit);
+		}
 		if (A.Channel == PCChannel && GRI)
 		{
 			SetObj(*Hit, TEXT("GameReplicationInfo"), GRI);
@@ -4101,6 +3583,28 @@ struct FUE2NetScriptHUD::FImpl
 			{
 				TearOff(A.Channel, O);
 			}
+		}
+	}
+
+	/** A vehicle shows how far its gun is charged if one of its guns can be. (ONSWeapon.PostBeginPlay says so "for listen/standalone clients"; for the others it is native.) */
+	static void TellCharge(FUSObject* Gun)
+	{
+		if (IsGun(Gun->Class) && USValues::Read<uint32>(Gun, TEXT("bShowChargingBar"), 0u))
+		{
+			FUSObject* const Vehicle = GetObj(Gun, TEXT("Owner"));
+			if (uint32* const Shows = Vehicle && Vehicle->Data ? PropPtr<uint32>(Vehicle, TEXT("bShowChargingBar")) : nullptr)
+			{
+				*Shows = 1u;
+			}
+		}
+	}
+
+	/** ONSPowerCore.PostNetReceive: the links on Onslaught's radar have their colours from the nodes they join. */
+	static void TellLinks(FUSObject* Node)
+	{
+		if (ChainHas(Node->Class, TEXT("ONSPowerCore")))
+		{
+			USActors::CallBound(Node, TEXT("UpdateLinkState"), [Node](FUSParms& Parms) { Parms.Object(Node); });
 		}
 	}
 
@@ -4127,6 +3631,11 @@ struct FUE2NetScriptHUD::FImpl
 		ChannelOf.Remove(O);
 		R->bMirrored = false;
 		const bool bShows = R->bShows;
+		LostSeat = O == SeatObj ? O : LostSeat;
+		if (IsPawn(*O) && USProps().Physics.Get<uint8>(O) == 4)
+		{
+			UE2NetScriptMovement::HoldSpeed(*O); // (PHYS_Flying: its own physics begin before PlayDying)
+		}
 		Script->LocalActors.AddUnique(O);
 		CallClientEvent(O, TEXT("TornOff"));
 		const uint32* Died = bShows ? PropPtr<uint32>(O, TEXT("bPlayedDeath")) : nullptr;
@@ -4575,78 +4084,6 @@ struct FUE2NetScriptHUD::FImpl
 	}
 
 	/**
-	 * Player.Console, as UE2's engine makes it for the viewport: the class UT2004.ini names ([Engine.Engine] Console,
-	 * XInterface.ExtendedConsole), added to the InteractionMaster's global interactions, with its ViewportOwner and
-	 * InteractionMaster.Console set. Mods' menus use it: UT2Vote's map vote sends its vote and runs its commands through
-	 * PlayerOwner().Player.Console.DelayedConsoleCommand (Console.Tick runs them through the controller's ConsoleCommand)
-	 * and closes the typing line with TypingClose / ConsoleClose. Only ticked (keys, messages and drawing stay ours).
-	 */
-	void EnsureConsole()
-	{
-		// Mods can replace the console. The viewport, master and interaction arrays
-		// own their live references, so a detached console can be collected.
-		if (!PlayerObj || !InteractionMaster || GetObj(PlayerObj, TEXT("Console")))
-		{
-			return;
-		}
-		FUSRuntime& RT = FUSRuntime::Get();
-		FUSClass* Base = RT.FindClass(TEXT("Engine.Console"));
-		FUSFunction* Add = USVM::FindFunction(InteractionMaster, TEXT("AddInteraction"));
-		if (!Base || !Add)
-		{
-			return;
-		}
-		TArray<FString> Values;
-		FString ClassName = RT.GetConfigValue(TEXT("Engine.Engine"), TEXT("Console"), Values) && Values.Num() ? Values[0] : FString();
-		FUSClass* C = ClassName.IsEmpty() ? nullptr : RT.FindClass(ClassName);
-		if (!C || !C->IsChildOf(Base))
-		{
-			C = RT.FindClass(TEXT("XInterface.ExtendedConsole"));
-			C = C && C->IsChildOf(Base) ? C : Base;
-		}
-		FUSParms Parms(Add);
-		Parms.Str(C->GetPathName()).Object(nullptr);
-		Parms.Call(InteractionMaster);
-		FUSObject* ConsoleObj = Parms.ReturnObject();
-		if (!ConsoleObj)
-		{
-			UE_LOG(LogUE2Net, Warning, TEXT("UE2NetScriptHUD: no console (%s)"), *C->GetPathName());
-			return;
-		}
-		SetObj(ConsoleObj, TEXT("ViewportOwner"), PlayerObj);
-		SetObj(PlayerObj, TEXT("Console"), ConsoleObj);
-		SetObj(InteractionMaster, TEXT("Console"), ConsoleObj);
-		USActors::CallEvent(ConsoleObj, TEXT("ViewportInitialized"));
-		UE_LOG(LogUE2Net, Log, TEXT("UE2NetScriptHUD: console %s"), *C->GetPathName());
-	}
-
-	/**
-	 * InteractionMaster.Process_PostRender / Process_Tick over the viewport's interactions; with bGlobal over the
-	 * InteractionMaster's global ones (the console) instead.
-	 */
-	void ProcessInteractions(const TCHAR* Event, FUSObject* CanvasArg, float DeltaSeconds, bool bGlobal = false)
-	{
-		FUSObject* Owner = bGlobal ? InteractionMaster : PlayerObj;
-		FUSProperty* Local = Owner ? Owner->FindProperty(bGlobal ? TEXT("GlobalInteractions") : TEXT("LocalInteractions")) : nullptr;
-		FUSFunction* F = InteractionMaster ? USVM::FindFunction(InteractionMaster, FName(Event)) : nullptr;
-		if (!Local || Local->Type != EUSType::Array || !F || reinterpret_cast<FUSScriptArray*>(Owner->Data + Local->Offset)->Num == 0 || F->Parms.Num() < 2)
-		{
-			return;
-		}
-		FUSParms Parms(F);
-		Local->CopyComplete(Parms.ParmAddr(0), Owner->Data + Local->Offset);
-		if (CanvasArg)
-		{
-			*reinterpret_cast<FUSObject**>(Parms.ParmAddr(1)) = CanvasArg;
-		}
-		else
-		{
-			*reinterpret_cast<float*>(Parms.ParmAddr(1)) = DeltaSeconds;
-		}
-		Parms.Call(InteractionMaster);
-	}
-
-	/**
 	 * Deliver the player's genuine bound Fire/AltFire key as a UE2 key event into the viewport's local
 	 * interaction chain, exactly as Engine.InteractionMaster.Process_KeyEvent does for a native client.
 	 * This lets key-watching interactions (a server's input monitor, mod overlays) observe the real
@@ -4816,81 +4253,67 @@ struct FUE2NetScriptHUD::FImpl
 			return;
 		}
 		const double T0 = FPlatformTime::Seconds();
+		if (!bBasesSettled && World.IsValid() && GetPC())
+		{
+			SettleBases();
+		}
 		// a level's actors live in its game time (Level.TimeDilation), menus and interactions don't
 		const AWorldSettings* Settings = World.IsValid() ? World->GetWorldSettings() : nullptr;
-		const float DeltaSeconds = RealSeconds * (Settings ? Settings->TimeDilation : 1.1f);
+		// (however long a frame lasted, it counts as 0.4 of its seconds at most: FUE2NetPlay::SetTimeDilation)
+		const float DeltaSeconds = FMath::Min(RealSeconds * (Settings ? Settings->TimeDilation : 1.1f), 0.4f);
 		CheckPlayerController();
 		RebuildPRIArray();
 		TimeSeconds += DeltaSeconds;
 		USProps().TimeSeconds.Set<float>(Level, TimeSeconds);
+		// (the player's own setting, not what the map was saved with)
+		USValues::Put<uint8>(Level, TEXT("DetailMode"), uint8(FMath::Clamp(UArenaUserSettings::Get()->EffectsDetail, 0, 2)));
 		if (Script->Travel.Entry)
 		{
 			USProps().TimeSeconds.Set<float>(Script->Travel.Entry, TimeSeconds);
 		}
-		{
-			// LevelInfo's clock (UE2 sets it from the system time every tick; scoreboards show the date)
-			const FDateTime Now = FDateTime::Now();
-			const TPair<const TCHAR*, int32> Clock[] = { { TEXT("Year"), Now.GetYear() }, { TEXT("Month"), Now.GetMonth() }, { TEXT("Day"), Now.GetDay() },
-				{ TEXT("DayOfWeek"), int32(Now.GetDayOfWeek() == EDayOfWeek::Sunday ? 0 : int32(Now.GetDayOfWeek()) + 1) }, { TEXT("Hour"), Now.GetHour() },
-				{ TEXT("Minute"), Now.GetMinute() }, { TEXT("Second"), Now.GetSecond() }, { TEXT("Millisecond"), Now.GetMillisecond() } };
-			for (const TPair<const TCHAR*, int32>& KV : Clock)
-			{
-				if (FUSProperty* P = Level->FindProperty(FName(KV.Key)); P && P->Type == EUSType::Int)
-				{
-					*reinterpret_cast<int32*>(Level->Data + P->Offset) = KV.Value;
-				}
-			}
-		}
+		SetClock(Level);
 		Script->TimeSeconds = TimeSeconds;
 		Backend.Time = TimeSeconds;
 		FUSEngineProps& P = USProps();
 		if (const APlayerController* Native = World.IsValid() ? World->GetFirstPlayerController() : nullptr; Native && Native->PlayerCameraManager)
 		{
 			P.SetFogAt(Level, Native->PlayerCameraManager->GetCameraLocation());
+			if (ViewCached + 1 < GFrameCounter)
+			{
+				CacheCamera(GetPC(), Native); // (no HUD drawn by script)
+			}
 		}
 		DropFlown();
 		SyncClientLocations();
 		TickController(DeltaSeconds, P);
-		TArray<FUSObject*> Actors = Script->LocalActors;
-		const int32 NumLocal = Actors.Num();
-		for (FUSObject* T : Script->TimerOnly)
+		USActors::FRound Round;
+		const auto TickLocalActors = [&]()
+		{
+			while (Round.Run(Script->LocalActors, [&](FUSObject* A)
+			{
+				if (ClientRuns.Contains(A))
+				{
+					RunGuarded(A, [&]() { TickActor(A, DeltaSeconds); }); // (spawned by a mod's client code: within its budget)
+				}
+				else
+				{
+					USActors::Tick(A, DeltaSeconds);
+				}
+			}))
+			{
+			}
+		};
+		TickLocalActors();
+		for (FUSObject* T : TArray<FUSObject*>(Script->TimerOnly))
 		{
 			// a mod's GRI running its client code has its timer ticked with it (TickMirroredClients)
-			if (!ClientRuns.Contains(T))
+			if (!T->IsPendingKill() && !ClientRuns.Contains(T))
 			{
-				Actors.Add(T);
+				USActors::TickTimer(T, DeltaSeconds);
 			}
-		}
-		for (int32 Ai = 0; Ai < Actors.Num(); ++Ai)
-		{
-			FUSObject* A = Actors[Ai];
-			if (A->IsPendingKill())
-			{
-				continue;
-			}
-			if (Ai < NumLocal && ClientRuns.Contains(A))
-			{
-				// spawned by a mod's client code: within its budget
-				RunGuarded(A, [&]() { TickActor(A, DeltaSeconds, P); });
-				continue;
-			}
-			USActors::TickTimer(A, DeltaSeconds);
-			if (A->IsPendingKill() || Ai >= NumLocal)
-			{
-				continue;
-			}
-			if (A->Class->bHasTick)
-			{
-				if (FUSFunction* F = USVM::FindFunction(A, TEXT("Tick")))
-				{
-					FUSParms Parms(F);
-					Parms.Float(DeltaSeconds);
-					Parms.Call(A);
-				}
-			}
-			USVM::ProcessState(A, DeltaSeconds);
 		}
 		TickMirroredClients(DeltaSeconds);
+		TickLocalActors(); // (what those have made)
 		DropDoubledInteractions();
 		TickTrigger(DeltaSeconds);
 		TickHeldScriptWeapon(DeltaSeconds);
@@ -4911,10 +4334,35 @@ struct FUE2NetScriptHUD::FImpl
 		SyncShake();
 		SyncClientVisuals();
 		SyncGunHums();
+		SyncOwnHum();
 		ForgetDestroyed();
 		Script->CleanupDestroyed();
 		TickSeconds += FPlatformTime::Seconds() - T0;
 	}
+
+	/** PlayerController.CacheCalcView: scripts ask for the camera by what the engine put down there. */
+	void CacheView(FUSObject* PC, FUSObject* Of, const FUSVector& Location, const FUSRotator& Rotation)
+	{
+		ViewCached = GFrameCounter;
+		SetObj(PC, TEXT("CalcViewActor"), Of);
+		if (Of)
+		{
+			USValues::Put(PC, TEXT("CalcViewActorLocation"), USProps().Location.Get<FUSVector>(Of));
+		}
+		USValues::Put(PC, TEXT("CalcViewLocation"), Location);
+		USValues::Put(PC, TEXT("CalcViewRotation"), Rotation);
+		USValues::Put(PC, TEXT("LastPlayerCalcView"), TimeSeconds);
+	}
+	/** On foot and as a spectator nobody else has said so far this frame where our camera is. */
+	void CacheCamera(FUSObject* PC, const APlayerController* Native)
+	{
+		if (PC && Native && Native->PlayerCameraManager)
+		{
+			CacheView(PC, GetObj(PC, TEXT("ViewTarget")), USUnits::ToUE2(Native->PlayerCameraManager->GetCameraLocation()),
+				USUnits::ToUE2(Native->PlayerCameraManager->GetCameraRotation().GetNormalized()));
+		}
+	}
+	uint64 ViewCached = 0;
 
 	/** The pawn we look at (followed player or our own), as the HUD's PlayerOwner.ViewTarget. */
 	void UpdateViewTarget(FUSObject* PC, APlayerController* UPC)
@@ -4924,11 +4372,16 @@ struct FUE2NetScriptHUD::FImpl
 		FUE2NetWorld* NW = FUE2NetWorld::Get();
 		if (UPC && NW && !Target)
 		{
-			if (const int32 Ch = NW->FindChannelOf(UPC->GetViewTarget()))
+			const AUE2NetSeatView* const Watched = Cast<AUE2NetSeatView>(UPC->GetViewTarget());
+			if (const int32 Ch = Watched ? Watched->Channel : NW->FindChannelOf(UPC->GetViewTarget()))
 			{
 				FUSObject* const* Hit = Mirrors.Find(Ch);
 				Target = Hit ? *Hit : nullptr;
 			}
+		}
+		if (!Target && LostSeat && !LostSeat->IsPendingKill() && Play && !Play->GetLocalPawn())
+		{
+			Target = LostSeat;
 		}
 		if (!Target)
 		{
@@ -4936,7 +4389,39 @@ struct FUE2NetScriptHUD::FImpl
 			Target = Pawn && !Pawn->IsPendingKill() ? Pawn : PC;
 		}
 		SetObj(PC, TEXT("ViewTarget"), Target);
+		int32 WarheadChannel = 0;
+		if (const AArenaGuidedWarhead* const Warhead = Play ? Play->GetWarhead(WarheadChannel) : nullptr)
+		{
+			if (FUSObject* const Its = MirrorOfChannel(WarheadChannel); Its && Its->Data)
+			{
+				UArenaScriptEffects::PlaceWarhead(*Its, *Warhead);
+			}
+		}
+		if (uint32* Behind = Play && !Play->GetVehicleChannel() && !SeatObj ? PropPtr<uint32>(PC, TEXT("bBehindView")) : nullptr)
+		{
+			*Behind = AUE2NetPawn::bBehindView ? 1u : 0u; // (in a seat its own code says so: GetSeatViewImpl)
+		}
 		SyncPawnWeapon(GetObj(PC, TEXT("Pawn")));
+	}
+
+	/** Its state BaseSpectating (PlayerMove): where the one looks whom our player follows comes from the server in steps. */
+	void BlendTargetView(FUSObject* PC, float DeltaSeconds)
+	{
+		FUSObject* const Seen = GetObj(PC, TEXT("ViewTarget"));
+		FUSRotator* const Told = PropPtr<FUSRotator>(PC, TEXT("TargetViewRotation"));
+		FUSRotator* const Shown = PropPtr<FUSRotator>(PC, TEXT("BlendedTargetViewRotation"));
+		FUSFunction* const Blend = Seen && Seen->Data && Seen != GetObj(PC, TEXT("Pawn")) && IsPawn(*Seen) && Told && Shown ? USVM::FindFunction(PC, TEXT("BlendRot")) : nullptr;
+		if (!Blend)
+		{
+			return;
+		}
+		Told->Roll = USValues::Read<uint32>(Seen, TEXT("bSimulateGravity"), 0u) ? 0 : Told->Roll;
+		for (int32 FUSRotator::* const Axis : { &FUSRotator::Pitch, &FUSRotator::Yaw, &FUSRotator::Roll })
+		{
+			FUSParms Args(Blend);
+			Args.Float(DeltaSeconds).Int(Shown->*Axis).Int(Told->*Axis & 65535).Call(PC);
+			Shown->*Axis = Args.ReturnInt();
+		}
 	}
 
 	/**
@@ -4960,95 +4445,147 @@ struct FUE2NetScriptHUD::FImpl
 		SetObj(Pawn, TEXT("PendingWeapon"), Coming != Held ? MirrorOfChannel(Coming) : nullptr);
 		SyncedWeapon = ChannelOfObj(Pawn, TEXT("Weapon"));
 		SyncedPending = ChannelOfObj(Pawn, TEXT("PendingWeapon"));
+		SyncFireModes(Pawn, GetObj(Pawn, TEXT("Weapon")), *Play);
 	}
 
-	void PrepareCanvas(UCanvas* Canvas)
+	/** How long the buttons have been held, and what else the weapon in the hands shows on the HUD (Weapon.ChargeBar): its own code does without us. */
+	void SyncFireModes(FUSObject* Pawn, FUSObject* Weapon, const FUE2NetPlay& Play)
 	{
-		FUSObject* C = CanvasObj;
-		const float W = float(Canvas->SizeX), H = float(Canvas->SizeY);
-		auto SetF = [C](const TCHAR* N, float V) { if (FUSProperty* P = C->FindProperty(FName(N))) { *reinterpret_cast<float*>(C->Data + P->Offset) = V; } };
-		auto SetI = [C](const TCHAR* N, int32 V) { if (FUSProperty* P = C->FindProperty(FName(N))) { *reinterpret_cast<int32*>(C->Data + P->Offset) = V; } };
-		USActors::CallEvent(C, TEXT("Reset"));
-		SetI(TEXT("SizeX"), int32(W));
-		SetI(TEXT("SizeY"), int32(H));
-		SetF(TEXT("ClipX"), W);
-		SetF(TEXT("ClipY"), H);
-		SetF(TEXT("OrgX"), 0.f);
-		SetF(TEXT("OrgY"), 0.f);
-		SetF(TEXT("CurX"), 0.f);
-		SetF(TEXT("CurY"), 0.f);
-		SetF(TEXT("FontScaleX"), 1.f);
-		SetF(TEXT("FontScaleY"), 1.f);
-		if (FUSProperty* P = C->FindProperty(TEXT("ColorModulate")))
-		{
-			FUSPlane& M = *reinterpret_cast<FUSPlane*>(C->Data + P->Offset);
-			M.X = M.Y = M.Z = M.W = 1.f;
-		}
-		if (FUSProperty* P = C->FindProperty(TEXT("Style")))
-		{
-			C->Data[P->Offset] = STY_Normal;
-		}
-		if (FUSProperty* P = C->FindProperty(TEXT("DrawColor")))
-		{
-			*reinterpret_cast<FUSColor*>(C->Data + P->Offset) = FUSColor{ 255, 255, 255, 255 };
-		}
-		if (!GetObj(C, TEXT("Font")))
-		{
-			SetObj(C, TEXT("Font"), GetObj(C, TEXT("SmallFont")));
-		}
-	}
-
-	/**
-	 * UE2's renderer, for each pawn on screen with bScriptPostRender: Pawn.PostRender2D(Canvas, ScreenLocX, ScreenLocY)
-	 * in place of the native team beacon (Pawn's: the HUD's DrawCustomBeacon). A Freeze Tag pawn sets bScriptPostRender in
-	 * its client Tick once its replicated bFrozen is set (Freon_Pawn: the snowflake beacon with the thaw bar), which
-	 * the mirror does not run: that line is done here.
-	 */
-	void PawnPostRender2D()
-	{
-		FUE2NetWorld* NW = FUE2NetWorld::Get();
-		if (!NW || !RTPawn())
+		if (!Weapon || !Weapon->Data)
 		{
 			return;
 		}
-		// a copy: PostRender2D is script, which may destroy actors (Forget changes Mirrors)
-		const TArray<TPair<int32, FUSObject*>> Pawns = Mirrors.Array();
-		for (const TPair<int32, FUSObject*>& KV : Pawns)
+		// xPawn.Fire
+		const bool bFast = USValues::Read<uint32>(Pawn, TEXT("bBerserk"), 0u) != 0;
+		if (bFast != (USValues::Read<uint32>(Weapon, TEXT("bBerserk"), 0u) != 0))
 		{
-			FUSObject* O = KV.Value;
-			if (!O || O == Level || O->IsPendingKill() || !O->Data || !O->Class || !O->Class->IsChildOf(RTPawn()))
+			CallWith(Weapon, bFast ? TEXT("StartBerserk") : TEXT("StopBerserk"), [](FUSParms&) {});
+		}
+		const float Passed = FMath::Clamp(TimeSeconds - LastFireSync, 0.f, 0.5f);
+		LastFireSync = TimeSeconds;
+		if (ClientRuns.Contains(Weapon))
+		{
+			return;
+		}
+		for (int32 Fm = 0; Fm < 2; ++Fm)
+		{
+			FUSObject* const Fire = FireModeOf(Weapon, Fm);
+			float* const Hold = Fire ? PropPtr<float>(Fire, TEXT("HoldTime")) : nullptr;
+			uint32* const bFiring = Fire ? PropPtr<uint32>(Fire, TEXT("bIsFiring")) : nullptr;
+			if (Hold && bFiring)
+			{
+				const float Held = Play.GetHoldTime(uint8(Fm));
+				*bFiring = Held >= 0.f ? 1u : 0u;
+				*Hold = FMath::Max(0.f, Held);
+			}
+		}
+		if (ChainHas(Weapon->Class, TEXT("TransLauncher")) && Passed > 0.f)
+		{
+			CallWith(Weapon, TEXT("Tick"), [Passed](FUSParms& P) { P.Float(Passed); }); // (it counts its charges on by itself)
+		}
+	}
+	float LastFireSync = 0.f;
+
+	/**
+	 * The pawns that are to be seen, where ours show them now, and the seats of gunners. A Freeze Tag pawn marks itself (the snowflake with
+	 * the thaw bar) once its replicated bFrozen is set: Freon_Pawn sets bScriptPostRender then in its client Tick, which does not run here.
+	 * Nor does xMutantPawn.TickFX, which does so for Mutant's bottom feeder.
+	 */
+	TArray<ArenaPawnMarks::FPawn> FindShownPawns(const APlayerController* Viewer)
+	{
+		TArray<ArenaPawnMarks::FPawn> Pawns;
+		const FUE2NetWorld* const NW = FUE2NetWorld::Get();
+		const FUSObject* const Info = Level ? USProps().GRI.Get<FUSObject*>(Level) : nullptr;
+		const FUSObject* const Lowest = Info && Info->Data ? GetObj(Info, TEXT("BottomFeederPRI")) : nullptr;
+		for (const TPair<int32, FUSObject*>& KV : Mirrors)
+		{
+			FUSObject* const O = KV.Value;
+			if (!NW || !O || O == Level || !O->Data || O->IsPendingKill() || !IsPawn(*O))
 			{
 				continue;
 			}
-			FUSProperty* Post = O->FindProperty(FName(TEXT("bScriptPostRender")));
-			if (!Post || Post->Type != EUSType::Bool)
+			if (IsOf(*O, TEXT("xMutantPawn"), MutantClasses))
 			{
-				continue;
+				USProps().bScriptPostRender.Set<uint32>(O, Lowest && Lowest == USProps().PawnPRI.Get<FUSObject*>(O) ? 1u : 0u);
 			}
-			uint32& bPost = *reinterpret_cast<uint32*>(O->Data + Post->Offset);
-			if (FUSProperty* Frozen = O->FindProperty(FName(TEXT("bFrozen"))); Frozen && Frozen->Type == EUSType::Bool)
+			const FUSProperty* const* Known = FrozenOf.Find(O->Class);
+			const FUSProperty* const Frozen = Known ? *Known : FrozenOf.Add(O->Class, O->FindProperty(FName(TEXT("bFrozen"))));
+			if (Frozen && Frozen->Type == EUSType::Bool && *reinterpret_cast<const uint32*>(O->Data + Frozen->Offset) != 0)
 			{
-				bPost = *reinterpret_cast<const uint32*>(O->Data + Frozen->Offset) != 0 ? 1u : bPost;
+				USProps().bScriptPostRender.Set<uint32>(O, 1u);
 			}
-			AActor* Native = bPost ? NW->GetNativeActor(KV.Key) : nullptr;
-			if (!Native || Native->IsHidden())
+			ArenaPawnMarks::FPawn It;
+			It.Object = O;
+			const AActor* const Native = NW->GetNativeActor(KV.Key);
+			if (const AUE2NetPawn* const Body = Cast<AUE2NetPawn>(Native))
 			{
-				continue;
+				const AUE2NetVehicle* const In = Cast<AUE2NetVehicle>(Body->GetNetVehicle());
+				FTransform Seat;
+				bool bShown = !In && !Body->IsHidden();
+				if ((In && (In->IsDestroyedAppearance() || !In->GetSeatOf(*Body, Seat, bShown))) || !bShown || (Viewer && Viewer->GetViewTarget() == Body && !AUE2NetPawn::bBehindView))
+				{
+					continue;
+				}
+				It.Place = In ? Seat.GetLocation() : Body->GetActorLocation();
+				It.bAlive = !Body->IsNetDead();
+				It.bLinkGun = !In && IsLinkGun(Body->GetNetWeapon());
 			}
-			const FUSVector Loc = USUnits::ToUE2(Native->GetActorLocation());
-			USProps().Location.Set<FUSVector>(O, Loc);
-			const FUSVector Screen = Backend.WorldToScreen(Loc);
-			if (Screen.Z <= 0.f)
+			else
 			{
-				continue;
+				FUSObject* const Gun = IsOf(*O, TEXT("ONSWeaponPawn"), SeatClasses) ? GetObj(O, TEXT("Gun")) : nullptr;
+				const USceneComponent* const Part = Gun && GetObj(O, TEXT("VehicleBase")) ? ComponentOf(Gun) : nullptr;
+				const AUE2NetVehicle* const Vehicle = Cast<AUE2NetVehicle>(Part ? Part->GetOwner() : Native);
+				// (a stationary gun's pawn is hidden behind the gun)
+				if (!Vehicle || Vehicle->IsDestroyedAppearance() || Vehicle->IsHidden() || (!Part && USProps().bHidden.Get<uint32>(Gun ? Gun : O, 0u) != 0))
+				{
+					continue;
+				}
+				It.Place = Part ? Part->GetComponentLocation() : Vehicle->GetActorLocation();
 			}
-			if (FUSFunction* F = USVM::FindFunction(O, TEXT("PostRender2D")))
+			Pawns.Add(It);
+		}
+		return Pawns;
+	}
+	TMap<FUSClass*, const FUSProperty*> FrozenOf;
+	TMap<FUSClass*, bool> SeatClasses, ProjectileClasses, MutantClasses;
+
+	/** Whether that is the attachment of a link gun (LinkAttachment). */
+	bool IsLinkGun(const FString& Attachment)
+	{
+		const bool* const Known = LinkGuns.Find(Attachment);
+		return Known ? *Known : LinkGuns.Add(Attachment, !Attachment.IsEmpty() && ChainHas(FUSRuntime::Get().FindClass(Attachment), TEXT("LinkAttachment")));
+	}
+	TMap<FString, bool> LinkGuns;
+
+	/**
+	 * Projectiles that mark themselves (Projectile.bScriptPostRender): an AVRiL's rocket for who sits in the seat of a Cicada's gunner. UT2004
+	 * draws these marks as far away as the projectile is, so that what lies before it hides them.
+	 */
+	void MarkProjectiles()
+	{
+		TArray<FUSObject*> Marked;
+		for (const TPair<FUSObject*, FClientRun>& KV : ClientRuns)
+		{
+			FUSObject* const O = KV.Key;
+			if (O && O->Data && !O->IsPendingKill() && !KV.Value.bOff && IsOf(*O, TEXT("Projectile"), ProjectileClasses) && USValues::Read<uint32>(O, TEXT("bScriptPostRender"), 0u)
+				&& !USProps().bHidden.Get<uint32>(O, 0u))
 			{
-				FUSParms Parms(F);
-				Parms.Object(CanvasObj);
-				Parms.Float(Screen.X);
-				Parms.Float(Screen.Y);
-				Parms.Call(O);
+				Marked.Add(O);
+			}
+		}
+		FUSVector Eye;
+		FUSRotator Look;
+		Backend.GetCamera(Eye, Look);
+		for (FUSObject* const O : Marked)
+		{
+			if (O->Data && !O->IsPendingKill()) // (one's script may destroy others)
+			{
+				const USceneComponent* const Part = ComponentOf(O);
+				const FVector Place = Part ? Part->GetComponentLocation() : USUnits::FromUE2(USProps().Location.Get<FUSVector>(O));
+				if (Backend.PC && ArenaDamage::IsFree(Backend.PC->GetWorld(), USUnits::FromUE2(Eye), Place, FCollisionQueryParams(SCENE_QUERY_STAT(UE2NetMark), true)))
+				{
+					MarkItself(O, Place);
+				}
 			}
 		}
 	}
@@ -5067,50 +4604,38 @@ struct FUE2NetScriptHUD::FImpl
 		APlayerController* UPC = Hud ? Hud->PlayerOwner.Get() : nullptr;
 		RebuildPRIArray();
 		UpdateViewTarget(PC, UPC);
-		PrepareCanvas(Canvas);
-		Backend.Canvas = Canvas;
-		Backend.PC = UPC;
-		USCanvas::SetBackend(&Backend);
-		USCanvas::ResetDrawCount();
-		const uint64 Aborts = USVM::GStatAborts;
-		const uint64 Tokens = USVM::GStatTokens;
-		const double T0 = FPlatformTime::Seconds();
+		if (ViewCached != GFrameCounter)
+		{
+			CacheCamera(PC, UPC);
+		}
 		if (bWantHud)
 		{
-			// HUD.PostRender: the scoreboard (bShowScoreBoard) or the HUD, the HUD's overlays and the controller's overlays
-			if (FUSProperty* P = ScriptHud->FindProperty(TEXT("bShowScoreBoard")))
+			const FHudFrame Frame = DrawHud(PC, ScriptHud, Canvas, UPC, bWantScores, [this, PC, UPC]()
 			{
-				*reinterpret_cast<uint32*>(ScriptHud->Data + P->Offset) = bWantScores ? 1u : 0u;
-			}
-			PawnPostRender2D();
-			if (FUSFunction* F = USVM::FindFunction(ScriptHud, TEXT("PostRender")))
-			{
-				FUSParms Parms(F);
-				Parms.Object(CanvasObj);
-				Parms.Call(ScriptHud);
-			}
-			// the viewport's interactions draw after the HUD (UTComp's team overlay)
-			ProcessInteractions(TEXT("Process_PostRender"), CanvasObj, 0.f);
-			const int32 Draws = USCanvas::GetDrawCount();
-			const bool bError = USVM::GStatAborts != Aborts;
-			HudErrors += bError ? 1 : 0;
-			HudEmptyFrames = Draws == 0 ? HudEmptyFrames + 1 : 0;
+				MarkPawns(PC, FindShownPawns(UPC));
+				MarkProjectiles();
+			});
+			HudErrors += Frame.bError ? 1 : 0;
+			HudEmptyFrames = Frame.Draws == 0 && !Frame.bHidden ? HudEmptyFrames + 1 : 0;
 			++HudFrames;
-			HudSeconds += FPlatformTime::Seconds() - T0;
-			HudTokens += USVM::GStatTokens - Tokens;
-			R.bHud = Draws > 0 && !bError;
+			HudSeconds += Frame.Seconds;
+			HudTokens += Frame.Tokens;
+			R.bHud = Frame.IsShown();
 			R.bMessages = R.bHud && MessagesFed > 0;
 			R.bScoreboard = bWantScores && R.bHud;
-			if (HudErrors >= 5 || HudEmptyFrames >= 120 || USVM::GStatTokens - Tokens > 5000000)
+			if (HudErrors >= 5 || HudEmptyFrames >= 120 || Frame.Tokens > 5000000)
 			{
 				bHudFailed = true;
 				UE_LOG(LogUE2Net, Warning, TEXT("UE2NetScriptHUD: the server's HUD %s is left to our HUD (%d script errors, %d frames without drawing, %llu tokens)"),
-					*HudClassName, HudErrors, HudEmptyFrames, USVM::GStatTokens - Tokens);
+					*HudClassName, HudErrors, HudEmptyFrames, Frame.Tokens);
 			}
 		}
 		else if (bWantScores)
 		{
 			// a stock HUD with a mod scoreboard: HUD.LinkActors, then ScoreBoard.DrawScoreboard as HUD.PostRender calls it
+			Backend.Begin(CanvasObj, Canvas, UPC, true);
+			const uint64 Aborts = USVM::GStatAborts;
+			const double T0 = FPlatformTime::Seconds();
 			FUSObject* Score = GetObj(ScriptHud, TEXT("ScoreBoard"));
 			USActors::CallEvent(ScriptHud, TEXT("LinkActors"));
 			if (FUSFunction* F = Score ? USVM::FindFunction(Score, TEXT("DrawScoreboard")) : nullptr)
@@ -5126,6 +4651,7 @@ struct FUE2NetScriptHUD::FImpl
 			++ScoreFrames;
 			ScoreSeconds += FPlatformTime::Seconds() - T0;
 			R.bScoreboard = Draws > 0 && !bError;
+			Backend.End();
 			if (ScoreErrors >= 5 || ScoreEmptyFrames >= 60)
 			{
 				bScoreboardFailed = true;
@@ -5133,8 +4659,6 @@ struct FUE2NetScriptHUD::FImpl
 					*ScoreboardClassName, ScoreErrors, ScoreEmptyFrames);
 			}
 		}
-		USCanvas::SetBackend(nullptr);
-		Backend.Canvas = nullptr;
 		ForgetDestroyed();
 		Script->CleanupDestroyed();
 		const double Now = FPlatformTime::Seconds();
@@ -5247,6 +4771,22 @@ struct FUE2NetScriptHUD::FImpl
 			Verb = Cmd;
 		}
 		Rest.TrimStartAndEndInline();
+		if (Verb.Equals(TEXT("netspeed"), ESearchCase::IgnoreCase))
+		{
+			// (measured: up to 1800 is no speed, more than 100000 is that)
+			if (const int32 Speed = FMath::Min(FCString::Atoi(*Rest), 100000); Speed > 1800)
+			{
+				Connection.SetNetSpeed(Speed, true);
+				for (FUSObject* Its : { PlayerObj, Script->ConnectionObj })
+				{
+					if (Its)
+					{
+						USValues::Put<int32>(Its, TEXT("CurrentNetSpeed"), Speed);
+					}
+				}
+			}
+			return true;
+		}
 		// UE2's bare viewport FIXEDFPS command returns to real elapsed time.
 		// A remote script may release a fixed simulation step for this match,
 		// never impose a new clock rate or change the player's rendering cap.
@@ -5360,13 +4900,9 @@ struct FUE2NetScriptHUD::FImpl
 		{
 			return false;
 		}
-		PrepareCanvas(Canvas);
-		Backend.Canvas = Canvas;
-		Backend.PC = Hud ? Hud->PlayerOwner.Get() : nullptr;
-		USCanvas::SetBackend(&Backend);
+		Backend.Begin(CanvasObj, Canvas, Hud ? Hud->PlayerOwner.Get() : nullptr);
 		Gui->Draw(CanvasObj, float(Canvas->SizeX), float(Canvas->SizeY));
-		USCanvas::SetBackend(nullptr);
-		Backend.Canvas = nullptr;
+		Backend.End();
 		ForgetDestroyed();
 		Script->CleanupDestroyed();
 		return true;
@@ -5387,11 +4923,7 @@ struct FUE2NetScriptHUD::FImpl
 			// one of UT2004's own: ours shows it, or it shows the gun alone
 			return From->Name == TEXT("Weapon") ? EArenaOptics::None : EArenaOptics::Own;
 		}
-		PrepareCanvas(Canvas);
-		Backend.Canvas = Canvas;
-		Backend.PC = Hud ? Hud->PlayerOwner.Get() : nullptr;
-		USCanvas::SetBackend(&Backend);
-		USCanvas::ResetDrawCount();
+		Backend.Begin(CanvasObj, Canvas, Hud ? Hud->PlayerOwner.Get() : nullptr);
 		const uint64 Aborts = USVM::GStatAborts;
 		{
 			FUSParms Parms(F);
@@ -5400,8 +4932,7 @@ struct FUE2NetScriptHUD::FImpl
 		}
 		const bool bGun = USCanvas::HasDrawnActor(W);
 		const bool bError = USVM::GStatAborts != Aborts;
-		USCanvas::SetBackend(nullptr);
-		Backend.Canvas = nullptr;
+		Backend.End();
 		ForgetDestroyed();
 		Script->CleanupDestroyed();
 		if (bError && ++WeaponOverlayErrors >= 10)
@@ -5417,6 +4948,11 @@ struct FUE2NetScriptHUD::FImpl
 	/** The one whose code knows that he sits in it; and one that the server has had told so itself (a mod's, which runs its calls). */
 	FUSObject* SeatObj = nullptr;
 	const FUSObject* SeatEntered = nullptr;
+	/** What we were killed in, and look at from then on. */
+	FUSObject* LostSeat = nullptr;
+	/** The one that the server has had told that he is out of it, and in which frame: what else it tells it then still is about him. */
+	FUSObject* SeatLeft = nullptr;
+	uint64 SeatLeftIn = 0;
 	/** After ten we do without that code. (They do not count for our player's controller.) */
 	int32 SeatErrors = 0;
 	static constexpr int32 MaxSeatErrors = 10;
@@ -5436,7 +4972,8 @@ struct FUE2NetScriptHUD::FImpl
 		const FUSEngineProps& P = USProps();
 		for (FUSObject* O : { GetObj(Seat, TEXT("VehicleBase")), Seat })
 		{
-			if (const USceneComponent* C = O ? NativePartOf(O) : nullptr)
+			// (a fighter and a turret he sits in are where their own code has them)
+			if (const USceneComponent* C = O && !(O == SeatObj && (FliesItself(O) || TurnsItself(O))) ? NativePartOf(O) : nullptr)
 			{
 				PlaceAsShown(O, *C);
 			}
@@ -5497,6 +5034,78 @@ struct FUE2NetScriptHUD::FImpl
 		USProps().Rotation.Set<FUSRotator>(PC, USProps().Rotation.Get<FUSRotator>(Seat));
 	}
 
+	/** One that he flies himself: the space fighters of Assault. */
+	static bool FliesItself(const FUSObject* Seat) { return Seat && USValues::Read<FName>(Seat, TEXT("LandMovementState")) == TEXT("PlayerSpaceFlying"); }
+	/** Then where it is, and how it is turned, nobody knows as exactly as its script's actor. */
+	bool IsFlown(const FUSObject* O) const { return O && O == SeatObj && FliesItself(O); }
+	FUSObject* FlownSeat(int32 Channel) const { FUSObject* const O = MirrorOfChannel(Channel); return IsFlown(O) ? O : nullptr; }
+
+	/** state PlayerSpaceFlying's ProcessMove, then Pawn.AutonomousPhysics. */
+	void FlyOn(FUSObject* Seat, const FVector& Acceleration, float DeltaSeconds)
+	{
+		const FUSEngineProps& P = USProps();
+		if (const UWorld* const W = World.Get())
+		{
+			P.Acceleration.Set<FUSVector>(Seat, FUSVector(Acceleration));
+			P.Velocity.Set<FUSVector>(Seat, FUSVector(Acceleration * (USValues::Read<float>(Seat, TEXT("AirSpeed")) * 0.001)));
+			UE2NetScriptMovement::Fly(Seat, DeltaSeconds, *W, Level);
+		}
+	}
+
+	/** That state's PlayerMove. */
+	bool FlySeatImpl(int32 Channel, const FUE2NetScriptHUD::FStick& Stick, FUE2NetScriptHUD::FSeatMove& Move)
+	{
+		FRotator View = FRotator::ZeroRotator; // (his view is what the fighter makes of it)
+		return FlownSeat(Channel) && RunSeat(Channel, View, [&](FUSObject* Seat, FUSObject* PC)
+		{
+			const FUSEngineProps& P = USProps();
+			const TPair<const TCHAR*, float> Axes[] = {
+				{ TEXT("aTurn"), Stick.Turn }, { TEXT("aLookUp"), Stick.LookUp }, { TEXT("aForward"), Stick.Forward }, { TEXT("aStrafe"), Stick.Strafe }, { TEXT("aUp"), Stick.Up }
+			};
+			for (const TPair<const TCHAR*, float>& Axis : Axes)
+			{
+				USValues::Put<float>(PC, Axis.Key, Axis.Value);
+			}
+			USValues::Put<uint8>(PC, TEXT("bDuck"), Stick.bDuck ? 1 : 0);
+			CallWith(Seat, TEXT("UpdateRocketAcceleration"), [&](FUSParms& Args) { Args.Float(Stick.Time).Float(Stick.Turn).Float(Stick.LookUp); });
+			for (const TPair<const TCHAR*, float>& Axis : Axes)
+			{
+				USValues::Put<float>(PC, Axis.Key, 0.f);
+			}
+			const FUSRotator Now = P.Rotation.Get<FUSRotator>(Seat);
+			P.Rotation.Set<FUSRotator>(PC, Now);
+			Move.Acceleration = P.Acceleration.Get<FUSVector>(Seat).ToFVector();
+			Move.Rotation = FIntVector(Now.Pitch, Now.Yaw, Now.Roll);
+			Move.bDuck = Stick.bDuck;
+			FlyOn(Seat, Move.Acceleration, Move.Delta);
+			Move.End = P.Location.Get<FUSVector>(Seat).ToFVector();
+		});
+	}
+
+	/** PlayerController.LongClientAdjustPosition, ClientUpdatePosition. */
+	double PutSeatImpl(int32 Channel, const FVector& Place, const FVector& Velocity, TConstArrayView<FUE2NetScriptHUD::FSeatMove> Since, const FIntVector* Rotation)
+	{
+		FUSObject* const Seat = FlownSeat(Channel);
+		if (!Seat)
+		{
+			return 0.0;
+		}
+		const FUSEngineProps& P = USProps();
+		const FVector Before = P.Location.Get<FUSVector>(Seat).ToFVector();
+		P.Location.Set<FUSVector>(Seat, FUSVector(Place));
+		P.Velocity.Set<FUSVector>(Seat, FUSVector(Velocity));
+		if (Rotation)
+		{
+			P.Rotation.Set<FUSRotator>(Seat, FUSRotator{ Rotation->X, Rotation->Y, Rotation->Z });
+		}
+		TGuardValue<bool> Scope(Script->bClientScope, true);
+		for (const FUE2NetScriptHUD::FSeatMove& Move : Since)
+		{
+			FlyOn(Seat, Move.Acceleration, Move.Delta);
+		}
+		return FVector::Dist(Before, P.Location.Get<FUSVector>(Seat).ToFVector());
+	}
+
 	/** HudBase.CanvasDrawActors: what he has in his hands there is drawn as on foot. Its own code says whether and where. */
 	bool ShowHeld(FUSObject* Held, USceneComponent* Mount, FUE2NetScriptHUD::FSeatView& Out)
 	{
@@ -5532,6 +5141,39 @@ struct FUE2NetScriptHUD::FImpl
 		return P.ReturnBool();
 	}
 
+	/** The server's ClientKDriverEnter, then PlayerController.ClientRestart with SetViewTarget (Vehicle.PossessedBy comes before Restart). */
+	void TakeSeat(FUSObject* Seat, FUSObject* PC)
+	{
+		LeaveSeatImpl();
+		SeatObj = Seat;
+		LostSeat = nullptr;
+		// The server's calls are here before the seat's Controller is (that is replicated after them). So ActivateOverlay does nothing, and
+		// what one sees around the eye in a stationary turret is the gun's own cockpit, tilted like the gun, and not the HUDOverlay
+		// (measured; the same when one gets in again).
+		SetObj(Seat, TEXT("Controller"), nullptr);
+		if (SeatEntered != Seat)
+		{
+			CallWith(Seat, TEXT("ClientKDriverEnter"), [PC](FUSParms& Args) { Args.Object(PC); });
+		}
+		if (uint32* const Behind = PropPtr<uint32>(PC, TEXT("bBehindView")))
+		{
+			*Behind = AskBool(Seat, TEXT("PointOfView"), true);
+			const bool bSeen = *Behind != 0;
+			CallWith(PC, TEXT("BehindView"), [bSeen](FUSParms& Args) { Args.Bool(bSeen); }); // (tells the server)
+		}
+		CallWith(Seat, TEXT("POVChanged"), [PC](FUSParms& Args) { Args.Object(PC).Bool(false); });
+		SetObj(Seat, TEXT("Controller"), PC);
+	}
+
+	void TakeFighterImpl(int32 Channel)
+	{
+		if (const FUSObject* const Its = MirrorOfChannel(Channel); Its != SeatObj && FliesItself(Its))
+		{
+			FRotator View = FRotator::ZeroRotator;
+			RunSeat(Channel, View, [this](FUSObject* Seat, FUSObject* PC) { TakeSeat(Seat, PC); });
+		}
+	}
+
 	bool GetSeatViewImpl(int32 Channel, FRotator& View, USceneComponent* Mount, FUE2NetScriptHUD::FSeatView& Out)
 	{
 		bool bPlaced = false;
@@ -5542,33 +5184,20 @@ struct FUE2NetScriptHUD::FImpl
 			const bool bNew = Seat != SeatObj;
 			if (bNew)
 			{
-				// the server's ClientKDriverEnter, then PlayerController.ClientRestart with SetViewTarget (Vehicle.PossessedBy comes before Restart)
-				LeaveSeatImpl();
-				SeatObj = Seat;
-				// The server's calls are here before the seat's Controller is (that is replicated after them). So ActivateOverlay does nothing, and
-				// what one sees around the eye in a stationary turret is the gun's own cockpit, tilted like the gun, and not the HUDOverlay
-				// (measured; the same when one gets in again).
-				SetObj(Seat, TEXT("Controller"), nullptr);
-				if (SeatEntered != Seat)
-				{
-					CallWith(Seat, TEXT("ClientKDriverEnter"), [PC](FUSParms& Args) { Args.Object(PC); });
-				}
-				if (Behind)
-				{
-					*Behind = AskBool(Seat, TEXT("PointOfView"), true);
-					const bool bSeen = *Behind != 0;
-					CallWith(PC, TEXT("BehindView"), [bSeen](FUSParms& Args) { Args.Bool(bSeen); }); // (tells the server)
-				}
-				CallWith(Seat, TEXT("POVChanged"), [PC](FUSParms& Args) { Args.Object(PC).Bool(false); });
-				SetObj(Seat, TEXT("Controller"), PC);
+				TakeSeat(Seat, PC);
 			}
-			// PlayerController.UpdateRotation; state PlayerTurreting, where the seat turns with the view
-			if (TurnsItself(Seat))
+			// PlayerController.UpdateRotation; states PlayerTurreting and PlayerSpaceFlying, where the seat turns with the view
+			const bool bTurns = TurnsItself(Seat), bFlies = FliesItself(Seat);
+			if (bTurns)
 			{
 				TurnSeat(Seat, PC, View, bNew);
 			}
+			else if (bFlies)
+			{
+				P.Rotation.Set<FUSRotator>(PC, P.Rotation.Get<FUSRotator>(Seat));
+			}
 			FUSRotator Look = P.Rotation.Get<FUSRotator>(PC);
-			if (FUSFunction* Limit = TurnsItself(Seat) ? nullptr : USVM::FindFunction(Seat, TEXT("LimitPitch")))
+			if (FUSFunction* Limit = bTurns || bFlies ? nullptr : USVM::FindFunction(Seat, TEXT("LimitPitch")))
 			{
 				FUSParms Args(Limit);
 				Args.Int(Look.Pitch & 65535).Call(Seat);
@@ -5611,14 +5240,7 @@ struct FUE2NetScriptHUD::FImpl
 				return;
 			}
 			bPlaced = true;
-			if (FUSVector* Seen = PropPtr<FUSVector>(PC, TEXT("CalcViewLocation")))
-			{
-				*Seen = *Location; // (the engine puts down what PlayerCalcView says)
-			}
-			if (FUSRotator* Seen = PropPtr<FUSRotator>(PC, TEXT("CalcViewRotation")))
-			{
-				*Seen = *Rotation;
-			}
+			CacheView(PC, Seat, *Location, *Rotation);
 			Out.Location = USUnits::FromUE2(*Location);
 			Out.Rotation = USUnits::FromUE2(*Rotation).GetNormalized();
 			Out.bBehind = !Behind || *Behind != 0;
@@ -5632,6 +5254,7 @@ struct FUE2NetScriptHUD::FImpl
 				Visuals->OnView = { Cabin, Mount, USValues::Read<FUSVector>(Seat, TEXT("HUDOverlayOffset"), FUSVector()).ToFVector() * ArenaUE2World::Scale };
 				const float Zoomed = USValues::Read<float>(PC, TEXT("DesiredFOV"), 90.f) / FMath::Max(1.f, USValues::Read<float>(PC, TEXT("DefaultFOV"), 90.f));
 				Out.CabinFOV = FMath::Clamp(USValues::Read<float>(Seat, TEXT("HUDOverlayFOV"), 90.f) * Zoomed, 1.f, 170.f);
+				Out.bCabinInWorld = true;
 			}
 			else if (!ShowHeld(Out.bBehind ? nullptr : GetObj(Seat, TEXT("Weapon")), Mount, Out) && Visuals)
 			{
@@ -5646,32 +5269,74 @@ struct FUE2NetScriptHUD::FImpl
 		return bPlaced;
 	}
 
-	bool GetPlaceOfImpl(const FUE2ObjectRef& Ref, FVector& Location, FRotator& Rotation, float& Radius)
+	bool GetPlaceOfImpl(const FUE2ObjectRef& Ref, FVector& Location, FRotator& Rotation, double& Distance, FString& Name)
 	{
-		FUSObject* O = ResolveRef(Ref, 0, FString());
-		const float* Wide = O && O->Data && ChainHas(O->Class, TEXT("Actor")) ? PropPtr<float>(O->Class->GetDefaultObject(), TEXT("CollisionRadius")) : nullptr;
-		if (!Wide)
+		FUSObject* const O = ResolveRef(Ref, 0, FString());
+		Name = O ? O->GetName() : FString();
+		return O && ChainHas(O->Class, TEXT("Actor")) && GetViewOf(*O, Location, Rotation, Distance);
+	}
+
+	void KeepWatchingImpl(int32 Channel)
+	{
+		if (FUSObject* const Seen = MirrorOfChannel(Channel))
+		{
+			LostSeat = Seen; // (else it has left its channel already)
+			if (ChainHas(Seen->Class, TEXT("ASVehicle")))
+			{
+				// (its state Dying calls PlayerController.PawnDied, on each client: from then on it is nobody's. Of other vehicles the server says so)
+				for (const TCHAR* const His : { TEXT("PlayerReplicationInfo"), TEXT("Controller") })
+				{
+					SetObj(Seen, His, nullptr);
+				}
+			}
+		}
+	}
+
+	/**
+	 * XGame.xPlayer.PawnDied, which a client runs when its pawn leaves the world with him in it, as a gunner's seat does: he looks from
+	 * some place around it to what the camera of the attract mode follows. Nothing but that mode ever sets that, so it is the map's origin.
+	 */
+	bool GetLostLookImpl(FRotator& View)
+	{
+		FUSObject* const PC = GetPC();
+		FUSObject* const Seat = SeatObj ? SeatObj : SeatLeftIn == GFrameCounter ? SeatLeft : nullptr;
+		FUSFunction* const Find = PC && Seat ? USVM::FindFunction(PC, TEXT("FindFloatingCam")) : nullptr;
+		FUSFunction* const Track = Find ? USVM::FindFunction(PC, TEXT("CameraTrack")) : nullptr;
+		if (!Track || !bClientCode || SeatErrors >= MaxSeatErrors || Seat->IsPendingKill())
 		{
 			return false;
 		}
-		Location = USUnits::FromUE2(USProps().Location.Get<FUSVector>(O));
-		Rotation = USUnits::FromUE2(USProps().Rotation.Get<FUSRotator>(O));
-		Radius = *Wide * float(ArenaUE2World::Scale);
+		const uint64 Aborts = USVM::GStatAborts;
+		TGuardValue<bool> Scope(Script->bClientScope, true);
+		FUSParms From(Find), To(Track);
+		From.Object(Seat).Call(PC);
+		const FUSVector Was = USProps().Location.Get<FUSVector>(PC);
+		if (const uint8* const Place = From.ReturnAddr())
+		{
+			USProps().Location.Set<FUSVector>(PC, *reinterpret_cast<const FUSVector*>(Place));
+		}
+		To.Object(Seat).Float(0.f).Call(PC);
+		USProps().Location.Set<FUSVector>(PC, Was);
+		const uint8* const Look = To.ReturnAddr();
+		if (USVM::GStatAborts != Aborts || !Look)
+		{
+			++SeatErrors;
+			return false;
+		}
+		View = USUnits::FromUE2(*reinterpret_cast<const FUSRotator*>(Look));
 		return true;
 	}
 
-	bool GetWatchedViewImpl(int32 Channel, const FRotator& View, FVector& Out)
+	/**
+	 * So that its code finds everything as it expects that when somebody who has no pawn looks at it: where it and its vehicle are, and how he looks at it.
+	 * Our player's controller; null: that code can't be run.
+	 */
+	FUSObject* LookAt(FUSObject* Seen, const FRotator& View, bool bBehind)
 	{
-		FUSObject* PC = GetPC();
-		FUSObject* Seen = bClientCode && SeatErrors < MaxSeatErrors ? MirrorOfChannel(Channel) : nullptr;
-		if (!Seen || !Seen->Data || Seen->IsPendingKill() || !PC || !PC->Data || !bPCInitialised || bOpeningPC || !ChainHas(Seen->Class, TEXT("Vehicle")))
+		FUSObject* const PC = GetPC();
+		if (!bClientCode || SeatErrors >= MaxSeatErrors || !Seen || !Seen->Data || Seen->IsPendingKill() || !PC || !PC->Data || !bPCInitialised || bOpeningPC)
 		{
-			return false;
-		}
-		FUSFunction* F = USVM::FindFunction(Seen, TEXT("SpectatorSpecialCalcView"));
-		if (!F)
-		{
-			return false;
+			return nullptr;
 		}
 		for (FUSObject* O : { GetObj(Seen, TEXT("VehicleBase")), Seen })
 		{
@@ -5680,14 +5345,83 @@ struct FUE2NetScriptHUD::FImpl
 				PlaceAsShown(O, *C);
 			}
 		}
-		const FUSRotator Look = USUnits::ToUE2(View);
-		USProps().Rotation.Set<FUSRotator>(PC, Look);
+		USProps().Rotation.Set<FUSRotator>(PC, USUnits::ToUE2(View));
 		SetObj(PC, TEXT("Pawn"), nullptr);
 		SetObj(PC, TEXT("ViewTarget"), Seen);
 		if (uint32* Behind = PropPtr<uint32>(PC, TEXT("bBehindView")))
 		{
-			*Behind = 1;
+			*Behind = bBehind ? 1u : 0u;
 		}
+		return PC;
+	}
+
+	/** Whom our player follows as a spectator and through whose eyes, as that one's code knows it. */
+	FUSObject* Followed = nullptr;
+	bool bFollowedInside = false;
+
+	bool GetWatchedViewImpl(FUSObject* Seen, FRotator& View, bool bBehind, FUE2NetScriptHUD::FSeatView& Out)
+	{
+		FUSObject* const PC = LookAt(Seen, View, bBehind);
+		FUSFunction* const F = PC ? USVM::FindFunction(PC, TEXT("PlayerCalcView")) : nullptr;
+		if (!F)
+		{
+			return false;
+		}
+		const FUSRotator Look = USProps().Rotation.Get<FUSRotator>(PC);
+		const uint64 Aborts = USVM::GStatAborts;
+		TGuardValue<bool> Scope(Script->bClientScope, true);
+		// PlayerController.ClientSetViewTarget and ClientSetBehindView
+		if (Seen != Followed || bBehind == bFollowedInside)
+		{
+			const bool bSame = Seen == Followed;
+			Followed = Seen;
+			bFollowedInside = !bBehind;
+			CallWith(Seen, TEXT("POVChanged"), [PC, bSame](FUSParms& Args) { Args.Object(PC).Bool(bSame); });
+		}
+		FUSParms Args(F);
+		Args.Call(PC);
+		const FUSVector* const Location = reinterpret_cast<const FUSVector*>(Args.ParmAddr(1));
+		const FUSRotator* const Rotation = reinterpret_cast<const FUSRotator*>(Args.ParmAddr(2));
+		if (USVM::GStatAborts != Aborts || !Location || !Rotation)
+		{
+			++SeatErrors;
+			return false;
+		}
+		ViewCached = GFrameCounter;
+		Out.Location = USUnits::FromUE2(*Location);
+		Out.Rotation = USUnits::FromUE2(*Rotation).GetNormalized();
+		Out.bBehind = bBehind;
+		// (he sees the one he follows sitting in it)
+		Out.bHidesBody = !bBehind && USValues::Read<uint32>(Seen, TEXT("bOwnerNoSee"), 0u) != 0;
+		if (Visuals)
+		{
+			Visuals->SeenFrom = bBehind ? nullptr : Seen;
+		}
+		if (const FUSRotator Now = USProps().Rotation.Get<FUSRotator>(PC); !(Now == Look))
+		{
+			View = USUnits::FromUE2(Now).GetNormalized();
+		}
+		return true;
+	}
+
+	void StopWatchingImpl()
+	{
+		if (Visuals && Followed && Visuals->SeenFrom == Followed)
+		{
+			Visuals->SeenFrom = nullptr;
+		}
+		Followed = nullptr;
+	}
+
+	bool GetLostViewImpl(FUSObject* Seen, const FRotator& View, FVector& Out)
+	{
+		FUSFunction* const F = Seen && Seen->Data && ChainHas(Seen->Class, TEXT("Vehicle")) ? USVM::FindFunction(Seen, TEXT("SpectatorSpecialCalcView")) : nullptr;
+		FUSObject* const PC = F ? LookAt(Seen, View, true) : nullptr;
+		if (!PC)
+		{
+			return false;
+		}
+		const FUSRotator Look = USUnits::ToUE2(View);
 		FUSParms Args(F);
 		Args.Object(PC);
 		FUSVector* Location = reinterpret_cast<FUSVector*>(Args.ParmAddr(2));
@@ -5705,6 +5439,7 @@ struct FUE2NetScriptHUD::FImpl
 		}
 		SeatErrors += USVM::GStatAborts != Aborts ? 1 : 0;
 		Out = USUnits::FromUE2(*Location);
+		CacheView(PC, Seen, *Location, Look);
 		return Args.ReturnBool();
 	}
 
@@ -5804,17 +5539,13 @@ struct FUE2NetScriptHUD::FImpl
 			return false;
 		}
 		SyncClientLocations(); // (whether its gun points there now)
-		PrepareCanvas(Canvas);
-		Backend.Canvas = Canvas;
-		Backend.PC = Native;
-		USCanvas::SetBackend(&Backend);
+		Backend.Begin(CanvasObj, Canvas, Native);
 		FRotator View = Native->GetControlRotation();
 		RunSeat(Channel, View, [this, Function](FUSObject* Seat, FUSObject*)
 		{
 			CallWith(Seat, Function, [this](FUSParms& Args) { Args.Object(CanvasObj); });
 		});
-		USCanvas::SetBackend(nullptr);
-		Backend.Canvas = nullptr;
+		Backend.End();
 		ForgetDestroyed();
 		Script->CleanupDestroyed();
 		return true;
@@ -6036,12 +5767,16 @@ void FUE2NetScriptHUD::FunctionCall(const FUE2NetActor& Actor, FUSFunction* Func
 	// the HUD setup, the menu calls on our controller (PlayerController.ClientOpenMenu ...: mods' menus), and what the
 	// server calls on a mod actor running client code (its client functions); everything else the server calls is ours
 	// (UE2NetWorld / UE2NetPlay)
-	if (Impl->RegisterGun(Actor, Function, Params) || Impl->RunMenuFunction(Actor, Function, Params))
+	if (Impl->RunKnownCall(Actor, Function, Params) || Impl->RunMenuFunction(Actor, Function, Params))
 	{
 		return;
 	}
 	if (Function->Name != TEXT("ClientSetHUD") || !ChainHas(Actor.Class, TEXT("PlayerController")))
 	{
+		if (Actor.Channel == Impl->PCChannel && Function->Name == TEXT("NewClientPlayTakeHit"))
+		{
+			Impl->ShowHit(Params);
+		}
 		Impl->RunClientFunction(Actor, Function, Params);
 		return;
 	}
@@ -6100,7 +5835,13 @@ bool FUE2NetScriptHUD::HasClientAttachment(int32 Channel, const FString& ClassPa
 
 bool FUE2NetScriptHUD::ShowsShots(int32 Channel) const { return Impl->bReady && Impl->ShowsShotsImpl(Channel); }
 bool FUE2NetScriptHUD::RunsClass(const FUSClass* Class) const { return Impl->bReady && Impl->bClientCode && FImpl::ShouldRunClient(const_cast<FUSClass*>(Class)); }
+const TMap<FName, FQuat>* FUE2NetScriptHUD::GetTurns(const AActor& Native) const
+{
+	const FUSObject* O = Impl->bReady && Impl->bClientCode && Impl->Script->MirrorOf ? Impl->Script->MirrorOf(Native) : nullptr;
+	return O ? USPresentation::FindTurns(O) : nullptr;
+}
 bool FUE2NetScriptHUD::DrawsClass(const FUSClass* Class) const { return Impl->bReady && Impl->bClientCode && FImpl::IsDrawnByScript(const_cast<FUSClass*>(Class)); }
+bool FUE2NetScriptHUD::RunsEffect(const FUE2NetActor& Effect) const { return RunsClass(Effect.Class) || (Impl->bReady && Impl->bClientCode && Impl->HangsOnDrawn(Effect)); }
 bool FUE2NetScriptHUD::IsFlown(const FUE2NetActor& Projectile) const { return Impl->bReady && Impl->bClientCode && FImpl::IsFlownByScript(Projectile); }
 bool FUE2NetScriptHUD::DrawsPickup(const FUE2NetActor& Pickup) const { return Impl->bReady && Impl->bClientCode && FImpl::IsDropped(Pickup); }
 bool FUE2NetScriptHUD::RunProjectile(const AActor& Native, const UArenaScriptEffects::FActor& Now, UArenaScriptEffects::EHappens What, const FVector& Normal,
@@ -6144,8 +5885,16 @@ int32 FUE2NetScriptHUD::GetVehicleGun(int32 VehicleChannel) const
 	return Gun ? Impl->ChannelOf.FindRef(Gun) : 0;
 }
 bool FUE2NetScriptHUD::GetSeatView(int32 VehicleChannel, FRotator& View, USceneComponent* Mount, FSeatView& Out) { return Impl->bReady && Impl->GetSeatViewImpl(VehicleChannel, View, Mount, Out); }
-bool FUE2NetScriptHUD::GetPlaceOf(const FUE2ObjectRef& Ref, FVector& Location, FRotator& Rotation, float& Radius) { return Impl->bReady && Impl->GetPlaceOfImpl(Ref, Location, Rotation, Radius); }
-bool FUE2NetScriptHUD::GetWatchedView(int32 VehicleChannel, const FRotator& View, FVector& Location) { return Impl->bReady && Impl->GetWatchedViewImpl(VehicleChannel, View, Location); }
+bool FUE2NetScriptHUD::GetPlaceOf(const FUE2ObjectRef& Ref, FVector& Location, FRotator& Rotation, double& Distance, FString& Name) { return Impl->bReady && Impl->GetPlaceOfImpl(Ref, Location, Rotation, Distance, Name); }
+bool FUE2NetScriptHUD::GetWatchedView(int32 Channel, FRotator& View, bool bBehind, FSeatView& Out)
+{
+	return Impl->bReady && Impl->GetWatchedViewImpl(Impl->MirrorOfChannel(Channel), View, bBehind, Out);
+}
+void FUE2NetScriptHUD::StopWatching() { if (Impl->bReady) Impl->StopWatchingImpl(); }
+void FUE2NetScriptHUD::KeepWatching(int32 VehicleChannel) { if (Impl->bReady) Impl->KeepWatchingImpl(VehicleChannel); }
+bool FUE2NetScriptHUD::KeepsWatching(int32 VehicleChannel) const { return Impl->bReady && Impl->LostSeat && Impl->LostSeat == Impl->MirrorOfChannel(VehicleChannel); }
+bool FUE2NetScriptHUD::GetLostView(const FRotator& View, FVector& Location) { return Impl->bReady && Impl->GetLostViewImpl(Impl->LostSeat, View, Location); }
+bool FUE2NetScriptHUD::GetLostLook(FRotator& View) { return Impl->bReady && Impl->GetLostLookImpl(View); }
 void FUE2NetScriptHUD::LeaveSeat() { if (Impl->bReady) Impl->LeaveSeatImpl(); }
 bool FUE2NetScriptHUD::PressSeatKey(int32 VehicleChannel, ESeatKey Key, int32 Slot) { return Impl->bReady && Impl->PressSeatKeyImpl(VehicleChannel, Key, Slot); }
 bool FUE2NetScriptHUD::GetSeatStatus(int32 VehicleChannel, FSeatStatus& Out) const { return Impl->bReady && Impl->GetSeatStatusImpl(VehicleChannel, Out); }
@@ -6154,9 +5903,47 @@ bool FUE2NetScriptHUD::DrawSeatCrosshair(int32 VehicleChannel, AHUD* Hud, UCanva
 {
 	return Impl->bReady && Impl->DrawSeatImpl(VehicleChannel, Hud, Canvas, TEXT("bSpecialCrosshair"), TEXT("SpecialDrawCrosshair"));
 }
-bool FUE2NetScriptHUD::DoesSeatTurnItself(int32 VehicleChannel) const
+void FUE2NetScriptHUD::OwnWeaponHums(const ArenaSounds::FHum& Now)
 {
-	return Impl->bReady && Impl->SeatObj && Impl->MirrorOfChannel(VehicleChannel) == Impl->SeatObj && FImpl::TurnsItself(Impl->SeatObj);
+	if (Impl->bReady)
+	{
+		Impl->OwnWeaponHums(Now);
+	}
+}
+bool FUE2NetScriptHUD::GetSeatPlace(int32 VehicleChannel, FVector& Place) const
+{
+	FUSObject* const Seat = Impl->bReady ? Impl->MirrorOfChannel(VehicleChannel) : nullptr;
+	if (!Seat || !Seat->Data || Seat->IsPendingKill())
+	{
+		return false;
+	}
+	Place = USProps().Location.Get<FUSVector>(Seat).ToFVector();
+	return true;
+}
+bool FUE2NetScriptHUD::DoesSeatFly(int32 VehicleChannel) const { return Impl->bReady && Impl->FlownSeat(VehicleChannel); }
+void FUE2NetScriptHUD::TakeFighter(int32 VehicleChannel)
+{
+	if (Impl->bReady)
+	{
+		Impl->TakeFighterImpl(VehicleChannel);
+	}
+}
+bool FUE2NetScriptHUD::FlySeat(int32 VehicleChannel, const FStick& Stick, FSeatMove& Move) { return Impl->bReady && Impl->FlySeatImpl(VehicleChannel, Stick, Move); }
+double FUE2NetScriptHUD::PutSeat(int32 VehicleChannel, const FVector& Place, const FVector& Velocity, TConstArrayView<FSeatMove> Since, const FIntVector* Rotation)
+{
+	return Impl->bReady ? Impl->PutSeatImpl(VehicleChannel, Place, Velocity, Since, Rotation) : 0.0;
+}
+bool FUE2NetScriptHUD::GetFlight(int32 VehicleChannel, FVector& Place, FVector& Velocity, FRotator& Rotation) const
+{
+	FUSObject* const Seat = Impl->bReady ? Impl->FlownSeat(VehicleChannel) : nullptr;
+	if (!Seat)
+	{
+		return false;
+	}
+	Place = USProps().Location.Get<FUSVector>(Seat).ToFVector();
+	Velocity = USProps().Velocity.Get<FUSVector>(Seat).ToFVector();
+	Rotation = USUnits::FromUE2(USProps().Rotation.Get<FUSRotator>(Seat));
+	return true;
 }
 bool FUE2NetScriptHUD::GetFireStart(int32 VehicleChannel, FVector& Out) const
 {
@@ -6257,18 +6044,22 @@ FString FUE2NetScriptHUD::DescribePCProperty(const FString& Path) const
 		{
 			return O->StateFrame && O->StateFrame->StateNode ? O->StateFrame->StateNode->GetName() : FString(TEXT("(none)"));
 		}
-		FUSProperty* P = O->Data ? O->FindProperty(FName(*Parts[i])) : nullptr;
-		if (!P)
+		FString Name;
+		int32 Index = 0;
+		SplitKey(Parts[i], Name, Index);
+		FUSProperty* P = O->Data ? O->FindProperty(FName(*Name)) : nullptr;
+		if (!P || Index < 0 || Index >= P->ArrayDim)
 		{
 			return FString::Printf(TEXT("(no %s in %s)"), *Parts[i], *O->Class->GetName());
 		}
+		const uint8* Value = O->Data + P->Offset + Index * P->ElementSize;
 		if (i + 1 < Parts.Num())
 		{
-			O = P->Type == EUSType::Object ? *reinterpret_cast<FUSObject**>(O->Data + P->Offset) : nullptr;
+			O = P->Type == EUSType::Object ? *reinterpret_cast<FUSObject* const*>(Value) : nullptr;
 			continue;
 		}
 		Out.Reset();
-		P->ExportText(Out, O->Data + P->Offset, true);
+		P->ExportText(Out, Value, true);
 	}
 	return Out;
 }
@@ -6294,6 +6085,8 @@ bool FUE2NetScriptHUD::HasClientAttachment(int32, const FString&) const { return
 bool FUE2NetScriptHUD::ShowsShots(int32) const { return false; }
 bool FUE2NetScriptHUD::RunsClass(const FUSClass*) const { return false; }
 bool FUE2NetScriptHUD::DrawsClass(const FUSClass*) const { return false; }
+bool FUE2NetScriptHUD::RunsEffect(const FUE2NetActor&) const { return false; }
+const TMap<FName, FQuat>* FUE2NetScriptHUD::GetTurns(const AActor&) const { return nullptr; }
 bool FUE2NetScriptHUD::IsFlown(const FUE2NetActor&) const { return false; }
 bool FUE2NetScriptHUD::DrawsPickup(const FUE2NetActor&) const { return false; }
 bool FUE2NetScriptHUD::RunProjectile(const AActor&, const UArenaScriptEffects::FActor&, UArenaScriptEffects::EHappens, const FVector&, const AActor*, UArenaScriptEffects::FAfter&) { return false; }
@@ -6309,14 +6102,25 @@ int32 FUE2NetScriptHUD::GetVehicleGun(int32) const { return 0; }
 bool FUE2NetScriptHUD::GetFireStart(int32, FVector&) const { return false; }
 bool FUE2NetScriptHUD::GetOwnBeam(int32, FVector&, FVector&, bool&) const { return false; }
 bool FUE2NetScriptHUD::GetSeatView(int32, FRotator&, USceneComponent*, FSeatView&) { return false; }
-bool FUE2NetScriptHUD::GetWatchedView(int32, const FRotator&, FVector&) { return false; }
-bool FUE2NetScriptHUD::GetPlaceOf(const FUE2ObjectRef&, FVector&, FRotator&, float&) { return false; }
+bool FUE2NetScriptHUD::GetWatchedView(int32, FRotator&, bool, FSeatView&) { return false; }
+void FUE2NetScriptHUD::StopWatching() {}
+void FUE2NetScriptHUD::KeepWatching(int32) {}
+bool FUE2NetScriptHUD::KeepsWatching(int32) const { return false; }
+bool FUE2NetScriptHUD::GetLostView(const FRotator&, FVector&) { return false; }
+bool FUE2NetScriptHUD::GetLostLook(FRotator&) { return false; }
+bool FUE2NetScriptHUD::GetPlaceOf(const FUE2ObjectRef&, FVector&, FRotator&, double&, FString&) { return false; }
 void FUE2NetScriptHUD::LeaveSeat() {}
 bool FUE2NetScriptHUD::PressSeatKey(int32, ESeatKey, int32) { return false; }
 bool FUE2NetScriptHUD::GetSeatStatus(int32, FSeatStatus&) const { return false; }
 void FUE2NetScriptHUD::DrawSeat(int32, AHUD*, UCanvas*) {}
 bool FUE2NetScriptHUD::DrawSeatCrosshair(int32, AHUD*, UCanvas*) { return false; }
-bool FUE2NetScriptHUD::DoesSeatTurnItself(int32) const { return false; }
+void FUE2NetScriptHUD::OwnWeaponHums(const ArenaSounds::FHum&) {}
+bool FUE2NetScriptHUD::GetSeatPlace(int32, FVector&) const { return false; }
+bool FUE2NetScriptHUD::DoesSeatFly(int32) const { return false; }
+bool FUE2NetScriptHUD::FlySeat(int32, const FStick&, FSeatMove&) { return false; }
+double FUE2NetScriptHUD::PutSeat(int32, const FVector&, const FVector&, TConstArrayView<FSeatMove>, const FIntVector*) { return 0.0; }
+void FUE2NetScriptHUD::TakeFighter(int32) {}
+bool FUE2NetScriptHUD::GetFlight(int32, FVector&, FVector&, FRotator&) const { return false; }
 FUE2NetScriptHUD::EPutDown FUE2NetScriptHUD::ScriptPutDown(int32, int32, float&) { return EPutDown::Ours; }
 bool FUE2NetScriptHUD::IsScriptPuttingDown(int32, float*) const { return false; }
 bool FUE2NetScriptHUD::CanScriptPutDown(int32) const { return true; }

@@ -43,6 +43,7 @@ public:
 
 	// ---- spawning ----
 	virtual bool CanRespawn(AController* Controller) const override;
+	virtual bool ForcesRespawn() const override { return true; } // (MaxLives > 0)
 	virtual void OnPawnSpawned(AArenaCharacter* Character) override;
 	virtual void ModifyDefaultInventory(AController* Controller, TArray<TSubclassOf<AArenaWeapon>>& Weapons) const override;
 	virtual bool AllowPickup(EArenaPickupType Type, TSubclassOf<AArenaWeapon> WeaponClass) const override;
@@ -73,8 +74,6 @@ protected:
 	static AArenaPlayerState* PickLeader(const TArray<AArenaPlayerState*>& Players);
 	void UpdateCamping(float Now);
 	void SetExposed(AArenaCharacter* Character, AArenaPlayerState* PS, bool bExposed);
-	void UpdateSpectators(float Now);
-	AArenaCharacter* FindNextAlive(const AArenaCharacter* After) const;
 
 	struct FCampState
 	{
@@ -86,8 +85,6 @@ protected:
 		TWeakObjectPtr<AArenaLMS_Beacon> Beacon;
 	};
 	TMap<TWeakObjectPtr<AArenaCharacter>, FCampState> CampStates;
-	/** When each eliminated human was knocked out (spectator camera switch delay). */
-	TMap<TWeakObjectPtr<AController>, float> EliminatedAt;
 
 	bool bAllowAllPickups = false;
 	float CampTime = 30.f;

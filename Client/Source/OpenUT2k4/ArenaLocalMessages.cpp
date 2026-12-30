@@ -174,6 +174,11 @@ namespace ArenaLocalMessagesLocal
 	const FDamageTypeMap SpecialDamageTypes[] = {
 		{ TEXT("Telefragged"), TEXT("Engine"), TEXT("DamTypeTelefragged") },
 		{ TEXT("Gibbed"),      TEXT("Engine"), TEXT("Gibbed") },
+		{ TEXT("Fell"),        TEXT("Engine"), TEXT("fell") },
+		{ TEXT("the void"),    TEXT("Engine"), TEXT("fell") },
+		{ TEXT("Drowned"),     TEXT("GamePlay"), TEXT("Drowned") },
+		{ TEXT("Crushed"),     TEXT("Engine"), TEXT("Crushed") },
+		{ TEXT("Suicide"),     TEXT("Engine"), TEXT("Suicided") },
 	};
 
 	/**
@@ -266,6 +271,12 @@ const ArenaLocalMessages::FStyle& ArenaLocalMessages::GetStyle(EArenaLocalMessag
 	return ArenaLocalMessagesLocal::Styles[FMath::Clamp(int32(Kind), 0, int32(EArenaLocalMessage::Death))];
 }
 
+EArenaLocalMessage ArenaLocalMessages::FindKind(const FString& Class)
+{
+	const int32 Found = MakeArrayView(ArenaLocalMessagesLocal::Styles).IndexOfByPredicate([&Class](const FStyle& Style) { return Class.Equals(Style.SourceClass, ESearchCase::IgnoreCase); });
+	return Found > 0 ? EArenaLocalMessage(Found) : EArenaLocalMessage::None;
+}
+
 int32 ArenaLocalMessages::GetFontSize(EArenaLocalMessage Kind, int32 Switch, bool bLocalIsName1, bool bHasName2)
 {
 	switch (Kind)
@@ -347,6 +358,11 @@ FString ArenaLocalMessages::GetString(EArenaLocalMessage Kind, int32 Switch, con
 				return Loc(TEXT("UnrealGame"), TEXT("KillingSpreeMessage"), Indexed(TEXT("SelfSpreeNote"), Level), FallbackSelfSpree(Level));
 			}
 			return Name1.IsEmpty() ? FString() : At(Name1, Loc(TEXT("UnrealGame"), TEXT("KillingSpreeMessage"), Indexed(TEXT("SpreeNote"), Level), FallbackSpree(Level)));
+		}
+		if (Name1.IsEmpty())
+		{
+			// ended by himself
+			return At(Name2, Loc(TEXT("UnrealGame"), TEXT("KillingSpreeMessage"), TEXT("EndSelfSpree"), TEXT("ended their own streak")));
 		}
 		// ended by someone: owner $ EndSpreeNote @ killer @ EndSpreeNoteTrailer
 		if (!HasLocalization(TEXT("UnrealGame")))

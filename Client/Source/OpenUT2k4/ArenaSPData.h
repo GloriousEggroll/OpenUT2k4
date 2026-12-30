@@ -163,6 +163,8 @@ namespace ArenaSP
 	OPENUT2K4_API const FTeamRoster* FindTeam(const FString& Class);
 	OPENUT2K4_API const FRosterGroup* FindGroup(const FString& Class);
 	OPENUT2K4_API const FPlayerRecord* FindPlayer(const FString& Name);
+	/** The first one with that mesh ("SkeletalMeshes/HumanMaleA/EgyptMaleB") and body skin ("EgyptMaleBBodyA"), else with that mesh. */
+	OPENUT2K4_API const FPlayerRecord* FindPlayerByLook(const FString& Mesh, const FString& BodySkin);
 
 	/** Our game mode id for a UE2 game class ("xGame.xCTFGame" -> "CTF"), empty when we have none. */
 	OPENUT2K4_API FString GameTypeToMode(const FString& GameType);
@@ -190,6 +192,10 @@ namespace ArenaSP
 	OPENUT2K4_API FString SymbolTexture(const FString& Symbol);
 	/** A class default of a stock class as text (objects as path names), e.g. ("GUI2K4.UT2K4SP_Message", "sounds", 3). */
 	OPENUT2K4_API FString GetStockValue(const FString& Class, const TCHAR* Prop, int32 Index = 0);
+	/** Changes a number among them, and saves it as a setting of that class (default.X = ...; StaticSaveConfig()). */
+	OPENUT2K4_API void KeepStockNumber(const FString& Class, const TCHAR* Prop, float Value);
+	/** A class of UT2004's packages is that one or comes from it ("XWeapons.DamTypeFlakShell" from "XWeapons.DamTypeFlakChunk"). */
+	OPENUT2K4_API bool IsKindOf(const FString& Class, const TCHAR* Super);
 	/** The text of a Color ("(R=255,G=128)"). */
 	OPENUT2K4_API FColor ToColor(const FString& StructText);
 	/** A dynamic array class default of a stock class, one text per element (structs as "(Key=Value,...)"). */

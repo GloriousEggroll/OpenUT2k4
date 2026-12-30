@@ -385,31 +385,20 @@ public:
 		static const FName FilmKind(TEXT("SceneManager"));
 		TimeSeconds += DeltaSeconds;
 		P.TimeSeconds.Set<float>(Level, TimeSeconds);
-		for (FUSObject* O : TArray<FUSObject*>(Actors))
+		USActors::FRound Round;
+		while (Round.Run(Actors, [&](FUSObject* O)
 		{
-			if (O->IsPendingKill())
-			{
-				continue;
-			}
-			if (float* Life = P.LifeSpan.Ptr<float>(O); Life && *Life > 0.f)
-			{
-				*Life = FMath::Max(*Life - DeltaSeconds, 0.f);
-				if (*Life <= 0.f)
-				{
-					USActors::CallEvent(O, TEXT("Expired"));
-					DestroyActor(O);
-					continue;
-				}
-			}
 			USActors::Tick(O, DeltaSeconds);
 			if (O->IsA(FilmKind))
 			{
 				TickFilm(*O, DeltaSeconds); // (in its turn: what starts after it hears its events in the same frame)
 			}
-			if (!O->IsPendingKill())
+			if (!O->IsPendingKill() && USActors::Age(O, DeltaSeconds))
 			{
 				UE2NetScriptMovement::Move(O, DeltaSeconds, World.Get(), Level);
 			}
+		}))
+		{
 		}
 		Show();
 		for (const FUE2NetScriptVisuals::FAnimStep& Step : Visuals.TakeAnimSteps())
@@ -490,7 +479,7 @@ public:
 		return true;
 	}
 	virtual void LinkController(FUSObject* Controller, bool bAdd) override { USProps().LinkController(Level, Controller, bAdd); }
-	virtual bool HearsAllUpClose() const override { return true; }
+	virtual bool HearsUpClose(const FUSObject& Actor, bool bAttenuate) const override { return true; }
 	virtual bool IsInterpolating(const FUSObject* Mover) const override { return Read<uint32>(Mover, TEXT("bInterpolating")) != 0; }
 	virtual bool RunConsoleCommand(FUSObject* From, const FString& Command, FString& Out) override
 	{
@@ -577,6 +566,7 @@ public:
 		USActors::CallEvent(Actor, TEXT("EndState"));
 		USActors::CallEvent(Actor, TEXT("Destroyed"));
 		P.NotifyOwner(Actor, TEXT("LostChild"));
+		USActors::SetBase(Actor, nullptr);
 		P.bDeleteMe.Set<uint32>(Actor, 1u);
 		Visuals.Forget(Actor);
 		Actors.Remove(Actor);

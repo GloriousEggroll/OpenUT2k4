@@ -242,7 +242,7 @@ namespace UE2NetModWeaponsLocal
 		const FUSRotator Pivot = Value<FUSRotator>(M, TEXT("PlayerViewPivot"));
 		const float DrawScale = DrawScaleOf(M);
 		const float DisplayFOV = Value<float>(M, TEXT("DisplayFOV"), 60.f);
-		if (!Same(Offset, Value<FUSVector>(S, TEXT("PlayerViewOffset"))) || !Same(Small, Value<FUSVector>(S, TEXT("SmallViewOffset")))
+		if (W->Art.FirstPersonMesh != Base->FirstPersonMesh || !Same(Offset, Value<FUSVector>(S, TEXT("PlayerViewOffset"))) || !Same(Small, Value<FUSVector>(S, TEXT("SmallViewOffset")))
 			|| !Same(Pivot, Value<FUSRotator>(S, TEXT("PlayerViewPivot"))) || DrawScale != DrawScaleOf(S)
 			|| DisplayFOV != Value<float>(S, TEXT("DisplayFOV"), 60.f) || Value<float>(M, TEXT("BobDamping"), 0.96f) != Value<float>(S, TEXT("BobDamping"), 0.96f)
 			|| Value<float>(M, TEXT("CenteredOffsetY")) != Value<float>(S, TEXT("CenteredOffsetY"))
@@ -257,7 +257,8 @@ namespace UE2NetModWeaponsLocal
 			W->View.CenteredRoll = Value<int32>(M, TEXT("CenteredRoll"));
 			W->View.DisplayFOV = DisplayFOV > 1.f ? DisplayFOV : 60.f;
 			W->View.BobDamping = Value<float>(M, TEXT("BobDamping"), 0.96f);
-			W->Art.SetViewFromSource(Offset.ToFVector(), FIntVector(Pivot.Pitch, Pivot.Yaw, Pivot.Roll), DrawScale, W->View.DisplayFOV);
+			W->Art.SetViewFromSource(Offset.ToFVector(), FIntVector(Pivot.Pitch, Pivot.Yaw, Pivot.Roll), DrawScale, W->View.DisplayFOV,
+				W->Art.FirstPersonMesh ? ArenaArt::Load<USkeletalMesh>(W->Art.FirstPersonMesh) : nullptr);
 			Note(TEXT("view placement"));
 		}
 
@@ -483,9 +484,9 @@ UStaticMesh* UE2NetModWeapons::FindPickupMesh(const FString& UE2Class)
 	return Result;
 }
 
-bool UE2NetModWeapons::ReadPickupItem(const FString& UE2Class, FArenaPickupItem& Item)
+bool UE2NetModWeapons::ReadPickupItem(const FString& UE2Class, FArenaPickupItem& Item, bool bStock)
 {
-	const FDefaults D = UE2Class.Contains(TEXT(".")) && !IsStockPackage(PackageOf(UE2Class)) ? Defaults(UE2Class) : FDefaults();
+	const FDefaults D = UE2Class.Contains(TEXT(".")) && (bStock || !IsStockPackage(PackageOf(UE2Class))) ? Defaults(UE2Class) : FDefaults();
 	const FString Mesh = ObjPath(D, TEXT("StaticMesh"));
 	if (Mesh.IsEmpty())
 	{
@@ -546,8 +547,7 @@ TArray<UMaterialInterface*> UE2NetModWeapons::LoadSkins(const TArray<FString>& S
 			UE2NetModContent::EnsureConverted(S, FString());
 		}
 		// (a material the content does not have would be a plain white one: none, the mesh keeps its own)
-		const bool bKnown = !S.IsEmpty() && (!ArenaRuntimeContent::FindCacheFileByObjectPath(TEXT("materials"), S, TEXT(".json")).IsEmpty()
-			|| !ArenaRuntimeContent::FindCacheFileByObjectPath(TEXT("textures"), S, TEXT(".json")).IsEmpty());
+		const bool bKnown = ArenaRuntimeContent::HasMaterial(S);
 		if (!S.IsEmpty() && !bKnown)
 		{
 			static TSet<FString> Logged;

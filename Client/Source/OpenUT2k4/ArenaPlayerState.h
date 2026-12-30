@@ -33,9 +33,26 @@ public:
 	/** The player's character (a .upl DefaultName, UT2004's ?Character= login option); empty = a model from the pool. */
 	UPROPERTY(Replicated, BlueprintReadOnly) FString CharacterName;
 
-	/** Multi kill tracking */
+	/** UT2004's TeamID: the place in the team, from which the call sign follows (0: ALPHA). People start to look for a free one at 0, bots at 1. */
+	int32 TeamSlot = 0;
+	void SetTeam(int32 InTeam);
+
+	/** The record of who counts as a player (Controller.bIsPlayer). An Invasion's monster doesn't: its record only gives it a name. */
+	static AArenaPlayerState* OfPlayer(const AController* Controller);
+
+	/** UnrealPlayer.MultiKillLevel + 1: kills of enemies less than four seconds apart (people only, as there). */
 	float LastKillTime = -100.f;
 	int32 MultiKillCount = 0;
+	/** xPlayerReplicationInfo's headcount, flakcount, combocount and ranovercount: the announcer praises the 15th (10th). */
+	int32 HeadShots = 0;
+	int32 FlakKills = 0;
+	int32 ComboKills = 0;
+	int32 RunOver = 0;
+	/** (ASPlayerReplicationInfo.DestroyedVehicles, DisabledFinalObjective) Important vehicles destroyed, rounds of Assault won by the last objective: the trophies of its scoreboard. */
+	int32 VehiclesDestroyed = 0;
+	int32 LastObjectives = 0;
+	/** The adrenaline of one who is dead: it is the player's, not the figure's (Controller.Adrenaline). */
+	float KeptAdrenaline = 0.f;
 
 	void AddScore(float Delta) { SetScore(GetScore() + Delta); }
 

@@ -1,10 +1,13 @@
 #include "ArenaCharacterMovement.h"
 #include "ArenaCharacter.h"
+#include "ArenaDamage.h"
+#include "ArenaGameMode.h"
 #include "ArenaTypes.h"
 #include "ArenaUE2World.h"
 #include "ArenaWorldZones.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "Engine/OverlapResult.h"
 #include "Engine/StaticMesh.h"
 #include "Misc/CommandLine.h"
 #include "EngineUtils.h"
@@ -72,12 +75,17 @@ void UArenaCharacterMovement::UpdateBaseVelocity(float DeltaTime)
 void UArenaCharacterMovement::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
 	UpdateBaseVelocity(DeltaTime);
+	if (MaxMoveTime > 0.f)
+	{
+		DeltaTime = FMath::Min(DeltaTime, MaxMoveTime);
+	}
 	if (AArenaCharacter* Char = Cast<AArenaCharacter>(CharacterOwner))
 	{
 		Char->PreMovementUpdate(DeltaTime);
 	}
 	ApplyVolumePreMove(DeltaTime);
 	UpdateTerrainCollision();
+	UpdateVehicleCollision();
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 	ApplyZoneVelocity(DeltaTime);
 }
@@ -176,6 +184,7 @@ void UArenaCharacterMovement::SimulateNetStep(float DeltaTime, const FVector& In
 	}
 	ApplyVolumePreMove(DeltaTime);
 	UpdateTerrainCollision();
+	UpdateVehicleCollision();
 	// UCharacterMovementComponent::TickComponent for a locally controlled pawn: the input vector to an acceleration,
 	// then PerformMovement
 	ConsumeInputVector();
@@ -327,6 +336,39 @@ void UArenaCharacterMovement::UpdateTerrainCollision()
 	IgnoredTerrain = MoveTemp(Below);
 }
 
+void UArenaCharacterMovement::UpdateVehicleCollision()
+{
+	UPrimitiveComponent* const Me = UpdatedPrimitive;
+	const UWorld* const World = GetWorld();
+	if (!Me || !World || !ArenaUE2World::IsUE2NetWorld(World) || !Me->IsQueryCollisionEnabled())
+	{
+		return;
+	}
+	TArray<TWeakObjectPtr<UPrimitiveComponent>> Over;
+	TArray<FOverlapResult> Found;
+	World->OverlapMultiByObjectType(Found, Me->GetComponentLocation(), Me->GetComponentQuat(), FCollisionObjectQueryParams(ECC_WorldDynamic), Me->GetCollisionShape(-1.f),
+		FCollisionQueryParams(SCENE_QUERY_STAT(ArenaVehicleOver), false, CharacterOwner));
+	for (const FOverlapResult& Its : Found)
+	{
+		if (UPrimitiveComponent* const Part = Its.GetComponent(); Part && Part->ComponentHasTag(ARENA_SHOT_BLOCKER_TAG) && Part->GetCollisionResponseToChannel(ECC_Pawn) == ECR_Block)
+		{
+			Over.AddUnique(Part);
+		}
+	}
+	for (const TWeakObjectPtr<UPrimitiveComponent>& Old : IgnoredVehicles)
+	{
+		if (UPrimitiveComponent* const Part = Old.Get(); Part && !Over.Contains(Old))
+		{
+			Me->IgnoreComponentWhenMoving(Part, false);
+		}
+	}
+	for (const TWeakObjectPtr<UPrimitiveComponent>& New : Over)
+	{
+		Me->IgnoreComponentWhenMoving(New.Get(), true);
+	}
+	IgnoredVehicles = MoveTemp(Over);
+}
+
 void UArenaCharacterMovement::ApplyVolumePreMove(float DeltaTime)
 {
 	const AArenaPhysicsVolume* V = Cast<AArenaPhysicsVolume>(GetPhysicsVolume());
@@ -406,7 +448,35 @@ void UArenaCharacterMovement::ProcessLanded(const FHitResult& Hit, float remaini
 		Velocity = FVector::VectorPlaneProject(Velocity, Hit.ImpactNormal) + V->ZoneVelocity;
 		return;
 	}
+	LandingVelocity = Velocity;
 	Super::ProcessLanded(Hit, remainingTime, Iterations);
+	LandingVelocity = FVector::ZeroVector;
+}
+
+void UArenaCharacterMovement::JumpOff(AActor* MovementBaseActor)
+{
+	AArenaCharacter* const Its = Cast<AArenaCharacter>(CharacterOwner);
+	AArenaCharacter* const Under = Cast<AArenaCharacter>(MovementBaseActor);
+	if (!Its || !Under || bPerformingJumpOff)
+	{
+		Super::JumpOff(MovementBaseActor);
+		return;
+	}
+	bPerformingJumpOff = true;
+	constexpr double Unit = ArenaUE2World::Scale;
+	if (GetWorld()->GetAuthGameMode<AArenaGameMode>() && !ArenaUE2World::IsUE2NetWorld(GetWorld()))
+	{
+		FArenaHitInfo Info;
+		Info.WeaponName = TEXT("Crushed");
+		Info.HitLocation = Its->GetPlace();
+		Info.Momentum = LandingVelocity * (0.5 / 100.0);
+		const double Damage = (1.0 - LandingVelocity.Z / Unit / 400.0) * Its->GetUE2Mass() / FMath::Max(1.f, Under->GetUE2Mass());
+		ArenaDamage::ApplyDamage(Under, float(FMath::TruncToInt32(Damage)), Its->GetController(), Its, Info);
+	}
+	Velocity += FMath::VRand() * (100.0 * Unit + Its->GetHalfWidth());
+	Velocity.Z = 200.0 * Unit + Its->GetHalfHeight();
+	SetMovementMode(MOVE_Falling);
+	bPerformingJumpOff = false;
 }
 
 bool UArenaCharacterMovement::HasBoxCollision() const
@@ -463,7 +533,7 @@ float UArenaCharacterMovement::GetMaxSpeed() const
 		{
 			return MaxWalkSpeed * ArenaTuning::CrouchedPct;
 		}
-		return bUE2Walking ? MaxWalkSpeed * ArenaTuning::WalkingPct : MaxWalkSpeed;
+		return bUE2Walking ? MaxWalkSpeed * WalkingPct : MaxWalkSpeed;
 	case MOVE_Falling:
 		// xPawn AirSpeed == GroundSpeed
 		return MaxWalkSpeed;
@@ -568,6 +638,15 @@ float UArenaCharacterMovement::GetUE2GroundFriction() const
 
 void UArenaCharacterMovement::CalcVelocity(float DeltaTime, float Friction, bool bFluid, float BrakingDeceleration)
 {
+	if (bUE2Flying && IsFlying() && HasValidData() && DeltaTime >= MIN_TICK_TIME)
+	{
+		// UE2 calcVelocity as physFlying calls it: half of the volume's FluidFriction (0.3) turns it into its way and holds it back.
+		// Measured: a manta is at 400 units/s after 0.53 s (AccelRate 800), a gasbag without thrust loses 0.30 of its speed in a second.
+		const float Drag = FMath::Min(DeltaTime * 0.15f, 1.f);
+		Velocity -= (Velocity - Acceleration.GetSafeNormal() * Velocity.Size()) * Drag;
+		Velocity = (Velocity * (1.f - Drag) + Acceleration * DeltaTime).GetClampedToMaxSize(GetMaxSpeed());
+		return;
+	}
 	const bool bWalkingMode = IsMovingOnGround();
 	if (!HasValidData() || HasAnimRootMotion() || DeltaTime < MIN_TICK_TIME || bHasRequestedVelocity || bForceMaxAccel
 		|| !(bWalkingMode || IsFalling() || IsSwimming())
@@ -707,6 +786,10 @@ bool UArenaCharacterMovement::CanWalkOffLedges() const
 
 void UArenaCharacterMovement::PhysicsVolumeChanged(APhysicsVolume* NewVolume)
 {
+	if (const AArenaCharacter* const Pawn = Cast<AArenaCharacter>(CharacterOwner); Pawn && Pawn->IsRemote())
+	{
+		return; // (whether it swims comes from elsewhere: FUE2NetSimulatedPawn)
+	}
 	if (!HasValidData() || (NewVolume && NewVolume->bWaterVolume) || !IsSwimming())
 	{
 		Super::PhysicsVolumeChanged(NewVolume);

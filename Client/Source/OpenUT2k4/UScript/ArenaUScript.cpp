@@ -71,7 +71,7 @@ namespace
 	 */
 	const TCHAR* const GEntryPoints[] = {
 		TEXT("Spawned"), TEXT("PreBeginPlay"), TEXT("BeginPlay"), TEXT("PostBeginPlay"), TEXT("SetInitialState"), TEXT("PostNetBeginPlay"),
-		TEXT("Destroyed"), TEXT("Timer"), TEXT("Tick"), TEXT("Expired"), TEXT("BeginState"), TEXT("EndState"), TEXT("Created"),
+		TEXT("Destroyed"), TEXT("Timer"), TEXT("Tick"), TEXT("BeginState"), TEXT("EndState"), TEXT("Created"),
 		TEXT("Trigger"), TEXT("UnTrigger"), TEXT("Touch"), TEXT("UnTouch"), TEXT("TakeDamage"),
 		TEXT("AddMutator"), TEXT("CheckRelevance"), TEXT("AlwaysKeep"), TEXT("IsRelevant"), TEXT("CheckReplacement"),
 		TEXT("GetInventoryClassOverride"), TEXT("GetDefaultWeapon"), TEXT("ModifyPlayer"), TEXT("ScoreKill"),

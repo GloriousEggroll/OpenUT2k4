@@ -10,6 +10,7 @@
 #include "Engine/GameViewportClient.h"
 #include "Engine/LocalPlayer.h"
 #include "Engine/Texture2D.h"
+#include "Engine/OverlapResult.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/PlayerController.h"
@@ -289,12 +290,22 @@ void UArenaCoronaSubsystem::Tick(float DeltaTime)
 		const double Zoom = 4.0 / 3.0 / View.ProjectionMatrix.M[1][1];
 		const double Now = World->GetTimeSeconds();
 		FCollisionQueryParams Params(SCENE_QUERY_STAT(ArenaCorona), true);
-		// (the own body does not hide what one sees with its eyes)
+		// (the own body does not hide what one sees with its eyes, nor does the vehicle one looks out of; seen from behind, they do)
 		for (const AActor* Own : { PC->GetViewTarget(), static_cast<AActor*>(PC->GetPawn()) })
 		{
 			if (Own && FVector::DistSquared(Own->GetActorLocation(), Eye) < FMath::Square(150.0))
 			{
 				Params.AddIgnoredActor(Own);
+			}
+		}
+		TArray<FOverlapResult> Around;
+		World->OverlapMultiByChannel(Around, Eye, FQuat::Identity, ECC_Weapon, FCollisionShape::MakeSphere(0.1f), Params);
+		for (const FOverlapResult& Body : Around)
+		{
+			const UPrimitiveComponent* const Part = Body.GetComponent();
+			if (Part && Part->GetOwner() && Part->GetCollisionObjectType() != ECC_WorldStatic)
+			{
+				Params.AddIgnoredActor(Part->GetOwner());
 			}
 		}
 		TArray<FVector4, TInlineAllocator<128>> Items; // (middle, radius)
@@ -356,7 +367,8 @@ void UArenaCoronaSubsystem::Tick(float DeltaTime)
 			{
 				continue;
 			}
-			const FVector2D Half = FVector2D(FMath::Clamp(Distance * Zoom * C.Scale.X, C.Min, C.Max), FMath::Clamp(Distance * Zoom * C.Scale.Y, C.Min, C.Max)) * Size;
+			const double Grows = Distance * Zoom * Size;
+			const FVector2D Half(FMath::Clamp(Grows * C.Scale.X, C.Min, C.Max), FMath::Clamp(Grows * C.Scale.Y, C.Min, C.Max));
 			UArenaParticleComponent::FDrawParticle Quad;
 			Quad.Location = FVector3f(C.Location);
 			Quad.Size = FVector2f(Half);

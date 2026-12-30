@@ -1,6 +1,6 @@
 #include "ArenaPlayerSettingsTab.h"
+#include "ArenaActorView.h"
 #include "ArenaArt.h"
-#include "ArenaBakedLight.h"
 #include "ArenaContent.h"
 #include "ArenaGUI2K4Pages.h"
 #include "ArenaHUD.h"
@@ -11,17 +11,14 @@
 #include "OpenUT2k4.h"
 #include "Animation/AnimSequence.h"
 #include "Animation/SkeletalMeshActor.h"
-#include "CanvasItem.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/Canvas.h"
 #include "Engine/SceneCapture2D.h"
 #include "Engine/SkeletalMesh.h"
-#include "Engine/TextureRenderTarget2D.h"
 #include "Engine/World.h"
 #include "Engine/PointLight.h"
 #include "Components/PointLightComponent.h"
-#include "Kismet/KismetRenderingLibrary.h"
 #include "Kismet/GameplayStatics.h"
 #include "Engine/Engine.h"
 #include "Sound/SoundBase.h"
@@ -180,82 +177,28 @@ namespace ArenaPlayerSettingsTabLocal
 	/** The 3D view (SpinnyWeap): a skeletal mesh actor far below the menu scene and a scene capture of only it. */
 	struct FPreview
 	{
-		TWeakObjectPtr<UWorld> World;
 		TWeakObjectPtr<ASkeletalMeshActor> Actor;
-		TWeakObjectPtr<ASceneCapture2D> Capture;
-		TStrongObjectPtr<UTextureRenderTarget2D> Target;
-		/** The capture's alpha (1 = background) as a grey mask, for the two pass draw over the page */
-		TStrongObjectPtr<UTextureRenderTarget2D> Mask;
-		TArray<TWeakObjectPtr<APointLight>> Lights;
+		FArenaActorView View;
+		/** how far away the camera stands */
+		float Distance = 330.f;
 		FString Character;
 		int32 SkinMode = -1;
 		float Yaw = 0.f;
 		float LastMouseX = -1.f;
 		bool bValid = false;
 
-		static FVector Origin() { return FVector(0.f, 0.f, -200000.f); }
-
 		void Ensure(UWorld* InWorld)
 		{
-			if (World.Get() == InWorld && Actor.IsValid() && Capture.IsValid() && Target.IsValid())
+			if (Actor.IsValid() && Actor->GetWorld() == InWorld)
 			{
 				return;
 			}
-			World = InWorld;
 			Character.Reset();
-			if (!InWorld)
-			{
-				return;
-			}
-			FActorSpawnParameters P;
-			P.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-			P.ObjectFlags |= RF_Transient;
-			Actor = InWorld->SpawnActor<ASkeletalMeshActor>(ASkeletalMeshActor::StaticClass(), Origin(), FRotator::ZeroRotator, P);
-			bool bLights = true;
+			bValid = false;
+			Actor = Cast<ASkeletalMeshActor>(FArenaActorView::Spawn(InWorld, ASkeletalMeshActor::StaticClass()));
 			if (Actor.IsValid())
 			{
-				// (not one of the actors of a level with baked light)
-				Actor->Tags.Add(UArenaBakedLightSubsystem::OverlayTag);
-				bLights = !UArenaBakedLightSubsystem::ShowPreview(*Actor->GetSkeletalMeshComponent());
-			}
-			Capture = InWorld->SpawnActor<ASceneCapture2D>(ASceneCapture2D::StaticClass(), Origin() + FVector(330.f, 0.f, 0.f), FRotator(0.f, 180.f, 0.f), P);
-			Target.Reset(NewObject<UTextureRenderTarget2D>());
-			Target->RenderTargetFormat = RTF_RGBA16f;
-			Target->ClearColor = FLinearColor(0.f, 0.f, 0.f, 1.f);
-			Target->InitAutoFormat(512, 768);
-			Mask.Reset(NewObject<UTextureRenderTarget2D>());
-			Mask->RenderTargetFormat = RTF_RGBA8;
-			Mask->ClearColor = FLinearColor::White;
-			Mask->InitAutoFormat(512, 768);
-			// where the materials need light: a key light from the front above, a dimmer fill from the side, one from behind
-			struct FL { FVector At; float Intensity; };
-			for (const FL& L : { FL{ FVector(300.f, 120.f, 160.f), 12000.f }, FL{ FVector(200.f, -260.f, 20.f), 4800.f }, FL{ FVector(-250.f, 0.f, 120.f), 4000.f } })
-			{
-				if (APointLight* Light = !bLights ? nullptr : InWorld->SpawnActor<APointLight>(APointLight::StaticClass(), Origin() + L.At, FRotator::ZeroRotator, P))
-				{
-					UPointLightComponent* LC = Light->PointLightComponent;
-					LC->SetMobility(EComponentMobility::Movable);
-					LC->SetIntensityUnits(ELightUnits::Unitless);
-					LC->SetIntensity(L.Intensity);
-					LC->SetAttenuationRadius(900.f);
-					LC->SetCastShadows(false);
-					Lights.Add(Light);
-				}
-			}
-			if (Capture.IsValid() && Actor.IsValid())
-			{
-				USceneCaptureComponent2D* C = Capture->GetCaptureComponent2D();
-				C->TextureTarget = Target.Get();
-				// only the model, lit, with its coverage in alpha (drawn over the page by Draw)
-				C->CaptureSource = ESceneCaptureSource::SCS_SceneColorHDR;
-				C->ShowFlags.SetPostProcessing(false);
-				C->ShowFlags.SetAtmosphere(false);
-				C->ShowFlags.SetFog(false);
-				C->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
-				C->ShowOnlyActors.Add(Actor.Get());
-				C->FOVAngle = 40.f;
-				C->bCaptureEveryFrame = true;
-				C->bAlwaysPersistRenderingState = true;
+				View.Light(*Actor->GetSkeletalMeshComponent());
 			}
 		}
 
@@ -320,53 +263,22 @@ namespace ArenaPlayerSettingsTabLocal
 			ArenaArt::ApplyFaceSkin(Comp, R->FaceSkin, SkinMode == 1 ? 0 : (SkinMode == 2 ? 1 : -1));
 			// stand the model in the middle of the view (its bounds), facing the camera
 			const FBoxSphereBounds B = Mesh->GetBounds();
-			Actor->SetActorLocation(Origin() - FVector(0.f, 0.f, B.Origin.Z));
-			if (Capture.IsValid())
-			{
-				const float Dist = FMath::Max(150.f, B.BoxExtent.Z * 2.8f);
-				Capture->SetActorLocation(Origin() + FVector(Dist, 0.f, 0.f));
-			}
+			Actor->SetActorLocation(FArenaActorView::Stage() - FVector(0.f, 0.f, B.Origin.Z));
+			Distance = FMath::Max(150.f, B.BoxExtent.Z * 2.8f);
 			bValid = true;
 		}
 
 		void Draw(FGUI& G, const FRect& R)
 		{
-			if (!bValid || !Target.IsValid() || !Actor.IsValid() || !G.GetCanvas())
+			if (!bValid || !Actor.IsValid())
 			{
 				return;
 			}
 			Actor->SetActorRotation(FRotator(0.f, Yaw, 0.f));
-			// the render target keeps its 2:3 aspect inside R
-			const float Aspect = 512.f / 768.f;
-			float W = R.W, H = R.W / Aspect;
-			if (H > R.H)
-			{
-				H = R.H;
-				W = H * Aspect;
-			}
-			const FVector2D Pos(R.X + (R.W - W) * 0.5f, R.Y + (R.H - H) * 0.5f);
-			// the capture's alpha is 1 where nothing was drawn: as a grey mask (alpha only channel view) into Mask
-			if (UWorld* W2 = World.Get())
-			{
-				UCanvas* MaskCanvas = nullptr;
-				FVector2D Size;
-				FDrawToRenderTargetContext Ctx;
-				UKismetRenderingLibrary::BeginDrawCanvasToRenderTarget(W2, Mask.Get(), MaskCanvas, Size, Ctx);
-				if (MaskCanvas)
-				{
-					FCanvasTileItem M(FVector2D::ZeroVector, Target->GetResource(), Size, FLinearColor::White);
-					M.BlendMode = ESimpleElementBlendMode(SE_BLEND_RGBA_MASK_START + (1 << 3));
-					MaskCanvas->DrawItem(M);
-				}
-				UKismetRenderingLibrary::EndDrawCanvasToRenderTarget(W2, Ctx);
-			}
-			// over the page: darken where the model is (x mask), then add the model's (premultiplied) colours
-			FCanvasTileItem Hold(Pos, Mask->GetResource(), FVector2D(W, H), FLinearColor::White);
-			Hold.BlendMode = SE_BLEND_Modulate;
-			G.GetCanvas()->DrawItem(Hold);
-			FCanvasTileItem Tile(Pos, Target->GetResource(), FVector2D(W, H), FLinearColor::White);
-			Tile.BlendMode = SE_BLEND_Additive;
-			G.GetCanvas()->DrawItem(Tile);
+			// (the largest picture of 2:3 in R)
+			const float H = FMath::Min(R.H, R.W * 1.5f), W = H / 1.5f;
+			View.Draw(G, FRect(R.X + (R.W - W) * 0.5f, R.Y + (R.H - H) * 0.5f, W, H), *Actor, FArenaActorView::Stage() + FVector(Distance, 0.f, 0.f),
+				FRotator(0.f, 180.f, 0.f), 40.f);
 		}
 	};
 
@@ -586,31 +498,20 @@ void ArenaPlayerSettingsTab::ApplyTestCommand(const FString& Name, const FString
 	else if (Name == TEXT("PlayerLight"))
 	{
 		// test: scale the preview lights (PlayerLight=<scale>) or pick the capture source (PlayerLight=src<n>)
-		FPreview& P = State().Preview;
-		if (Value.StartsWith(TEXT("src")) && P.Capture.IsValid())
+		const FArenaActorView& V = State().Preview.View;
+		if (Value.StartsWith(TEXT("src")) && V.GetCamera())
 		{
-			P.Capture->GetCaptureComponent2D()->CaptureSource = ESceneCaptureSource(FCString::Atoi(*Value + 3));
+			V.GetCamera()->GetCaptureComponent2D()->CaptureSource = ESceneCaptureSource(FCString::Atoi(*Value + 3));
 		}
 		else
 		{
-			for (const TWeakObjectPtr<APointLight>& L : P.Lights)
+			for (const TWeakObjectPtr<APointLight>& L : V.GetLights())
 			{
 				if (L.IsValid())
 				{
 					L->PointLightComponent->SetIntensity(L->PointLightComponent->Intensity * FCString::Atof(*Value));
 				}
 			}
-		}
-	}
-	else if (Name == TEXT("PlayerCapDebug"))
-	{
-		FPreview& P = State().Preview;
-		if (P.Capture.IsValid() && P.Actor.IsValid())
-		{
-			P.Capture->GetCaptureComponent2D()->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_RenderScenePrimitives;
-			UE_LOG(LogOpenUT2k4, Log, TEXT("Settings: capture at %s rot %s, actor at %s, comp %s visible %d registered %d"), *P.Capture->GetActorLocation().ToString(),
-				*P.Capture->GetActorRotation().ToString(), *P.Actor->GetActorLocation().ToString(), *P.Actor->GetSkeletalMeshComponent()->Bounds.ToString(),
-				P.Actor->GetSkeletalMeshComponent()->IsVisible(), P.Actor->GetSkeletalMeshComponent()->IsRegistered());
 		}
 	}
 	else if (Name == TEXT("PlayerVoice"))
@@ -766,7 +667,7 @@ void ArenaPlayerSettingsTab::Draw(FGUI& G, const FRect& Panel)
 	// Default FOV (our 4:3 field of view setting)
 	const FName FovId(TEXT("FOV"));
 	const int32 Dir = G.Spinner(FGUI::Id(TEXT("PlayerFOV")), Row(), L(TEXT("PlayerFOV.Caption"), TEXT("Default FOV")), U->GetSettingValueText(FovId),
-		L(TEXT("PlayerFOV.Hint"), TEXT("This value will change your field of view while playing.")), 0.7f);
+		L(TEXT("PlayerFOV.Hint"), TEXT("This value will change your field of view while playing.")), 0.5f);
 	if (Dir != 0)
 	{
 		U->ChangeSetting(FovId, Dir);

@@ -30,7 +30,8 @@ namespace ArenaNet
 	 * Text for the HUD's spectator bar while the world shows a UT2004 server's map (until the game state drives the
 	 * world): "Connected to <server> - receiving game state ...". Empty when World is not such a map.
 	 */
-	OPENUT2K4_API FString GetSpectatorBarText(const UWorld* World);
+	/** bOnlyNews: only what a HUD of UT2004's own code can't know (it says itself how to join and how to follow a player) */
+	OPENUT2K4_API FString GetSpectatorBarText(const UWorld* World, bool bOnlyNews = false);
 	/**
 	 * Detect AntiTCC in a package name or server rule so the browser can offer both player and spectator joins.
 	 * The server decides player admission after its checks.

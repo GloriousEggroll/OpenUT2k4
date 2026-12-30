@@ -31,6 +31,7 @@
 #include "Net/UE2NetModWeapons.h"
 #include "Net/UE2NetScriptWeapon.h"
 #include "UScript/ArenaUScript.h"
+#include "UScript/UScriptBridge.h"
 #include "UScript/UScriptCore.h"
 
 #if OPENUT2K4_USCRIPT_ENABLED
@@ -203,8 +204,36 @@ namespace ArenaWeaponEffectsLocal
 		// (a shield hums as long as it is up)
 		Mode.Sound = Mode.IsA(TEXT("ShieldAltFire")) ? FString() : ClassRef(ArenaSP::GetStockValue(Path, TEXT("FireSound")));
 		Mode.LinkedSound = ClassRef(ArenaSP::GetStockValue(Path, TEXT("LinkedFireSound")));
+		auto Hums = [&](const TCHAR* Sound, const TCHAR* Volume, int32 Num = 1)
+		{
+			for (int32 i = 0; i < Num; ++i)
+			{
+				Mode.Hums.Add(ClassRef(ArenaSP::GetStockValue(Path, Sound, i)));
+			}
+			Mode.HumVolume = uint8(FMath::Clamp(FCString::Atoi(*ArenaSP::GetStockValue(Path, Volume)), 0, 255));
+		};
+		if (Mode.IsA(TEXT("MinigunFire")))
+		{
+			Hums(TEXT("FiringSound"), TEXT("MinigunSoundVolume"));
+			Mode.Winding = ClassRef(ArenaSP::GetStockValue(Path, TEXT("WindingSound")));
+			Mode.WindUp = FCString::Atof(*ArenaSP::GetStockValue(Path, TEXT("WindUpTime")));
+		}
+		else if (Mode.IsA(TEXT("LinkFire")))
+		{
+			Hums(TEXT("BeamSounds"), TEXT("LinkVolume"), 4);
+		}
+		else if (Mode.IsA(TEXT("ShieldFire")))
+		{
+			Hums(TEXT("ChargingSound"), TEXT("ChargingSoundVolume"));
+		}
+		else if (Mode.IsA(TEXT("ShieldAltFire")))
+		{
+			Hums(TEXT("ChargingSound"), TEXT("ShieldSoundVolume"));
+		}
 		Mode.bCharges = Mode.IsA(TEXT("SniperFire"));
 		Mode.bOnRelease = ArenaSP::GetStockValue(Path, TEXT("bFireOnRelease")).ToBool();
+		Mode.bExclusive = !ArenaSP::GetStockValue(Path, TEXT("bModeExclusive")).Equals(TEXT("False"), ESearchCase::IgnoreCase);
+		Mode.PreFireTime = FCString::Atof(*ArenaSP::GetStockValue(Path, TEXT("PreFireTime")));
 		Mode.AmmoPerFire = FCString::Atoi(*ArenaSP::GetStockValue(Path, TEXT("AmmoPerFire")));
 		Mode.Damage = ClassRef(ArenaSP::GetStockValue(Path, TEXT("DamageType")));
 		Mode.HeadDamage = ClassRef(ArenaSP::GetStockValue(Path, TEXT("DamageTypeHeadShot")));
@@ -284,12 +313,7 @@ namespace ArenaWeaponEffectsLocal
 	/** A bone or tag of a gun under the name that scripts use; none if it has no such thing. */
 	FName FindPlace(const USkeletalMeshComponent& Gun, FName Name)
 	{
-		if (Name.IsNone() || Gun.DoesSocketExist(Name))
-		{
-			return Name;
-		}
-		const FName Imported(*Name.ToString().Replace(TEXT(" "), TEXT("-")));
-		return Gun.DoesSocketExist(Imported) ? Imported : FName();
+		return ArenaRuntimeSkeletal::FindBone(Gun, Name);
 	}
 
 	const TCHAR* LinkFlashSkin(int32 Links)
@@ -363,6 +387,10 @@ const ArenaWeaponEffects::FHeldRules* ArenaWeaponEffects::FindHeldRules(const FS
 		// (these ask for the first mode; that of the shock rifle, which many mods extend, too)
 		Rules.bLit[1] = Rules.bLit[0] && !Rules.IsA(TEXT("ShockAttachment")) && !Rules.IsA(TEXT("ClassicSniperAttachment"));
 		Rules.bOwnCode = HasOwnCode(*Class, TEXT("ThirdPersonEffects"));
+		const FUSObject* Its = Class->GetDefaultObject();
+		Rules.bHeavy = USValues::Read<uint32>(Its, TEXT("bHeavy")) != 0;
+		Rules.bRapid[0] = USValues::Read<uint32>(Its, TEXT("bRapidFire")) != 0;
+		Rules.bRapid[1] = USValues::Read<uint32>(Its, TEXT("bAltRapidFire")) != 0;
 		return &Rules;
 	}
 #endif
@@ -776,14 +804,16 @@ FVector UArenaViewEffects::GetEffectStart() const
 		return Weapon.GetActorLocation();
 	}
 	const float Hand = Weapon.GetHand();
-	FVector Offset = ArenaWeaponHand::UseSmallWeapons(Pawn->GetController()) ? Rules->SmallOffset : Rules->Offset;
+	const ArenaWeaponHand::FClassic* Classic = Weapon.GetClassic();
+	const bool bSmall = ArenaWeaponHand::UseSmallWeapons(Pawn->GetController());
+	FVector Offset = !bSmall ? Rules->Offset : Classic ? Rules->Offset + Classic->View.Offset - Classic->View.SmallOffset : Rules->SmallOffset;
 	Offset.Y *= FMath::Clamp(Hand, -1.f, 1.f);
 	if (Hand > 1.f)
 	{
 		// Weapon.WeaponCentered
 		if (!Rules->IsA(TEXT("ShieldGun")))
 		{
-			return Pawn->GetActorLocation();
+			return Pawn->GetPlace();
 		}
 		Offset.Y = 0.0;
 	}
@@ -806,7 +836,7 @@ FVector UArenaViewEffects::GetEffectStart() const
 	}
 	else if (Rules->IsA(TEXT("LinkGun")))
 	{
-		Offset += Hand == 0.f ? FVector(0.0, 3.0, -14.0) : FVector(0.0, 0.0, -10.0);
+		Offset += Hand == 0.f ? FVector(0.0, 3.0, Classic ? -10.0 : -14.0) : FVector(0.0, 0.0, Classic ? 0.0 : -10.0);
 	}
 	return Weapon.ViewRoot->GetComponentTransform().TransformPosition(Gun->GetRelativeLocation() + Offset * S);
 }
@@ -824,7 +854,7 @@ FVector UArenaViewEffects::GetBoltStart() const
 	const bool bSmall = ArenaWeaponHand::UseSmallWeapons(Pawn->GetController());
 	const FVector& Offset = bSmall ? Rules->SmallOffset : Rules->Offset;
 	const FVector Way = bFromBody ? FVector(0.0, 0.0, Offset.Z) : FVector(Offset.X, 0.0, bSmall ? 0.0 : -0.5 * Offset.Z);
-	return Pawn->GetActorLocation() + Pawn->GetViewRotation().RotateVector(Way * ArenaUE2World::Scale);
+	return Pawn->GetPlace() + Pawn->GetViewRotation().RotateVector(Way * ArenaUE2World::Scale);
 }
 
 double UArenaViewEffects::GetDepth(const FVector& Place) const
@@ -1175,7 +1205,7 @@ void UArenaViewEffects::ShowEnergy() const
 	double Missing = 0.0;
 	for (uint8 Mode = 0; Mode < 2; ++Mode)
 	{
-		const double Rate = FMath::Max(0.01, double(Weapon.FireModes[Mode].RefireTime * Weapon.GetRefireScale()));
+		const double Rate = FMath::Max(0.01, double(Weapon.FireModes[Mode].RefireTime * Weapon.GetRefireScale(Mode)));
 		Missing = FMath::Max(Missing, (Weapon.LastShotTime[Mode] + Rate - GetWorld()->GetTimeSeconds()) / Rate);
 	}
 	FColor Color = Rules->Energy;
@@ -1661,7 +1691,7 @@ FTransform UArenaHeldEffects::PlaceShield() const
 	const AArenaCharacter& Pawn = *GetPawn();
 	const AUE2NetPawn* Net = Cast<AUE2NetPawn>(&Pawn);
 	const uint8 ViewPitch = Net ? Net->GetNetViewPitch() : uint8((FMath::FloorToInt(Pawn.GetViewRotation().Pitch * (65536.0 / 360.0)) >> 8) & 255);
-	return Shield.PlaceAround(Pawn.GetActorLocation(), Pawn.GetActorRotation().Yaw, ViewPitch);
+	return Shield.PlaceAround(Pawn.GetPlace(), Pawn.GetActorRotation().Yaw, ViewPitch);
 }
 
 void UArenaHeldEffects::HitShield()

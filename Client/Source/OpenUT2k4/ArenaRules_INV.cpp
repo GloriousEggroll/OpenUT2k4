@@ -10,6 +10,7 @@
 #include "ArenaBotController.h"
 #include "ArenaCharacter.h"
 #include "ArenaLevelBuilder.h"
+#include "ArenaMessages.h"
 #include "ArenaNavGraph.h"
 #include "ArenaHUD.h"
 #include "ArenaArtHUD.h"
@@ -17,6 +18,8 @@
 #include "ArenaWeapons.h"
 #include "ArenaFX.h"
 #include "ArenaUE2World.h"
+#include "ArenaWorldZones.h"
+#include "Algo/Count.h"
 #include "Net/UE2NetActors.h"
 #include "ArenaAssets.h"
 #include "Components/CapsuleComponent.h"
@@ -30,18 +33,14 @@ ARENA_REGISTER_RULES(UArenaRules_INV, "INV", "Invasion");
 
 namespace ArenaINVRules
 {
-	constexpr float FirstWaveDelay = 6.f;
-	constexpr float SpawnInterval = 0.35f;
-	constexpr float SpectateDelay = 2.5f;
 	constexpr float StragglerTime = 16.f;
-	constexpr float MinSpawnDistance = 1300.f;
 
 	const FLinearColor WaveColor(0.55f, 1.f, 0.25f);
 	const FLinearColor BossColor(1.f, 0.35f, 0.1f);
 	const FLinearColor DangerColor(1.f, 0.3f, 0.25f);
 
 	/** Line of sight from a player's eye to a point (world geometry only). */
-	bool IsPointVisible(UWorld* World, const FVector& Eye, const FVector& Point)
+	bool IsPointVisible(const UWorld* World, const FVector& Eye, const FVector& Point)
 	{
 		FCollisionQueryParams Q(SCENE_QUERY_STAT(INVSpawnVis), false);
 		FCollisionResponseParams RP;
@@ -51,15 +50,10 @@ namespace ArenaINVRules
 	}
 
 	/** True if a capsule of this size fits at Center. */
-	bool CapsuleFits(UWorld* World, const FVector& Center, float Radius, float HalfHeight)
+	bool CapsuleFits(const UWorld* World, const FVector& Center, float Radius, float HalfHeight)
 	{
 		FCollisionQueryParams Q(SCENE_QUERY_STAT(INVSpawnFit), false);
 		return !World->OverlapBlockingTestByChannel(Center, FQuat::Identity, ECC_Pawn, FCollisionShape::MakeCapsule(Radius, HalfHeight), Q);
-	}
-
-	int32 PointsFor(EArenaINVMonsterType Type)
-	{
-		return ArenaINV::GetMonsterDef(Type).Points;
 	}
 }
 
@@ -86,7 +80,7 @@ bool UArenaRules_INV::IsMonsterController(const AController* C)
 void UArenaRules_INV::InitRules(AArenaGameMode* InGameMode, const FString& Options)
 {
 	Super::InitRules(InGameMode, Options);
-	WaveDelay = float(FMath::Clamp(UGameplayStatics::GetIntOption(Options, TEXT("WaveDelay"), 12), 3, 90));
+	WaveDelay = FMath::Clamp(UGameplayStatics::GetIntOption(Options, TEXT("WaveDelay"), 14), 3, 90);
 	StartWaveOption = FMath::Max(1, UGameplayStatics::GetIntOption(Options, TEXT("StartWave"), 1));
 }
 
@@ -107,16 +101,31 @@ bool UArenaRules_INV::OnLevelBuilt(AArenaLevelBuilder* Builder)
 	WaveState = World->SpawnActor<AArenaINV_WaveState>(AArenaINV_WaveState::StaticClass(), FTransform::Identity, Params);
 
 	SpawnFloors.Reset();
-	// Path nodes are the best hidden spots (the map geometry is traceable already).
-	for (const FArenaRawMarker& M : Builder->GetRawMarkers(TEXT("path_nodes")))
+	// Invasion.RatePlayerStart: at every navigation point but the small ones (of those only where players start), and not in water
+	Spots.Reset();
+	const UArenaWorldZoneSubsystem* const Zones = UArenaWorldZoneSubsystem::Get(World);
+	for (const TCHAR* const List : { TEXT("player_starts"), TEXT("path_nodes"), TEXT("jump_spots"), TEXT("other_nav_points"), TEXT("lifts"), TEXT("jump_pads") })
 	{
-		FVector Floor;
-		if (Builder->TraceFloor(M.Location + FVector(0.f, 0.f, 40.f), 400.f, Floor))
+		for (const FArenaRawMarker& M : Builder->GetRawMarkers(List))
 		{
-			SpawnFloors.Add(Floor);
+			const AArenaPhysicsVolume* const In = Zones ? Zones->GetPhysicsVolumeAt(M.Location) : nullptr;
+			if (!M.IsA(TEXT("NavigationPoint")) || (M.IsA(TEXT("SmallNavigationPoint")) && !M.IsA(TEXT("PlayerStart"))) || (In && In->bWaterVolume))
+			{
+				continue;
+			}
+			FSpot& Spot = Spots.AddDefaulted_GetRef();
+			double Height = 43.0;
+			M.GetNumberProperty(TEXT("CollisionHeight"), Height);
+			Spot.Place = M.Location;
+			Spot.Yaw = float(M.Rotation.Yaw);
+			Spot.Height = float(Height * ArenaUE2World::Scale);
+			if (FVector Floor; Builder->TraceFloor(M.Location + FVector(0.f, 0.f, 40.f), 400.f, Floor))
+			{
+				SpawnFloors.Add(Floor);
+			}
 		}
 	}
-	UE_LOG(LogOpenUT2k4, Log, TEXT("Invasion: level %s - %d path node spawn spots"), *Builder->GetBuiltLayoutId(), SpawnFloors.Num());
+	UE_LOG(LogOpenUT2k4, Log, TEXT("Invasion: level %s - %d places for monsters"), *Builder->GetBuiltLayoutId(), Spots.Num());
 	return true;
 }
 
@@ -133,29 +142,35 @@ void UArenaRules_INV::GetNavHints(TArray<FVector>& OutPoints) const
 void UArenaRules_INV::GatherSpawnCandidates()
 {
 	bCandidatesGathered = true;
-	AArenaLevelBuilder* Builder = GetLevelBuilder();
-	if (Builder)
+	const AArenaLevelBuilder* const Builder = GetLevelBuilder();
+	if (Spots.Num() > 0 || !Builder)
 	{
-		for (APlayerStart* Start : Builder->GetPlayerStarts())
+		return;
+	}
+	// A level of ours: where players start, and everywhere on the bots' network of ways
+	const auto Add = [this](const FVector& Floor, double Yaw)
+	{
+		FSpot& Spot = Spots.AddDefaulted_GetRef();
+		Spot.Place = Floor + FVector(0.0, 0.0, Spot.Height + 6.0);
+		Spot.Yaw = float(Yaw);
+	};
+	for (const APlayerStart* const Start : Builder->GetPlayerStarts())
+	{
+		if (FVector Floor; Start && Builder->TraceFloor(Start->GetActorLocation(), 400.f, Floor))
 		{
-			FVector Floor;
-			if (Start && Builder->TraceFloor(Start->GetActorLocation(), 400.f, Floor))
-			{
-				SpawnFloors.Add(Floor);
-			}
+			Add(Floor, Start->GetActorRotation().Yaw);
 		}
 	}
-	// Nav graph nodes: extra variety (and the fallback on maps with few markers)
-	if (AArenaNavGraph* Nav = GetNavGraph())
+	if (const AArenaNavGraph* const Nav = GetNavGraph())
 	{
 		const TArray<FArenaNavNode>& Nodes = Nav->GetNodes();
 		const int32 Step = FMath::Max(1, Nodes.Num() / 120);
 		for (int32 i = 0; i < Nodes.Num(); i += Step)
 		{
-			SpawnFloors.Add(Nodes[i].Location - FVector(0.f, 0.f, ArenaTuning::CapsuleHalfHeight));
+			Add(Nodes[i].Location - FVector(0.f, 0.f, ArenaTuning::CapsuleHalfHeight), FMath::FRandRange(-180.0, 180.0));
 		}
 	}
-	UE_LOG(LogOpenUT2k4, Log, TEXT("Invasion: %d monster spawn candidates"), SpawnFloors.Num());
+	UE_LOG(LogOpenUT2k4, Log, TEXT("Invasion: %d places for monsters"), Spots.Num());
 }
 
 void UArenaRules_INV::InitGameState(AArenaGameState* GS)
@@ -176,7 +191,10 @@ void UArenaRules_INV::OnMatchStart()
 {
 	Phase = EWavePhase::Countdown;
 	Wave = FMath::Clamp(StartWaveOption, 1, GetNumWaves()) - 1;
-	NextWaveTime = GetWorld()->GetTimeSeconds() + ArenaINVRules::FirstWaveDelay;
+	SecondsLeft = WaveDelay + 1;
+	bRefilled = bFallenBack = false;
+	bNextWaveBoss = ArenaINV::GetWave(Wave + 1).Types.Contains(EArenaINVMonsterType::Cindermaw);
+	NextSecond = GetWorld()->GetTimeSeconds() + GetSecond();
 	if (GameMode)
 	{
 		GameMode->BroadcastCenterMessage(TEXT("Hold the arena - the swarm is coming"), ArenaINVRules::WaveColor, 3.f);
@@ -241,94 +259,50 @@ int32 UArenaRules_INV::CountAlivePlayers(int32* OutTotal) const
 	return Alive;
 }
 
-TArray<FVector> UArenaRules_INV::GetLivingPlayerEyes() const
+int32 UArenaRules_INV::CountPeople() const
 {
-	TArray<FVector> Eyes;
 	TArray<AController*> Team;
 	GetTeamControllers(Team);
-	for (AController* C : Team)
-	{
-		const AArenaCharacter* P = Cast<AArenaCharacter>(C->GetPawn());
-		if (P && P->IsAlive())
-		{
-			Eyes.Add(P->GetPawnViewLocation());
-		}
-	}
-	return Eyes;
+	return int32(Algo::CountIf(Team, [](const AController* C) { return C->IsA<APlayerController>(); }));
+}
+
+float UArenaRules_INV::GetDifficulty() const
+{
+	return (GameMode ? float(GameMode->GetBotSkill()) : 3.f) + ExtraDifficulty;
 }
 
 // =============================================================================================
 // Waves
 // =============================================================================================
 
-void UArenaRules_INV::BuildWaveQueue(int32 InWave)
-{
-	SpawnQueue.Reset();
-	TArray<AController*> Team;
-	GetTeamControllers(Team);
-	const int32 NumPlayers = FMath::Max(1, Team.Num());
-	FRandomStream Rng(InWave * 1013 + FMath::Rand());
-
-	// UT2004's wave table (Invasion.Waves): which monsters a wave has and how many may be alive.
-	TArray<EArenaINVMonsterType> Types;
-	int32 WaveMax = 12;
-	ArenaINV::GetWave(InWave, Types, WaveMax);
-	if (Types.Num() == 0)
-	{
-		Types.Add(EArenaINVMonsterType::Gnashling);
-	}
-	const bool bBossOnly = Types.Num() == 1 && ArenaINV::GetMonsterDef(Types[0]).bBoss;
-	int32 Count = FMath::RoundToInt(5.f + 1.6f * InWave + 1.2f * (NumPlayers - 1));
-	if (bBossOnly)
-	{
-		Count = FMath::Clamp(1 + InWave / 8 + NumPlayers / 3, 1, 6);
-	}
-	Count = FMath::Clamp(Count, 1, 70);
-	// Bosses are rare in mixed waves (at most one per four monsters)
-	int32 Bosses = 0;
-	for (int32 i = 0; i < Count; ++i)
-	{
-		EArenaINVMonsterType Pick = Types[Rng.RandRange(0, Types.Num() - 1)];
-		if (!bBossOnly && ArenaINV::GetMonsterDef(Pick).bBoss)
-		{
-			if (Bosses >= FMath::Max(1, Count / 8))
-			{
-				Pick = Types[0];
-			}
-			else
-			{
-				++Bosses;
-			}
-		}
-		SpawnQueue.Add(Pick);
-	}
-	// Every type of the wave shows up at least once
-	for (int32 i = 0; i < Types.Num() && SpawnQueue.Num() >= Types.Num(); ++i)
-	{
-		if (!SpawnQueue.Contains(Types[i]))
-		{
-			SpawnQueue[Rng.RandRange(0, SpawnQueue.Num() - 1)] = Types[i];
-		}
-	}
-	MaxAlive = FMath::Clamp(FMath::Min(WaveMax, 4 + InWave / 2 + NumPlayers), bBossOnly ? 1 : 6, 18);
-}
-
 void UArenaRules_INV::StartWave(int32 NewWave)
 {
-	UWorld* World = GetWorld();
-	const float Now = World->GetTimeSeconds();
+	const double Now = GetWorld()->GetTimeSeconds();
+	RespawnFallenPlayers(); // (whoever fell after the others came back)
 
-	// Anyone still down comes back now
-	RespawnFallenPlayers();
-
+	// Invasion.SetupWave, SetupRandomWave
 	Wave = NewWave;
 	Phase = EWavePhase::Active;
-	BuildWaveQueue(Wave);
-	WaveTotal = SpawnQueue.Num();
-	NextSpawnTime = Now;
-	LastKillTime = Now;
-	WaveStartTime = Now;
-	DeathTimes.Reset();
+	Current = ArenaINV::GetWave(Wave);
+	int32 Total = 0;
+	CountAlivePlayers(&Total);
+	const int32 People = CountPeople();
+	const float Difficulty = GetDifficulty(), Few = (FMath::Min(Difficulty, 7.f) + 3.f) / 10.f, Many = People > 4 ? float(FMath::Min(People / 4, 2)) : 1.f;
+	float Most = float(Current.MaxMonsters);
+	if (Wave > ArenaINV::NumWaves)
+	{
+		Most = Most * (People > 4 ? Many : Few) + 1.f;
+		ExtraDifficulty += 0.5f;
+	}
+	else
+	{
+		Most *= (Total <= 2 ? Few : 1.f) * Many;
+		WaveTotal = 0;
+	}
+	MaxAlive = FMath::Max(1, int32(Most));
+	WaveSkill = Difficulty + Current.Skill;
+	WaveEnd = Now + Current.Seconds;
+	LastKillTime = WaveStartTime = Now;
 
 	TArray<AController*> Team;
 	GetTeamControllers(Team);
@@ -341,46 +315,134 @@ void UArenaRules_INV::StartWave(int32 NewWave)
 		}
 	}
 
-	const bool bBoss = SpawnQueue.Contains(EArenaINVMonsterType::Cindermaw);
-	static_assert(int32(EArenaINVMonsterType::Count) == 12, "update the boss check");
+	const bool bBoss = Current.Types.Num() > 0 && Current.Types[0] == EArenaINVMonsterType::Cindermaw; // (nobody but them)
 	if (GameMode)
 	{
-		GameMode->BroadcastCenterMessage(bBoss ? FString::Printf(TEXT("Wave %d - a Cindermaw approaches!"), Wave) : FString::Printf(TEXT("Wave %d"), Wave),
+		GameMode->BroadcastCenterMessage(bBoss ? FString::Printf(TEXT("Wave %d - the Cindermaws approach!"), Wave) : FString::Printf(TEXT("Wave %d"), Wave),
 			bBoss ? ArenaINVRules::BossColor : ArenaINVRules::WaveColor, 3.f, bBoss ? TEXT("S_Flag_Taken") : TEXT("S_Spree"));
 	}
-	UE_LOG(LogOpenUT2k4, Log, TEXT("Invasion: wave %d / %d started - %d monsters (max %d alive)%s"), Wave, GetNumWaves(), WaveTotal, MaxAlive, bBoss ? TEXT(", boss wave") : TEXT(""));
+	UE_LOG(LogOpenUT2k4, Log, TEXT("Invasion: wave %d / %d started - %d monsters at a time for %.0f s, skill %.1f"), Wave, GetNumWaves(), MaxAlive, Current.Seconds, WaveSkill);
 }
 
 void UArenaRules_INV::FinishWave()
 {
-	UWorld* World = GetWorld();
-	const float Now = World->GetTimeSeconds();
-	UE_LOG(LogOpenUT2k4, Log, TEXT("Invasion: wave %d cleared in %.0f s"), Wave, Now - WaveStartTime);
-
-	if (Wave >= GetNumWaves())
-	{
-		Phase = EWavePhase::Done;
-		APlayerState* Best = nullptr;
-		if (const AArenaGameState* GS = GetGameState())
-		{
-			const TArray<AArenaPlayerState*> Sorted = GS->GetSortedPlayers();
-			Best = Sorted.Num() > 0 ? Sorted[0] : nullptr;
-		}
-		if (GameMode)
-		{
-			GameMode->EndMatch(FString::Printf(TEXT("Invasion repelled! The team survived all %d waves"), Wave), -1, Best);
-		}
-		return;
-	}
-
+	UE_LOG(LogOpenUT2k4, Log, TEXT("Invasion: wave %d over after %.0f s, %d monsters came"), Wave, GetWorld()->GetTimeSeconds() - WaveStartTime, WaveTotal);
 	Phase = EWavePhase::Countdown;
-	NextWaveTime = Now + WaveDelay;
-	LastCountdownSecond = -1.f;
-	if (GameMode)
+	SecondsLeft = WaveDelay + 1;
+	bRefilled = bFallenBack = false;
+	bNextWaveBoss = ArenaINV::GetWave(Wave + 1).Types.Contains(EArenaINVMonsterType::Cindermaw);
+	if (GameMode && Wave < GetNumWaves())
 	{
 		GameMode->BroadcastCenterMessage(FString::Printf(TEXT("Wave %d cleared!"), Wave), ArenaINVRules::WaveColor, 3.f, TEXT("S_Flag_Captured"));
 	}
-	RespawnFallenPlayers();
+}
+
+void UArenaRules_INV::OnSecond()
+{
+	// Invasion, state MatchInProgress: Timer
+	UWorld* const World = GetWorld();
+	const double Now = World->GetTimeSeconds();
+	if (UE_LOG_ACTIVE(LogOpenUT2k4, Verbose))
+	{
+		int32 Num = 0;
+		for (const TWeakObjectPtr<AArenaINV_Monster>& Weak : Monsters)
+		{
+			const AArenaINV_MonsterController* const Mind = Weak.IsValid() ? Cast<AArenaINV_MonsterController>(Weak->GetController()) : nullptr;
+			Num += Mind && Cast<AArenaINV_Monster>(Mind->GetEnemy()) ? 1 : 0;
+		}
+		UE_LOG(LogOpenUT2k4, Verbose, TEXT("Invasion: t=%.2f wave %d alive %d onothers %d spawned %d max %d end %.2f"), Now, Wave, Monsters.Num(), Num, WaveTotal, MaxAlive, WaveEnd);
+	}
+	if (Phase == EWavePhase::Active)
+	{
+		int32 Total = 0;
+		const int32 Alive = CountAlivePlayers(&Total);
+		if (WaveEnd - Now < 30.0 && MaxAlive < Current.MaxMonsters && Alive > 1)
+		{
+			MaxAlive = Current.MaxMonsters;
+		}
+		if (Now > WaveEnd && WaveTotal >= 2 * MaxAlive)
+		{
+			if (Now > WaveEnd + 90.0)
+			{
+				// Who hasn't found anybody for long, and isn't seen either, is dead
+				for (const TWeakObjectPtr<AArenaINV_Monster>& Weak : Monsters)
+				{
+					AArenaINV_Monster* const M = Weak.Get();
+					const AArenaINV_MonsterController* const Mind = M ? Cast<AArenaINV_MonsterController>(M->GetController()) : nullptr;
+					if (Mind && Now - Mind->GetLastSeenTime() > 30.0 && !IsSeen(*M))
+					{
+						M->Suicide();
+						return;
+					}
+				}
+			}
+			if (Monsters.Num() == 0)
+			{
+				FinishWave();
+			}
+		}
+		else if (Now > NextSpawnTime && Monsters.Num() < MaxAlive)
+		{
+			AddMonster();
+			NextSpawnTime = Now + (Monsters.Num() < 1.5f * Total ? 0.2 : 2.0);
+		}
+		return;
+	}
+	if (Phase != EWavePhase::Countdown || Monsters.Num() > 0)
+	{
+		return;
+	}
+	if (Wave >= GetNumWaves())
+	{
+		Phase = EWavePhase::Done;
+		const AArenaGameState* const GS = GetGameState();
+		const TArray<AArenaPlayerState*> Sorted = GS ? GS->GetSortedPlayers() : TArray<AArenaPlayerState*>();
+		GameMode->EndMatch(FString::Printf(TEXT("Invasion repelled! The team survived all %d waves"), Wave), -1, Sorted.Num() > 0 ? Sorted[0] : nullptr);
+		return;
+	}
+	--SecondsLeft;
+	if (!bRefilled && SecondsLeft <= 14)
+	{
+		bRefilled = true;
+		RefillAmmo();
+	}
+	else if (!bFallenBack && SecondsLeft <= 13)
+	{
+		bFallenBack = true;
+		ArenaMessages::Announce(World, TEXT("Next_wave_in"));
+		RespawnFallenPlayers();
+	}
+	if (SecondsLeft <= 1)
+	{
+		StartWave(Wave + 1);
+	}
+	else if (SecondsLeft < 12)
+	{
+		ArenaMessages::CountDown(World, SecondsLeft - 1);
+		if (SecondsLeft <= 4)
+		{
+			GameMode->BroadcastCenterMessage(FString::Printf(TEXT("Wave %d in %d"), Wave + 1, SecondsLeft - 1), FLinearColor::White, 1.f, TEXT("S_Countdown"));
+		}
+	}
+}
+
+void UArenaRules_INV::RefillAmmo() const
+{
+	TArray<AController*> Team;
+	GetTeamControllers(Team);
+	for (const AController* const C : Team)
+	{
+		if (const AArenaCharacter* const P = Cast<AArenaCharacter>(C->GetPawn()); P && P->IsAlive())
+		{
+			for (AArenaWeapon* const Gun : P->GetWeapons())
+			{
+				if (Gun && !Gun->IsA<AWeap_OrbitalDesignator>() && !Gun->IsA<AWeap_WarheadLauncher>())
+				{
+					Gun->FillToInitialAmmo();
+				}
+			}
+		}
+	}
 }
 
 void UArenaRules_INV::RespawnFallenPlayers()
@@ -407,148 +469,138 @@ void UArenaRules_INV::RespawnFallenPlayers()
 	}
 }
 
-bool UArenaRules_INV::PickSpawnPoint(EArenaINVMonsterType Type, FVector& OutFloor, float& OutYaw)
+bool UArenaRules_INV::IsSeen(const AArenaCharacter& Its) const
 {
-	UWorld* World = GetWorld();
-	AArenaLevelBuilder* Builder = GetLevelBuilder();
-	const FArenaINVMonsterDef& Def = ArenaINV::GetMonsterDef(Type);
-	const TArray<FVector> Eyes = GetLivingPlayerEyes();
-	FRandomStream Rng(FMath::Rand());
-
-	auto MinPlayerDist = [&Eyes](const FVector& P)
+	const UWorld* const World = GetWorld();
+	for (FConstPlayerControllerIterator It = World->GetPlayerControllerIterator(); It; ++It)
 	{
-		float Best = 1.0e9f;
-		for (const FVector& E : Eyes)
+		FVector Eye;
+		FRotator Look;
+		(*It)->GetPlayerViewPoint(Eye, Look);
+		const FVector To = Its.GetPlace() - Eye;
+		if (FVector::DotProduct(Look.Vector(), To.GetSafeNormal()) > 0.5 && ArenaINVRules::IsPointVisible(World, Eye, Its.GetPlace()))
 		{
-			Best = FMath::Min(Best, FVector::Dist(E, P));
-		}
-		return Best;
-	};
-	auto Visible = [&Eyes, World, &Def](const FVector& Floor)
-	{
-		const FVector Body = Floor + FVector(0.f, 0.f, Def.CapsuleHalfHeight);
-		for (const FVector& E : Eyes)
-		{
-			if (FVector::DistSquared(E, Body) < FMath::Square(9000.f) && ArenaINVRules::IsPointVisible(World, E, Body))
-			{
-				return true;
-			}
-		}
-		return false;
-	};
-	auto Facing = [&Eyes](const FVector& P)
-	{
-		// Face the nearest player
-		float Best = 1.0e9f;
-		FVector To = FVector::ForwardVector;
-		for (const FVector& E : Eyes)
-		{
-			const float D = FVector::DistSquared(E, P);
-			if (D < Best)
-			{
-				Best = D;
-				To = E - P;
-			}
-		}
-		return To.Rotation().Yaw;
-	};
-	auto Validate = [&](const FVector& Floor, FVector& OutCenterFloor) -> bool
-	{
-		FVector Found = Floor;
-		if (Builder)
-		{
-			if (!Builder->TraceFloor(Floor + FVector(0.f, 0.f, 80.f), 300.f, Found))
-			{
-				return false;
-			}
-		}
-		const float Lift = Def.bFlying ? 220.f : 0.f;
-		const FVector Center = Found + FVector(0.f, 0.f, Def.CapsuleHalfHeight + 6.f + Lift);
-		if (!ArenaINVRules::CapsuleFits(World, Center, Def.CapsuleRadius, Def.CapsuleHalfHeight))
-		{
-			// flyers: try at ground height instead
-			if (!Def.bFlying || !ArenaINVRules::CapsuleFits(World, Found + FVector(0.f, 0.f, Def.CapsuleHalfHeight + 6.f), Def.CapsuleRadius, Def.CapsuleHalfHeight))
-			{
-				return false;
-			}
-			OutCenterFloor = Found;
 			return true;
 		}
-		OutCenterFloor = Found + FVector(0.f, 0.f, Lift);
-		return true;
-	};
-
-	// ---- far, hidden path nodes, player starts and nav nodes ----
-	if (SpawnFloors.Num() == 0)
-	{
-		return false;
 	}
-	float BestScore = -1.0e9f;
-	FVector BestFloor = FVector::ZeroVector;
-	bool bFound = false;
-	const int32 Samples = FMath::Min(SpawnFloors.Num(), 28);
-	for (int32 i = 0; i < Samples; ++i)
-	{
-		const FVector& C = SpawnFloors[Rng.RandRange(0, SpawnFloors.Num() - 1)];
-		const float Dist = MinPlayerDist(C);
-		if (Dist < ArenaINVRules::MinSpawnDistance && Eyes.Num() > 0)
-		{
-			continue;
-		}
-		float Score = FMath::Min(Dist, 4500.f) - FMath::Max(0.f, Dist - 4500.f) * 0.3f + Rng.FRandRange(0.f, 800.f);
-		if (Visible(C))
-		{
-			Score -= 5000.f;
-		}
-		if (Score <= BestScore)
-		{
-			continue;
-		}
-		FVector Floor;
-		if (Validate(C, Floor))
-		{
-			BestScore = Score;
-			BestFloor = Floor;
-			bFound = true;
-		}
-	}
-	if (bFound)
-	{
-		OutFloor = BestFloor;
-		OutYaw = Facing(BestFloor);
-	}
-	return bFound;
+	return false;
 }
 
-bool UArenaRules_INV::TrySpawnMonster(EArenaINVMonsterType Type)
+const UArenaRules_INV::FSpot* UArenaRules_INV::FindSpot() const
 {
-	UWorld* World = GetWorld();
-	AArenaGameState* GS = GetGameState();
-	FVector Floor;
-	float Yaw = 0.f;
-	if (!PickSpawnPoint(Type, Floor, Yaw))
+	const UWorld* const World = GetWorld();
+	const FSpot* Best = nullptr;
+	double BestScore = 0.0;
+	for (const FSpot& Spot : Spots)
+	{
+		// Invasion.RatePlayerStart (it asks for the people only, not for bots)
+		double Score = 1.0e7 + 3000.0 * FMath::FRand();
+		for (FConstPlayerControllerIterator It = World->GetPlayerControllerIterator(); It; ++It)
+		{
+			const AArenaCharacter* const P = Cast<AArenaCharacter>((*It)->GetPawn());
+			if (!P || P->IsDead())
+			{
+				continue;
+			}
+			const FVector To = Spot.Place - P->GetPlace();
+			const double Distance = To.Size() / ArenaUE2World::Scale;
+			if (Distance < (P->GetHalfWidth() + P->GetHalfHeight()) / ArenaUE2World::Scale)
+			{
+				Score -= 1.0e6;
+			}
+			else if (Distance > 5000.0)
+			{
+				Score -= 20000.0;
+			}
+			else if (Distance < 3000.0)
+			{
+				if (Distance > 1200.0 && FVector::DotProduct((*It)->GetControlRotation().Vector(), To) <= 0.0)
+				{
+					Score += 5000.0 - Distance;
+				}
+				else if (ArenaINVRules::IsPointVisible(World, P->GetPlace(), Spot.Place))
+				{
+					Score -= 10000.0 - Distance;
+				}
+				// (meant for places above the player, but it asks where the game itself is, and that is at 0,0,0)
+				Score += P->GetPlace().Z < 0.0 && Distance > 1000.0 ? 1000.0 : 0.0;
+			}
+		}
+		Score = FMath::Max(Score, 5.0);
+		if (Score > BestScore)
+		{
+			BestScore = Score;
+			Best = &Spot;
+		}
+	}
+	return Best;
+}
+
+bool UArenaRules_INV::FitsAt(EArenaINVMonsterType Type, const FSpot& At, FVector& OutPlace) const
+{
+	// Its feet are where those of the navigation point are
+	const FArenaINVMonsterDef& Def = ArenaINV::GetMonsterDef(Type);
+	const FVector Middle = At.Place + FVector(0.0, 0.0, Def.CapsuleHalfHeight - At.Height);
+	const double Aside = Def.CapsuleRadius;
+	static const FVector Tries[] = { FVector::ZeroVector, FVector(0, 0, 0.3), FVector(0, 0, 0.8), FVector(1, 0, 0.3), FVector(-1, 0, 0.3), FVector(0, 1, 0.3), FVector(0, -1, 0.3), FVector(0, 0, 1.6) };
+	for (const FVector& Try : Tries)
+	{
+		// (as Spawn does it: it moves a little, not into another room)
+		const FVector Place = Middle + Try * Aside;
+		if (ArenaINVRules::CapsuleFits(GetWorld(), Place, Def.CapsuleRadius, Def.CapsuleHalfHeight) && ArenaINVRules::IsPointVisible(GetWorld(), At.Place, Place))
+		{
+			OutPlace = Place;
+			return true;
+		}
+	}
+	return false;
+}
+
+void UArenaRules_INV::AddMonster()
+{
+	const FSpot* const At = FindSpot();
+	if (At && Current.Types.Num() > 0 && (SpawnMonster(Current.Types[FMath::RandHelper(Current.Types.Num())], *At) || SpawnMonster(EArenaINVMonsterType::SputterpodElite, *At)))
+	{
+		++WaveTotal;
+	}
+}
+
+bool UArenaRules_INV::PutElsewhere(AArenaINV_Monster& Its)
+{
+	const FSpot* const At = FindSpot();
+	FVector Place;
+	if (!At || !FitsAt(Its.GetMonsterType(), *At, Place) || !Its.TeleportTo(Place, Its.GetActorRotation()))
 	{
 		return false;
 	}
+	UE_LOG(LogOpenUT2k4, Log, TEXT("Invasion: %s turns up elsewhere, at %s"), Its.GetDef().Name, *Place.ToCompactString());
+	if (AArenaINV_MonsterController* const Mind = Cast<AArenaINV_MonsterController>(Its.GetController()))
+	{
+		Mind->ResetAfterTeleport();
+	}
+	return true;
+}
+
+bool UArenaRules_INV::SpawnMonster(EArenaINVMonsterType Type, const FSpot& At)
+{
+	UWorld* const World = GetWorld();
 	const FArenaINVMonsterDef& Def = ArenaINV::GetMonsterDef(Type);
-	const FTransform SpawnTM(FRotator(0.f, Yaw, 0.f), Floor + FVector(0.f, 0.f, Def.CapsuleHalfHeight + 6.f));
-
-	TArray<AController*> Team;
-	GetTeamControllers(Team);
-	const int32 NumPlayers = FMath::Max(1, Team.Num());
-	const float Skill = GameMode ? float(GameMode->GetBotSkill()) : 3.f;
-	const float HealthScale = (1.f + 0.07f * (Wave - 1)) * (1.f + 0.08f * FMath::Max(0, NumPlayers - 4));
-	const float DamageScale = (1.f + 0.04f * (Wave - 1)) * FMath::Lerp(0.45f, 1.05f, Skill / 7.f);
-
-	// PickSpawnPoint checked that this type's capsule fits; the spawn-time test would use the default (player-sized)
+	FVector Place;
+	if (!FitsAt(Type, At, Place))
+	{
+		UE_LOG(LogOpenUT2k4, Verbose, TEXT("Invasion: no room for %s at %s"), Def.Name, *At.Place.ToCompactString());
+		return false;
+	}
+	// FitsAt checked that this type's capsule fits; the spawn-time test would use the default (player-sized)
 	// capsule, which small monsters standing on the floor always fail.
+	const FTransform SpawnTM(FRotator(0.f, At.Yaw, 0.f), Place);
 	AArenaINV_Monster* Monster = World->SpawnActorDeferred<AArenaINV_Monster>(AArenaINV_Monster::StaticClass(), SpawnTM, nullptr, nullptr,
 		ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
 	if (!Monster)
 	{
 		return false;
 	}
-	Monster->InitMonster(Type, HealthScale, DamageScale);
+	Monster->InitMonster(Type);
 	Monster->FinishSpawning(SpawnTM);
 	if (!IsValid(Monster))
 	{
@@ -571,23 +623,24 @@ bool UArenaRules_INV::TrySpawnMonster(EArenaINVMonsterType Type)
 		PS->SetIsInactive(true);
 		PS->SetIsABot(true);
 		PS->SetPlayerName(Def.Name);
-		if (GS)
+		if (AArenaGameState* const GS = GetGameState())
 		{
 			GS->RemovePlayerState(PS);
 		}
 	}
+	Ctrl->SetSkill(WaveSkill);
 	Ctrl->Possess(Monster);
 	Monsters.Add(Monster);
 	++MonsterSerial;
 
-	UE_LOG(LogOpenUT2k4, Log, TEXT("Invasion: spawned %s #%d (wave %d, hp %.0f) at %s"), Def.Name, MonsterSerial, Wave, Monster->Health, *SpawnTM.GetLocation().ToCompactString());
+	UE_LOG(LogOpenUT2k4, Log, TEXT("Invasion: spawned %s #%d (wave %d, skill %.1f) at %s"), Def.Name, MonsterSerial, Wave, Ctrl->GetSkill(), *Place.ToCompactString());
 	return true;
 }
 
 void UArenaRules_INV::RecallStragglers(float Now)
 {
-	// Monsters that got lost (no movement, no hits) for a while reappear at a fresh spawn spot.
-	const bool bWaveStalled = Now - LastKillTime > 40.f;
+	// Monsters that got lost (no movement, no hits) for a while reappear at a fresh spot: our network of ways isn't UT2004's.
+	const bool bWaveStalled = Now - LastKillTime > 40.0;
 	for (const TWeakObjectPtr<AArenaINV_Monster>& Weak : Monsters)
 	{
 		AArenaINV_Monster* M = Weak.Get();
@@ -600,62 +653,15 @@ void UArenaRules_INV::RecallStragglers(float Now)
 		const float Quiet = Now - Ctrl->GetLastAttackTime();
 		if (Idle > ArenaINVRules::StragglerTime || (bWaveStalled && Quiet > 30.f))
 		{
-			FVector Floor;
-			float Yaw = 0.f;
-			if (PickSpawnPoint(M->GetMonsterType(), Floor, Yaw))
+			if (IsSeen(*M) || !PutElsewhere(*M))
 			{
-				const FVector Dest = Floor + FVector(0.f, 0.f, M->GetDef().CapsuleHalfHeight + 6.f);
-				if (M->TeleportTo(Dest, FRotator(0.f, Yaw, 0.f)))
-				{
-					UE_LOG(LogOpenUT2k4, Log, TEXT("Invasion: recalled stuck %s to %s"), M->GetDef().Name, *Dest.ToCompactString());
-				}
+				Ctrl->ResetAfterTeleport();
 			}
-			Ctrl->ResetAfterTeleport();
 		}
 	}
 	if (bWaveStalled)
 	{
-		LastKillTime = Now - 10.f; // re-check in 30 s, not every tick
-	}
-}
-
-void UArenaRules_INV::UpdateSpectators(float Now)
-{
-	TArray<AController*> Team;
-	GetTeamControllers(Team);
-	TArray<APawn*> Alive;
-	for (AController* C : Team)
-	{
-		AArenaCharacter* P = Cast<AArenaCharacter>(C->GetPawn());
-		if (P && P->IsAlive())
-		{
-			Alive.Add(P);
-		}
-	}
-	if (Alive.Num() == 0)
-	{
-		return;
-	}
-	for (AController* C : Team)
-	{
-		APlayerController* PC = Cast<APlayerController>(C);
-		const AArenaPlayerState* PS = C->GetPlayerState<AArenaPlayerState>();
-		if (!PC || !PS || !PS->bEliminated)
-		{
-			continue;
-		}
-		const float* DiedAt = DeathTimes.Find(C);
-		if (DiedAt && Now - *DiedAt < ArenaINVRules::SpectateDelay)
-		{
-			continue;
-		}
-		const AArenaCharacter* View = Cast<AArenaCharacter>(PC->GetViewTarget());
-		if (View && View->IsAlive() && !View->IsA<AArenaINV_Monster>())
-		{
-			continue;
-		}
-		APawn* Follow = Alive[FMath::RandRange(0, Alive.Num() - 1)];
-		PC->SetViewTargetWithBlend(Follow, 0.4f);
+		LastKillTime = Now - 10.0; // re-check in 30 s, not every tick
 	}
 }
 
@@ -676,68 +682,19 @@ void UArenaRules_INV::Tick(float DeltaSeconds)
 
 	if (GS->Phase == EArenaMatchPhase::Playing)
 	{
-		switch (Phase)
+		Monsters.RemoveAll([](const TWeakObjectPtr<AArenaINV_Monster>& M) { return !M.IsValid() || M->IsDead(); });
+		if (World->GetTimeSeconds() >= NextSecond)
 		{
-		case EWavePhase::Countdown:
-		{
-			const float Left = NextWaveTime - Now;
-			const float Sec = FMath::CeilToFloat(Left);
-			if (Sec != LastCountdownSecond && Sec >= 1.f && Sec <= 3.f)
-			{
-				GameMode->BroadcastCenterMessage(FString::Printf(TEXT("Wave %d in %d"), Wave + 1, int32(Sec)), FLinearColor::White, 1.f, TEXT("S_Countdown"));
-			}
-			LastCountdownSecond = Sec;
-			if (Left <= 0.f)
-			{
-				StartWave(Wave + 1);
-			}
-			break;
+			NextSecond = FMath::Max(NextSecond + GetSecond(), World->GetTimeSeconds());
+			OnSecond();
 		}
-		case EWavePhase::Active:
+		if (int32 Total = 0; Phase == EWavePhase::Active && CountAlivePlayers(&Total) == 0 && Total > 0)
 		{
-			Monsters.RemoveAll([](const TWeakObjectPtr<AArenaINV_Monster>& M) { return !M.IsValid() || M->IsDead(); });
-			while (SpawnQueue.Num() > 0 && Monsters.Num() < MaxAlive && Now >= NextSpawnTime)
-			{
-				if (TrySpawnMonster(SpawnQueue[0]))
-				{
-					SpawnQueue.RemoveAt(0);
-					NextSpawnTime = Now + ArenaINVRules::SpawnInterval;
-				}
-				else
-				{
-					// No room for this one right now (big monsters need a big free spot): try the next in line first.
-					static int32 Reported = 0;
-					if (Reported++ < 20)
-					{
-						UE_LOG(LogOpenUT2k4, Log, TEXT("Invasion: no spawn spot for %s yet"), ArenaINV::GetMonsterDef(SpawnQueue[0]).Name);
-					}
-					if (SpawnQueue.Num() > 1)
-					{
-						const EArenaINVMonsterType Waiting = SpawnQueue[0];
-						SpawnQueue.RemoveAt(0);
-						SpawnQueue.Add(Waiting);
-					}
-					NextSpawnTime = Now + 0.25f;
-				}
-				break; // one per tick at most
-			}
-			if (SpawnQueue.Num() == 0 && Monsters.Num() == 0)
-			{
-				FinishWave();
-				break;
-			}
-			int32 Total = 0;
-			if (CountAlivePlayers(&Total) == 0 && Total > 0)
-			{
-				CheckEndConditions();
-				break;
-			}
+			CheckEndConditions();
+		}
+		else if (Phase == EWavePhase::Active)
+		{
 			RecallStragglers(Now);
-			UpdateSpectators(Now);
-			break;
-		}
-		default:
-			break;
 		}
 	}
 	UpdateWaveState();
@@ -749,7 +706,6 @@ void UArenaRules_INV::UpdateWaveState()
 	{
 		return;
 	}
-	const float Now = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.f;
 	int32 Alive = 0;
 	float BossFrac = -1.f;
 	FString BossName;
@@ -770,19 +726,14 @@ void UArenaRules_INV::UpdateWaveState()
 	WaveState->Wave = Wave;
 	WaveState->NumWaves = GetNumWaves();
 	WaveState->bWaveActive = Phase == EWavePhase::Active;
-	WaveState->Countdown = Phase == EWavePhase::Countdown ? FMath::Max(0, FMath::CeilToInt(NextWaveTime - Now)) : 0;
-	WaveState->MonstersRemaining = Phase == EWavePhase::Active ? Alive + SpawnQueue.Num() : 0;
-	WaveState->MonstersTotal = WaveTotal;
+	WaveState->Countdown = Phase == EWavePhase::Countdown ? FMath::Max(0, SecondsLeft - 1) : 0;
+	WaveState->MonstersRemaining = Phase == EWavePhase::Active ? Alive : 0;
+	WaveState->MonstersTotal = MaxAlive;
 	WaveState->PlayersAlive = CountAlivePlayers(&Total);
 	WaveState->PlayersTotal = Total;
 	WaveState->BossHealth = BossFrac;
 	WaveState->BossName = BossName;
-	{
-		TArray<EArenaINVMonsterType> NextTypes;
-		int32 NextMax = 0;
-		ArenaINV::GetWave(Wave + 1, NextTypes, NextMax);
-		WaveState->bNextWaveBoss = Phase == EWavePhase::Countdown && NextTypes.Contains(EArenaINVMonsterType::Cindermaw);
-	}
+	WaveState->bNextWaveBoss = Phase == EWavePhase::Countdown && bNextWaveBoss;
 }
 
 // =============================================================================================
@@ -847,23 +798,6 @@ bool UArenaRules_INV::CanRespawn(AController* Controller) const
 	return true;
 }
 
-float UArenaRules_INV::GetForcedRespawnDelay(AController* Controller) const
-{
-	return Cast<AArenaBotController>(Controller) ? 0.f : 2.f;
-}
-
-void UArenaRules_INV::ModifyDefaultInventory(AController* Controller, TArray<TSubclassOf<AArenaWeapon>>& Weapons) const
-{
-	if (IsMonsterController(Controller))
-	{
-		Weapons.Empty(); // monsters fight with their own attacks
-	}
-	else if (GameMode && !GameMode->IsInstagib())
-	{
-		Weapons.AddUnique(AWeap_PulseRifle::StaticClass()); // the team starts a little better armed against swarms
-	}
-}
-
 bool UArenaRules_INV::CanPickUp(AArenaCharacter* Character, AArenaPickup* Pickup) const
 {
 	return Character && !Character->IsA<AArenaINV_Monster>();
@@ -879,7 +813,9 @@ bool UArenaRules_INV::AreOnSameTeam(const AController* A, const AController* B) 
 	{
 		return false;
 	}
-	return IsMonsterController(A) == IsMonsterController(B);
+	const bool bBeastA = IsMonsterController(A), bBeastB = IsMonsterController(B);
+	const AArenaINV_Monster* const First = bBeastA ? Cast<AArenaINV_Monster>(A->GetPawn()) : nullptr, * const Second = bBeastB ? Cast<AArenaINV_Monster>(B->GetPawn()) : nullptr;
+	return bBeastA == bBeastB && (!First || !Second || First->IsKinOf(*Second)); // (monsters have no team: the kinds are at odds with each other)
 }
 
 float UArenaRules_INV::ModifyDamage(float Damage, AController* InstigatorController, AArenaCharacter* Victim) const
@@ -888,36 +824,42 @@ float UArenaRules_INV::ModifyDamage(float Damage, AController* InstigatorControl
 	{
 		return 0.f;
 	}
-	const bool bInstigatorMonster = IsMonsterController(InstigatorController);
+	// Invasion.ReduceDamage; what DeathMatch's makes of it then is in ArenaDamage::GetSkillScale
+	const AArenaINV_MonsterController* const Beast = Cast<AArenaINV_MonsterController>(InstigatorController);
 	const bool bSelf = InstigatorController && InstigatorController == Victim->GetController();
-
-	if (Victim->IsA<AArenaINV_Monster>())
+	const bool bInstagib = GameMode->IsInstagib() && InstigatorController && !Beast;
+	if (const AArenaINV_Monster* const Hurt = Cast<AArenaINV_Monster>(Victim))
 	{
-		if (bInstigatorMonster)
-		{
-			return 0.f; // no infighting (momentum still applies)
-		}
-		if (InstigatorController && GameMode->IsInstagib())
-		{
-			return 200.f;
-		}
-		return Damage;
+		const AArenaINV_Monster* const Its = Beast ? Beast->GetMonster() : nullptr;
+		return Its && Hurt->IsKinOf(*Its) ? 0.f : bInstagib ? 1000.f : Damage;
 	}
-
-	// Victim is on the human side
-	if (Victim->HasSpawnProtection())
+	if (InstigatorController && !bSelf && (!Beast || IsProtected(*Victim)))
+	{
+		return 0.f; // (a team mate)
+	}
+	if (bInstagib)
 	{
 		return 0.f;
 	}
-	if (bInstigatorMonster || !InstigatorController)
+	const auto Share = [&Damage](float Part) { Damage = FMath::FloorToFloat(FMath::FloorToFloat(Damage) * Part); };
+	const bool bEasyOnBot = !Victim->GetController() || !Victim->GetController()->IsA<APlayerController>() ? GetDifficulty() <= 3.f : false;
+	if (Beast)
 	{
-		return Damage;
+		const float Skill = Beast->GetSkill() + (CountPeople() > 4 ? 1.f : 0.f);
+		if (Skill < 7.f)
+		{
+			Share(Skill <= 3.f ? 0.25f + 0.05f * Skill : 0.4f + 0.1f * (Skill - 3.f));
+		}
+		if (bEasyOnBot && Skill <= 3.f)
+		{
+			Share(0.25f + 0.15f * Skill);
+		}
 	}
-	if (bSelf)
+	else if (bSelf)
 	{
-		return GameMode->IsInstagib() ? 0.f : Damage;
+		Share(bEasyOnBot && AArenaGameMode::IsAlone(GetWorld()) ? 0.25f : 0.5f);
 	}
-	return 0.f; // team mates
+	return Damage;
 }
 
 bool UArenaRules_INV::ScoreKill(AController* Killer, AController* Victim, bool bHeadshot)
@@ -928,7 +870,7 @@ bool UArenaRules_INV::ScoreKill(AController* Killer, AController* Victim, bool b
 		AArenaPlayerState* KillerPS = Killer ? Killer->GetPlayerState<AArenaPlayerState>() : nullptr;
 		if (M && KillerPS && !IsMonsterController(Killer))
 		{
-			const int32 Points = ArenaINVRules::PointsFor(M->GetMonsterType());
+			const int32 Points = M->GetDef().Points;
 			KillerPS->Kills++;
 			KillerPS->AddScore(float(Points));
 			if (GameMode)
@@ -937,25 +879,31 @@ bool UArenaRules_INV::ScoreKill(AController* Killer, AController* Victim, bool b
 			}
 			if (AArenaCharacter* KillerPawn = Cast<AArenaCharacter>(Killer->GetPawn()))
 			{
-				KillerPawn->GiveAdrenaline(ArenaTuning::AdrenalinePerKill);
-			}
-			if (M->IsBoss() && GameMode)
-			{
-				GameMode->BroadcastCenterMessage(FString::Printf(TEXT("%s toppled the %s!"), *KillerPS->GetPlayerName(), M->GetDef().Name),
-					ArenaINVRules::BossColor, 3.f, TEXT("S_Spree"));
+				KillerPawn->AwardAdrenaline(float(Points));
 			}
 		}
 		return true;
 	}
 
-	// A team member went down
-	if (AArenaPlayerState* VictimPS = Victim ? Victim->GetPlayerState<AArenaPlayerState>() : nullptr)
+	// One of the team went down: that costs ten points, and one more if nobody else is to blame
+	const auto Lose = [this](AArenaPlayerState& Whose, int32 Points)
+	{
+		Whose.AddScore(-float(Points));
+		GameMode->AddTeamScore(0, -Points);
+	};
+	AArenaPlayerState* const VictimPS = Victim ? Victim->GetPlayerState<AArenaPlayerState>() : nullptr;
+	if (VictimPS && GameMode)
 	{
 		VictimPS->Deaths++;
-		VictimPS->Spree = 0;
+		Lose(*VictimPS, 10);
 		if (!Killer || Killer == Victim)
 		{
 			VictimPS->Suicides++;
+			Lose(*VictimPS, 1);
+		}
+		else if (AArenaPlayerState* const Mate = IsMonsterController(Killer) ? nullptr : Killer->GetPlayerState<AArenaPlayerState>())
+		{
+			Lose(*Mate, 10);
 		}
 	}
 	return true;
@@ -964,15 +912,18 @@ bool UArenaRules_INV::ScoreKill(AController* Killer, AController* Victim, bool b
 void UArenaRules_INV::OnKilled(AController* Killer, AController* Victim, AArenaCharacter* VictimPawn, const FString& WeaponName, bool bHeadshot)
 {
 	UWorld* World = GetWorld();
-	const float Now = World->GetTimeSeconds();
+	for (TActorIterator<AArenaINV_MonsterController> It(World); It; ++It)
+	{
+		It->OnKilled(Killer, VictimPawn);
+	}
 	if (AArenaINV_Monster* M = Cast<AArenaINV_Monster>(VictimPawn))
 	{
 		++TotalKills;
-		LastKillTime = Now;
+		LastKillTime = World->GetTimeSeconds();
 		Monsters.Remove(M);
 		const APlayerState* KPS = Killer ? Killer->GetPlayerState<APlayerState>() : nullptr;
-		UE_LOG(LogOpenUT2k4, Log, TEXT("Invasion: %s slain by %s [%s] - wave %d, %d remaining"), M->GetDef().Name,
-			KPS ? *KPS->GetPlayerName() : TEXT("?"), *WeaponName, Wave, Monsters.Num() + SpawnQueue.Num());
+		UE_LOG(LogOpenUT2k4, Log, TEXT("Invasion: %s slain by %s [%s] - wave %d, %d left"), M->GetDef().Name,
+			KPS ? *KPS->GetPlayerName() : TEXT("?"), *WeaponName, Wave, Monsters.Num());
 		return;
 	}
 
@@ -986,7 +937,7 @@ void UArenaRules_INV::OnKilled(AController* Killer, AController* Victim, AArenaC
 	}
 	PS->Lives = 0;
 	PS->bEliminated = true;
-	DeathTimes.Add(Victim, Now);
+	ArenaMessages::Send(World, TEXT("SkaarjPack.InvasionMessage"), 1, PS);
 	if (GameMode)
 	{
 		GameMode->CancelRespawn(Victim);
@@ -1014,6 +965,24 @@ void UArenaRules_INV::CheckEndConditions()
 		UE_LOG(LogOpenUT2k4, Log, TEXT("Invasion: team wiped out on wave %d"), Wave);
 		GameMode->EndMatch(FString::Printf(TEXT("The swarm overran the team on wave %d"), Wave), -1, nullptr);
 	}
+}
+
+bool UArenaRules_INV::HasWon(const AArenaPlayerState& Player) const
+{
+	const AArenaGameState* const GS = GetGameState();
+	return GS && GS->WinningPlayer; // (EndMatch names the best of them then)
+}
+
+void UArenaRules_INV::AnnounceEnd() const
+{
+	// Invasion.PlayEndOfMatchMessage
+	const AArenaGameState* const GS = GetGameState();
+	const int32 Survived = Wave - StartWaveOption;
+	const FString Word = GS && GS->WinningPlayer ? ArenaMessages::GetGameValue(GetWorld(), TEXT("EndGameSoundName"), 0)
+		: Survived <= 0 ? ArenaMessages::GetGameValue(GetWorld(), TEXT("AltEndGameSoundName"), 1)
+		: ArenaMessages::GetGameValue(GetWorld(), TEXT("InvasionEnd"), FMath::Min(5, Survived / 3));
+	using ArenaMessages::FValue;
+	ArenaMessages::Call(GetWorld(), ArenaMessages::FTo(), TEXT("PlayRewardAnnouncement"), { FValue::Name(*Word), FValue::Byte(1), FValue::Bool(true) });
 }
 
 void UArenaRules_INV::OnTimeLimitReached()
@@ -1068,14 +1037,9 @@ float UArenaRules_INV::GetBotEnemyWeight(AArenaBotController* Bot, AArenaCharact
 {
 	if (const AArenaINV_Monster* M = Cast<AArenaINV_Monster>(Candidate))
 	{
-		// Stingers and spitters chip from range: deal with them; the titan is worth focusing too
-		switch (M->GetBehavior())
-		{
-		case EArenaINVBehavior::Boss:    return 0.8f;
-		case EArenaINVBehavior::Flyer:   return 0.85f;
-		case EArenaINVBehavior::Spitter: return 0.9f;
-		default: return 1.f;
-		}
+		// Those who fly and throw chip from range: deal with them; the boss is worth focusing too
+		const FArenaINVMonsterDef& Def = M->GetDef();
+		return Def.bBoss ? 0.8f : Def.bFlying ? 0.85f : Def.Kind == EArenaINVKind::Krall ? 0.9f : 1.f;
 	}
 	return 1.f;
 }

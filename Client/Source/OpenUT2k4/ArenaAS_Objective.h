@@ -69,17 +69,24 @@ public:
 	FName UE2Tag;
 	FName UE2Event;
 	bool bCompletedByEvent = false;
+	/** The announcer's words when it is done, and what the attackers and the defenders have to do (GameObjective.Announcer_...). */
+	FName WordDone;
+	FName WordAttack;
+	FName WordDefend;
+	/** Whether the next objective is announced after it. */
+	bool bAnnouncesNext = true;
 	/** Server: completion through the UE2 event system (reported by the next ServerTick). */
-	void CompleteByEvent()
-	{
-		if (IsActive())
-		{
-			bCompleted = true;
-			Progress = 1.f;
-			Health = 0.f;
-			bPendingCompletion = true;
-		}
-	}
+	void CompleteByEvent(AController* By = nullptr);
+	/**
+	 * Server, from the map: what vehicles and turrets, and what bots of the other team in a game nobody else can join, do to it, as a
+	 * share of what others do (VehicleDamageScaling, BotDamageScaling), and the only kind of vehicle that does anything to it, if
+	 * there is one (ConstraintInstigator, ConstraintPawnClass; an EArenaONS_VehicleType).
+	 */
+	float ByVehicles = 1.f;
+	float ByBots = 1.5f;
+	int32 OnlyVehicle = INDEX_NONE;
+	/** Server: its vehicle has that share of its health left; By did that. */
+	void SetVehicleHealth(float Share, AController* By = nullptr);
 	/** Server: count as done without play (testing: ?StartStage=). */
 	void ForceCompleted() { bCompleted = true; Progress = 1.f; Health = 0.f; bActive = false; }
 	/** Server: clear progress / health for a new round. */
@@ -141,8 +148,16 @@ public:
 	bool IsInUseRange(const AActor* Pawn) const;
 	/** Is the location inside the objective zone (2D radius + height window)? */
 	bool IsInZone(const FVector& Location, float ExtraRadius = 0.f) const;
-	/** Controllers that contributed to completing it (server). */
-	const TArray<TWeakObjectPtr<AController>>& GetContributors() const { return Contributors; }
+	/** Someone's part in it: of its health, or of the time that it was held; Since: when they came to hold it, below zero: they don't now. */
+	struct FShare
+	{
+		TWeakObjectPtr<AController> By;
+		float Share = 0.f;
+		float Since = -1.f;
+	};
+	/** Once it is done (server): by whom (GameObjective.Scorers), and who gets the trophy (DisabledBy: the last shot, or the longest there). */
+	const TArray<FShare>& GetShares() const { return Shares; }
+	AController* GetDoneBy() const { return DoneBy.Get(); }
 
 protected:
 	virtual void BeginPlay() override;
@@ -151,7 +166,11 @@ protected:
 	void BuildModel();
 	UStaticMeshComponent* AddPart(UStaticMesh* Mesh, const FVector& Location, const FVector& SizeCm, UMaterialInterface* Material, const FRotator& Rotation = FRotator::ZeroRotator);
 	void UpdateVisuals(float DeltaSeconds);
-	void AddContributor(AController* C);
+	FShare& ShareOf(AController* By);
+	/** Those who hold it now have done so for another moment; the others have left. */
+	void KeepTime(TConstArrayView<AController*> Holders, float DeltaSeconds, float Now);
+	/** It is done; what they held it for becomes shares of it all (HoldObjective.AwardAssaultScore). */
+	void FinishHeld(float Now);
 	FLinearColor GetStateColor() const;
 
 	UPROPERTY(ReplicatedUsing = OnRep_Type) EArenaASObjectiveType Type = EArenaASObjectiveType::Touch;
@@ -175,7 +194,8 @@ protected:
 	bool bPendingCompletion = false;
 	float LastHitTime = -100.f;
 	TMap<TWeakObjectPtr<AController>, float> Users;
-	TArray<TWeakObjectPtr<AController>> Contributors;
+	TArray<FShare> Shares;
+	TWeakObjectPtr<AController> DoneBy;
 
 	// from the UT2004 map (SetMapSource)
 	UPROPERTY(Replicated) bool bFromMap = false;

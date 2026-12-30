@@ -78,6 +78,17 @@ void FArenaMaterialAnim::FStep::Evaluate(double Time, double Out[9]) const
 	}
 }
 
+float FArenaMaterialAnim::FFade::GetAlpha(double Time) const
+{
+	if (Period <= 0.0)
+	{
+		return 0.f;
+	}
+	// (measured: the linear fade takes FadePeriod to the second colour and as long back, the sinusoidal one twice that)
+	const double Cycle = FMath::Frac((Time + Phase) / (Period * (bSine ? 4.0 : 2.0)));
+	return float(bSine ? 0.5 - 0.5 * FMath::Cos(2.0 * UE_DOUBLE_PI * Cycle) : 1.0 - FMath::Abs(1.0 - 2.0 * Cycle));
+}
+
 bool ArenaMaterialAnim::NeedsSteps(const TArray<FArenaMaterialAnim::FStep>& Steps, bool bClampU, bool bClampV, bool bReflection)
 {
 	using FStep = FArenaMaterialAnim::FStep;
@@ -179,12 +190,9 @@ namespace ArenaMaterialAnimLocal
 		for (const FArenaMaterialAnim::FFade& Fade : Anim.Fades)
 		{
 			static const FName Constants[] = { TEXT("Const0"), TEXT("Const1") };
-			// (measured: the linear fade takes FadePeriod to the second colour and as long back, the sinusoidal one twice that)
-			const double Cycle = FMath::Frac((Time + Fade.Phase) / (Fade.Period * (Fade.bSine ? 4.0 : 2.0)));
-			const float Alpha = float(Fade.bSine ? 0.5 - 0.5 * FMath::Cos(2.0 * UE_DOUBLE_PI * Cycle) : 1.0 - FMath::Abs(1.0 - 2.0 * Cycle));
 			if (Fade.Index >= 0 && Fade.Index < UE_ARRAY_COUNT(Constants))
 			{
-				const FVector4f C = FMath::Lerp(Fade.A, Fade.B, Alpha);
+				const FVector4f C = FMath::Lerp(Fade.A, Fade.B, Fade.GetAlpha(Time));
 				Material.SetVectorParameterValue(Constants[Fade.Index], FLinearColor(C.X, C.Y, C.Z, C.W));
 			}
 		}

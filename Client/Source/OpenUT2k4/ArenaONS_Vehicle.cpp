@@ -25,7 +25,11 @@
 #include "ArenaArt.h"
 #include "ArenaArtVehicles.h"
 #include "ArenaSPData.h"
+#include "ArenaMessages.h"
+#include "ArenaRuntimeContent.h"
+#include "ArenaScriptHUD.h"
 #include "ArenaUE2World.h"
+#include "ArenaVehicleDrive.h"
 #include "Components/PoseableMeshComponent.h"
 #include "Kismet/GameplayStatics.h"
 #include "PhysicalMaterials/PhysicalMaterial.h"
@@ -589,6 +593,7 @@ void ArenaONS::HideRider(AArenaCharacter* Char, USceneComponent* AttachTo, const
 	}
 	Char->StopFire(0);
 	Char->StopFire(1);
+	Char->SetHum(); // (Pawn.StartDriving)
 	if (UCharacterMovementComponent* Move = Char->GetCharacterMovement())
 	{
 		Move->StopMovementImmediately();
@@ -636,6 +641,80 @@ void ArenaONS::RestoreRider(AArenaCharacter* Char, const FVector& Location, floa
 		Move->SetMovementMode(MOVE_Falling);
 		Move->Velocity = FVector::ZeroVector;
 	}
+}
+
+bool ArenaONS::KnowsExits(const FExit& From)
+{
+	return ArenaSP::GetStockValue(From.GetClass(), TEXT("bRelativeExitPos")).Equals(TEXT("False"), ESearchCase::IgnoreCase)
+		|| !ArenaSP::GetStockArray(From.GetClass(), TEXT("ExitPositions")).IsEmpty();
+}
+
+bool ArenaONS::FindExit(const FExit& From, const AArenaCharacter& Who, FCollisionQueryParams Query, FVector& OutPlace)
+{
+	using ArenaUE2World::Scale;
+	const UWorld* const World = Who.GetWorld();
+	if (!World || !KnowsExits(From))
+	{
+		return false;
+	}
+	const FVector Half(ArenaTuning::CapsuleRadius, ArenaTuning::CapsuleRadius, ArenaTuning::CapsuleHalfHeight);
+	Query.AddIgnoredActor(&Who);
+	// (Actor.SetLocation: neither the level nor another pawn may be there)
+	auto Take = [&](const FVector& Place)
+	{
+		const FCollisionShape Body = FCollisionShape::MakeCapsule(ArenaTuning::CapsuleRadius, ArenaTuning::CapsuleHalfHeight);
+		const bool bFree = ArenaDamage::FitsBox(World, Place, Half) && !World->OverlapBlockingTestByChannel(Place, FQuat::Identity, ECC_Pawn, Body, Query);
+		OutPlace = bFree ? Place : OutPlace;
+		return bFree;
+	};
+	FHitResult Wall;
+	const FString& Class = From.GetClass();
+	if (ArenaSP::GetStockValue(Class, TEXT("bRelativeExitPos")).Equals(TEXT("False"), ESearchCase::IgnoreCase))
+	{
+		// (KDriverEnter: where he got in, or not far from it)
+		const FVector Entered = From.Entered + FVector(0.0, 0.0, 16.0 * Scale);
+		bool bOut = Take(Entered);
+		for (int32 i = 0; i < 10 && !bOut; ++i)
+		{
+			FVector Near = FMath::VRand() * 200.0 * Scale * FMath::Max(FMath::FRand(), 0.5f);
+			Near.Z = Half.Z * FMath::FRand();
+			bOut = Take(ArenaDamage::TraceBox(World, Entered, Entered + Near, Half, Query, Wall) ? Wall.Location : Entered + Near);
+		}
+		return bOut;
+	}
+	const bool bGunner = !From.Seat.IsEmpty();
+	// (a Raptor wants twice the width)
+	const FVector Box = !bGunner && ArenaSP::IsKindOf(Class, TEXT("Onslaught.ONSAttackCraft")) ? Half * FVector(2.0, 2.0, 1.0) : Half;
+	auto Reach = [&](const FVector& Start, const FVector& End)
+	{
+		return !ArenaDamage::TraceBox(World, Start, End, Box, Query, Wall) && Take(End);
+	};
+	const FVector Up(0.0, 0.0, bGunner ? Half.Z * 0.5 : Half.Z);
+	if (From.Velocity.Size() > 100.0 * Scale)
+	{
+		// one that moves lets him out to its side, where it won't run him over
+		const double Radius = FCString::Atod(*ArenaSP::GetStockValue(From.Vehicle, TEXT("CollisionRadius"))) * Scale + (bGunner ? 0.0 : Half.X);
+		const FVector Side = (From.Velocity ^ FVector::UpVector).GetSafeNormal() * Radius * (FMath::RandBool() ? 1.25 : -1.25);
+		if (Reach(From.Location + Up, From.Location + Side + Up) || Reach(From.Location + Up, From.Location - Side + Up))
+		{
+			return true;
+		}
+	}
+	TArray<FVector> Places;
+	for (const FString& Text : ArenaSP::GetStockArray(Class, TEXT("ExitPositions")))
+	{
+		Places.Add_GetRef(FVector::ZeroVector).InitFromString(Text);
+	}
+	for (const FVector& Place : Places)
+	{
+		const FVector Lift = bGunner ? FVector::ZeroVector : FVector(0.0, 0.0, Places[0].Z != 0.0 ? Places[0].Z : 2.0 * Half.Z / Scale);
+		const FVector Start = From.Location + (bGunner ? Up : Lift * Scale);
+		if (Reach(Start, Start + From.Rotation.RotateVector((Place - Lift) * Scale)))
+		{
+			return true;
+		}
+	}
+	return false;
 }
 
 FVector ArenaONS::FindExitLocation(const AArenaONS_Vehicle* Vehicle, const AActor* IgnoreActor)
@@ -795,10 +874,7 @@ AArenaONS_Vehicle::AArenaONS_Vehicle()
 	SpringArm->TargetArmLength = 600.f;
 	SpringArm->bUsePawnControlRotation = true;
 	SpringArm->bInheritRoll = false;
-	SpringArm->bDoCollisionTest = true;
-	SpringArm->ProbeSize = 16.f;
-	SpringArm->bEnableCameraLag = true;
-	SpringArm->CameraLagSpeed = 12.f;
+	SpringArm->bDoCollisionTest = false; // (UpdateCamera)
 	SpringArm->SetUsingAbsoluteRotation(true);
 
 	Camera = CreateDefaultSubobject<UCameraComponent>(TEXT("Camera"));
@@ -814,10 +890,75 @@ void AArenaONS_Vehicle::InitVehicle(EArenaONS_VehicleType InType, int32 InTeam, 
 	Factory = InFactory;
 	ArtModelState = -1;
 	const FArenaONS_VehicleSpec& S = GetSpec();
-	Health = S.MaxHealth;
+	Health = MaxHealth = S.MaxHealth;
 	Body->SetBoxExtent(S.HalfExtent);
-	SpringArm->TargetArmLength = S.CameraDistance;
-	SpringArm->SocketOffset = FVector(0.f, 0.f, S.CameraHeight);
+	SpringArm->SetRelativeLocation(S.CameraLookAt);
+	SpringArm->TargetOffset = FVector(0.f, 0.f, S.CameraHeight);
+	const ArenaArtVehicles::FVehicleArt* const Art = ArenaArtVehicles::Find(InType);
+	const FString Kept = Art ? ArenaSP::GetStockValue(Art->UE2Class, TEXT("TPCamDistance")) : FString();
+	CameraDistance = CameraGoal = Kept.IsEmpty() ? S.CameraDistance : FCString::Atod(*Kept) * ArenaUE2World::Scale;
+	SpringArm->TargetArmLength = float(CameraDistance);
+	const FString Heals = Art ? ArenaSP::GetStockValue(Art->UE2Class, TEXT("LinkHealMult")) : FString();
+	MapRules = FMapRules();
+	if (!Heals.IsEmpty())
+	{
+		MapRules.LinkHeal = FCString::Atof(*Heals);
+	}
+}
+
+void AArenaONS_Vehicle::SetMapRules(const FMapRules& New)
+{
+	MapRules = New;
+	bLocked = New.bLocked;
+	if (New.Health >= 1.f)
+	{
+		MaxHealth = New.Health;
+	}
+	Health = MaxHealth;
+}
+
+bool AArenaONS_Vehicle::Mend(int32 Amount, AController* Healer)
+{
+	if (!HasAuthority() || Health >= MaxHealth || Amount <= 0 || !Healer || !CanMend(ArenaONS::TeamOfController(Healer)))
+	{
+		return false;
+	}
+	Health = FMath::Min(FMath::FloorToFloat(Health + float(Amount) * MapRules.LinkHeal), MaxHealth);
+	return true;
+}
+
+void AArenaONS_Vehicle::MoveCamera(int32 Way)
+{
+	constexpr double Step = 100.0;
+	const ArenaArtVehicles::FVehicleArt* const Art = ArenaArtVehicles::Find(VehicleType);
+	const FString Range = Art ? ArenaSP::GetStockValue(Art->UE2Class, TEXT("TPCamDistRange")) : FString();
+	const auto Limit = [&Range](const TCHAR* Key, double Default)
+	{
+		const FString Text = ArenaSP::StructField(Range, Key);
+		return Text.IsEmpty() ? Default : FCString::Atod(*Text);
+	};
+	const double Goal = FMath::Clamp(CameraGoal / ArenaUE2World::Scale + Way * Step, Limit(TEXT("Min"), 50.0), Limit(TEXT("Max"), 1500.0));
+	CameraGoal = Goal * ArenaUE2World::Scale;
+	if (Art)
+	{
+		ArenaSP::KeepStockNumber(Art->UE2Class, TEXT("TPCamDistance"), float(Goal));
+	}
+}
+
+void AArenaONS_Vehicle::UpdateCamera(float DeltaSeconds)
+{
+	constexpr double Speed = 500.0 * ArenaUE2World::Scale;
+	CameraDistance = FMath::FInterpConstantTo(CameraDistance, CameraGoal, double(DeltaSeconds), Speed);
+	double Room = CameraDistance;
+	if (const APlayerController* PC = Cast<APlayerController>(Controller); PC && PC->IsLocalController())
+	{
+		FHitResult Hit;
+		FCollisionQueryParams Query(SCENE_QUERY_STAT(ArenaVehicleCamera), false, this);
+		AddIgnoredActors(Query);
+		const FVector LookAt = SpringArm->GetComponentLocation() + SpringArm->TargetOffset;
+		Room = ArenaDamage::TraceBox(GetWorld(), LookAt, LookAt - GetViewRotation().Vector() * Room, FVector(40.0 * ArenaUE2World::Scale), Query, Hit, false, true) ? double(Hit.Distance) : Room;
+	}
+	SpringArm->TargetArmLength = float(Room);
 }
 
 void AArenaONS_Vehicle::BeginPlay()
@@ -897,8 +1038,7 @@ void AArenaONS_Vehicle::UnPossessed()
 
 float AArenaONS_Vehicle::GetHealthFraction() const
 {
-	const float Max = GetSpec().MaxHealth;
-	return Max > 0.f ? FMath::Clamp(Health / Max, 0.f, 1.f) : 0.f;
+	return MaxHealth > 0.f ? FMath::Clamp(Health / MaxHealth, 0.f, 1.f) : 0.f;
 }
 
 const FArenaONS_GunSpec* AArenaONS_Vehicle::FindGun(int32 Seat, uint8 FireMode, int32* OutIndex) const
@@ -1048,9 +1188,19 @@ bool AArenaONS_Vehicle::EnterSeat(AArenaCharacter* Char, int32 Seat)
 		const int32 T = ArenaONS::TeamOfController(C);
 		if (T == 0 || T == 1)
 		{
+			if (Team >= 0 && T != Team && Cast<APlayerController>(C))
+			{
+				// (Vehicle.PossessedBy: a person has stolen it)
+				const FString Class = UArenaScriptEffects::GetClassOf(*this);
+				if (const FString Word = ArenaSP::GetStockValue(Class, TEXT("StolenAnnouncement")); !Word.IsEmpty() && Word != TEXT("None"))
+				{
+					ArenaMessages::Call(World, ArenaMessages::FTo::One(C), TEXT("PlayRewardAnnouncement"), { ArenaMessages::FValue::Name(FName(*Word)), ArenaMessages::FValue::Byte(1) });
+				}
+				ArenaSounds::Play(World, ArenaRuntimeContent::LoadSoundByObjectPath(ArenaSP::GetStockValue(Class, TEXT("StolenSound"))), GetActorLocation(), 2.5f * ArenaSounds::DefaultVolume, 400.f);
+			}
 			Team = T;
 		}
-		bLocked = false;
+		bLocked = bLocked && !MapRules.bUnlocks;
 		bWasDriven = true;
 		EnterTime = Now;
 		AIPath.Reset();
@@ -1062,8 +1212,9 @@ bool AArenaONS_Vehicle::EnterSeat(AArenaCharacter* Char, int32 Seat)
 		AILastPos = GetActorLocation();
 		AIProgressCheckTime = Now + 8.f;
 		AIAimRotation = FRotator(-5.f, Yaw, 0.f);
+		const FRotator Look = C->GetControlRotation();
 		C->Possess(this);
-		C->SetControlRotation(FRotator(-10.f, Yaw, 0.f));
+		C->SetControlRotation(C->IsA<APlayerController>() ? Look : FRotator(-10.f, Yaw, 0.f)); // (in UT2004 a player goes on looking the same way)
 		bDebugAutoDrive = Cast<APlayerController>(C) && ArenaONS::HasDebugFlag(TEXT("ONSAutoDrive"));
 	}
 	else if (Seat == 1 && SeatPawn && !SeatPawn->GetRider())
@@ -1075,9 +1226,10 @@ bool AArenaONS_Vehicle::EnterSeat(AArenaCharacter* Char, int32 Seat)
 		{
 			Team = ArenaONS::TeamOfController(C);
 		}
-		bLocked = false;
+		bLocked = bLocked && !MapRules.bUnlocks;
+		const FRotator Look = C->GetControlRotation();
 		C->Possess(SeatPawn);
-		C->SetControlRotation(FRotator(-5.f, Yaw + 180.f, 0.f));
+		C->SetControlRotation(C->IsA<APlayerController>() ? Look : FRotator(-5.f, Yaw + 180.f, 0.f));
 	}
 	else
 	{
@@ -1106,9 +1258,28 @@ AArenaCharacter* AArenaONS_Vehicle::LeaveSeat(int32 Seat, bool bForced)
 	{
 		return nullptr;
 	}
-	const FVector Exit = ArenaONS::FindExitLocation(this, Char);
-	const float Yaw = C ? C->GetControlRotation().Yaw : GetActorRotation().Yaw;
-	const FVector Vel = Body ? Body->GetPhysicsLinearVelocity() : FVector::ZeroVector;
+	ArenaONS::FExit From;
+	From.Vehicle = UArenaScriptEffects::GetClassOf(*this);
+	From.Seat = Seat > 0 && ArtRig.IsValid() ? ArtRig.Art->SeatClass : FString();
+	From.Velocity = Body ? Body->GetPhysicsLinearVelocity() : FVector::ZeroVector;
+	UArenaScriptEffects::GetPlaceOf(*this, From.Location, From.Rotation);
+	FCollisionQueryParams Query(SCENE_QUERY_STAT(ArenaONSExit), false, this);
+	AddIgnoredActors(Query);
+	FVector Exit;
+	if (ArenaONS::FindExit(From, *Char, Query, Exit))
+	{
+		Exit.Z -= Char->GetRise();
+	}
+	else if (!bForced && ArenaONS::KnowsExits(From))
+	{
+		return nullptr; // (Vehicle.KDriverLeave: he stays in)
+	}
+	else
+	{
+		Exit = ArenaONS::FindExitLocation(this, Char);
+	}
+	const FRotator Look = C ? C->GetControlRotation() : GetActorRotation();
+	const float Yaw = Look.Yaw;
 
 	if (Seat == 0)
 	{
@@ -1130,22 +1301,36 @@ AArenaCharacter* AArenaONS_Vehicle::LeaveSeat(int32 Seat, bool bForced)
 	if (C)
 	{
 		C->Possess(Char);
-		C->SetControlRotation(FRotator(0.f, Yaw, 0.f));
-	}
-	if (!bForced)
-	{
-		if (UCharacterMovementComponent* Move = Char->GetCharacterMovement())
-		{
-			Move->Velocity = Vel * 0.4f;
-		}
+		C->SetControlRotation(FRotator(C->IsA<APlayerController>() ? Look.Pitch : 0.0, Yaw, 0.0));
 	}
 	const APlayerState* PS = C ? C->PlayerState.Get() : nullptr;
-	UE_LOG(LogOpenUT2k4, Log, TEXT("ONS: %s left %s (seat %d%s)"), PS ? *PS->GetPlayerName() : TEXT("?"), *GetVehicleName(), Seat, bForced ? TEXT(", forced") : TEXT(""));
+	UE_LOG(LogOpenUT2k4, Log, TEXT("ONS: %s left %s (seat %d%s), at %s"), PS ? *PS->GetPlayerName() : TEXT("?"), *GetVehicleName(), Seat, bForced ? TEXT(", forced") : TEXT(""),
+		*((Exit - From.Location) / ArenaUE2World::Scale).ToCompactString());
 	if (UArenaRules_ONS* Rules = ArenaONSVeh::GetRules(this))
 	{
 		Rules->NotifyLeftVehicle(C, this, AIStuckCount >= 5);
 	}
 	return Char;
+}
+
+void AArenaONS_Vehicle::TurnOff()
+{
+	if (bWrecked || bTurnedOff)
+	{
+		return;
+	}
+	bTurnedOff = true;
+	for (int32 i = 0; i < 4; ++i)
+	{
+		CeaseFire(i);
+	}
+	const FRotator Aim = Input.AimRotation;
+	Input = FArenaONS_VehicleInput();
+	Input.AimRotation = Aim;
+	if (Body)
+	{
+		Body->SetSimulatePhysics(false);
+	}
 }
 
 void AArenaONS_Vehicle::EjectAll()
@@ -1166,14 +1351,44 @@ float AArenaONS_Vehicle::TakeDamage(float DamageAmount, FDamageEvent const& Dama
 	{
 		return 0.f;
 	}
-	const bool bSelf = EventInstigator && (EventInstigator == GetController() || (SeatPawn && EventInstigator == SeatPawn->GetController()));
-	const int32 AttackerTeam = ArenaONS::TeamOfController(EventInstigator);
-	if (!bSelf && AttackerTeam >= 0 && AttackerTeam == Team && (bWasDriven || !IsEmpty()))
+	// (only its driver can do something to it himself: its gunner is one of his team)
+	const bool bSelf = EventInstigator && EventInstigator == GetController();
+	if (EventInstigator && !bSelf)
 	{
-		return 0.f; // no friendly fire on vehicles
+		const int32 AttackerTeam = ArenaONS::TeamOfController(EventInstigator);
+		if (AttackerTeam >= 0 && AttackerTeam == Team)
+		{
+			return 0.f; // no friendly fire on vehicles
+		}
+		// (Vehicle.bSpawnProtected; DeathMatch.ReduceDamage: what has just come cannot be hurt)
+		const AArenaGameMode* const GM = GetWorld()->GetAuthGameMode<AArenaGameMode>();
+		const float Protection = GM && GM->GetRules() ? GM->GetRules()->GetSpawnProtectionTime() : 0.f;
+		if ((MapRules.bProtected && !bWasDriven) || GetGameTimeSinceCreation() < Protection)
+		{
+			return 0.f;
+		}
 	}
-	const float Dmg = DamageAmount * (bSelf ? 0.5f : 1.f);
+	// (whole numbers, as everywhere in UT2004)
+	const FString Type = ArenaDamage::GetTypeDealt();
+	float Dmg = FMath::FloorToFloat(DamageAmount);
+	if (Type == TEXT("Onslaught.DamTypeHoverBikePlasma") && ArenaSP::IsKindOf(UArenaScriptEffects::GetClassOf(*this), TEXT("Onslaught.ONSHoverTank")))
+	{
+		Dmg = FMath::FloorToFloat(Dmg * 0.8f); // (ONSHoverTank.TakeDamage)
+	}
+	if (GetActorUpVector().Z < -0.5 && Type != TEXT("Onslaught.DamTypeONSVehicle"))
+	{
+		// (ONSVehicle.TakeDamage: one that lies on its back is lost with the next hit)
+		const AArenaCharacter* const By = EventInstigator ? Cast<AArenaCharacter>(EventInstigator->GetPawn()) : nullptr;
+		Dmg = Health * (By ? By->GetDamageScale() : 1.f);
+	}
+	Dmg = FMath::FloorToFloat(Dmg * ArenaDamage::GetVehicleScale(Type));
+	Dmg = FMath::FloorToFloat(Dmg * ArenaDamage::GetSkillScale(EventInstigator, *this));
+	if (Dmg <= 0.f)
+	{
+		return 0.f;
+	}
 	Health -= Dmg;
+	LastDamageType = Type;
 	if (!bSelf && EventInstigator)
 	{
 		LastDamager = EventInstigator;
@@ -1190,6 +1405,12 @@ float AArenaONS_Vehicle::TakeDamage(float DamageAmount, FDamageEvent const& Dama
 		{
 			const FVector From = DamageCauser ? DamageCauser->GetActorLocation() : GetActorLocation();
 			PC->NotifyTookDamage(From, Dmg);
+			// (UnrealPlayer.NotifyTakeHit)
+			if (UArenaScriptHUD* const Scripts = Health > 0.f ? UArenaScriptHUD::Get(this) : nullptr)
+			{
+				const APawn* const By = EventInstigator ? EventInstigator->GetPawn() : nullptr;
+				Scripts->ShowHit(By ? By->GetActorLocation() : From, Dmg, LastDamageType);
+			}
 		}
 	}
 	if (Health <= 0.f)
@@ -1205,6 +1426,7 @@ void AArenaONS_Vehicle::FellOutOfWorld(const UDamageType& DmgType)
 {
 	if (HasAuthority() && !bWrecked)
 	{
+		LastDamageType = TEXT("Engine.fell");
 		Explode(LastDamager.Get(), TEXT("Fall"));
 	}
 }
@@ -1225,14 +1447,35 @@ void AArenaONS_Vehicle::Explode(AController* Killer, const FString& WeaponName)
 		*Loc.ToCompactString(), HasDriver() ? TEXT(" (driven)") : TEXT(""));
 
 	const FString KillName = WeaponName.IsEmpty() ? FString::Printf(TEXT("%s wreck"), *GetVehicleName()) : WeaponName;
+	const AController* const Driver = MapRules.bEjects ? nullptr : GetSeatController(0);
+	const FVector Velocity = Body ? Body->GetPhysicsLinearVelocity() : FVector::ZeroVector;
+	AArenaPlayerController* Onlooker = nullptr;
+	double From = 0.0;
 	for (int32 Seat = GetSpec().NumSeats - 1; Seat >= 0; --Seat)
 	{
 		AController* C = GetSeatController(Seat);
+		const TOptional<FTransform> Sat = ArtRig.IsValid() ? ArtRig.Riders[Seat].GetPlace() : TOptional<FTransform>();
 		if (AArenaCharacter* Char = LeaveSeat(Seat, true))
 		{
+			if (MapRules.bEjects)
+			{
+				Char->ThrowOut();
+				continue;
+			}
 			FArenaHitInfo Info;
 			Info.WeaponName = KillName;
+			Info.DamageType = LastDamageType;
 			Info.Momentum = FVector(0.f, 0.f, 600.f);
+			Char->KilledInside = UArenaScriptEffects::GetClassOf(*this);
+			if (ArtRig.IsValid())
+			{
+				Char->KilledSeat = AArenaCharacter::FKilledSeat{ Sat, Velocity };
+			}
+			if (AArenaPlayerController* const Player = Cast<AArenaPlayerController>(C); Player && Player->IsLocalController())
+			{
+				Onlooker = Player;
+				From = Seat == 0 ? CameraDistance : 0.0;
+			}
 			AController* KillCredit = Killer ? Killer : C;
 			Char->ReceiveArenaDamage(10000.f, KillCredit, this, Info);
 			if (Char->IsAlive())
@@ -1242,8 +1485,16 @@ void AArenaONS_Vehicle::Explode(AController* Killer, const FString& WeaponName)
 		}
 	}
 
+	ArenaDamage::ScoreVehicle(*this, Team, Killer, Driver, MapRules.bEjects, MapRules.bScores);
+
 	// (the wreck does the rest)
-	if (!ArtRig.IsValid() || !AArenaONS_VehicleWreck::SpawnFor(this, Left, Killer, KillName))
+	AArenaONS_VehicleWreck* const Wreck = ArtRig.IsValid() ? AArenaONS_VehicleWreck::SpawnFor(this, Left, Killer, KillName) : nullptr;
+	if (Wreck && Onlooker)
+	{
+		// (Vehicle.SpectatorSpecialCalcView: his camera goes on as if he were still in it)
+		Onlooker->SeeWreck(*Wreck, UArenaScriptEffects::GetClassOf(*this), SpringArm->GetRelativeLocation(), SpringArm->TargetOffset, From);
+	}
+	if (!Wreck)
 	{
 		ArenaONSVeh::HurtNear(*this, UArenaScriptEffects::FWreckRules(), Killer, KillName);
 		ArenaONSVeh::ShowExplosion(*this, ArtRig.IsValid() ? ArtRig.Art : nullptr, false);
@@ -1264,6 +1515,11 @@ void AArenaONS_Vehicle::Tick(float DeltaSeconds)
 	Super::Tick(DeltaSeconds);
 	if (bWrecked)
 	{
+		return;
+	}
+	if (bTurnedOff)
+	{
+		UpdateVisuals(DeltaSeconds);
 		return;
 	}
 	UWorld* World = GetWorld();
@@ -1332,12 +1588,14 @@ void AArenaONS_Vehicle::Tick(float DeltaSeconds)
 		{
 			if (GetActorLocation().Z < Rules->GetKillZ())
 			{
+				LastDamageType = TEXT("Engine.fell");
 				Explode(LastDamager.Get(), TEXT("Fall"));
 				return;
 			}
 		}
 	}
 	UpdateVisuals(DeltaSeconds);
+	UpdateCamera(DeltaSeconds);
 	TickArtShowcase();
 
 	// Local camera FOV follows the user setting.
@@ -1653,11 +1911,15 @@ void AArenaONS_Vehicle::SimulatePhysics(float DeltaSeconds)
 		{
 			AngVel.Z = FMath::FInterpTo(AngVel.Z, 0.f, DeltaSeconds, 4.f);
 		}
-		if (bDriven && Input.bJump && Grounded > 0 && Now - LastJumpTime > 1.2f)
+		if (bDriven && Input.bJump && Grounded > 0 && Now - LastJumpTime > S.JumpDelay)
 		{
 			LastJumpTime = Now;
+			bJustJumped = true;
 			B->AddImpulse(FVector(0.f, 0.f, S.JumpSpeed), NAME_None, true);
-			ArenaAssets::PlaySoundAt(this, TEXT("S_Jump"), GetActorLocation(), 0.8f, 0.7f);
+			if (!bScriptDrives)
+			{
+				ArenaAssets::PlaySoundAt(this, TEXT("S_Jump"), GetActorLocation(), 0.8f, 0.7f);
+			}
 		}
 		UprightK = 18.f;
 		UprightD = 6.f;
@@ -1762,6 +2024,20 @@ void AArenaONS_Vehicle::UpdateTurretAim(const FRotator& AimRotation, float Delta
 	Yaw = FRotator::NormalizeAxis(Yaw + FMath::Clamp(FMath::FindDeltaAngleDegrees(Yaw, LocalRot.Yaw), -MaxStep, MaxStep));
 	const float TargetPitch = FMath::Clamp(LocalRot.Pitch, S.TurretMinPitch, S.TurretMaxPitch);
 	Pitch = Pitch + FMath::Clamp(TargetPitch - Pitch, -MaxStep, MaxStep);
+	bTurretThere[bPassengerTurret ? 1 : 0] = FMath::Abs(FMath::FindDeltaAngleDegrees(Yaw, LocalRot.Yaw)) < 0.02f && FMath::Abs(FMath::FindDeltaAngleDegrees(Pitch, LocalRot.Pitch)) < 0.02f;
+}
+
+bool AArenaONS_Vehicle::IsOnTarget(int32 Seat) const
+{
+	const FArenaONS_GunSpec* const Gun = FindGun(Seat, 0);
+	if (!Gun || Gun->bTurret)
+	{
+		return Gun && bTurretThere[Seat == 0 ? 0 : 1];
+	}
+	// (TryFireGun)
+	const FTransform Hull = VisualRoot ? VisualRoot->GetComponentTransform() : GetActorTransform();
+	const FVector Way = (Input.AimPoint - Hull.GetLocation()).GetSafeNormal();
+	return (Way | Hull.GetUnitAxis(EAxis::X)) >= FMath::Cos(FMath::DegreesToRadians(Gun->AimCone));
 }
 
 bool AArenaONS_Vehicle::TryFireGun(int32 GunIndex, AController* InInstigator, const FVector& AimPoint)
@@ -2001,6 +2277,7 @@ void AArenaONS_Vehicle::UpdateRoadkill(float DeltaSeconds)
 		}
 		FArenaHitInfo Info;
 		Info.WeaponName = TEXT("Roadkill");
+		Info.DamageType = ArenaSP::GetStockValue(UArenaScriptEffects::GetClassOf(*this), TEXT("RanOverDamageType"));
 		Info.Momentum = Vel * 0.8f + FVector(0.f, 0.f, 400.f);
 		ArenaDamage::ApplyDamage(Char, 1000.f, C, this, Info);
 		const APlayerState* PS = C->PlayerState;
@@ -2980,7 +3257,6 @@ void AArenaONS_Vehicle::UpdateVisuals(float DeltaSeconds)
 	{
 		FArenaVehicleArtPose Pose;
 		Pose.DeltaSeconds = DeltaSeconds;
-		Pose.Time = GetWorld()->GetTimeSeconds();
 		if (S.WheelRadius > 0.f)
 		{
 			WheelSpin = FMath::Fmod(WheelSpin + LocalVel.X * DeltaSeconds / (S.WheelRadius * 2.f * PI) * 360.f, 360.f);
@@ -3002,12 +3278,12 @@ void AArenaONS_Vehicle::UpdateVisuals(float DeltaSeconds)
 		Pose.TurretPitch = TurretPitch;
 		Pose.RearTurretYaw = RearTurretYaw;
 		Pose.RearTurretPitch = RearTurretPitch;
-		Pose.Thrust = HasDriver() || ReplicatedDriver ? FMath::Clamp(0.6f + 0.4f * LocalVel.Size() / FMath::Max(1.f, S.MaxSpeed), 0.f, 1.f) : 0.f;
 		ArtRig.UpdatePose(Pose);
 
 		const bool bDriven = HasDriver() || ReplicatedDriver != nullptr;
-		ArtRig.UpdateEngine(bDriven, LocalVel.Size());
-		ArtRig.SetDriver(bDriven ? (ReplicatedDriver ? ReplicatedDriver.Get() : DriverChar.Get()) : nullptr);
+		ArtRig.UpdateEngine(bDriven && !bTurnedOff, LocalVel.Size());
+		ArtRig.SetRider(0, bDriven ? (ReplicatedDriver ? ReplicatedDriver.Get() : DriverChar.Get()) : nullptr);
+		ArtRig.SetRider(1, SeatPawn ? SeatPawn->Rider.Get() : nullptr);
 	}
 
 	// Turrets
@@ -3027,6 +3303,37 @@ void AArenaONS_Vehicle::UpdateVisuals(float DeltaSeconds)
 	{
 		RearBarrelRoot->SetRelativeRotation(FRotator(RearTurretPitch, 0.f, 0.f));
 	}
+	ShowDriving();
+}
+
+void AArenaONS_Vehicle::ShowDriving()
+{
+	UArenaScriptEffects* Effects = UArenaScriptEffects::Get(this);
+	if (!Effects)
+	{
+		return;
+	}
+	const APlayerController* PC = GetWorld()->GetFirstPlayerController();
+	const FArenaONS_VehicleSpec& S = GetSpec();
+	FArenaDrive Drive;
+	Drive.bDriving = !bWrecked && (HasDriver() || ReplicatedDriver != nullptr);
+	Drive.bOurs = PC && PC->GetPawn() == this;
+	if (HasAuthority())
+	{
+		Drive.Thrust = Input.Throttle;
+		Drive.Strafe = Input.Steer;
+		Drive.Rise = S.Mode == EArenaONS_DriveMode::Flyer ? Input.Rise : 0.f;
+	}
+	else
+	{
+		// (the host does not tell)
+		Drive.Thrust = FMath::Clamp(float(GetVelocity() | GetActorForwardVector()) / FMath::Max(S.MaxSpeed, 1.f), -1.f, 1.f);
+	}
+	Drive.Steering = SteerVisual;
+	Drive.YawRate = Body ? float(Body->GetPhysicsAngularVelocityInDegrees().Z) : 0.f;
+	Drive.bJumps = bJustJumped;
+	bJustJumped = false;
+	bScriptDrives = Effects->Drive(*this, Drive);
 }
 
 void AArenaONS_Vehicle::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
@@ -3035,6 +3342,7 @@ void AArenaONS_Vehicle::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& Ou
 	DOREPLIFETIME(AArenaONS_Vehicle, VehicleType);
 	DOREPLIFETIME(AArenaONS_Vehicle, Team);
 	DOREPLIFETIME(AArenaONS_Vehicle, Health);
+	DOREPLIFETIME(AArenaONS_Vehicle, MaxHealth);
 	DOREPLIFETIME(AArenaONS_Vehicle, Heat);
 	DOREPLIFETIME(AArenaONS_Vehicle, bLocked);
 	DOREPLIFETIME(AArenaONS_Vehicle, SeatPawn);
@@ -3068,7 +3376,7 @@ bool AArenaONS_Vehicle::BuildArtModel()
 	if (!bLogged[int32(VehicleType)])
 	{
 		bLogged[int32(VehicleType)] = true;
-		UE_LOG(LogOpenUT2k4, Log, TEXT("ONS: %s uses model %s (%d gun meshes, %d glows)"), *GetVehicleName(), Art.Mesh, ArtRig.Guns.Num(), ArtRig.Glows.Num());
+		UE_LOG(LogOpenUT2k4, Log, TEXT("ONS: %s uses model %s (%d gun meshes)"), *GetVehicleName(), Art.Mesh, ArtRig.Guns.Num());
 		for (int32 i = 0; i < ArtRig.Chassis->GetNumMaterials(); ++i)
 		{
 			UE_LOG(LogOpenUT2k4, Log, TEXT("ONS:   slot %d material %s"), i, *GetPathNameSafe(ArtRig.Chassis->GetMaterial(i)));
@@ -3237,7 +3545,7 @@ AArenaONS_VehicleWreck* AArenaONS_VehicleWreck::SpawnFor(AArenaONS_Vehicle* Vehi
 	{
 		Effects->GetWreckRules(*Vehicle, W->Rules);
 	}
-	W->Health = int32(FMath::Min(Health, 0.f) * W->Rules.Health / FMath::Max(Vehicle->GetSpec().MaxHealth, 1.f));
+	W->Health = int32(FMath::Min(Health, 0.f) * W->Rules.Health / FMath::Max(Vehicle->GetMaxHealth(), 1.f));
 	W->FinishSpawning(T);
 	return W;
 }
@@ -3306,7 +3614,7 @@ void AArenaONS_VehicleWreck::OnHit(UPrimitiveComponent* HitComponent, AActor* Ot
 void AArenaONS_VehicleWreck::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
-	if (!HasAuthority() || bGone || DeltaSeconds <= 0.f)
+	if (!HasAuthority() || DeltaSeconds <= 0.f)
 	{
 		return;
 	}
@@ -3318,6 +3626,10 @@ void AArenaONS_VehicleWreck::Tick(float DeltaSeconds)
 	// (KActorGravScale 0), let it fall with 562.
 	const double Falls = Rules.bRotors ? 0.657 : Rules.bTracks ? 0.75 : Rules.GravityScale;
 	Box->AddForce(Gravity * ArenaTuning::GravityScale * Falls * FMath::Square(double(Rules.TimeScale)), NAME_None, true);
+	if (bGone)
+	{
+		return; // (it flies on unseen, and who died in it looks after it)
+	}
 
 	// ONSVehicle.TakeImpactDamage
 	const FVector Velocity = Box->GetPhysicsLinearVelocity();
@@ -3360,8 +3672,6 @@ void AArenaONS_VehicleWreck::Tick(float DeltaSeconds)
 			Effects->SetHealth(*this, 1.f);
 		}
 		Mesh->SetVisibility(false);
-		Box->SetSimulatePhysics(false);
-		Box->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 		SetLifeSpan(0.25f);
 	}
 }

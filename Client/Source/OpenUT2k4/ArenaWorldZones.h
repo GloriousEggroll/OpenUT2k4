@@ -46,11 +46,16 @@ struct OPENUT2K4_API FArenaBrushShape
 	bool Load(const TSharedPtr<FJsonObject>& Marker);
 	bool IsValid() const { return Bounds.IsValid != 0; }
 	/** UE2 Brush->PointCheck: inside the brush (Radius > 0: within Radius of it, conservative). */
-	bool Encompasses(const FVector& Point, float Radius = 0.f) const;
+	bool Encompasses(const FVector& Point, float Radius = 0.f) const { return Reaches(Point, FVector(Radius), true); }
+	/** The same for a box that does not turn, half as large as Extent says: whatever has that size touches it. */
+	bool Touches(const FVector& Center, const FVector& Extent) const { return Reaches(Center, Extent, false); }
 	/** Where a line enters it, as a share of its way (0 when it starts inside), and the side it comes in through. */
 	bool LineCheck(const FVector& From, const FVector& To, double& OutTime, FVector& OutNormal) const;
 	/** Collision mesh of the faces (no material), or null. */
 	UStaticMesh* BuildMesh(const FString& Name) const;
+
+private:
+	bool Reaches(const FVector& Point, const FVector& Extent, bool bRound) const;
 };
 
 /** UE2 ZoneInfo: a BSP zone's settings. */
@@ -74,6 +79,8 @@ public:
 	/** Centimetres. */
 	UPROPERTY(VisibleAnywhere, Category = UE2) float DistanceFogStart = 6000.f;
 	UPROPERTY(VisibleAnywhere, Category = UE2) float DistanceFogEnd = 16000.f;
+	/** Seconds the fog takes to become this zone's after the view came in. */
+	UPROPERTY(VisibleAnywhere, Category = UE2) float DistanceFogBlendTime = 1.f;
 	UPROPERTY(VisibleAnywhere, Category = UE2) FString LocationName;
 	UPROPERTY(VisibleAnywhere, Category = UE2) uint8 AmbientBrightness = 0;
 	UPROPERTY(VisibleAnywhere, Category = UE2) uint8 AmbientHue = 0;
@@ -295,6 +302,9 @@ public:
 	bool EntersSolid(const FVector& From, const FVector& To, bool& bOutSky, FVector& OutAt) const;
 	/** The level's terrain, which is not in its BSP tree. */
 	void AddTerrain(UPrimitiveComponent& Part);
+	const TArray<TWeakObjectPtr<UPrimitiveComponent>>& GetTerrain() const { return Terrain; }
+	/** What a line meets of the terrain alone. */
+	bool MeetsTerrain(const FVector& From, const FVector& To, FHitResult& OutHit) const;
 	/** Whether the level itself, its solid space or its terrain, lies between two places. */
 	bool IsBetween(const FVector& From, const FVector& To) const;
 	/**
@@ -332,6 +342,8 @@ public:
 	/** The lowest one: nothing survives anywhere below it. */
 	float GetLowestKillZ() const;
 	void SetLevelKillZ(float Z, bool bSoft);
+	/** LevelInfo.DustColor (black: what raises dust there takes a colour of its own), WaterDustColor. */
+	FColor DustColor = FColor(0, 0, 0), WaterDustColor = FColor(255, 255, 255);
 	/** True when the BSP zone at Point is a SkyZoneInfo's. */
 	bool IsInSkyZone(const FVector& Point) const { return IsSkyZone(GetZoneNumberAt(Point)); }
 	bool IsSkyZone(int32 ZoneNumber) const { return ZoneIsSky.IsValidIndex(ZoneNumber) && ZoneIsSky[ZoneNumber]; }
@@ -343,10 +355,24 @@ public:
 	AArenaPhysicsVolume* GetPhysicsVolumeAt(const FVector& Point) const;
 	/** Actor.bTraceWater: the first water on a way, a volume of it or a surface (AArenaFluid). Null if there is none. */
 	const AActor* TraceWater(const FVector& From, const FVector& To, FVector& OutPlace, FVector& OutNormal) const;
+	/** Water that something of that size touches (half of it), be it only with its feet. Null if there is none. */
+	const AActor* GetWaterTouched(const FVector& Center, const FVector& Extent) const;
 	/** Gravity (cm/s^2, negative) at a point: the volume's, else the world's. */
 	float GetGravityZAt(const FVector& Point) const;
 	/** Full gravity vector (cm/s^2) at a point: the volume's UE2 Gravity vector, else (0, 0, world gravity). */
 	FVector GetGravityAt(const FVector& Point) const;
+	/** A volume of the map, of whatever kind: where somebody is, as UT2004 says it (PlayerReplicationInfo.UpdatePlayerLocation). */
+	struct FPlace
+	{
+		FString UE2Name;
+		/** As the map has it. ("unspecified" is a name like any other there.) */
+		FString LocationName;
+		int32 Priority = 0;
+		FArenaBrushShape Shape;
+	};
+	void AddPlace(FPlace&& Place) { Places.Add(MoveTemp(Place)); }
+	/** The first one of the highest priority that a point lies in, or null. */
+	const FPlace* GetPlaceAt(const FVector& Point) const;
 	/** Location name for the HUD (volume, else zone), empty if none. */
 	FString GetLocationNameAt(const FVector& Point) const;
 	const TArray<TWeakObjectPtr<AArenaPhysicsVolume>>& GetVolumes() const { return Volumes; }
@@ -373,6 +399,7 @@ private:
 	TArray<bool> ZoneIsSky;
 	TArray<TWeakObjectPtr<AArenaZoneInfo>> ZoneActors;
 	TArray<TWeakObjectPtr<AArenaPhysicsVolume>> Volumes;
+	TArray<FPlace> Places;
 	TArray<TWeakObjectPtr<UPrimitiveComponent>> Terrain;
 
 	/** Per tracked actor: current volume, pain timer, breath. */

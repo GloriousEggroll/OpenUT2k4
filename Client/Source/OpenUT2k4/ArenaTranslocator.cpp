@@ -17,6 +17,7 @@
 #include "ArenaHUD.h"
 #include "ArenaMover.h"
 #include "ArenaONS_Vehicle.h"
+#include "ArenaPlaceView.h"
 #include "ArenaPlayerState.h"
 #include "ArenaScriptEffects.h"
 #include "ArenaSounds.h"
@@ -66,7 +67,7 @@ namespace ArenaTranslocatorLocal
 	{
 		if (USoundBase* S = At ? ArenaArt::LoadOneShotSound(Path) : nullptr)
 		{
-			ArenaSounds::Play(At->GetWorld(), S, At->GetActorLocation(), Volume, ArenaSounds::DefaultRadius, 1.f, false, Voice);
+			ArenaSounds::Play(At->GetWorld(), S, At->GetActorLocation(), Volume, ArenaSounds::DefaultRadius, 1.f, AArenaPlaceView::GetWatched(At->GetWorld()) == At, Voice);
 		}
 	}
 

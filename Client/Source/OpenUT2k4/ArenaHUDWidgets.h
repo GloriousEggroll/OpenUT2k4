@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 
 struct FArenaDraw;
+class UTexture2D;
 
 /**
  * UT2004's data-driven HUD widgets (XInterface.HudBase SpriteWidget / NumericWidget / DigitSet) re-implemented for the
@@ -208,6 +209,9 @@ namespace ArenaHudUT
 	/** Same for any texture by path (UE2 size given for the texel coordinates). */
 	OPENUT2K4_API bool DrawTilePath(const FArenaDraw& D, const TCHAR* Path, float TexW, float TexH, float X, float Y, float W, float H,
 		float U, float V, float UL, float VL, const FLinearColor& Color, float RotationDeg = 0.f, bool bAdditive = false);
+	/** Same for a loaded texture, with the texels as it has them. */
+	OPENUT2K4_API bool DrawTileTexture(const FArenaDraw& D, UTexture2D* Texture, float X, float Y, float W, float H,
+		float U, float V, float UL, float VL, const FLinearColor& Color);
 	/** Texture path of an ETex (relative to /Game/Replacements or /Game/Imported), nullptr for None. */
 	OPENUT2K4_API const TCHAR* TexPath(ETex Tex);
 	/**

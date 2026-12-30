@@ -19,6 +19,7 @@
 #include "../ArenaMover.h"
 #include "../ArenaONS_PowerNode.h"
 #include "../ArenaPickup.h"
+#include "../ArenaPlaceView.h"
 #include "../ArenaPlayerController.h"
 #include "../ArenaPlayerState.h"
 #include "../ArenaProjectile.h"
@@ -45,7 +46,6 @@
 #include "Kismet/GameplayStatics.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
-#include "Misc/ScopeExit.h"
 #include "Sound/SoundBase.h"
 #include "UObject/Package.h"
 #include "UObject/StrongObjectPtr.h"
@@ -56,6 +56,7 @@
 #include "UE2NetModContent.h"
 #include "UE2NetPlay.h"
 #include "UE2NetScriptHUD.h"
+#include "UE2NetScriptVisuals.h"
 
 namespace UE2NetWorldLocal
 {
@@ -166,6 +167,7 @@ FUE2NetWorld::FUE2NetWorld(FUE2NetConnection& InConnection, UWorld* InWorld)
 	: Connection(&InConnection), World(InWorld)
 {
 	UE2NetWorldLocal::GInstance = this;
+	AUE2NetPawn::bBehindView = false; // (PlayerController's default, until the server says something)
 	StartTime = FPlatformTime::Seconds();
 	NextSummary = StartTime + 30.0;
 	// test hook: -UE2NetSpectateScript="10:next;30:self;40:self" (seconds after the world layer started)
@@ -200,11 +202,11 @@ FUE2NetWorld::~FUE2NetWorld()
 			P.Value.PS->Destroy();
 		}
 	}
-	for (const TPair<TWeakObjectPtr<AActor>, double>& C : Corpses)
+	for (const TWeakObjectPtr<AUE2NetPawn>& Body : Corpses)
 	{
-		if (C.Key.IsValid())
+		if (Body.IsValid())
 		{
-			C.Key->Destroy();
+			Body->Destroy();
 		}
 	}
 	if (UE2NetWorldLocal::GInstance == this)
@@ -322,6 +324,25 @@ int32 FUE2NetWorld::GetRef(const FUE2NetActor& A, const TCHAR* Key) const
 {
 	const FUE2NetValue* V = Find(A, Key);
 	return V && V->Obj.IsDynamic() ? V->Obj.Channel : 0;
+}
+
+bool FUE2NetWorld::HumChanges(const TArray<FString>& Changed)
+{
+	return Changed.Contains(TEXT("AmbientSound")) || Changed.Contains(TEXT("SoundRadius")) || Changed.Contains(TEXT("SoundVolume")) || Changed.Contains(TEXT("SoundPitch"));
+}
+
+ArenaSounds::FHum FUE2NetWorld::GetHum(const FUE2NetActor& A) const
+{
+	const FString Path = Find(A, TEXT("AmbientSound")) ? GetObjPath(A, TEXT("AmbientSound")) : DefaultText(A.Class, TEXT("AmbientSound"));
+	ArenaSounds::FHum Its;
+	if (!Path.IsEmpty() && Path != TEXT("None"))
+	{
+		Its.Sound = Path;
+		Its.Radius = GetFloat(A, TEXT("SoundRadius"), 64.f);
+		Its.Volume = uint8(GetInt(A, TEXT("SoundVolume"), 128));
+		Its.Pitch = uint8(GetInt(A, TEXT("SoundPitch"), 64));
+	}
+	return Its;
 }
 
 FString FUE2NetWorld::ObjPath(const FUE2NetValue& V) const
@@ -487,6 +508,16 @@ bool FUE2NetWorld::IsLastingEffect(FUSClass* Class)
 	return E.Kind == EKind::LastingEffect;
 }
 
+bool FUE2NetWorld::IsShortEffect(FUSClass* Class)
+{
+	FEntity E;
+	if (Class)
+	{
+		SetClass(E, Class);
+	}
+	return E.Kind == EKind::Effect;
+}
+
 FUE2NetWorld::EKind FUE2NetWorld::Classify(const FEntity& E)
 {
 	if (Has(E, TEXT("playercontroller")))
@@ -630,6 +661,19 @@ void FUE2NetWorld::ActorOpened(const FUE2NetActor& A)
 	TArray<FString> All;
 	A.Properties.GetKeys(All);
 	Apply(E, A, All, true);
+	const FEntity* const Opened = Entities.Find(A.Channel);
+	if (Opened && Opened->Kind == EKind::Pawn)
+	{
+		// (who comes after the vehicle he sits in is not to be seen beside it, not for a moment)
+		for (TPair<int32, FEntity>& P : Entities)
+		{
+			const bool bHasSeat = P.Value.Kind == EKind::Vehicle || P.Value.Kind == EKind::WeaponPawn;
+			if (const FUE2NetActor* In = bHasSeat && P.Value.PawnChannel == A.Channel ? Connection->GetActors().Find(P.Key) : nullptr)
+			{
+				LinkSeat(P.Value, *In);
+			}
+		}
+	}
 }
 
 void FUE2NetWorld::ActorUpdated(const FUE2NetActor& A, const TArray<FString>& Changed)
@@ -654,6 +698,11 @@ void FUE2NetWorld::DropNativeActor(int32 Channel)
 	}
 }
 
+void FUE2NetWorld::AddCorpse(AUE2NetPawn& Body)
+{
+	Corpses.AddUnique(&Body);
+}
+
 void FUE2NetWorld::ActorClosed(const FUE2NetActor& A)
 {
 	FEntity E;
@@ -670,8 +719,7 @@ void FUE2NetWorld::ActorClosed(const FUE2NetActor& A)
 		{
 			if (Pawn->IsNetDead())
 			{
-				// torn off: the body stays a few seconds (UE2 keeps it until its LifeSpan)
-				Corpses.Emplace(Pawn, FPlatformTime::Seconds() + 8.0);
+				AddCorpse(*Pawn); // (torn off: from now on it is ours)
 				Native = nullptr;
 			}
 		}
@@ -696,7 +744,7 @@ void FUE2NetWorld::ActorClosed(const FUE2NetActor& A)
 		}
 		break;
 	case EKind::Attachment:
-		if (AUE2NetPawn* Pawn = PawnForChannel(E.PawnChannel))
+		if (AUE2NetPawn* Pawn = PawnForChannel(E.PawnChannel); Pawn && !Pawn->LoseNetSecond(A.Channel))
 		{
 			Pawn->SetNetWeapon(FString());
 		}
@@ -849,6 +897,13 @@ void FUE2NetWorld::Apply(FEntity& E, const FUE2NetActor& A, const TArray<FString
 	default:
 		break;
 	}
+	if (PendingViewChannel == A.Channel)
+	{
+		FUE2NetValue Target;
+		Target.Kind = FUE2NetValue::EKind::Object;
+		Target.Obj.Channel = A.Channel;
+		SetViewTargetFromServer(Target);
+	}
 }
 
 // =================================================================================================
@@ -937,6 +992,10 @@ void FUE2NetWorld::ApplyPRI(FEntity& E, const FUE2NetActor& A, const TArray<FStr
 		{
 			Pawn->SetCharacter(GetStr(A, TEXT("CharacterName")), GetInt(A, TEXT("PlayerID")));
 		}
+	}
+	if (const FUE2NetPlay* Play = A.Channel == OwnPRIChannel ? FUE2NetPlay::Get() : nullptr; Play && Play->GetLocalPawn() && !Play->GetLocalPawn()->GetRecord())
+	{
+		Play->GetLocalPawn()->SetRecord(GetStr(A, TEXT("CharacterName"))); // (what he sounds like)
 	}
 }
 
@@ -1178,11 +1237,6 @@ void FUE2NetWorld::ApplyBodyEffects(FEntity& E, const FUE2NetActor& A, const TAr
 			Hits.Add(Hit);
 		}
 	}
-	AUE2NetPawn* Other = Cast<AUE2NetPawn>(&Pawn);
-	if (Other && E.LastHitFxTicker != INDEX_NONE)
-	{
-		Other->NetHit(Hits.Num() > 0 ? Hits.Last().Bone : NAME_None);
-	}
 	E.LastHitFxTicker = Ticker;
 	if (UArenaScriptEffects* Effects = Hits.Num() > 0 ? UArenaScriptEffects::Get(&Pawn) : nullptr)
 	{
@@ -1257,19 +1311,10 @@ void FUE2NetWorld::ApplyPawn(FEntity& E, const FUE2NetActor& A, const TArray<FSt
 		E.bOwned = true;
 		bInitial = true;
 		Pawn->bNetMonster = Has(E, TEXT("monster")); // Invasion's monsters (SkaarjPack.Monster): the HUD radar's dots
+		Pawn->UE2Class = E.ClassPath;
 		Pawn->SetNetStopped(bGameEnded);
 	}
 	auto Changes = [&](const TCHAR* Key) { return bInitial || Changed.Contains(Key); };
-	ON_SCOPE_EXIT
-	{
-		if (PendingViewChannel == A.Channel)
-		{
-			FUE2NetValue Target;
-			Target.Kind = FUE2NetValue::EKind::Object;
-			Target.Obj.Channel = A.Channel;
-			SetViewTargetFromServer(Target);
-		}
-	};
 	if (Changes(TEXT("PlayerReplicationInfo")))
 	{
 		const int32 PRIChannel = GetRef(A, TEXT("PlayerReplicationInfo"));
@@ -1288,13 +1333,25 @@ void FUE2NetWorld::ApplyPawn(FEntity& E, const FUE2NetActor& A, const TArray<FSt
 	{
 		Pawn->SetNetPhysics(uint8(GetInt(A, TEXT("Physics"), 1)));
 	}
-	if (Changes(TEXT("bIsCrouched")) || Changes(TEXT("CollisionHeight")))
+	if (Changes(TEXT("CollisionRadius")))
 	{
-		Pawn->SetNetCrouched(GetBool(A, TEXT("bIsCrouched")), GetFloat(A, TEXT("CollisionHeight"), 44.f));
+		Pawn->SetNetRadius(GetFloat(A, TEXT("CollisionRadius"), 25.f));
 	}
 	if (Changes(TEXT("ViewPitch")))
 	{
 		Pawn->SetNetViewPitch(uint8(GetInt(A, TEXT("ViewPitch"))));
+	}
+	if (Changes(TEXT("bIsWalking")))
+	{
+		Pawn->SetNetWalking(GetBool(A, TEXT("bIsWalking")));
+	}
+	if (Changes(TEXT("bHidden")))
+	{
+		Pawn->SetNetHidden(GetBool(A, TEXT("bHidden")));
+	}
+	if (Changes(TEXT("bIsTyping")))
+	{
+		Pawn->bIsTyping = GetBool(A, TEXT("bIsTyping"));
 	}
 	if (Changes(TEXT("Health")))
 	{
@@ -1305,6 +1362,10 @@ void FUE2NetWorld::ApplyPawn(FEntity& E, const FUE2NetActor& A, const TArray<FSt
 		Pawn->Shield = GetFloat(A, TEXT("ShieldStrength"));
 	}
 	ApplyBodyEffects(E, A, Changed, bInitial, *Pawn);
+	if (bInitial || HumChanges(Changed))
+	{
+		Pawn->SetHum(GetHum(A));
+	}
 	if (Changes(TEXT("bFrozen")) && A.Class && A.Class->GetDefaultObject() && A.Class->GetDefaultObject()->FindProperty(FName(TEXT("bFrozen"))))
 	{
 		// Freeze Tag (WS3SPN Freon_Pawn, L7's freeze tag and its relatives): the replicated bFrozen; the client Tick stops
@@ -1322,31 +1383,79 @@ void FUE2NetWorld::ApplyPawn(FEntity& E, const FUE2NetActor& A, const TArray<FSt
 		}
 		Pawn->SetNetFrozen(bFrozen, M.Get());
 	}
-	if (Changes(TEXT("PawnPosition")) && PawnPos)
+	// where he is and how he moves, in PawnPosition or by itself; what is not said stays as it is
+	AUE2NetPawn::FNetWord Word;
+	Word.bFirst = bInitial;
+	FVector Loc, Vel;
+	FIntVector Rot = FIntVector::ZeroValue;
+	const bool bPosition = Changes(TEXT("PawnPosition")) && PawnPos && MemberVec(PawnPos, TEXT("Location"), Loc) && MemberVec(PawnPos, TEXT("Velocity"), Vel);
+	if (bPosition)
 	{
-		FVector Loc, Vel;
-		FIntVector Rot = FIntVector::ZeroValue;
-		if (MemberVec(PawnPos, TEXT("Location"), Loc) && MemberVec(PawnPos, TEXT("Velocity"), Vel))
+		FVector Dummy;
+		MemberVec(PawnPos, TEXT("Rotation"), Dummy, &Rot);
+		Word.Velocity = Vel;
+	}
+	else if (Changes(TEXT("Velocity")))
+	{
+		Word.Velocity = GetVec(A, TEXT("Velocity"));
+	}
+	if (Changes(TEXT("bSimulateGravity")))
+	{
+		Word.bGravity = GetBool(A, TEXT("bSimulateGravity"), true);
+	}
+	if (Changes(TEXT("bIsCrouched")) || Changes(TEXT("CollisionHeight")))
+	{
+		Word.Height = GetFloat(A, TEXT("CollisionHeight"), 44.f);
+		Word.bCrouched = GetBool(A, TEXT("bIsCrouched"));
+	}
+	const FUE2NetValue* BaseRef = Find(A, TEXT("Base"));
+	AActor* Base = !BaseRef || Pawn->GetNetVehicle() ? nullptr : BaseRef->Obj.IsDynamic() ? GetNativeActor(BaseRef->Obj.Channel) : GetMover(ObjPath(*BaseRef));
+	if (Base && (Changes(TEXT("Base")) || Changes(TEXT("RelativeLocation")) || Changes(TEXT("RelativeRotation")) || Changes(TEXT("Velocity"))))
+	{
+		// (a lift or a vehicle: he moves along with it, and all that the server says is where on it he is)
+		const FUE2NetValue* R = Find(A, TEXT("RelativeRotation"));
+		Word.Base = Base;
+		Word.Place = GetVec(A, TEXT("RelativeLocation"));
+		Word.Yaw = (R ? R->R.Y : 0) + FMath::RoundToInt32(Base->GetActorRotation().Yaw * 65536.0 / 360.0);
+	}
+	else if (bPosition)
+	{
+		Pawn->SetNetPitch(Rot.X);
+		Word.Place = Loc;
+		Word.Yaw = Rot.Y;
+	}
+	else
+	{
+		if (Changed.Contains(TEXT("Location")) || (bInitial && !PawnPos))
 		{
-			FVector Dummy;
-			MemberVec(PawnPos, TEXT("Rotation"), Dummy, &Rot);
-			Pawn->SetNetPosition(Loc, Vel, Rot.Y, bInitial);
+			// plain Location (initial bunches without PawnPosition, and now and then one in between)
+			Word.Place = GetVec(A, TEXT("Location"), ToVec(A.SpawnLocation));
+		}
+		if (const FUE2NetValue* R = Changes(TEXT("Rotation")) ? Find(A, TEXT("Rotation")) : nullptr; R || bInitial)
+		{
+			Pawn->SetNetPitch(R ? R->R.X : A.SpawnRotation.X);
+			Word.Yaw = R ? R->R.Y : A.SpawnRotation.Y;
 		}
 	}
-	else if (Changed.Contains(TEXT("Location")) || (bInitial && !PawnPos))
+	if (Word.Place || Word.Velocity || Word.Yaw || Word.bGravity || Word.Height)
 	{
-		// plain Location (teleports, initial bunches without PawnPosition). He is still turned as he was, if nothing is said about that
-		const FVector Loc = GetVec(A, TEXT("Location"), ToVec(A.SpawnLocation));
-		const FUE2NetValue* R = bInitial || Changed.Contains(TEXT("Rotation")) ? Find(A, TEXT("Rotation")) : nullptr;
-		Pawn->SetNetPosition(Loc, GetVec(A, TEXT("Velocity")), R ? R->R.Y : (bInitial ? A.SpawnRotation.Y : Pawn->GetNetYaw()), true);
+		Pawn->Tell(MoveTemp(Word));
 	}
-	if (!bInitial && Changed.Contains(TEXT("AnimAction")))
+	if (const FString Action = Changes(TEXT("AnimAction")) ? GetStr(A, TEXT("AnimAction")) : FString(); !Action.IsEmpty() && Action != TEXT("None"))
 	{
-		Pawn->NetAnimAction(FName(*GetStr(A, TEXT("AnimAction"))));
+		Pawn->NetAnimAction(FName(*Action)); // (one who has only come into view does it as well)
 	}
 	if (Changes(TEXT("bTearOff")) && GetBool(A, TEXT("bTearOff")) && !E.bTornOff)
 	{
 		E.bTornOff = true;
+		// (he is in no vehicle any more: the server says so of him, but not always of the vehicle, when that ends as well)
+		for (TPair<int32, FEntity>& P : Entities)
+		{
+			if ((P.Value.Kind == EKind::Vehicle || P.Value.Kind == EKind::WeaponPawn) && P.Value.PawnChannel == A.Channel)
+			{
+				EmptySeat(P.Value);
+			}
+		}
 		LetDie(*Pawn, A);
 	}
 }
@@ -1374,17 +1483,39 @@ void FUE2NetWorld::ApplyAttachment(FEntity& E, const FUE2NetActor& A, const TArr
 		return; // the pawn may open later: Tick retries
 	}
 	auto Changes = [&](const TCHAR* Key) { return bInitial || Changed.Contains(Key); };
+	if (GetBool(A, TEXT("bDualGun")))
+	{
+		// AssaultRifle.AttachToPawn: a second one, that only shows itself (our own: AWeap_Carbine::SetDual)
+		if (Pawn)
+		{
+			const FUE2NetValue* const Turn = Find(A, TEXT("RelativeRotation"));
+			Pawn->SetNetSecond(A.Channel, E.ClassPath, GetVec(A, TEXT("RelativeLocation"), FVector(40.0, -3.0, -7.0)),
+				Turn ? FRotator(Turn->R.X, Turn->R.Y, Turn->R.Z) * (360.0 / 65536.0) : FRotator(0.0, 0.0, 180.0), GetFloat(A, TEXT("DrawScale"), 0.3f));
+		}
+		return;
+	}
 	if (Pawn)
 	{
 		Pawn->SetNetWeapon(E.ClassPath);
+		if (Changes(TEXT("OverlayMaterial")) || Changes(TEXT("OverlayTimer")))
+		{
+			Pawn->SetWeaponOverlay(false, GetObjPath(A, TEXT("OverlayMaterial")), GetFloat(A, TEXT("OverlayTimer")));
+		}
 		const uint8 Mode = uint8(GetInt(A, TEXT("FiringMode")));
 		if (Changes(TEXT("FlashCount")))
 		{
 			const int32 Flash = GetInt(A, TEXT("FlashCount"));
-			if (E.LastFlashCount != INDEX_NONE && Flash != E.LastFlashCount && Flash != 0)
+			if (E.LastFlashCount != INDEX_NONE && Flash != E.LastFlashCount)
 			{
 				const FUE2NetScriptHUD* ScriptHud = FUE2NetScriptHUD::Get();
-				Pawn->NetFired(Mode, GetInt(A, TEXT("Links")), ScriptHud && ScriptHud->ShowsShots(A.Channel));
+				if (Flash != 0)
+				{
+					Pawn->NetFired(Mode, GetInt(A, TEXT("Links")), ScriptHud && ScriptHud->ShowsShots(A.Channel));
+				}
+				else
+				{
+					Pawn->NetFiresNoMore();
+				}
 			}
 			E.LastFlashCount = Flash;
 		}
@@ -1542,7 +1673,7 @@ void FUE2NetWorld::ShowEffect(FEntity& E, const FUE2NetActor& A)
 	const FVector Place = GetVec(A, TEXT("Location"), ToVec(A.SpawnLocation)) * S;
 	const FRotator Turn(A.SpawnRotation.X * 360.f / 65536.f, A.SpawnRotation.Y * 360.f / 65536.f, A.SpawnRotation.Z * 360.f / 65536.f);
 	const FUE2NetScriptHUD* Mods = FUE2NetScriptHUD::Get();
-	if (A.bStatic || (Mods && Mods->RunsClass(E.Class)))
+	if (A.bStatic || (Mods && Mods->RunsEffect(A)))
 	{
 		return;
 	}
@@ -1830,6 +1961,35 @@ void FUE2NetWorld::ApplyProjectile(FEntity& E, const FUE2NetActor& A, const TArr
 	}
 }
 
+AArenaPickup* FUE2NetWorld::FindPickup(const FUE2NetActor& A) const
+{
+	using namespace UE2NetWorldLocal;
+	// the map's pickups and the items on pickup bases are spawned actors in UE2: match ours by location (ours are
+	// hidden until then: AArenaPickup::BeginPlay). One of ours another server pickup already shows is not taken
+	// again (a weapon dropped next to a base)
+	const FVector Loc = GetVec(A, TEXT("Location"), ToVec(A.SpawnLocation)) * S;
+	float Best = FMath::Square(160.f);
+	TSet<const AActor*> Claimed;
+	for (const TPair<int32, FEntity>& P : Entities)
+	{
+		if (P.Value.Kind == EKind::Pickup && P.Key != A.Channel && P.Value.Native.IsValid())
+		{
+			Claimed.Add(P.Value.Native.Get());
+		}
+	}
+	AArenaPickup* Found = nullptr;
+	for (TActorIterator<AArenaPickup> It(World.Get()); It; ++It)
+	{
+		const float D = FVector::DistSquared(It->GetItemLocation(), Loc);
+		if (D < Best && !Claimed.Contains(*It))
+		{
+			Best = D;
+			Found = *It;
+		}
+	}
+	return Found;
+}
+
 void FUE2NetWorld::ApplyPickup(FEntity& E, const FUE2NetActor& A, const TArray<FString>& Changed, bool bInitial)
 {
 	using namespace UE2NetWorldLocal;
@@ -1840,37 +2000,17 @@ void FUE2NetWorld::ApplyPickup(FEntity& E, const FUE2NetActor& A, const TArray<F
 	}
 	if (const FUE2NetScriptHUD* Scripts = bInitial ? FUE2NetScriptHUD::Get() : nullptr)
 	{
-		E.bDropped = Scripts->DrawsPickup(A);
+		E.bByScript = Scripts->DrawsPickup(A);
 	}
-	if (E.bDropped)
+	if (E.bByScript)
 	{
 		return;
 	}
 	AArenaPickup* Pickup = Cast<AArenaPickup>(E.Native.Get());
 	if (!Pickup && bInitial)
 	{
-		// the map's pickups and the items on pickup bases are spawned actors in UE2: match ours by location (ours are
-		// hidden until then: AArenaPickup::BeginPlay). One of ours another server pickup already shows is not taken
-		// again (a weapon dropped next to a base)
 		const FVector Loc = GetVec(A, TEXT("Location"), ToVec(A.SpawnLocation)) * S;
-		float Best = FMath::Square(160.f);
-		TSet<const AActor*> Claimed;
-		for (const TPair<int32, FEntity>& P : Entities)
-		{
-			if (P.Value.Kind == EKind::Pickup && P.Key != A.Channel && P.Value.Native.IsValid())
-			{
-				Claimed.Add(P.Value.Native.Get());
-			}
-		}
-		for (TActorIterator<AArenaPickup> It(W); It; ++It)
-		{
-			const float D = FVector::DistSquared(It->GetItemLocation(), Loc);
-			if (D < Best && !Claimed.Contains(*It))
-			{
-				Best = D;
-				Pickup = *It;
-			}
-		}
+		Pickup = FindPickup(A);
 		if (Pickup)
 		{
 			E.Native = Pickup;
@@ -2063,9 +2203,9 @@ void FUE2NetWorld::ApplyDecoration(FEntity& E, const FUE2NetActor& A, const TArr
 		}
 		FName Socket = NAME_None;
 		const FString Bone = GetStr(A, TEXT("AttachmentBone"));
-		if (!Bone.IsEmpty() && Bone != TEXT("None") && Parent && Parent->DoesSocketExist(FName(*Bone)))
+		if (!Bone.IsEmpty() && Bone != TEXT("None") && Parent)
 		{
-			Socket = FName(*Bone);
+			Socket = ArenaRuntimeSkeletal::FindBone(*Parent, FName(*Bone));
 		}
 		if (C->GetAttachParent() != Parent || C->GetAttachSocketName() != Socket)
 		{
@@ -2099,19 +2239,20 @@ void FUE2NetWorld::ApplyDecoration(FEntity& E, const FUE2NetActor& A, const TArr
 	}
 }
 
+AArenaMover* FUE2NetWorld::GetMover(const FString& Path) const
+{
+	int32 Dot = INDEX_NONE;
+	return Cast<AArenaMover>(ArenaUE2World::FindActorByName(World.Get(), Path.FindLastChar(TEXT('.'), Dot) ? Path.RightChop(Dot + 1) : Path));
+}
+
 void FUE2NetWorld::ApplyMover(FEntity& E, const FUE2NetActor& A, const TArray<FString>& Changed, bool bInitial)
 {
 	using namespace UE2NetWorldLocal;
 	AArenaMover* Mover = Cast<AArenaMover>(E.Native.Get());
 	if (!Mover && bInitial && A.bStatic)
 	{
-		FString Path = Connection->GetPackageMap().GetObjectPath(A.Archetype);
-		int32 Dot = INDEX_NONE;
-		if (Path.FindLastChar(TEXT('.'), Dot))
-		{
-			Path.RightChopInline(Dot + 1);
-		}
-		Mover = Cast<AArenaMover>(ArenaUE2World::FindActorByName(World.Get(), Path));
+		const FString Path = Connection->GetPackageMap().GetObjectPath(A.Archetype);
+		Mover = GetMover(Path);
 		E.Native = Mover;
 		if (!Mover)
 		{
@@ -2190,6 +2331,7 @@ void FUE2NetWorld::ApplyFlag(FEntity& E, const FUE2NetActor& A, const TArray<FSt
 	}
 	// GameObject: bHome / bHeld and the holder's PRI; the holder pawn may not be relevant (then the flag is shown
 	// where the server says it is)
+	Flag->ShowAtBase(!GetBool(A, TEXT("bHome"), true) && GetBool(A, TEXT("bHidden")));
 	const int32 HolderPRI = GetRef(A, TEXT("HolderPRI"));
 	AArenaCharacter* Holder = GetBool(A, TEXT("bHeld")) ? (HolderPRI ? CharacterOfPRI(HolderPRI) : PawnForChannel(GetRef(A, TEXT("Holder")))) : nullptr;
 	if (!Holder && GetBool(A, TEXT("bHeld")))
@@ -2343,7 +2485,7 @@ void FUE2NetWorld::ApplyPlaceholder(FEntity& E, const FUE2NetActor& A, const TAr
 		E.PawnChannel = Driver;
 		if (AUE2NetPawn* Pawn = PawnForChannel(Driver))
 		{
-			Pawn->SetNetVehicle(Ph, E.Channel);
+			Pawn->SetNetVehicle(Ph);
 		}
 	}
 	// vehicles: the KRigidBody state struct (HoverState, CarState, CopState, TreadState ...: ChassisPosition,
@@ -2452,8 +2594,16 @@ AUE2NetVehicle* FUE2NetWorld::SpawnVehicle(FEntity& E, const FUE2NetActor& A)
 	V->UE2Class = E.ClassPath;
 	const FString Moves = DefaultText(A.Class, TEXT("Physics"));
 	V->bKarma = Moves.Contains(TEXT("Karma")) || Moves == TEXT("13");
+	V->bFlies = Moves.Contains(TEXT("Flying")) || Moves == TEXT("4");
+	V->bStands = Has(E, TEXT("onsstationaryweaponpawn"));
+	V->Light = FUE2NetScriptVisuals::GetLight(A.Class);
 	const FUE2NetScriptHUD* Scripts = FUE2NetScriptHUD::Get();
 	V->bByScript = Scripts && Scripts->DrawsClass(A.Class);
+	V->bRunsItself = Scripts && Scripts->RunsClass(A.Class);
+	if (Has(E, TEXT("onswheeledcraft")))
+	{
+		V->MaxSteering = [Class = A.Class](float Speed, float& OutTurnRate) { return ArenaVehicleDrive::GetMaxSteering(*Class->GetDefaultObject(), Speed, OutTurnRate); };
+	}
 	// ONSVehicle.SpecialCalcBehindView's camera: the class's TPCamDistance, TPCamLookat, TPCamWorldOffset
 	{
 		auto ParseVec = [](const FString& T, FVector& Out)
@@ -2548,6 +2698,7 @@ AUE2NetVehicle* FUE2NetWorld::SpawnVehicle(FEntity& E, const FUE2NetActor& A)
 	}
 	V->Setup(E.ClassName, V->bByScript ? FString() : Mesh, V->bByScript ? FString() : SM, UE2NetModWeapons::FindLook(E.ClassPath),
 		DefaultText(A.Class, TEXT("DestroyedVehicleMesh")), V->bByScript ? -1.f : Radius, GetFloat(A, TEXT("CollisionHeight"), 40.f));
+	V->SetNetSize(GetFloat(A, TEXT("CollisionRadius"), 40.f), GetFloat(A, TEXT("CollisionHeight"), 40.f));
 	V->SetNetLocation(Loc, GetVec(A, TEXT("Velocity")), Rot, true);
 	// SVehicle.Wheels: the class's wheel subobjects (BoneName, WheelRadius, SteerType) from the UScript defaults
 	TArray<AUE2NetVehicle::FNetWheel> Wheels;
@@ -2625,6 +2776,19 @@ AActor* FUE2NetWorld::GetVehicleActor(int32 Channel) const
 	return On ? On->Native.Get() : nullptr;
 }
 
+void FUE2NetWorld::EmptySeat(FEntity& E)
+{
+	if (AUE2NetPawn* const Pawn = PawnForChannel(E.PawnChannel))
+	{
+		Pawn->SetNetVehicle(nullptr);
+	}
+	if (AUE2NetVehicle* const V = E.Kind == EKind::WeaponPawn && !E.bOwned ? VehicleForChannel(E.BaseChannel) : Cast<AUE2NetVehicle>(E.Native.Get()))
+	{
+		V->SetSeat(E.Channel, nullptr, false, FVector::ZeroVector, FRotator::ZeroRotator, 0);
+	}
+	E.PawnChannel = 0;
+}
+
 void FUE2NetWorld::LinkSeat(FEntity& E, const FUE2NetActor& A)
 {
 	AUE2NetPawn* Pawn = PawnForChannel(E.PawnChannel);
@@ -2678,19 +2842,15 @@ void FUE2NetWorld::ApplyVehicle(FEntity& E, const FUE2NetActor& A, const TArray<
 	{
 		V->SetDriving(GetBool(A, TEXT("bDriving")));
 	}
+	V->Drive.bJumpFlag = GetBool(A, TEXT("DoBikeJump"));
 	if (Changes(TEXT("bHidden")))
 	{
 		// a stationary turret (ONSStationaryWeaponPawn) is hidden behind its gun until destroyed: then its dead base shows
 		V->SetBodyHidden(GetBool(A, TEXT("bHidden")));
 	}
-	if (!V->bByScript && (Changes(TEXT("AmbientSound")) || Changes(TEXT("SoundRadius")) || Changes(TEXT("SoundVolume")) || Changes(TEXT("SoundPitch"))))
+	if (!V->bByScript && (bInitial || HumChanges(Changed)))
 	{
-		FString Path = GetObjPath(A, TEXT("AmbientSound"));
-		if (!Find(A, TEXT("AmbientSound")))
-		{
-			Path = DefaultText(A.Class, TEXT("AmbientSound"));
-		}
-		V->SetHum({ Path.Equals(TEXT("None")) ? FString() : Path, GetFloat(A, TEXT("SoundRadius"), 64.f), uint8(GetInt(A, TEXT("SoundVolume"), 128)), uint8(GetInt(A, TEXT("SoundPitch"), 64)) });
+		V->SetHum(GetHum(A));
 	}
 	// Vehicle.Driver (for a stationary turret: its gunner)
 	if (Changes(TEXT("Driver")))
@@ -2733,6 +2893,11 @@ void FUE2NetWorld::ApplyVehicle(FEntity& E, const FUE2NetActor& A, const TArray<
 	{
 		V->NetExplosion(true);
 	}
+	if (V->bByScript && Changes(TEXT("bTearOff")) && GetBool(A, TEXT("bTearOff")))
+	{
+		V->bFlies = false; // (its script's own copy goes on from here: FUE2NetScriptHUD's TearOff)
+		V->SetActorEnableCollision(false);
+	}
 	// the KRigidBody state struct (HoverState, CarState, CopState, TreadState ...: ChassisPosition, ChassisQuaternion,
 	// ChassisLinVel). ONSVehicle packs ChassisLinVel as 10 x the velocity (KUpdateState unpacks it with 0.1): checked
 	// against successive positions in captures (the ratio is 0.08 .. 0.11)
@@ -2751,13 +2916,26 @@ void FUE2NetWorld::ApplyVehicle(FEntity& E, const FUE2NetActor& A, const TArray<
 		const FUE2NetValue* Pos = nullptr;
 		const FUE2NetValue* Quat = nullptr;
 		const FUE2NetValue* LinVel = nullptr;
+		FArenaDrive& Drive = V->Drive;
+		const auto EngineOf = [&Drive]() -> FArenaDrive::FEngine& { return Drive.Engine ? *Drive.Engine : Drive.Engine.Emplace(); };
 		for (const TPair<FName, FUE2NetValue>& M : St->Members)
 		{
+			const float Pedal = FMath::Clamp((M.Value.I - 128) / 127.f, -1.f, 1.f); // (-1 .. 1 as a byte)
 			if (M.Key == TEXT("ChassisPosition")) Pos = &M.Value;
 			else if (M.Key == TEXT("ChassisQuaternion")) Quat = &M.Value;
 			else if (M.Key == TEXT("ChassisLinVel")) LinVel = &M.Value;
-			else if (M.Key == TEXT("ServerBrake")) V->bBrakes = M.Value.I > 128; // (-1 .. 1 as a byte)
-			else if (M.Key == TEXT("ServerGear")) V->bReverses = M.Value.I == 0;
+			else if (M.Key == TEXT("ServerGas")) EngineOf().Gas = Pedal;
+			else if (M.Key == TEXT("ServerBrake")) EngineOf().Brake = Pedal;
+			else if (M.Key == TEXT("ServerGear")) EngineOf().Gear = M.Value.I;
+			else if (M.Key == TEXT("ServerSteering")) V->NetSteering = Pedal;
+			else if (M.Key == TEXT("ServerThrust")) Drive.Thrust = Pedal;
+			else if (M.Key == TEXT("ServerStrafe")) Drive.Strafe = Pedal;
+			else if (M.Key == TEXT("ServerRise")) Drive.Rise = Pedal;
+		}
+		if (Drive.Engine)
+		{
+			V->bBrakes = Drive.Engine->Brake > 0.f;
+			V->bReverses = Drive.Engine->Gear == 0;
 		}
 		if (Pos && Quat && Quat->Members.Num() == 4)
 		{
@@ -2770,7 +2948,22 @@ void FUE2NetWorld::ApplyVehicle(FEntity& E, const FUE2NetActor& A, const TArray<
 	{
 		const FUE2NetValue* R = Find(A, TEXT("Rotation"));
 		const FRotator Rot = R ? FRotator(R->R.X * 360.f / 65536.f, R->R.Y * 360.f / 65536.f, R->R.Z * 360.f / 65536.f) : V->GetActorRotation();
-		V->SetNetLocation(GetVec(A, TEXT("Location"), V->GetActorLocation() / S), GetVec(A, TEXT("Velocity")), Rot, false);
+		const FVector Place = GetVec(A, TEXT("Location"), V->GetActorLocation() / S);
+		if (V->bStands)
+		{
+			if (R)
+			{
+				V->TurnBody(Rot);
+			}
+		}
+		else if (V->bFlies)
+		{
+			V->SetNetFlight(Changed.Contains(TEXT("Location")) ? &Place : nullptr, GetVec(A, TEXT("Velocity")), Rot);
+		}
+		else
+		{
+			V->SetNetLocation(Place, GetVec(A, TEXT("Velocity")), Rot, false);
+		}
 	}
 }
 
@@ -2860,6 +3053,8 @@ void FUE2NetWorld::ApplyVehicleWeapon(FEntity& E, const FUE2NetActor& A, const T
 			StandIns.RemoveAll([&](const UE2NetModWeapons::FClientAttachment& At) { return SH->HasClientAttachment(A.Channel, At.UE2Class); });
 		}
 		V->SetWeaponAttachments(A.Channel, StandIns);
+		V->SetGunnerBone(A.Channel, NameOf(TEXT("GunnerAttachmentBone")));
+		V->GunLight = FUE2NetScriptVisuals::GetLight(A.Class);
 		// ONSWeapon turning limits (UE2 rotation units): PitchUpLimit / PitchDownLimit, YawStartConstraint .. YawEndConstraint
 		auto Deg = [](float Units) { return FRotator::NormalizeAxis(Units * 360.f / 65536.f); };
 		const float PitchUp = Deg(GetFloat(A, TEXT("PitchUpLimit"), 16384.f));
@@ -2883,6 +3078,12 @@ void FUE2NetWorld::ApplyVehicleWeapon(FEntity& E, const FUE2NetActor& A, const T
 	if (Changes(TEXT("bHidden")))
 	{
 		V->SetWeaponHidden(A.Channel, GetBool(A, TEXT("bHidden")));
+	}
+	if (V->bStands && Changes(TEXT("Rotation")))
+	{
+		const FUE2NetValue* const Stands = Find(A, TEXT("Rotation"));
+		const FIntVector R = Stands ? Stands->R : FIntVector(A.SpawnRotation.X, A.SpawnRotation.Y, A.SpawnRotation.Z);
+		V->SetActorRotation(FRotator(R.X * 360.f / 65536.f, R.Y * 360.f / 65536.f, R.Z * 360.f / 65536.f));
 	}
 	const FUE2NetValue* Hit = Find(A, TEXT("CurrentHitLocation"));
 	if (Hit && Changes(TEXT("CurrentHitLocation")))
@@ -3535,8 +3736,8 @@ void FUE2NetWorld::FunctionCall(const FUE2NetActor& A, FUSFunction* Function, co
 		UE_LOG(LogUE2Net, Warning, TEXT("UE2NetWorld: no local player controller for %s (world %s, first PC %s)"), *Name, W ? *W->GetName() : TEXT("none"),
 			W && W->GetFirstPlayerController() ? *W->GetFirstPlayerController()->GetClass()->GetName() : TEXT("none"));
 	}
-	// the server's script HUD shows its messages itself (ours then only plays their sounds): Net/UE2NetScriptHUD.h
-	const bool bMessage = Name == TEXT("ReceiveLocalizedMessage") || Name == TEXT("ClientMessage") || Name == TEXT("TeamMessage");
+	// the server's script HUD shows its messages itself, and their own code plays their sounds: Net/UE2NetScriptHUD.h
+	const bool bMessage = Name == TEXT("ReceiveLocalizedMessage") || Name == TEXT("ClientMessage") || Name == TEXT("TeamMessage") || Name == TEXT("PlayStartupMessage");
 	FUE2NetScriptHUD* ScriptHud = bMessage ? FUE2NetScriptHUD::Get() : nullptr;
 	TGuardValue<int32> Hold(AArenaPlayerController::MessageDisplayHold,
 		AArenaPlayerController::MessageDisplayHold + (ScriptHud && ScriptHud->FeedMessage(A.Channel, Name, Params) ? 1 : 0));
@@ -3778,7 +3979,7 @@ void FUE2NetWorld::ReceiveLocalizedMessage(const TArray<TPair<FName, FUE2NetValu
 void FUE2NetWorld::PlayAnnouncer(const FString& Name)
 {
 	AArenaPlayerController* PC = GetPC();
-	if (!PC || Name.IsEmpty())
+	if (!PC || Name.IsEmpty() || AArenaPlayerController::MessageDisplayHold > 0)
 	{
 		return;
 	}
@@ -3796,6 +3997,13 @@ void FUE2NetWorld::PlayAnnouncer(const FString& Name)
 	AnnouncedNames.Add(Name);
 }
 
+int32 FUE2NetWorld::GetViewChannel()
+{
+	const FUE2NetPlay* const Play = FUE2NetPlay::Get();
+	const int32 Own = Play ? Play->GetViewChannel() : 0;
+	return Own ? Own : FollowPawn;
+}
+
 void FUE2NetWorld::HearSound(const TArray<TPair<FName, FUE2NetValue>>& Params, bool b2D)
 {
 	using namespace UE2NetWorldLocal;
@@ -3809,6 +4017,7 @@ void FUE2NetWorld::HearSound(const TArray<TPair<FName, FUE2NetValue>>& Params, b
 	int32 Id = 0;
 	FVector Location = FVector::ZeroVector;
 	FVector Parameters(1000.f, 300.f, 1000.f);
+	bool bAttenuate = true;
 	for (const TPair<FName, FUE2NetValue>& P : Params)
 	{
 		if (P.Key == TEXT("S") || P.Key == TEXT("ASound")) Sound = &P.Value;
@@ -3816,9 +4025,10 @@ void FUE2NetWorld::HearSound(const TArray<TPair<FName, FUE2NetValue>>& Params, b
 		else if (P.Key == TEXT("Id")) Id = P.Value.I;
 		else if (P.Key == TEXT("SoundLocation")) Location = ToVec(P.Value.V) * S;
 		else if (P.Key == TEXT("Parameters")) Parameters = ToVec(P.Value.V);
+		else if (P.Key == TEXT("Attenuate")) bAttenuate = P.Value.I != 0;
 	}
-	UE_LOG(LogUE2Net, Verbose, TEXT("UE2NetWorld: hears %s, id %d, actor %d, volume %.0f radius %.0f pitch %.0f"), Sound ? *ObjPath(*Sound) : TEXT("nothing"), Id, SourceChannel,
-		Parameters.X, Parameters.Y, Parameters.Z);
+	UE_LOG(LogUE2Net, Verbose, TEXT("UE2NetWorld: hears %s, id %d, actor %d, volume %.0f radius %.0f pitch %.0f%s"), Sound ? *ObjPath(*Sound) : TEXT("nothing"), Id, SourceChannel,
+		Parameters.X, Parameters.Y, Parameters.Z, bAttenuate ? TEXT("") : TEXT(", not attenuated"));
 	USoundBase* S2 = Sound ? LoadSound(ObjPath(*Sound)) : nullptr;
 	if (!S2)
 	{
@@ -3830,19 +4040,15 @@ void FUE2NetWorld::HearSound(const TArray<TPair<FName, FUE2NetValue>>& Params, b
 	const float Pitch = Parameters.Z > 0.f ? float(Parameters.Z) / 1000.f : 1.f;
 	const float Radius = Parameters.Y > 0.f ? float(Parameters.Y) : 300.f;
 	++SoundsPlayed;
-	// UE2 hears the sounds of the view target (our own pawn, or the player we spectate in first person) at the
-	// listener: not spatialized, so the pawn's own voice, pickups and landings are centred
-	const FUE2NetPlay* Play = FUE2NetPlay::Get();
-	if (SourceChannel != 0 && ((Play && Play->IsOwnPawnChannel(SourceChannel)) || SourceChannel == FollowPawn))
+	// what isn't attenuated is heard in the middle when it comes from the one we look through or from what belongs to him, like his gun; everything else
+	// from its place, also a player's own voice, steps and pickups (measured)
+	const int32 View = bAttenuate ? 0 : GetViewChannel();
+	const FUE2NetActor* const Its = View && SourceChannel ? Connection->GetActors().Find(SourceChannel) : nullptr;
+	b2D |= View && (SourceChannel == View || (Its && GetRef(*Its, TEXT("Owner")) == View));
+	const FUE2NetPlay* const Play = FUE2NetPlay::Get();
+	if (const AActor* const Source = Play && Play->IsOwnPawnChannel(SourceChannel) ? Play->GetOwnBody() : GetNativeActor(SourceChannel))
 	{
-		b2D = true;
-	}
-	if (FEntity* Src = FindEntity(SourceChannel))
-	{
-		if (AActor* N = Src->Native.Get())
-		{
-			Location = N->GetActorLocation();
-		}
+		Location = Source->GetActorLocation();
 	}
 	// Id = the number of the server's actor * 16 + the slot * 2 + bNoOverride (measured)
 	ArenaSounds::Play(W, S2, Location, float(Parameters.X) / 1000.f, Radius, Pitch, b2D,
@@ -3877,7 +4083,7 @@ void FUE2NetWorld::ShowMapView()
 	FUE2NetPlay* Play = FUE2NetPlay::Get();
 	if (Play && Play->IsMatchOver() && MapView.Distance > 0.0)
 	{
-		Play->ShowPlace(MapView.Place, MapView.Look, MapView.Distance, MapView.bFixed);
+		Play->ShowPlace(MapView.Place, MapView.Look, MapView.Distance, MapView.bFixed, MapView.Camera);
 	}
 }
 
@@ -3902,16 +4108,15 @@ void FUE2NetWorld::SetViewTargetFromServer(const FUE2NetValue& Target)
 		{
 			return;
 		}
-		if (AUE2NetPawn* Pawn = PawnForChannel(Target.Obj.Channel))
+		const FUE2NetPlay* const Play = FUE2NetPlay::Get();
+		const FUE2NetScriptHUD* const Scripts = FUE2NetScriptHUD::Get();
+		if (Play && (Target.Obj.Channel == Play->GetVehicleChannel() || (Play->IsLookingAtRemains() && Scripts && Scripts->KeepsWatching(Target.Obj.Channel))))
 		{
-			const FUE2NetActor* A = Connection->GetActors().Find(Target.Obj.Channel);
-			FollowPawn = Target.Obj.Channel;
-			FollowPRI = A ? GetRef(*A, TEXT("PlayerReplicationInfo")) : 0;
-			bFreeCamera = false;
-			bWantFreeCamera = false;
-			PendingViewChannel = 0;
-			PC->SetViewTarget(Pawn);
-			UE_LOG(LogUE2Net, Log, TEXT("UE2NetWorld: following %s"), Pawn->GetPlayerState() ? *Pawn->GetPlayerState()->GetPlayerName() : *Pawn->GetName());
+			bAskViewTarget = false; // (what we sit in, or were killed in: we see that already)
+			return;
+		}
+		if (Follow(Target.Obj.Channel))
+		{
 			return;
 		}
 		if (Target.Obj.Channel == Connection->FindPlayerControllerChannel())
@@ -3929,56 +4134,99 @@ void FUE2NetWorld::SetViewTargetFromServer(const FUE2NetValue& Target)
 	if (Target.Obj.IsStatic())
 	{
 		// something of the map: at the end of a match (it says so right after this) the winners' flag base, the power core that was destroyed
-		// or its camera (Assault). PlayerController.CalcBehindView: CameraDist (9) times its radius
+		// or its camera (Assault)
 		FUE2NetScriptHUD* Scripts = FUE2NetScriptHUD::Get();
-		float Radius = 0.f;
-		if (Scripts && Scripts->GetPlaceOf(Target.Obj, MapView.Place, MapView.Look, Radius))
+		FString Name;
+		if (Scripts && Scripts->GetPlaceOf(Target.Obj, MapView.Place, MapView.Look, MapView.Distance, Name))
 		{
-			MapView.Place.Z += 12.0 * UE2NetWorldLocal::S;
-			MapView.Distance = 9.0 * Radius;
+			const UArenaViews* const Views = UArenaViews::Get(World.Get());
+			MapView.Camera = Views && Views->FindCamera(Name) ? Name : FString();
 			ShowMapView();
 		}
 		return;
 	}
-	if (const FUE2NetPlay* Play = FUE2NetPlay::Get(); Play && Play->IsLookingAtRemains() && !bWantFreeCamera)
-	{
-		return; // (the server's view target is our dead body, which has no channel any more; PlayerController.ClientSetViewTarget(None) changes nothing)
-	}
 	// None: our own view (ServerViewSelf), or a view target that is not replicated to us (yet): the server sends
-	// references to actors without an open channel as None. UE2 clients then ask again (ServerVerifyViewTarget); by
-	// then the new target's pawn is relevant to us. Keep following the current player meanwhile.
-	if (!bWantFreeCamera)
+	// references to actors without an open channel as None. UE2 clients then ask again (ServerVerifyViewTarget), as often
+	// as that is the answer, until the new target's pawn is relevant to us. Keep following the current player meanwhile.
+	bAskViewTarget = !bWantFreeCamera;
+	if (const FUE2NetPlay* Play = FUE2NetPlay::Get(); Play && !bWantFreeCamera && (Play->HasBody() || Play->IsLookingAtRemains()))
 	{
-		const double Now = FPlatformTime::Seconds();
-		if (Now - LastVerifyTime > 0.5 && Now - LastViewRequest < 10.0)
-		{
-			LastVerifyTime = Now;
-			if (const int32 Channel = Connection->FindPlayerControllerChannel())
-			{
-				Connection->SendFunction(Channel, TEXT("ServerVerifyViewTarget"), {});
-			}
-		}
+		return; // (PlayerController.ClientSetViewTarget(None) changes nothing. The server's view target can be our dead body, which has no channel any more)
 	}
 	if (bWantFreeCamera || !FollowPRI)
 	{
-		bFreeCamera = true;
-		FollowPRI = 0;
-		FollowPawn = 0;
-		AActor* Cam = PC->GetSpectatorPawn() ? static_cast<AActor*>(PC->GetSpectatorPawn()) : static_cast<AActor*>(PC);
-		if (PC->GetViewTarget() != Cam)
+		LookFreely();
+	}
+}
+
+bool FUE2NetWorld::Follow(int32 Channel)
+{
+	AArenaPlayerController* const PC = GetPC();
+	const FUE2NetActor* const A = Connection->GetActors().Find(Channel);
+	const FEntity* const E = FindEntity(Channel);
+	UWorld* const W = World.Get();
+	if (!PC || !A || !E || !W)
+	{
+		return false;
+	}
+	AActor* Seen = PawnForChannel(Channel);
+	if (!Seen && (E->Kind == EKind::Vehicle || E->Kind == EKind::WeaponPawn || Has(*E, TEXT("redeemerwarhead"))))
+	{
+		if (!SeatView.IsValid())
 		{
-			if (APawn* SP = PC->GetSpectatorPawn())
-			{
-				// start the free camera where the view was
-				FVector Loc;
-				FRotator Rot;
-				PC->GetPlayerViewPoint(Loc, Rot);
-				SP->SetActorLocation(Loc);
-				PC->SetControlRotation(Rot);
-			}
-			PC->SetViewTarget(Cam);
+			FActorSpawnParameters Params;
+			Params.ObjectFlags |= RF_Transient;
+			SeatView = W->SpawnActor<AUE2NetSeatView>(Params);
+		}
+		if (AUE2NetSeatView* const View = SeatView.Get())
+		{
+			View->Channel = Channel;
+			Seen = View;
 		}
 	}
+	if (!Seen)
+	{
+		return false;
+	}
+	const int32 Before = FollowPawn;
+	FollowPawn = Channel;
+	FollowPRI = GetRef(*A, TEXT("PlayerReplicationInfo"));
+	bFreeCamera = false;
+	bWantFreeCamera = false;
+	bAskViewTarget = false;
+	PendingViewChannel = 0;
+	PC->SetViewTarget(Seen);
+	const FUE2NetActor* const PRI = FollowPRI ? Connection->GetActors().Find(FollowPRI) : nullptr;
+	UE_CLOG(Before != Channel, LogUE2Net, Log, TEXT("UE2NetWorld: following %s (channel %d, %s)"), PRI ? *GetStr(*PRI, TEXT("PlayerName")) : TEXT("somebody"), Channel, *E->ClassPath);
+	return true;
+}
+
+void FUE2NetWorld::LookFreely(const FVector* From)
+{
+	bFreeCamera = true;
+	FollowPRI = 0;
+	FollowPawn = 0;
+	AArenaPlayerController* const PC = GetPC();
+	if (!PC)
+	{
+		return;
+	}
+	const bool bAlready = PC->GetSpectatorPawn() && PC->GetViewTarget() == PC->GetSpectatorPawn();
+	FVector Place;
+	FRotator Look;
+	PC->GetPlayerViewPoint(Place, Look);
+	const FRotator Own = PC->GetControlRotation();
+	if (!PC->GetSpectatorPawn() && !PC->GetPawn())
+	{
+		PC->ChangeState(NAME_Spectating); // (who had a pawn until now has no camera to fly with)
+	}
+	APawn* const Camera = PC->GetSpectatorPawn();
+	if (Camera && (From || !bAlready))
+	{
+		Camera->SetActorLocation(From ? *From : Place);
+		PC->SetControlRotation(From ? Own : Look);
+	}
+	PC->SetViewTarget(Camera ? static_cast<AActor*>(Camera) : static_cast<AActor*>(PC));
 }
 
 bool FUE2NetWorld::SpectatorFire(APlayerController* InPC, bool bAltFire)
@@ -3993,14 +4241,17 @@ bool FUE2NetWorld::SpectatorFire(APlayerController* InPC, bool bAltFire)
 	{
 		return true;
 	}
-	LastViewRequest = FPlatformTime::Seconds();
-	if (bAltFire && !bFreeCamera)
+	bAskViewTarget = false;
+	if (bAltFire)
 	{
 		// free camera: ServerViewSelf (the server answers ClientSetViewTarget(None))
+		const bool bFree = bFreeCamera;
 		bWantFreeCamera = true;
 		Connection->SendFunction(Channel, TEXT("ServerViewSelf"), {});
-		FUE2NetValue None;
-		SetViewTargetFromServer(None);
+		if (!bFree)
+		{
+			SetViewTargetFromServer({});
+		}
 		UE_LOG(LogUE2Net, Log, TEXT("UE2NetWorld: free camera (ServerViewSelf)"));
 		return true;
 	}
@@ -4008,14 +4259,6 @@ bool FUE2NetWorld::SpectatorFire(APlayerController* InPC, bool bAltFire)
 	Connection->SendFunction(Channel, TEXT("ServerViewNextPlayer"), {});
 	UE_LOG(LogUE2Net, Log, TEXT("UE2NetWorld: next player (ServerViewNextPlayer)"));
 	return true;
-}
-
-FString FUE2NetWorld::GetViewedPlayerName() const
-{
-	const AArenaPlayerController* PC = GetPC();
-	const APawn* Pawn = PC ? Cast<APawn>(PC->GetViewTarget()) : nullptr;
-	const APlayerState* PS = Pawn ? Pawn->GetPlayerState() : nullptr;
-	return PS ? PS->GetPlayerName() : FString();
 }
 
 // =================================================================================================
@@ -4043,6 +4286,17 @@ void FUE2NetWorld::Tick(float DeltaSeconds)
 		C->SetRelativeLocation(It.Value().Relative + Frame.InverseTransformVector(It.Value().PrePivot));
 	}
 	const double Now = FPlatformTime::Seconds();
+	if (bAskViewTarget && Now - LastVerifyTime >= 0.05)
+	{
+		bAskViewTarget = false;
+		const FUE2NetPlay* Play = FUE2NetPlay::Get();
+		const int32 Channel = Play && Play->HasBody() ? 0 : Connection->FindPlayerControllerChannel(); // (with a body of one's own nothing hangs on it)
+		if (Channel)
+		{
+			LastVerifyTime = Now;
+			Connection->SendFunction(Channel, TEXT("ServerVerifyViewTarget"), {});
+		}
+	}
 	AArenaGameState* GS = W->GetGameState<AArenaGameState>();
 	// UE2 GameReplicationInfo.Timer on clients: the remaining time counts down locally between RemainingMinute updates
 	if (Now >= NextSecond)
@@ -4089,19 +4343,19 @@ void FUE2NetWorld::Tick(float DeltaSeconds)
 			}
 			else if (P.Value.Kind == EKind::Vehicle || P.Value.Kind == EKind::WeaponPawn)
 			{
-				LinkSeat(P.Value, *A); // drivers / gunners whose pawn opened after the vehicle
+				LinkSeat(P.Value, *A); // (its driver or gunner: the pawn may have opened after the vehicle)
 			}
 		}
-		for (int32 i = Corpses.Num() - 1; i >= 0; --i)
+	}
+	for (int32 i = Corpses.Num() - 1; i >= 0; --i)
+	{
+		if (AUE2NetPawn* Body = Corpses[i].Get(); !Body || Body->IsBodyGone())
 		{
-			if (!Corpses[i].Key.IsValid() || Now >= Corpses[i].Value)
+			if (Body)
 			{
-				if (Corpses[i].Key.IsValid())
-				{
-					Corpses[i].Key->Destroy();
-				}
-				Corpses.RemoveAt(i);
+				Body->Destroy(); // (who still looks at it has his own view again)
 			}
+			Corpses.RemoveAt(i);
 		}
 	}
 	// Assault hold progress while the server says an objective is held
@@ -4122,11 +4376,14 @@ void FUE2NetWorld::Tick(float DeltaSeconds)
 	}
 	if (PC && !bFreeCamera && FollowPRI)
 	{
-		AUE2NetPawn* Current = Cast<AUE2NetPawn>(PC->GetViewTarget());
-		if (!Current || Current->IsNetDead())
+		const AActor* const Seen = PC->GetViewTarget();
+		const AUE2NetPawn* const Body = Cast<AUE2NetPawn>(Seen);
+		const bool bInVehicle = Seen && Seen == SeatView.Get() && Connection->GetActors().Contains(SeatView->Channel);
+		if (Body ? Body->IsNetDead() : !bInVehicle)
 		{
 			if (AUE2NetPawn* Pawn = PawnOfPRI(FollowPRI, true))
 			{
+				FollowPawn = FindChannelOf(Pawn);
 				PC->SetViewTarget(Pawn);
 			}
 		}
@@ -4228,7 +4485,7 @@ void FUE2NetWorld::Tick(float DeltaSeconds)
 			}
 			else if (Cmd == TEXT("scores") || Cmd == TEXT("noscores"))
 			{
-				PC->SetScoreboardHeld(Cmd == TEXT("scores"));
+				PC->SetShowScores(Cmd == TEXT("scores"));
 				// the server's view, for comparing with the server log
 				for (const TPair<int32, FEntity>& P : Entities)
 				{

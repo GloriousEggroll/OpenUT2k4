@@ -14,6 +14,7 @@
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
 #include "Materials/MaterialInterface.h"
+#include "Misc/App.h"
 #include "Misc/CoreDelegates.h"
 #include "Misc/FileHelper.h"
 #include "Misc/PackageName.h"
@@ -21,7 +22,10 @@
 #include "Misc/ScopeLock.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
+#include "RHIStaticStates.h"
+#include "RenderingThread.h"
 #include "Sound/SoundBase.h"
+#include "TextureResource.h"
 #include "UObject/ObjectKey.h"
 #include "UObject/StrongObjectPtr.h"
 
@@ -479,6 +483,26 @@ UTexture2D* ArenaRuntimeContent::LoadTexture(const FString& RelativePath)
 	return ObjectPath.IsEmpty() ? nullptr : LoadTextureByObjectPath(ObjectPath);
 }
 
+FSamplerStateInitializerRHI ArenaRuntimeContent::GetCanvasFilter(const UTexture* Texture)
+{
+	auto ModeOf = [](TextureAddress A) { return A == TA_Wrap ? AM_Wrap : (A == TA_Clamp ? AM_Clamp : AM_Mirror); };
+	return FSamplerStateInitializerRHI(SF_Trilinear, ModeOf(Texture->GetTextureAddressX()), ModeOf(Texture->GetTextureAddressY()), AM_Wrap, -0.5f);
+}
+
+namespace ArenaRuntimePrivate
+{
+	void SetCanvasFilter(UTexture2D* Texture)
+	{
+		if (FTextureResource* Resource = Texture && FApp::CanEverRender() ? Texture->GetResource() : nullptr)
+		{
+			ENQUEUE_RENDER_COMMAND(ArenaCanvasFilter)([Resource, Filter = ArenaRuntimeContent::GetCanvasFilter(Texture)](FRHICommandListBase&)
+			{
+				Resource->SamplerStateRHI = RHICreateSamplerState(Filter);
+			});
+		}
+	}
+}
+
 UTexture2D* ArenaRuntimeContent::LoadTextureByObjectPath(const FString& ObjectPath, bool bMaterialTexture, bool bFullSize)
 {
 	using namespace ArenaRuntimePrivate;
@@ -496,6 +520,10 @@ UTexture2D* ArenaRuntimeContent::LoadTextureByObjectPath(const FString& ObjectPa
 		}
 		UTexture2D* Texture = BuildTexture(ObjectPath, MipSkip, bMaterialTexture);
 		RememberSource(Texture, ObjectPath);
+		if (!bMaterialTexture)
+		{
+			SetCanvasFilter(Texture);
+		}
 		return Texture;
 	});
 }

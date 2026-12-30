@@ -4,6 +4,10 @@
 #include "ArenaAssets.h"
 #include "ArenaFX.h"
 #include "ArenaGameState.h"
+#include "ArenaMessages.h"
+#include "ArenaSPData.h"
+#include "ArenaUE2World.h"
+#include "EngineUtils.h"
 #include "ArenaArtVehicles.h"
 #include "ArenaArt.h"
 #include "Engine/StaticMesh.h"
@@ -199,6 +203,23 @@ AArenaONS_Vehicle* AArenaONS_VehicleFactory::SpawnVehicle()
 	const int32 T = GetActiveTeam();
 	if (!World || !HasAuthority() || T < 0 || Vehicle.IsValid())
 	{
+		return nullptr;
+	}
+	// ONSVehicleFactory.SpawnVehicle: not while anybody stands in its way
+	const ArenaArtVehicles::FVehicleArt* const Art = ArenaArtVehicles::Find(VehicleType);
+	const float Radius = Art && Art->UE2Class ? FCString::Atof(*ArenaSP::GetStockValue(Art->UE2Class, TEXT("CollisionRadius"))) * ArenaUE2World::Scale : 0.f;
+	bool bBlocked = false;
+	for (TActorIterator<APawn> It(World); It; ++It)
+	{
+		if (It->GetActorEnableCollision() && FVector::Dist(It->GetActorLocation(), GetActorLocation()) < Radius * 1.25f)
+		{
+			bBlocked = true;
+			ArenaMessages::Send(World, TEXT("Onslaught.ONSOnslaughtMessage"), 11, nullptr, nullptr, ArenaMessages::FValue(), ArenaMessages::FTo::One(It->GetController()));
+		}
+	}
+	if (bBlocked)
+	{
+		NextSpawnTime = World->GetTimeSeconds() + 1.f;
 		return nullptr;
 	}
 	FTransform Xf;

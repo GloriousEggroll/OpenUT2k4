@@ -81,6 +81,8 @@ protected:
 	TWeakObjectPtr<AController> SacrificeController;
 	TMap<TWeakObjectPtr<AController>, float> NextBotThinkTime;
 	float ScoreLockUntil = 0.f;
+	/** The team that had the ball last (xBombFlag.OldTeam). */
+	int32 TeamOfBall = -1;
 	/** Time the current carrier got the ball (bots don't pass right after a catch). */
 	float CarrierSince = 0.f;
 	/** UT2004 BombingRunSquadAI.ScoringRand: rolled when the ball is picked up (low = this carrier prefers shooting). */

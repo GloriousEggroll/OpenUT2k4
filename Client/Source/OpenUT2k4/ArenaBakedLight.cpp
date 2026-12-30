@@ -1,4 +1,5 @@
 #include "ArenaBakedLight.h"
+#include "ArenaCharacter.h"
 #include "ArenaDrawOrder.h"
 #include "ArenaEmitters.h"
 #include "ArenaMenuGameMode.h"
@@ -498,6 +499,11 @@ bool UArenaBakedLightSubsystem::GetColors(const TSharedPtr<FJsonObject>& Record,
 	return true;
 }
 
+TConstArrayView<uint8> UArenaBakedLightSubsystem::GetBytes(int64 Offset, int64 Num) const
+{
+	return Offset >= 0 && Num > 0 && Offset + Num <= Bin.Num() ? MakeConstArrayView(Bin.GetData() + Offset, int32(Num)) : TConstArrayView<uint8>();
+}
+
 FLinearColor UArenaBakedLightSubsystem::GetAmbient(const TSharedPtr<FJsonObject>& Record)
 {
 	const TArray<TSharedPtr<FJsonValue>>& A = ArenaBakedLightLocal::List(Record, TEXT("ambient"));
@@ -530,6 +536,14 @@ void UArenaBakedLightSubsystem::SetFullBright(UPrimitiveComponent* Comp, EArenaS
 	{
 		const float Data[8] = { 2.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, ArenaBakedLightLocal::KindData(*Comp, Kind) };
 		Comp->SetCustomPrimitiveDataFloatArray(0, MakeArrayView(Data));
+	}
+}
+
+void UArenaBakedLightSubsystem::ClearFullBright(UPrimitiveComponent& Comp)
+{
+	if (const TArray<float>& Data = Comp.GetCustomPrimitiveData().Data; Data.Num() > 0 && Data[0] == 2.f)
+	{
+		Comp.SetCustomPrimitiveDataFloat(0, 0.f);
 	}
 }
 
@@ -1238,6 +1252,18 @@ void UArenaBakedLightSubsystem::Track(AActor* Actor)
 	}
 }
 
+void UArenaBakedLightSubsystem::LookAgain(const AActor& Actor)
+{
+	for (FTracked& T : Tracked)
+	{
+		if (T.Actor == &Actor)
+		{
+			T.NextScan = 0.0;
+			T.bNew = true;
+		}
+	}
+}
+
 void UArenaBakedLightSubsystem::Scan(FTracked& T, double Now)
 {
 	AActor* Actor = T.Actor.Get();
@@ -1412,6 +1438,11 @@ void UArenaBakedLightSubsystem::Update(FTracked& T, double Now, float DeltaTime,
 	{
 		return;
 	}
+	if (const AArenaCharacter* Dead = Cast<AArenaCharacter>(Actor); Dead && Dead->GetCorpse().IsDissolving())
+	{
+		T.Look.Glow = Dead->GetCorpse().GetGlow();
+		T.bBusy = true;
+	}
 	const AActor* Lit = Actor;
 	FVector Point;
 	if (const AArenaEmitter* Emitter = Cast<AArenaEmitter>(Actor))
@@ -1449,6 +1480,11 @@ void UArenaBakedLightSubsystem::Update(FTracked& T, double Now, float DeltaTime,
 		}
 		Body = Body ? Body : T.Main.Get();
 		Point = Body && Body->IsRegistered() ? LightPointOf(*Body) : Lit->GetActorLocation();
+		if (const AArenaCharacter* Dead = Cast<AArenaCharacter>(Lit); Dead && Dead->IsDead() && Body && Body->IsSimulatingPhysics())
+		{
+			// (a limp body stands upright in UE2, however it lies: Actor.Rotation is none)
+			Point = Dead->GetPlace() + ArenaRuntimeSkeletal::GetRenderCenter(Dead->GetMesh()->GetSkeletalMeshAsset()) * Body->GetComponentScale();
+		}
 	}
 	const bool bWasNew = T.bNew, bMoved = FVector::DistSquared(Point, T.Traced) > FMath::Square(2.0);
 	const auto Known = [&T](int32 Light) { return T.Lights.FindByPredicate([Light](const FTracked::FReach& R) { return R.Light == Light; }); };

@@ -61,14 +61,20 @@ public:
 		FString Host;
 		int32 Port = 7777;
 		FString RemoteAddress;
+		/** What everybody sees of the player anyway: Name, Class, Character, Team. */
+		TMap<FString, FString> Player;
 	};
 	virtual const FClientLevel* GetClientLevel() const { return nullptr; }
 	/** The UE world sounds, traces and effects of a world that is not a game world go to (the UE2 client mirror's map). */
 	virtual class UWorld* GetPresentationWorld() { return nullptr; }
 	/** Where an actor of such a world is shown (UE coordinates), when it has a native counterpart. */
 	virtual bool GetPresentationLocation(FUSObject* Actor, FVector& OutLocation) { return false; }
+	/** The game's actor that an actor of such a world stands for or is shown by: its own traces do not meet it. Null: none. */
+	virtual const class AActor* GetPresentationActor(FUSObject* Actor) { return nullptr; }
 	/** The actor of such a world for one that a trace hit in the game's: the level, as long as nothing else stands for it. */
 	virtual FUSObject* GetHitActor(const class AActor* Native) { return nullptr; }
+	/** The material that a trace hit, as far as scripts ask for it: one object for each kind of surface (Material.SurfaceType). */
+	FUSObject* GetHitMaterial(const struct FHitResult& Hit);
 	/** The one for water that a trace came to (Actor.bTraceWater): its volume, or what stands for all of the level's surfaces. */
 	FUSObject* GetWater(const class AActor& Native, FUSObject* LevelInfo);
 	/** True when the player's movement is already predicted and sent by native physics. */
@@ -84,6 +90,8 @@ public:
 	virtual bool GetPresentationBone(FUSObject* Actor, FName Bone, FTransform& OutTransform) { return false; }
 	/** Actor.SetBoneScale: how large that bone of what shows it is drawn (0: not at all, nor what hangs on it). */
 	virtual void SetPresentationBoneScale(FUSObject* Actor, FName Bone, float Scale) {}
+	/** The limp body that shows an actor of such a world (PHYS_KarmaRagDoll). Null: none. */
+	virtual class USkeletalMeshComponent* GetPresentationRagdoll(FUSObject* Actor) { return nullptr; }
 	/**
 	 * What the box of a trace by an actor of such a world (a camera's) meets first of all that has hit boxes there (vehicles), how far on
 	 * its way (0 .. 1) and with which normal. UE coordinates; Extent: half its size. OutKnown: everything that the trace needn't look for
@@ -98,8 +106,11 @@ public:
 	virtual void LinkController(FUSObject* Controller, bool bAdd) {}
 	/** What script gives the console, before anybody else is asked. True: this world knew what to do. */
 	virtual bool RunConsoleCommand(FUSObject* From, const FString& Command, FString& Out) { return false; }
-	/** Everything in it is heard as if at the listener's place: loud and from ahead (a filmed scene, ArenaCinematic.h). */
-	virtual bool HearsAllUpClose() const { return false; }
+	/**
+	 * What that actor plays is heard in the middle, as loud as it can be: what isn't attenuated (that parameter of PlaySound; the hum, too) of the one we
+	 * look through and of what it owns, like its gun (measured); or all of it (a filmed scene, ArenaCinematic.h).
+	 */
+	virtual bool HearsUpClose(const FUSObject& Actor, bool bAttenuate = false) const;
 	/** A Mover on its way to its next key, which this world moves (UE2NetScriptMovement): FinishInterpolation waits for it. */
 	virtual bool IsInterpolating(const FUSObject* Mover) const { return false; }
 
@@ -126,6 +137,8 @@ private:
 	FUSObject* InputDevice = nullptr;
 	/** A FluidSurfaceInfo (GetWater). */
 	FUSObject* Fluid = nullptr;
+	/** GetHitMaterial, by ESurfaceTypes. */
+	TMap<int32, FUSObject*> Surfaces;
 	uint64 InputFrame = MAX_uint64;
 	void CollectScriptGarbage();
 	bool bCollectRequested = false;

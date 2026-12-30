@@ -1354,6 +1354,19 @@ FConvExporter::FMatResolve FConvExporter::ResolveMaterial(FConvObject* Root)
 // ---------------------------------------------------------------------------------------------
 // textures
 
+bool FConvExporter::ReadTexture(FConvObject* Tex, FConvImage& Out, int32& OutFormat)
+{
+	FTexSpec Spec;
+	ETexErr Err = ETexErr::None;
+	FString Message;
+	if (!Tex || !PrepareTexture(Tex, Spec, Err, Message))
+	{
+		return false;
+	}
+	OutFormat = Spec.Format;
+	return ArenaConvImage::Decode(Spec.Format, Spec.Data->Data + Spec.Off, Spec.Len, Spec.W, Spec.H, Spec.Palette.Num() ? Spec.Palette.GetData() : nullptr, Out, Message);
+}
+
 FString FConvExporter::ExportTexture(FConvObject* Obj)
 {
 	const FString PngPath = OutPath(TEXT("textures"), Obj, TEXT(".png"));

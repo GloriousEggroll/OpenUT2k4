@@ -3,14 +3,22 @@
 #include "ArenaAS_Turret.h"
 #include "ArenaArtVehicles.h"
 #include "ArenaEmitters.h"
+#include "ArenaCharacter.h"
+#include "ArenaCharacterMovement.h"
 #include "ArenaHits.h"
 #include "ArenaINV_Monster.h"
 #include "ArenaONS_Vehicle.h"
+#include "ArenaPlaceView.h"
 #include "ArenaRagdoll.h"
+#include "ArenaRuntimeContent.h"
 #include "ArenaRuntimeSkeletal.h"
+#include "ArenaSounds.h"
+#include "ArenaSPData.h"
 #include "ArenaUE2Looks.h"
 #include "ArenaUE2World.h"
 #include "ArenaUserSettings.h"
+#include "ArenaWeaponActors.h"
+#include "ArenaVehicleDrive.h"
 #include "ArenaWorldZones.h"
 #include "Camera/PlayerCameraManager.h"
 #include "Components/PrimitiveComponent.h"
@@ -44,6 +52,7 @@ namespace ArenaScriptEffectsLocal
 	constexpr uint8 UE2_NM_Standalone = 0, UE2_NM_ListenServer = 2, UE2_NM_Client = 3;
 	constexpr uint8 UE2_ROLE_SimulatedProxy = 2, UE2_ROLE_Authority = 4;
 	constexpr uint8 UE2_PHYS_None = 0;
+	constexpr uint8 UE2_PHYS_KarmaRagDoll = 14;
 
 	/** So many script errors, and a class is not run any more. */
 	constexpr int32 MaxErrors = 3;
@@ -55,6 +64,20 @@ namespace ArenaScriptEffectsLocal
 
 using namespace ArenaScriptEffectsLocal;
 
+/** What shows a pawn or a vehicle. A vehicle is for UT2004 where that is. */
+static USceneComponent* GetBodyOf(const AActor& Pawn)
+{
+	if (const ACharacter* Character = Cast<ACharacter>(&Pawn))
+	{
+		return Character->GetMesh();
+	}
+	if (const AArenaONS_VehicleWreck* Wreck = Cast<AArenaONS_VehicleWreck>(&Pawn))
+	{
+		return Wreck->Mesh;
+	}
+	const UMeshComponent* Body = ArenaUE2Looks::VehicleBodyOf(Pawn);
+	return Body ? const_cast<UMeshComponent*>(Body) : Pawn.GetRootComponent();
+}
 /** The script world of the effects. */
 class UArenaScriptEffects::FScripts : public FUSWorld
 {
@@ -126,6 +149,11 @@ public:
 		const AActor* Native = GetNative(Actor);
 		OutLocation = Native ? Native->GetActorLocation() : OutLocation;
 		return Native != nullptr;
+	}
+	virtual const AActor* GetPresentationActor(FUSObject* Actor) override
+	{
+		const FGunBody* Gun = Guns.Find(Actor);
+		return Gun ? (Gun->Body.IsValid() ? Gun->Body->GetOwner() : nullptr) : GetNative(Actor);
 	}
 	virtual FUSObject* GetHitActor(const AActor* Native) override
 	{
@@ -509,7 +537,8 @@ public:
 			// LinkFire.ModeTick, FM_Turret_AltFire_Shield.DoFireEffect, their StopFiring
 			const FArenaASTurretDesc::FHeld& Mode = Turret.GetTurretDesc().Held;
 			const bool bOn = What == ETurret::Hold;
-			PutText(O, TEXT("AmbientSound"), bOn && !Mode.Hum.IsEmpty() ? Mode.Hum : TEXT("None"));
+			const int32 Which = FMath::Min(FArenaLinkFire::GetLinks(Turret), Mode.Hums.Num() - 1);
+			PutText(O, TEXT("AmbientSound"), bOn && Which >= 0 ? Mode.Hums[Which] : FString(TEXT("None")));
 			Put<uint8>(O, TEXT("SoundVolume"), bOn && Mode.HumVolume ? Mode.HumVolume : Read<uint8>(O->Class->GetDefaultObject(), TEXT("SoundVolume"), 128));
 			Put<uint32>(Read<FUSObject*>(Gun, TEXT("ShieldEffect3rd"), nullptr), TEXT("bHidden"), bOn ? 0u : 1u);
 			break;
@@ -570,6 +599,91 @@ public:
 			P.Role.Set<uint8>(O, UE2_ROLE_SimulatedProxy);
 		}
 		Settle();
+	}
+
+	bool Drive(const AActor& Vehicle, const FArenaDrive& Now)
+	{
+		static const FName Kind(TEXT("Vehicle"));
+		FUSObject* O = Pawns.FindRef(&Vehicle);
+		FDriven* Known = O ? Driven.Find(O) : nullptr;
+		if (!Known && Now.bDriving && IsPawn(&Vehicle))
+		{
+			O = O ? O : GetPawn(&Vehicle);
+			Known = O && O->IsA(Kind) && Errors.FindRef(O->Class) < MaxErrors ? &Driven.Add(O) : nullptr;
+		}
+		if (Known)
+		{
+			Known->Now = Now;
+		}
+		return Known != nullptr;
+	}
+
+	const TMap<FName, FQuat>* GetTurns(const AActor& Vehicle) const
+	{
+		const FUSObject* O = Pawns.FindRef(&Vehicle);
+		return O ? USPresentation::FindTurns(O) : nullptr;
+	}
+
+	/** Those that are driven, how, and what has been told them of that. */
+	struct FDriven
+	{
+		FArenaDrive Now;
+		FArenaVehicleDriver Driver;
+		/** What it has made of its own in that time (not its explosion). */
+		TArray<FUSObject*> Made;
+	};
+
+	void RunDriven(float DeltaSeconds)
+	{
+		TArray<FUSObject*> All;
+		Driven.GenerateKeyArray(All);
+		for (FUSObject* O : All)
+		{
+			const FArenaDrive& Now = Driven[O].Now;
+			if (Now.bDriving && Now.bOurs)
+			{
+				Put<FUSObject*>(Player, TEXT("ViewTarget"), O);
+				Put<uint32>(Player, TEXT("bBehindView"), Now.bFromInside ? 0u : 1u);
+			}
+			USProps().PawnController.Set<FUSObject*>(O, Now.bDriving && Now.bOurs ? Player : nullptr);
+		}
+		for (FUSObject* O : All)
+		{
+			const AActor* Native = GetNative(O);
+			if (!Native || Errors.FindRef(O->Class) >= MaxErrors)
+			{
+				StopDriving(O);
+				continue;
+			}
+			FDriven& Its = Driven[O];
+			const int32 NumBefore = Fresh.Num();
+			Its.Driver.Step(*O, Its.Now, *Native, DeltaSeconds, [this, O](const TCHAR* Event) { Call(O, Event, nullptr); });
+			if (!Its.Driver.IsDriven())
+			{
+				Driven.Remove(O);
+				continue;
+			}
+			Call(O, TEXT("Tick"), [DeltaSeconds](FUSParms& Parms) { Parms.Float(DeltaSeconds); });
+			for (int32 i = NumBefore; i < Fresh.Num(); ++i)
+			{
+				Its.Made.Add(Fresh[i]);
+			}
+		}
+	}
+
+	/** Its own code can end that no more: nothing of what it showed stays. */
+	void StopDriving(FUSObject* O)
+	{
+		if (FDriven Its; Driven.RemoveAndCopyValue(O, Its))
+		{
+			for (FUSObject* Own : Its.Made)
+			{
+				if (Actors.Contains(Own) && USProps().Owner.Get<FUSObject*>(Own) == O)
+				{
+					Destroy(Own);
+				}
+			}
+		}
 	}
 
 	/** Vehicles that have lost some of their health: what is left (1: all), and what their DamagedEffect was told last. */
@@ -791,7 +905,6 @@ public:
 		const FUSEngineProps& P = USProps();
 		// (it takes the damage as the game's own does, not as the picture of a server's)
 		P.Role.Set<uint8>(O, UE2_ROLE_Authority);
-		Put<float>(O, TEXT("LastPainSound"), TimeSeconds); // (the cry is not for us)
 		Put<FUSObject*>(O, TEXT("OverlayMaterial"), nullptr);
 		Call(O, TEXT("PlayHit"), [&](FUSParms& Parms)
 		{
@@ -863,6 +976,79 @@ public:
 		return Read<uint32>(Pawns.FindRef(&Body), TEXT("bGibbed"), 0u) != 0;
 	}
 
+	bool IsHidden(const AActor& Body) const
+	{
+		FUSObject* const O = Pawns.FindRef(&Body);
+		return O && USProps().bHidden.Get<uint32>(O) != 0;
+	}
+
+	virtual USkeletalMeshComponent* GetPresentationRagdoll(FUSObject* Actor) override
+	{
+		const ACharacter* Pawn = Cast<ACharacter>(GetNative(Actor));
+		return Pawn && Pawn->GetMesh() && ArenaRagdoll::IsLimp(*Pawn->GetMesh()) ? Pawn->GetMesh() : nullptr;
+	}
+
+	FBodyTimes GetBodyTimes(const ACharacter& Body)
+	{
+		FBodyTimes Out;
+		FUSClass* Class = FindClass(GetClassOf(Body));
+		const FUSObject* D = Class ? Class->GetDefaultObject() : nullptr;
+		Out.Life = Read<float>(D, TEXT("RagdollLifeSpan"), Out.Life);
+		Out.Dissolve = Read<float>(D, TEXT("DeResTime"), Out.Dissolve);
+		return Out;
+	}
+
+	bool Dissolve(const ACharacter& Body, TArray<FString>& OutSkins)
+	{
+		FUSObject* O = PrepareVictim(Body, 0.f, FString());
+		if (!O || !USVM::FindFunction(O, TEXT("StartDeRes")))
+		{
+			return false;
+		}
+		const FUSEngineProps& P = USProps();
+		P.Role.Set<uint8>(O, UE2_ROLE_Authority); // (it is this client's own)
+		P.PawnController.Set<FUSObject*>(O, nullptr);
+		P.Physics.Set<uint8>(O, GetPresentationRagdoll(O) ? UE2_PHYS_KarmaRagDoll : UE2_PHYS_None);
+		Call(O, TEXT("StartDeRes"), nullptr);
+		Settle();
+		++NumRun;
+		if (!Read<uint32>(O, TEXT("bDeRes"), 0u))
+		{
+			return false;
+		}
+		const FUSScriptArray Skins = Read<FUSScriptArray>(O, TEXT("Skins"), FUSScriptArray());
+		for (int32 i = 0; Skins.Data && i < Skins.Num; ++i)
+		{
+			const FUSObject* Skin = reinterpret_cast<FUSObject* const*>(Skins.Data)[i];
+			OutSkins.Add(Skin ? Skin->GetPathName() : FString());
+		}
+		Dissolving.Add(O);
+		return true;
+	}
+
+	uint8 Fade(const ACharacter& Body, float Life, float DeltaSeconds, TWeakObjectPtr<AArenaAmbientSound>& Hum)
+	{
+		FUSObject* O = Pawns.FindRef(&Body);
+		if (!O || !Dissolving.Contains(O))
+		{
+			return 0;
+		}
+		Put<float>(O, TEXT("LifeSpan"), Life);
+		Call(O, TEXT("TickDeRes"), [DeltaSeconds](FUSParms& Parms) { Parms.Float(DeltaSeconds); });
+		FUE2NetScriptVisuals::Play(O, Hum, Body.GetMesh());
+		return Read<uint8>(O, TEXT("AmbientGlow"), 0);
+	}
+
+	/** (what it made itself for that, its sparks, ends with it: Destroyed) */
+	void EndDissolving(FUSObject* O)
+	{
+		if (O && Dissolving.Remove(O) > 0)
+		{
+			Call(O, TEXT("Destroyed"), nullptr);
+		}
+	}
+	void EndDissolving(const ACharacter& Body) { EndDissolving(Pawns.FindRef(&Body)); }
+
 	bool Burst(const ACharacter& Victim, const FString& DamageType, const FString& GibGroup)
 	{
 		FUSObject* O = PrepareVictim(Victim, 0.f, GibGroup);
@@ -885,6 +1071,128 @@ public:
 		Settle();
 		++NumRun;
 		return true;
+	}
+
+	/** What stands for a pawn, of a class that can be run. Null: there is none. */
+	FUSObject* GetFigure(const ACharacter& Pawn)
+	{
+		FUSObject* O = GetPawn(&Pawn);
+		if (O && Errors.FindRef(O->Class) >= MaxErrors)
+		{
+			Pawns.Remove(&Pawn);
+			Forget(O);
+			O = GetPawn(&Pawn);
+		}
+		if (!O || Errors.FindRef(O->Class) >= MaxErrors)
+		{
+			return nullptr;
+		}
+		const AArenaCharacter* Figure = Cast<AArenaCharacter>(&Pawn);
+		if (const ArenaSP::FPlayerRecord* Record = Figure ? Figure->GetRecord() : nullptr; Record && Records.FindRef(O) != Record)
+		{
+			// (SpeciesType.Setup)
+			Records.Add(O, Record);
+			const bool bFemale = Record->Sex.Equals(TEXT("Female"), ESearchCase::IgnoreCase);
+			const FString Group = ArenaSP::GetStockValue(Record->Species, bFemale ? TEXT("FemaleSoundGroup") : TEXT("MaleSoundGroup"));
+			Put<uint32>(O, TEXT("bIsFemale"), bFemale ? 1u : 0u);
+			if (FUSClass* Sounds = Group.IsEmpty() ? nullptr : FindKind(Group, TEXT("xPawnSoundGroup")))
+			{
+				Put<FUSObject*>(O, TEXT("SoundGroupClass"), Sounds);
+			}
+		}
+		return O;
+	}
+
+	void SetRole(FUSObject* O, bool bRules) { USProps().Role.Set<uint8>(O, bRules ? UE2_ROLE_Authority : UE2_ROLE_SimulatedProxy); }
+
+	bool RunPawn(const ACharacter& Pawn, FName Function, TFunctionRef<void(FUSParms&)> Fill, bool bRules)
+	{
+		Refresh();
+		FUSObject* O = GetFigure(Pawn);
+		if (!O || !USVM::FindFunction(O, Function))
+		{
+			return false;
+		}
+		SetHeadVolume(O, Pawn);
+		SetRole(O, bRules);
+		Call(O, Function, [&Fill](FUSParms& Parms) { Fill(Parms); });
+		SetRole(O, false);
+		Settle();
+		++NumRun;
+		return true;
+	}
+
+	void TellPawn(const ACharacter& Pawn, const FArenaAnimNotify& Event, bool bRules)
+	{
+		Refresh();
+		if (FUSObject* O = GetFigure(Pawn))
+		{
+			SetFeet(O, Pawn);
+			SetRole(O, bRules);
+			Guard(O, [&]() { USActors::AnimEvent(O, Event); });
+			SetRole(O, false);
+			Settle();
+		}
+	}
+
+	void Step(const ACharacter& Pawn)
+	{
+		Refresh();
+		if (FUSObject* O = GetFigure(Pawn))
+		{
+			SetFeet(O, Pawn);
+			Call(O, TEXT("FootStepping"), [](FUSParms& Parms) { Parms.Int(0); });
+			Settle();
+		}
+	}
+
+	bool Cry(const ACharacter& Pawn, ECry What, float Loudness)
+	{
+		Refresh();
+		FUSObject* O = GetFigure(Pawn);
+		FUSFunction* F = O ? USVM::FindFunction(O, TEXT("GetSound")) : nullptr;
+		if (!F)
+		{
+			return false;
+		}
+		const FUSObject* Sound = nullptr;
+		SetRole(O, true);
+		Guard(O, [&]()
+		{
+			FUSParms Parms(F);
+			Parms.Byte(uint8(What)).Call(O);
+			Sound = Parms.ReturnObject();
+		});
+		SetRole(O, false);
+		if (Sound)
+		{
+			// (as xPawn.DoJump, PerformDodge and Landed do it)
+			const bool bGrunts = What == ECry::Jump || What == ECry::DoubleJump || What == ECry::Dodge;
+			ArenaSounds::Play(World.Get(), ArenaRuntimeContent::LoadSoundByObjectPath(Sound->GetPathName()), Pawn.GetActorLocation(),
+				bGrunts ? Read<float>(O, TEXT("GruntVolume"), 0.18f) : Loudness, bGrunts ? 80.f : ArenaSounds::DefaultRadius, 1.f, HearsUpClose(*O),
+				{ USActors::GetVoice(*O), bGrunts ? ArenaSounds::ESlot::Pain : ArenaSounds::ESlot::Interact, false });
+		}
+		return true;
+	}
+
+	void Strike(const ACharacter& Body, const FVector& At, const FVector& Speed, const FVector& Normal)
+	{
+		constexpr double Scale = ArenaUE2World::Scale;
+		const FUSObject* Own = GetPawn(&Body);
+		const FUSObject* Karma = Own ? Read<FUSObject*>(Own, TEXT("KParams"), nullptr) : nullptr;
+		if (Speed.SizeSquared() <= FMath::Square(Read<float>(Karma, TEXT("KImpactThreshold"), 500.f) * Scale))
+		{
+			return;
+		}
+		Refresh();
+		if (FUSObject* O = GetFigure(Body))
+		{
+			Place(O, Body);
+			SetRole(O, true); // (a dead one is no picture of the server's any more: Actor.bTearOff)
+			Call(O, TEXT("KImpact"), [&](FUSParms& Parms) { Parms.Object(nullptr).Vector(USUnits::ToUE2(At)).Vector(USUnits::ToUE2(-Speed)).Vector(FUSVector(Normal)); });
+			SetRole(O, false);
+			Settle();
+		}
 	}
 
 	FGlow GetDeathGlow(const FString& DamageType)
@@ -920,11 +1228,12 @@ public:
 
 	void Tick(float DeltaSeconds)
 	{
-		if (Actors.IsEmpty() && Guns.IsEmpty() && Smokes.IsEmpty())
+		if (Actors.IsEmpty() && Guns.IsEmpty() && Smokes.IsEmpty() && Driven.IsEmpty())
 		{
 			return;
 		}
 		Refresh();
+		RunDriven(DeltaSeconds);
 		TArray<FUSObject*> AllTurrets;
 		Turrets.GenerateKeyArray(AllTurrets);
 		for (FUSObject* O : AllTurrets)
@@ -964,31 +1273,18 @@ public:
 		{
 			TellKept(Effect.Value);
 		}
-		for (FUSObject* O : TArray<FUSObject*>(Actors))
+		USActors::FRound Round;
+		while (Round.Run(Actors, [this, DeltaSeconds](FUSObject* O)
 		{
-			if (O->IsPendingKill())
-			{
-				continue;
-			}
-			const FUSEngineProps& P = USProps();
-			if (float* Life = P.LifeSpan.Ptr<float>(O); Life && *Life > 0.f)
-			{
-				*Life -= DeltaSeconds;
-				if (*Life <= 0.f)
-				{
-					*Life = 0.f;
-					Call(O, TEXT("Expired"), nullptr);
-					DestroyActor(O);
-					continue;
-				}
-			}
 			FUSObject* Shooter = HoldGun(O);
 			Guard(O, [O, DeltaSeconds]() { USActors::Tick(O, DeltaSeconds); });
 			Put<FUSObject*>(Shooter, TEXT("WeaponAttachment"), nullptr);
-			if (!O->IsPendingKill() && !Turrets.Contains(O))
+			if (!O->IsPendingKill() && USActors::Age(O, DeltaSeconds) && !Turrets.Contains(O))
 			{
 				Guard(O, [this, O, DeltaSeconds]() { UE2NetScriptMovement::Move(O, DeltaSeconds, World.Get(), Level); });
 			}
+		}))
+		{
 		}
 		Settle();
 		Visuals.Sync(Actors, [this](FUSObject* O) { return GetBody(O); });
@@ -1046,12 +1342,19 @@ private:
 	};
 	TMap<FUSObject*, FGunBody> Guns;
 	TMap<FUSObject*, FSmoke> Smokes;
+	TMap<FUSObject*, FDriven> Driven;
 	/** Turrets that show themselves, and the attachments of their weapons (null: it has none). */
 	TMap<FUSObject*, FUSObject*> Turrets;
 	/** Pawns that effects belong to (a server's vehicles, which are no pawns here, too). */
 	TMap<TWeakObjectPtr<const AActor>, FUSObject*> Pawns;
 	/** Which of their bones are gone. */
 	TMap<const FUSObject*, TArray<FName>> Torn;
+	/** Which character each of them is. */
+	TMap<const FUSObject*, const ArenaSP::FPlayerRecord*> Records;
+	/** Any actor of the map that somebody stands on and that has a surface of its own. */
+	FUSObject* Ground = nullptr;
+	/** Bodies that dissolve (StartDeRes). */
+	TSet<FUSObject*> Dissolving;
 	/** Classes by their paths (null: none that can be run), and how often each failed. */
 	TMap<FString, FUSClass*> Classes, Kinds;
 	TMap<const FUSClass*, int32> Errors;
@@ -1143,15 +1446,70 @@ private:
 		return nullptr;
 	}
 
+	/** What water there is at its eyes (Pawn.HeadVolume). */
+	void SetHeadVolume(FUSObject* O, const ACharacter& Pawn)
+	{
+		const double Eyes = Read<float>(O, TEXT("BaseEyeHeight"), 38.f) * ArenaUE2World::Scale;
+		USProps().HeadVolume.Set<FUSObject*>(O, USProps().PhysicsVolumeAt(Level, USUnits::FromUE2(USProps().Location.Get<FUSVector>(O)) + FVector(0.0, 0.0, Eyes)));
+	}
+
+	/** What a step goes by: where his feet are, on what, and in what water. */
+	void SetFeet(FUSObject* O, const ACharacter& Pawn)
+	{
+		const FUSEngineProps& P = USProps();
+		const AArenaCharacter* Figure = Cast<AArenaCharacter>(&Pawn);
+		const FVector Middle = USUnits::FromUE2(P.Location.Get<FUSVector>(O));
+		double Height = Figure ? Figure->GetHalfHeight() : Pawn.GetSimpleCollisionHalfHeight();
+		const double Radius = P.CollisionRadius.Get<float>(O) * ArenaUE2World::Scale;
+		const UArenaWorldZoneSubsystem* Zones = UArenaWorldZoneSubsystem::Get(World.Get());
+		const AActor* Water = Zones ? Zones->GetWaterTouched(Middle, FVector(Radius, Radius, Height)) : nullptr;
+		TArray<FUSObject*, TInlineAllocator<1>> Touched;
+		if (Water)
+		{
+			Touched.Add(GetWater(*Water, Level));
+		}
+		USValues::PutObjects(O, TEXT("Touching"), Touched);
+
+		FHitResult Floor;
+		const FCollisionQueryParams Params(SCENE_QUERY_STAT(ArenaStep), true, &Pawn);
+		World->LineTraceSingleByChannel(Floor, Middle, Middle - FVector(0.0, 0.0, Height + 16.0 * ArenaUE2World::Scale), ECC_Visibility, Params);
+		const AActor* On = Floor.bBlockingHit ? Floor.GetActor() : nullptr;
+		if (On)
+		{
+			Height = FMath::Min(Height, double(Floor.Distance) - 1.0); // (where another one's feet are here is not that exact: never below the ground)
+		}
+		P.CollisionHeight.Set<float>(O, float(Height / ArenaUE2World::Scale));
+		FUSObject* Base = Level;
+		if (IsPawn(On))
+		{
+			Base = GetPawn(On);
+		}
+		else if (const int32 Surface = On ? ArenaHits::GetSurface(On) : 0)
+		{
+			// (an actor of the map with a surface of its own, StaticMeshActor.SurfaceType)
+			Ground = Ground ? Ground : ConstructObject(FUSRuntime::Get().FindClass(TEXT("Engine.StaticMeshActor")), Level->Outer);
+			Put<uint8>(Ground, TEXT("SurfaceType"), uint8(Surface));
+			Base = Ground;
+		}
+		P.Base.Set<FUSObject*>(O, Base);
+		if (Figure)
+		{
+			const UArenaCharacterMovement* Movement = Cast<UArenaCharacterMovement>(Figure->GetCharacterMovement());
+			Put<uint32>(O, TEXT("bIsCrouched"), Figure->bIsCrouched ? 1u : 0u);
+			Put<uint32>(O, TEXT("bIsWalking"), Movement && Movement->bUE2Walking ? 1u : 0u);
+		}
+	}
+
 	/** What stands for a pawn that is hit. Null: its code cannot be run. */
 	FUSObject* PrepareVictim(const ACharacter& Victim, float Health, const FString& GibGroup)
 	{
 		Refresh();
-		FUSObject* O = GetPawn(&Victim);
-		if (!O || Errors.FindRef(O->Class) >= MaxErrors)
+		FUSObject* O = GetFigure(Victim);
+		if (!O)
 		{
 			return nullptr;
 		}
+		SetHeadVolume(O, Victim);
 		Put<int32>(O, TEXT("Health"), FMath::CeilToInt32(Health));
 		if (FUSClass* Group = FindKind(GibGroup, TEXT("xPawnGibGroup")))
 		{
@@ -1268,6 +1626,7 @@ private:
 	void Remove(FUSObject* O)
 	{
 		Visuals.Forget(O);
+		USActors::SetBase(O, nullptr);
 		Actors.Remove(O);
 		Fresh.Remove(O);
 		if (const int32* Key = Held.FindKey(O))
@@ -1370,7 +1729,7 @@ private:
 			return false;
 		}
 		// (what Engine.Actor has of them is empty)
-		for (const TCHAR* Name : { TEXT("Tick"), TEXT("Destroyed"), TEXT("Expired") })
+		for (const TCHAR* Name : { TEXT("Tick"), TEXT("Destroyed") })
 		{
 			const FUSFunction* F = USVM::FindFunction(O, FName(Name));
 			if (F && F->GetOwnerClass() != FUSRuntime::Get().ActorClass)
@@ -1430,6 +1789,28 @@ private:
 		CleanupDestroyed();
 	}
 
+	/** What stood for a pawn or a vehicle does so no longer. */
+	void Forget(FUSObject* O)
+	{
+		if (FSmoke Smoke; Smokes.RemoveAndCopyValue(O, Smoke))
+		{
+			Smoke.Share = 1.f;
+			ShowSmoke(O, Smoke);
+		}
+		StopDriving(O);
+		EndDissolving(O);
+		Torn.Remove(O);
+		Records.Remove(O);
+		for (FUSObject* Own : GetObjects())
+		{
+			if (Own->Outer == O)
+			{
+				MarkPendingKill(Own);
+			}
+		}
+		MarkPendingKill(O);
+	}
+
 	/** What the scripts may ask of the level and its player. */
 	void Refresh()
 	{
@@ -1458,14 +1839,9 @@ private:
 			}
 			else
 			{
-				if (FSmoke Smoke; Smokes.RemoveAndCopyValue(It.Value(), Smoke))
-				{
-					Smoke.Share = 1.f;
-					ShowSmoke(It.Value(), Smoke);
-				}
-				Torn.Remove(It.Value());
-				MarkPendingKill(It.Value());
+				FUSObject* O = It.Value();
 				It.RemoveCurrent();
+				Forget(O);
 			}
 		}
 		for (FUSObject* O : Orphans)
@@ -1478,14 +1854,14 @@ private:
 			return;
 		}
 		const FVector Eye = PC->PlayerCameraManager->GetCameraLocation();
-		const APawn* Seen = Cast<APawn>(PC->GetViewTarget());
+		const AActor* const Seen = AArenaPlaceView::GetWatched(W);
 		FUSObject* Own = PC->GetPawn() ? GetPawn(PC->GetPawn()) : nullptr;
 		P.Location.Set<FUSVector>(Player, USUnits::ToUE2(Eye));
 		P.Rotation.Set<FUSRotator>(Player, USUnits::ToUE2(PC->PlayerCameraManager->GetCameraRotation()));
 		P.ControllerPawn.Set<FUSObject*>(Player, Own);
 		// (a turret of ours aims itself: with a player in control its code would do that, and look through the player's eyes)
 		P.PawnController.Set<FUSObject*>(Own, Turrets.Contains(Own) ? nullptr : Player);
-		Put<FUSObject*>(Player, TEXT("ViewTarget"), Seen ? GetPawn(Seen) : Player);
+		Put<FUSObject*>(Player, TEXT("ViewTarget"), IsPawn(Seen) ? GetPawn(Seen) : Player);
 		const AArenaCharacter* Self = Cast<AArenaCharacter>(PC->GetPawn());
 		Put<uint32>(Player, TEXT("bBehindView"), Self && Seen == Self && !Self->IsViewedInFirstPerson() ? 1u : 0u);
 		P.SetFogAt(Level, Eye);
@@ -1496,33 +1872,21 @@ private:
 		return Actor && (ArenaHits::IsPawn(Actor) || Actor->IsA<AUE2NetVehicle>() || Actor->IsA<AArenaONS_VehicleWreck>());
 	}
 
-	/** What shows a pawn or a vehicle. A vehicle is for UT2004 where that is. */
-	static USceneComponent* GetBodyOf(const AActor& Pawn)
-	{
-		if (const ACharacter* Character = Cast<ACharacter>(&Pawn))
-		{
-			return Character->GetMesh();
-		}
-		if (const AArenaONS_VehicleWreck* Wreck = Cast<AArenaONS_VehicleWreck>(&Pawn))
-		{
-			return Wreck->Mesh;
-		}
-		const UMeshComponent* Body = ArenaUE2Looks::VehicleBodyOf(Pawn);
-		return Body ? const_cast<UMeshComponent*>(Body) : Pawn.GetRootComponent();
-	}
-
 	void Place(FUSObject* O, const AActor& Pawn)
 	{
 		const FUSEngineProps& P = USProps();
-		const USceneComponent* Body = Pawn.IsA<ACharacter>() ? nullptr : GetBodyOf(Pawn);
-		if (FUSObject* Now = P.PhysicsVolumeAt(Level, Pawn.GetActorLocation()); Now && Now != P.PhysicsVolume.Get<FUSObject*>(O))
+		const AArenaCharacter* const Figure = Cast<AArenaCharacter>(&Pawn);
+		if (FUSObject* Now = Figure ? P.PhysicsVolumeOf(Level, Figure->GetVolume()) : P.PhysicsVolumeAt(Level, Pawn.GetActorLocation()); Now && Now != P.PhysicsVolume.Get<FUSObject*>(O))
 		{
 			P.PhysicsVolume.Set<FUSObject*>(O, Now);
 			Call(O, TEXT("PhysicsVolumeChange"), [Now](FUSParms& Parms) { Parms.Object(Now); }); // (water puts out what burns)
 		}
 		const AArenaAS_Turret* Turret = Cast<AArenaAS_Turret>(&Pawn);
-		P.Location.Set<FUSVector>(O, USUnits::ToUE2(Body ? Body->GetComponentLocation() : Pawn.GetActorLocation()));
-		P.Rotation.Set<FUSRotator>(O, USUnits::ToUE2(Turret ? Turret->GetAim() : Body ? Body->GetComponentRotation() : Pawn.GetActorRotation()));
+		FVector Location;
+		FRotator Rotation;
+		GetPlaceOf(Pawn, Location, Rotation);
+		P.Location.Set<FUSVector>(O, USUnits::ToUE2(Location));
+		P.Rotation.Set<FUSRotator>(O, USUnits::ToUE2(Rotation));
 		P.Velocity.Set<FUSVector>(O, USUnits::ToUE2(Pawn.GetVelocity()));
 		if (Turret)
 		{
@@ -1541,6 +1905,10 @@ private:
 		}
 		static const FName Kind(TEXT("Pawn"));
 		FUSClass* Class = FindClass(GetClassOf(*Pawn));
+		while (Class && Errors.FindRef(Class) >= MaxErrors)
+		{
+			Class = Class->GetSuperClass(); // (that of a mod fails: then it bleeds as what it comes from does)
+		}
 		if (!Class || !Class->GetDefaultObject()->IsA(Kind))
 		{
 			Class = FUSRuntime::Get().FindClass(Pawn->IsA<ACharacter>() ? TEXT("XGame.xPawn") : TEXT("Engine.Vehicle"));
@@ -1809,6 +2177,17 @@ bool UArenaScriptEffects::Explode(const AActor& Vehicle, bool bGone, bool* bHide
 	return S && S->Explode(Vehicle, bGone, bHides);
 }
 
+bool UArenaScriptEffects::Drive(const AActor& Vehicle, const FArenaDrive& Now)
+{
+	FScripts* S = Now.bDriving || Scripts ? GetScripts() : nullptr;
+	return S && S->Drive(Vehicle, Now);
+}
+
+const TMap<FName, FQuat>* UArenaScriptEffects::GetTurns(const AActor& Vehicle) const
+{
+	return Scripts ? Scripts->GetTurns(Vehicle) : nullptr;
+}
+
 void UArenaScriptEffects::SetHealth(const AActor& Vehicle, float Share)
 {
 	if (FScripts* S = Share < 1.f || Scripts ? GetScripts() : nullptr)
@@ -1889,17 +2268,131 @@ FString UArenaScriptEffects::GetClassOf(const AActor& Pawn)
 	{
 		return Monster->GetDef().UE2Class;
 	}
+	if (const AUE2NetPawn* Net = Cast<AUE2NetPawn>(&Pawn); Net && !Net->UE2Class.IsEmpty())
+	{
+		return Net->UE2Class;
+	}
 	if (const AArenaAS_Turret* Turret = Cast<AArenaAS_Turret>(&Pawn))
 	{
 		return Turret->GetTurretDesc().ClassPath;
 	}
-	return Pawn.IsA<AArenaONS_VehicleSeat>() ? TEXT("Onslaught.ONSWeaponPawn") : Pawn.IsA<ACharacter>() ? TEXT("XGame.xPawn") : TEXT("Engine.Vehicle");
+	if (const AArenaONS_VehicleSeat* Seat = Cast<AArenaONS_VehicleSeat>(&Pawn))
+	{
+		const ArenaArtVehicles::FVehicleArt* const Art = Seat->GetVehicle() ? ArenaArtVehicles::Find(Seat->GetVehicle()->GetVehicleType()) : nullptr;
+		return Art && Art->SeatClass ? Art->SeatClass : TEXT("Onslaught.ONSWeaponPawn");
+	}
+	return Pawn.IsA<AArenaGuidedWarhead>() ? TEXT("XWeapons.RedeemerWarhead") : Pawn.IsA<ACharacter>() ? TEXT("XGame.xPawn") : TEXT("Engine.Vehicle");
+}
+
+void UArenaScriptEffects::GetPlaceOf(const AActor& Pawn, FVector& OutLocation, FRotator& OutRotation)
+{
+	const AArenaAS_Turret* const Turret = Cast<AArenaAS_Turret>(&Pawn);
+	const AArenaCharacter* const Figure = Cast<AArenaCharacter>(&Pawn);
+	const USceneComponent* const Body = Pawn.IsA<ACharacter>() ? nullptr : GetBodyOf(Pawn);
+	OutLocation = Body ? Body->GetComponentLocation() : Figure ? Figure->GetPlace() : Pawn.GetActorLocation();
+	OutRotation = Turret ? Turret->GetAim() : Body ? Body->GetComponentRotation() : Figure ? Figure->GetBodyRotation() : Pawn.GetActorRotation();
+}
+
+void UArenaScriptEffects::PlaceWarhead(FUSObject& Object, const AArenaGuidedWarhead& Warhead)
+{
+	const FUSEngineProps& P = USProps();
+	const FVector& Velocity = Warhead.GetVelUU();
+	const FRotator Way = Warhead.GetActorRotation();
+	FUSRotator Lean = USUnits::ToUE2(FRotator(Way.Pitch, Way.Yaw, 0.0));
+	Lean.Roll = FMath::RoundToInt32(Warhead.GetBankingDeg() * 65536.f / 360.f);
+	P.Location.Set<FUSVector>(&Object, USUnits::ToUE2(Warhead.GetActorLocation()));
+	P.Rotation.Set<FUSRotator>(&Object, Lean);
+	P.Velocity.Set<FUSVector>(&Object, FUSVector(Velocity));
+	Put<uint32>(&Object, TEXT("bStaticScreen"), Warhead.IsStaticScreen() ? 1u : 0u);
+	const auto Part = [](FUSObject* Of, const TCHAR* Name)
+	{
+		FUSObject* const Its = Of && FUSRuntime::Get().MaterializePlaceholder(Of) ? Read<FUSObject*>(Of, Name) : nullptr;
+		return Its && FUSRuntime::Get().MaterializePlaceholder(Its) ? Its : nullptr;
+	};
+	if (FUSObject* const Ring = Part(Part(&Object, TEXT("OuterScopeShader")), TEXT("Diffuse")); Ring && Ring->IsA(TEXT("TexRotator")))
+	{
+		FUSRotator Turned = Read<FUSRotator>(Ring, TEXT("Rotation"));
+		Turned.Yaw = Lean.Roll;
+		Put<FUSRotator>(Ring, TEXT("Rotation"), Turned);
+	}
+	if (FUSObject* const Strip = Part(Part(Part(&Object, TEXT("AltitudeFinalBlend")), TEXT("Material")), TEXT("Diffuse")); Strip && Strip->IsA(TEXT("VariableTexPanner")))
+	{
+		const float Most = Read<float>(&Object, TEXT("MaxAltitudePanRate"), 10.f);
+		Put<float>(Strip, TEXT("PanRate"), FMath::Clamp(float(Velocity.Z) * Read<float>(&Object, TEXT("VelocityToAltitudePanRate"), 0.00175f), -Most, Most));
+	}
 }
 
 bool UArenaScriptEffects::Wound(const ACharacter& Victim, const FWound& Wound, FGlow& OutGlow)
 {
 	FScripts* S = Wound.DamageType.IsEmpty() ? nullptr : GetScripts();
 	return S && S->Wound(Victim, Wound, OutGlow);
+}
+
+FUSObject* UArenaScriptEffects::GetPawn(const ACharacter& Pawn)
+{
+	FScripts* S = GetScripts();
+	return S ? S->GetFigure(Pawn) : nullptr;
+}
+
+bool UArenaScriptEffects::RunPawn(const ACharacter& Pawn, FName Function, TFunctionRef<void(FUSParms&)> Fill)
+{
+	FScripts* S = GetScripts();
+	return S && S->RunPawn(Pawn, Function, Fill, false);
+}
+
+bool UArenaScriptEffects::RunPawn(const ACharacter& Pawn, FName Function)
+{
+	return RunPawn(Pawn, Function, [](FUSParms&) {});
+}
+
+bool UArenaScriptEffects::RunPawnAsGame(const ACharacter& Pawn, FName Function, TFunctionRef<void(FUSParms&)> Fill)
+{
+	FScripts* S = GetScripts();
+	return S && S->RunPawn(Pawn, Function, Fill, true);
+}
+
+bool UArenaScriptEffects::RunPawnAsGame(const ACharacter& Pawn, FName Function)
+{
+	return RunPawnAsGame(Pawn, Function, [](FUSParms&) {});
+}
+
+void UArenaScriptEffects::TellPawn(const ACharacter& Pawn, const FArenaAnimNotify& Event, bool bAsGame)
+{
+	if (FScripts* S = GetScripts())
+	{
+		S->TellPawn(Pawn, Event, bAsGame);
+	}
+}
+
+void UArenaScriptEffects::Strike(const ACharacter& Body, const FVector& At, const FVector& Speed, const FVector& Normal)
+{
+	if (FScripts* S = GetScripts())
+	{
+		S->Strike(Body, At, Speed, Normal);
+	}
+}
+
+void UArenaScriptEffects::Step(const ACharacter& Pawn)
+{
+	if (FScripts* S = GetScripts())
+	{
+		S->Step(Pawn);
+	}
+}
+
+bool UArenaScriptEffects::Cry(const ACharacter& Pawn, ECry What, float Volume)
+{
+	FScripts* S = GetScripts();
+	return S && S->Cry(Pawn, What, Volume);
+}
+
+void UArenaScriptEffects::Gasp(const ACharacter& Pawn, float Breath)
+{
+	if (FUSObject* O = GetPawn(Pawn))
+	{
+		Put<float>(O, TEXT("BreathTime"), Breath);
+		RunPawnAsGame(Pawn, TEXT("Gasp"));
+	}
 }
 
 bool UArenaScriptEffects::ShowHits(const ACharacter& Victim, TConstArrayView<FHitFX> Hits, float Health, const FString& GibGroup)
@@ -1925,6 +2418,36 @@ ArenaRagdoll::FThrow UArenaScriptEffects::GetDeathThrow(const FString& DamageTyp
 bool UArenaScriptEffects::IsTorn(const AActor& Body) const
 {
 	return Scripts && Scripts->IsTorn(Body);
+}
+
+bool UArenaScriptEffects::IsHidden(const AActor& Body) const
+{
+	return Scripts && Scripts->IsHidden(Body);
+}
+
+UArenaScriptEffects::FBodyTimes UArenaScriptEffects::GetBodyTimes(const ACharacter& Body)
+{
+	FScripts* S = GetScripts();
+	return S ? S->GetBodyTimes(Body) : FBodyTimes();
+}
+
+bool UArenaScriptEffects::Dissolve(const ACharacter& Body, TArray<FString>& OutSkins)
+{
+	FScripts* S = GetScripts();
+	return S && S->Dissolve(Body, OutSkins);
+}
+
+uint8 UArenaScriptEffects::Fade(const ACharacter& Body, float Life, float DeltaSeconds, TWeakObjectPtr<AArenaAmbientSound>& Hum)
+{
+	return Scripts ? Scripts->Fade(Body, Life, DeltaSeconds, Hum) : 0;
+}
+
+void UArenaScriptEffects::EndDissolving(const ACharacter& Body)
+{
+	if (Scripts)
+	{
+		Scripts->EndDissolving(Body);
+	}
 }
 
 bool UArenaScriptEffects::Burst(const ACharacter& Victim, const FString& DamageType, const FString& GibGroup)

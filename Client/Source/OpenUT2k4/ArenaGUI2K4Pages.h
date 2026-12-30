@@ -42,6 +42,7 @@ namespace ArenaGUI2K4Pages
 	{
 		int32 Tab = 0;
 		double TabChangedAt = 0.0;
+		double DrawnAt = -1.0;
 		/** Set to open the page on the Game tab (its Stats section) on the next Draw (the server browser's stats prompt). */
 		bool bOpenStatsTab = false;
 		/** Draws the page; returns true when the player chose BACK / Esc (settings are saved). */

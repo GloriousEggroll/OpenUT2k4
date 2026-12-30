@@ -3,9 +3,11 @@
 #include "ArenaBakedLight.h"
 #include "ArenaCoronas.h"
 #include "ArenaContent.h"
+#include "ArenaDecorations.h"
 #include "ArenaDrawOrder.h"
 #include "ArenaGraphicsQuality.h"
 #include "ArenaHits.h"
+#include "ArenaPlaceView.h"
 #include "ArenaProjectors.h"
 #include "ArenaRuntimeContent.h"
 #include "ArenaRuntimeContentPrivate.h"
@@ -37,6 +39,7 @@
 #include "HAL/FileManager.h"
 #include "IImageWrapper.h"
 #include "IImageWrapperModule.h"
+#include "Misc/App.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "Modules/ModuleManager.h"
@@ -46,6 +49,7 @@
 #include "Serialization/JsonSerializer.h"
 #include "ArenaWorldZones.h"
 #include "ArenaZoneFog.h"
+#include "Algo/Sort.h"
 #include "ArenaProjectile.h"
 #include "EngineUtils.h"
 #include "GameFramework/PlayerStart.h"
@@ -247,6 +251,10 @@ namespace ArenaRuntimeMapLocal
 		/** Terrain only: vertices along both sides, and its layers' material (ArenaTerrain). */
 		FIntPoint Grid = FIntPoint::ZeroValue;
 		UMaterialInterface* OwnMaterial = nullptr;
+		UArenaTerrainFloor* Floor = nullptr;
+		/** Terrain only: what grows on it, and its place in the level's list of terrains. */
+		TSharedPtr<FArenaDecorations> Decorations;
+		int32 Number = 0;
 
 		int32 NumTris() const { return Idx.Num() / 3; }
 	};
@@ -554,7 +562,8 @@ namespace ArenaRuntimeMapLocal
 	 * UE2 TerrainInfo -> one world-space primitive (ImportUT2004.terrain_primitive):
 	 * vertex(x, y) = location + ((x - W/2) * sx, (y - H/2) * sy, (h - 32768) * sz / 256), first layer's material.
 	 */
-	bool TerrainPrimitive(const TSharedPtr<FJsonObject>& Terrain, const TSharedPtr<FJsonObject>& Actor, const UArenaBakedLightSubsystem* Baked, FWorldPrim& Out)
+	bool TerrainPrimitive(const TSharedPtr<FJsonObject>& Terrain, const TSharedPtr<FJsonObject>& Actor, const UArenaBakedLightSubsystem* Baked,
+		TFunctionRef<TConstArrayView<uint8>(int64, int64)> ReadLight, FWorldPrim& Out)
 	{
 		const FString File = StringField(Terrain, TEXT("heightmap_file"));
 		if (File.IsEmpty())
@@ -579,12 +588,12 @@ namespace ArenaRuntimeMapLocal
 			const int32 K = I >> 5;
 			return K < Bits.Num() && ((Bits[K] >> (I & 31)) & 1u) != 0;
 		};
-		TBitArray<> EmptyBspQuads;
-		const TArray<TSharedPtr<FJsonValue>>& EmptySectors = ArrayField(Terrain, TEXT("empty_bsp_sectors"));
-		if (bInverted && EmptySectors.Num() > 0)
+		TBitArray<> UnlitQuads;
+		const TArray<TSharedPtr<FJsonValue>>& UnlitSectors = ArrayField(Terrain, TEXT("unlit_sectors"));
+		if (bInverted && UnlitSectors.Num() > 0)
 		{
-			EmptyBspQuads.Init(false, W * H);
-			for (const TSharedPtr<FJsonValue>& Sector : EmptySectors)
+			UnlitQuads.Init(false, W * H);
+			for (const TSharedPtr<FJsonValue>& Sector : UnlitSectors)
 			{
 				const TArray<TSharedPtr<FJsonValue>>* Rect = nullptr;
 				if (!Sector->TryGetArray(Rect) || Rect->Num() != 4)
@@ -599,13 +608,13 @@ namespace ArenaRuntimeMapLocal
 				}
 				for (int32 Row = int32(Y); Row < int32(Y + Height); ++Row)
 				{
-					EmptyBspQuads.SetRange(Row * W + int32(X), int32(Width), true);
+					UnlitQuads.SetRange(Row * W + int32(X), int32(Width), true);
 				}
 			}
 		}
 		auto QuadVisible = [&](int32 Q)
 		{
-			return (Visible.IsEmpty() || Bit(Visible, Q)) && (EmptyBspQuads.IsEmpty() || !EmptyBspQuads[Q]);
+			return (Visible.IsEmpty() || Bit(Visible, Q)) && (UnlitQuads.IsEmpty() || !UnlitQuads[Q]);
 		};
 		auto Height = [&](int32 X, int32 Y) -> double
 		{
@@ -652,6 +661,14 @@ namespace ArenaRuntimeMapLocal
 					: Baked->GetSurfaceLight(FVector(Out.Pos[V]), FVector(Out.Nrm[V])) * 127.5f;
 				Out.LightColors[V] = FColor(uint8(FMath::Clamp(FMath::RoundToInt(Light.X), 0, 255)), uint8(FMath::Clamp(FMath::RoundToInt(Light.Y), 0, 255)),
 					uint8(FMath::Clamp(FMath::RoundToInt(Light.Z), 0, 255)), 255);
+			}
+		}
+		if (const TSharedPtr<FJsonObject> Grown = ObjectField(Terrain, TEXT("decorations")); Grown.IsValid() && FApp::CanEverRender())
+		{
+			Out.Decorations = MakeShared<FArenaDecorations>();
+			if (!Out.Decorations->Strew(*Grown, { Out.Grid, Out.Pos, Out.LightColors, Visible }, ReadLight))
+			{
+				Out.Decorations.Reset();
 			}
 		}
 		// pawn collision copy: a vertex is lowered by what the pawn shape adds on the slope at the vertex (central
@@ -1910,6 +1927,13 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 		TArray<FString> Layers;
 		ArenaTerrain::AppendMaterials(V->AsObject(), Layers);
 		MaterialPaths.Append(Layers);
+		for (const TSharedPtr<FJsonValue>& Grown : ArrayField(ObjectField(V->AsObject(), TEXT("decorations")), TEXT("layers")))
+		{
+			for (const ArenaRuntimeContent::FMeshSection& Section : ArenaRuntimeContent::ReadStaticMesh(StringField(Grown->AsObject(), TEXT("static_mesh"))))
+			{
+				MaterialPaths.Add(Section.Material);
+			}
+		}
 	}
 	ArenaRuntimeContent::PrefetchStaticMeshes(MeshPaths.Array());
 	ArenaRuntimeContent::PrefetchMaterials(MaterialPaths.Array());
@@ -1921,6 +1945,9 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 	int32 BspTris = 0;
 	TArray<FWorldPrim> BspPrims, TerrainPrims; // (for the projectors)
 	TArray<TArray<UStaticMesh*>> TerrainSectors; // (with baked light)
+	TArray<UArenaTerrainFloor*> TerrainFloors; // (of each of the TerrainMeshes)
+	TArray<int32> TerrainOf; // (the same: in TerrainPrims)
+	TArray<TPair<int32, TSharedPtr<FArenaDecorations>>> LooseDecorations; // (on terrains of which nothing else is seen: their numbers)
 	{
 		TArray<FWorldPrim>& Prims = BspPrims;
 		const FString BspFile = Dir / TEXT("bsp.gltf");
@@ -2007,23 +2034,38 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 		{
 			FModuleManager::LoadModuleChecked<IImageWrapperModule>(TEXT("ImageWrapper")); // not thread-safe: load here
 		}
+		// (with UE5 lights nobody has read the file yet)
+		TArray<uint8> LightFile;
+		if (!Baked && Terrains.ContainsByPredicate([](const TSharedPtr<FJsonValue>& T) { return T->AsObject()->HasField(TEXT("decorations")); }))
+		{
+			FFileHelper::LoadFileToArray(LightFile, *(Dir / TEXT("lighting.bin")), FILEREAD_Silent);
+		}
+		const auto ReadLight = [&](int64 Offset, int64 Num)
+		{
+			return Baked ? Baked->GetBytes(Offset, Num) : Offset + Num <= LightFile.Num() ? MakeConstArrayView(LightFile.GetData() + Offset, int32(Num)) : TConstArrayView<uint8>();
+		};
 		ParallelFor(Terrains.Num(), [&](int32 i)
 		{
 			const TSharedPtr<FJsonObject> T = Terrains[i]->AsObject();
 			const TSharedPtr<FJsonObject>* Actor = ActorByIndex.Find(int32(NumberField(T, TEXT("actor_index"), -1)));
-			bOk[i] = TerrainPrimitive(T, Actor ? *Actor : nullptr, Baked, Prims[i]);
+			bOk[i] = TerrainPrimitive(T, Actor ? *Actor : nullptr, Baked, ReadLight, Prims[i]);
+			Prims[i].Number = i;
 		});
 		for (int32 i = 0; i < Prims.Num(); ++i)
 		{
 			if (bOk[i])
 			{
-				Prims[i].OwnMaterial = ArenaTerrain::CreateMaterial(Terrains[i]->AsObject(), Prims[i].Grid.X, Prims[i].Grid.Y);
+				Prims[i].OwnMaterial = ArenaTerrain::CreateMaterial(Terrains[i]->AsObject(), Prims[i].Grid.X, Prims[i].Grid.Y, Prims[i].Floor);
 			}
 		}
 		for (int32 i = Prims.Num() - 1; i >= 0; --i)
 		{
 			if (!bOk[i])
 			{
+				if (Prims[i].Decorations)
+				{
+					LooseDecorations.Emplace(i, Prims[i].Decorations);
+				}
 				Prims.RemoveAt(i);
 			}
 		}
@@ -2031,6 +2073,11 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 		for (int32 i = 0; i < Prims.Num(); ++i)
 		{
 			TerrainMeshes.Append(BuildWorldGeometry(MapName, *FString::Printf(TEXT("Terrain%d"), i), MakeArrayView(&Prims[i], 1)));
+			while (TerrainFloors.Num() < TerrainMeshes.Num())
+			{
+				TerrainFloors.Add(Prims[i].Floor);
+				TerrainOf.Add(i);
+			}
 			if (Baked)
 			{
 				TerrainSectors.Add(BuildTerrainSectors(MapName, i, Prims[i]));
@@ -2139,10 +2186,39 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 			Actor->Tags.Add(TEXT("ArenaSkyZone"));
 		}
 	}
-	for (UStaticMesh* Mesh : TerrainMeshes)
+	// (a part of the actor that shows the terrain, wherever that is)
+	TArray<UArenaDecorationsComponent*> Growing;
+	const auto Decorate = [&Growing](AActor& Terrain, TSharedPtr<FArenaDecorations>& Grown, int32 Number)
 	{
-		if (AStaticMeshActor* Terrain = SpawnMeshActor(World, Mesh, FTransform::Identity, true))
+		if (Grown)
 		{
+			UArenaDecorationsComponent* Comp = NewObject<UArenaDecorationsComponent>(&Terrain);
+			Comp->SetupAttachment(Terrain.GetRootComponent());
+			Comp->Show(Grown.ToSharedRef(), Number);
+			Terrain.AddInstanceComponent(Comp);
+			Growing.Add(Comp);
+			UE_LOG(LogOpenUT2k4, Log, TEXT("RuntimeMap: %d decorations in %d layers on terrain %d"), Grown->Pieces.Num(), Grown->Layers.Num(), Number);
+			Grown.Reset();
+		}
+	};
+	for (TPair<int32, TSharedPtr<FArenaDecorations>>& Loose : LooseDecorations)
+	{
+		if (AActor* Ground = World->SpawnActor<AActor>())
+		{
+			Ground->SetRootComponent(NewObject<USceneComponent>(Ground));
+			Ground->GetRootComponent()->RegisterComponent();
+			Ground->Tags.Add(TEXT("ArenaMapMesh"));
+			Decorate(*Ground, Loose.Value, Loose.Key);
+		}
+	}
+	for (int32 i = 0; i < TerrainMeshes.Num(); ++i)
+	{
+		if (AStaticMeshActor* Terrain = SpawnMeshActor(World, TerrainMeshes[i], FTransform::Identity, true))
+		{
+			if (TerrainFloors[i])
+			{
+				Terrain->GetStaticMeshComponent()->AddAssetUserData(TerrainFloors[i]);
+			}
 			// pawns collide with the lowered copies below (PawnTerrain); everything else with the true surface
 			Terrain->GetStaticMeshComponent()->SetCollisionResponseToChannel(ECC_Pawn, ECR_Ignore);
 			Terrain->GetStaticMeshComponent()->ComponentTags.Add(ARENA_SHOT_BLOCKER_TAG);
@@ -2157,17 +2233,25 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 			else
 			{
 				Terrain->Tags.Add(TEXT("ArenaMapMesh"));
+				Decorate(*Terrain, TerrainPrims[TerrainOf[i]].Decorations, TerrainPrims[TerrainOf[i]].Number);
 			}
 			++NumTerrain;
 		}
 	}
-	for (const TArray<UStaticMesh*>& Sectors : TerrainSectors)
+	for (int32 i = 0; i < TerrainSectors.Num(); ++i)
 	{
 		// (one actor, as the sky zone has a terrain as a whole)
-		if (AStaticMeshActor* Terrain = SpawnParts(World, Sectors, [Baked](UStaticMeshComponent& Comp, int32) { Baked->SetBaked(&Comp, EArenaSurfaceKind::Terrain, FLinearColor::Black); }))
+		if (AStaticMeshActor* Terrain = SpawnParts(World, TerrainSectors[i], [Baked](UStaticMeshComponent& Comp, int32) { Baked->SetBaked(&Comp, EArenaSurfaceKind::Terrain, FLinearColor::Black); }))
 		{
 			Terrain->Tags.Add(TEXT("ArenaMapMesh"));
+			Decorate(*Terrain, TerrainPrims[i].Decorations, TerrainPrims[i].Number);
 		}
+	}
+	Algo::SortBy(Growing, [](const UArenaDecorationsComponent* Comp) { return Comp->TranslucencySortPriority; });
+	UArenaDecorationsComponent::NumberBlades(Growing);
+	for (UArenaDecorationsComponent* Comp : Growing)
+	{
+		Comp->RegisterComponent();
 	}
 	for (int32 Shape = 0; Shape < 2; ++Shape)
 	{
@@ -2320,6 +2404,10 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 		{
 			Coronas->Begin(Doc);
 		}
+	}
+	if (UArenaViews* const Views = UArenaViews::Get(World))
+	{
+		Views->Begin(Doc);
 	}
 	BspPrims.Empty();
 	TerrainPrims.Empty();

@@ -59,6 +59,18 @@ namespace ArenaHudUTLocal
 		Canvas->DrawItem(Item);
 	}
 
+	/** A region of a texture of TexW x TexH texels. */
+	void Region(const FArenaDraw& D, const FTexture* Res, float TexW, float TexH, float X, float Y, float W, float H,
+		float U, float V, float UL, float VL, const FLinearColor& Color, float RotationDeg, bool bAdditive)
+	{
+		// half a texel in from the region edges so neighbouring atlas cells do not bleed in
+		const float InU = UL >= 0.f ? 0.5f : -0.5f;
+		const float InV = VL >= 0.f ? 0.5f : -0.5f;
+		const FVector2D UV0((U + InU) / TexW, (V + InV) / TexH);
+		const FVector2D UV1((U + UL - InU) / TexW, (V + VL - InV) / TexH);
+		Tile(D.Canvas, Res, X, Y, W, H, UV0, UV1, Color, RotationDeg, bAdditive);
+	}
+
 	/** A sRGB colour scaled in gamma space (like UE2's fixed function modulation), alpha kept. */
 	FLinearColor Modulated(const FColor& C, float RGBScale)
 	{
@@ -254,12 +266,19 @@ namespace ArenaHudUT
 		{
 			return false;
 		}
-		// half a texel in from the region edges so neighbouring atlas cells do not bleed in
-		const float InU = UL >= 0.f ? 0.5f : -0.5f;
-		const float InV = VL >= 0.f ? 0.5f : -0.5f;
-		const FVector2D UV0((U + InU) / TexW, (V + InV) / TexH);
-		const FVector2D UV1((U + UL - InU) / TexW, (V + VL - InV) / TexH);
-		ArenaHudUTLocal::Tile(D.Canvas, Res, X, Y, W, H, UV0, UV1, Color, RotationDeg, bAdditive);
+		ArenaHudUTLocal::Region(D, Res, TexW, TexH, X, Y, W, H, U, V, UL, VL, Color, RotationDeg, bAdditive);
+		return true;
+	}
+
+	bool DrawTileTexture(const FArenaDraw& D, UTexture2D* Texture, float X, float Y, float W, float H, float U, float V, float UL, float VL,
+		const FLinearColor& Color)
+	{
+		const FTexture* Res = Texture ? Texture->GetResource() : nullptr;
+		if (!Res || !D.Canvas)
+		{
+			return false;
+		}
+		ArenaHudUTLocal::Region(D, Res, float(Texture->GetSizeX()), float(Texture->GetSizeY()), X, Y, W, H, U, V, UL, VL, Color, 0.f, false);
 		return true;
 	}
 

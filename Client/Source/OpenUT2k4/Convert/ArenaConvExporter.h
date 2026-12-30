@@ -132,6 +132,8 @@ public:
 	FMatResolve ResolveMaterial(FConvObject* Obj);
 	/** (USize, VSize) of a Texture from props or the first mip (256 fallback). */
 	FIntPoint TextureSize(FConvObject* Tex);
+	/** The pixels of a Texture and the format they are stored in (ArenaConvImage::ETexFormat); false without any. */
+	bool ReadTexture(FConvObject* Tex, struct FConvImage& Out, int32& OutFormat);
 
 private:
 	friend class FConvMapExporter;

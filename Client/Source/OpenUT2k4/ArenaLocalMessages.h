@@ -97,6 +97,8 @@ namespace ArenaLocalMessages
 	inline FColor ConsoleKillColor() { return FColor(0, 255, 0, 255); }
 
 	OPENUT2K4_API const FStyle& GetStyle(EArenaLocalMessage Kind);
+	/** The kind of a stock class ("UnrealGame.FirstBloodMessage"), None for the others. */
+	OPENUT2K4_API EArenaLocalMessage FindKind(const FString& Class);
 
 	/**
 	 * LocalMessage.GetFontSize with the per-class overrides: MultiKillMessage (switch < 4: 0, 4: 1, 7: 3, else 2) and

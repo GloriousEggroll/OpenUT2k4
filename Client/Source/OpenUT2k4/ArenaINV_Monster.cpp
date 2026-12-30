@@ -1,20 +1,29 @@
 #include "ArenaINV_Monster.h"
 #include "OpenUT2k4.h"
 #include "ArenaArt.h"
-#include "ArenaArtFX.h"
 #include "ArenaAssets.h"
-#include "ArenaFX.h"
+#include "ArenaCharacterMovement.h"
+#include "ArenaDamage.h"
+#include "ArenaEmitters.h"
+#include "ArenaHitBoxes.h"
+#include "ArenaINV_MonsterController.h"
+#include "ArenaPawnAnim.h"
+#include "ArenaProjectile.h"
 #include "ArenaRagdoll.h"
 #include "ArenaRuntimeContent.h"
+#include "ArenaRuntimeSkeletal.h"
+#include "ArenaScriptEffects.h"
 #include "ArenaSounds.h"
-#include "Animation/AnimSequence.h"
+#include "ArenaSPData.h"
+#include "ArenaUE2World.h"
+#include "UScript/UScriptBridge.h"
+#include "UScript/UScriptRuntime.h"
+#include "Algo/Find.h"
 #include "Components/CapsuleComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/SkeletalMesh.h"
 #include "Engine/Texture2D.h"
-#include "GameFramework/CharacterMovementComponent.h"
-#include "Kismet/GameplayStatics.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Sound/SoundBase.h"
 #include "Engine/World.h"
@@ -28,258 +37,148 @@
 // =============================================================================================
 // Roster data
 // =============================================================================================
-//
-// Values are UT2004's SkaarjPack class defaults (Health, GroundSpeed / AirSpeed, CollisionRadius / CollisionHeight,
-// MeleeRange, ScoringValue, Mesh, Skins, sounds, projectile Speed / Damage / DamageRadius) converted to our units:
-// 1 UT2004 unit = 2 cm (as the converted meshes), radii scaled like the player's (25 -> 34 cm). Values the class
-// defaults leave to its parents use Monster / xPawn's (Health 100, GroundSpeed 440, 25 x 44 cylinder). Melee damage
-// and the few projectile values set in script code are close approximations.
 
 namespace ArenaINV
 {
-	constexpr float UnitCm = 2.f;
-	constexpr float RadiusCm = 34.f / 25.f;
+	constexpr double UnitCm = ArenaUE2World::Scale;
 
-	static FArenaINVMonsterDef MakeDef(const TCHAR* Name, EArenaINVBehavior Behavior, float Health, float UTRadius, float UTHeight, float UTSpeed, int32 Points,
-		bool bFlying, bool bBoss, float UTMeleeRange, float MeleeDmg, float MeleeInt, const TCHAR* MeleeName)
+	/** What the class of UT2004 says. */
+	static void ReadClass(FArenaINVMonsterDef& D)
 	{
-		FArenaINVMonsterDef D;
-		D.Name = Name;
-		D.Behavior = Behavior;
-		D.Health = Health;
-		D.CapsuleRadius = UTRadius * RadiusCm;
-		D.CapsuleHalfHeight = UTHeight * UnitCm;
-		D.Speed = UTSpeed * UnitCm;
-		D.Points = Points;
-		D.bFlying = bFlying;
-		D.bBoss = bBoss;
-		// UT2004's MeleeRange is measured from the collision cylinder: the same here.
-		D.MeleeReach = UTMeleeRange * UnitCm * 0.6f;
-		D.MeleeDamage = MeleeDmg;
-		D.MeleeInterval = MeleeInt;
-		D.MeleeName = MeleeName;
-		return D;
-	}
-
-	static FArenaINVShot MakeShot(float UTSpeed, float Damage, float UTRadius, float Size, int32 Count, float Interval, const TCHAR* Style, const TCHAR* Name,
-		const TCHAR* Sound, float Gravity = 0.f)
-	{
-		FArenaINVShot S;
-		S.Speed = UTSpeed * UnitCm;
-		S.Damage = Damage;
-		S.DamageRadius = UTRadius * UnitCm;
-		S.Size = Size;
-		S.Count = Count;
-		S.Interval = Interval;
-		S.Style = Style;
-		S.Name = Name;
-		S.Sound = Sound;
-		S.GravityScale = Gravity;
-		return S;
+		const auto Num = [&D](const TCHAR* Property, float& Out)
+		{
+			const FString Its = ArenaSP::GetStockValue(D.UE2Class, Property);
+			Out = Its.IsEmpty() ? Out : FCString::Atof(*Its);
+		};
+		const auto Flag = [&D](const TCHAR* Property, bool& Out)
+		{
+			const FString Its = ArenaSP::GetStockValue(D.UE2Class, Property);
+			Out = Its.IsEmpty() ? Out : Its.ToBool();
+		};
+		float Points = float(D.Points);
+		Num(TEXT("Health"), D.Health);
+		Num(TEXT("CollisionRadius"), D.Radius);
+		Num(TEXT("CollisionHeight"), D.Height);
+		Num(TEXT("GroundSpeed"), D.GroundSpeed);
+		Num(TEXT("AirSpeed"), D.AirSpeed);
+		Num(TEXT("AccelRate"), D.AccelRate);
+		Num(TEXT("JumpZ"), D.JumpZ);
+		Num(TEXT("Mass"), D.Mass);
+		Num(TEXT("BaseEyeHeight"), D.EyeHeight);
+		Num(TEXT("MeleeRange"), D.MeleeRange);
+		Num(TEXT("ScoringValue"), Points);
+		Num(TEXT("DodgeSkillAdjust"), D.DodgeSkillAdjust);
+		Num(TEXT("TransientSoundVolume"), D.SoundVolume);
+		Num(TEXT("TransientSoundRadius"), D.SoundRadius);
+		Flag(TEXT("bCanFly"), D.bCanFly);
+		Flag(TEXT("bTryToWalk"), D.bTryToWalk);
+		Flag(TEXT("bBoss"), D.bBoss);
+		Flag(TEXT("bMeleeFighter"), D.bMeleeFighter);
+		Flag(TEXT("bCanStrafe"), D.bCanStrafe);
+		Flag(TEXT("bAlwaysStrafe"), D.bAlwaysStrafe);
+		Flag(TEXT("bCanDodge"), D.bCanDodge);
+		D.Points = FMath::RoundToInt32(Points);
+		D.bFlying = D.bCanFly && !D.bTryToWalk;
+		// (what moves through the level is a capsule, which can't be flatter than it is wide, and is narrow enough for the ways of our bots)
+		D.CapsuleRadius = float(FMath::Min(D.Radius * UnitCm, D.Height < D.Radius ? FMath::Max(D.Height * UnitCm, 38.0) : 64.0));
+		D.CapsuleRadius = FMath::Min(D.CapsuleRadius, 64.f);
+		D.CapsuleHalfHeight = FMath::Max(float(D.Height * UnitCm), D.CapsuleRadius);
 	}
 
 	static TArray<FArenaINVMonsterDef> BuildDefs()
 	{
-		TArray<FArenaINVMonsterDef> L;
-		L.SetNum(int32(EArenaINVMonsterType::Count));
-		using B = EArenaINVBehavior;
-		auto Snd = [](const TCHAR* S) { return S; };
+		using K = EArenaINVKind;
+		struct FRow
+		{
+			const TCHAR* Name;
+			const TCHAR* Class;
+			K Kind;
+			float Health, Radius, Height, Ground, Air, Range;
+			int32 Points;
+			const TCHAR* Mesh;
+			const TCHAR* Skin;
+			const TCHAR* Melee;
+			FLinearColor Body, Glow;
+		};
+		const FLinearColor Ochre(0.55f, 0.42f, 0.10f), Amber(1.f, 0.75f, 0.05f), Soot(0.12f, 0.11f, 0.10f), Ember(1.f, 0.35f, 0.02f), Plum(0.22f, 0.10f, 0.30f), Pink(1.f, 0.15f, 0.8f);
+		const FRow Rows[] = {
+			{ TEXT("Gnashling"), TEXT("SkaarjPupae"), K::Pupae, 60, 28, 12, 300, 440, 25, 1, TEXT("Pupae1"), nullptr, TEXT("Gnash"), FLinearColor(0.32f, 0.40f, 0.16f), FLinearColor(0.55f, 1.f, 0.1f) },
+			{ TEXT("Razorwing"), TEXT("Razorfly"), K::Razorfly, 35, 18, 11, 440, 300, 40, 1, TEXT("FlyM"), nullptr, TEXT("Razor Bite"), FLinearColor(0.20f, 0.23f, 0.27f), FLinearColor(0.1f, 0.9f, 1.f) },
+			{ TEXT("Skyray"), TEXT("Manta"), K::Manta, 100, 25, 12, 440, 400, 200, 1, TEXT("Manta1"), nullptr, TEXT("Tail Sting"), FLinearColor(0.25f, 0.2f, 0.3f), FLinearColor(0.9f, 0.3f, 1.f) },
+			{ TEXT("Sputterpod"), TEXT("Krall"), K::Krall, 100, 25, 44, 440, 440, 90, 2, TEXT("KrallM"), nullptr, TEXT("Krall Staff"), Ochre, Amber },
+			{ TEXT("Elite Sputterpod"), TEXT("EliteKrall"), K::Krall, 100, 25, 44, 440, 440, 90, 3, TEXT("KrallM"), TEXT("ekrall"), TEXT("Krall Staff"), Ochre, Amber },
+			{ TEXT("Whirrsting"), TEXT("Gasbag"), K::Gasbag, 150, 47, 36, 440, 330, 90, 4, TEXT("GasBagM"), nullptr, TEXT("Gas Punch"), FLinearColor(0.45f, 0.38f, 0.30f), FLinearColor(1.f, 0.45f, 0.1f) },
+			{ TEXT("Slagbrute"), TEXT("Brute"), K::Brute, 220, 47, 52, 150, 440, 80, 5, TEXT("Brute1"), nullptr, TEXT("Brute Fist"), Soot, Ember },
+			{ TEXT("Slagtitan"), TEXT("Behemoth"), K::Behemoth, 260, 47, 52, 150, 440, 80, 6, TEXT("Brute1"), TEXT("jBrute2"), TEXT("Brute Fist"), Soot, Ember },
+			{ TEXT("Vaultfang"), TEXT("Skaarj"), K::Skaarj, 150, 25, 44, 440, 440, 60, 6, TEXT("Skaarjw"), nullptr, TEXT("Skaarj Claws"), Plum, Pink },
+			{ TEXT("Frost Vaultfang"), TEXT("IceSkaarj"), K::Skaarj, 150, 25, 44, 440, 440, 60, 6, TEXT("Skaarjw"), TEXT("Skaarjw2"), TEXT("Skaarj Claws"), Plum, Pink },
+			{ TEXT("Ember Vaultfang"), TEXT("FireSkaarj"), K::Skaarj, 150, 25, 44, 440, 440, 60, 7, TEXT("Skaarjw"), TEXT("Skaarjw3"), TEXT("Skaarj Claws"), Plum, Pink },
+			{ TEXT("Cindermaw"), TEXT("WarLord"), K::WarLord, 500, 47, 78, 400, 500, 80, 10, TEXT("WarlordM"), nullptr, TEXT("Warlord Strike"), FLinearColor(0.07f, 0.03f, 0.03f), FLinearColor(1.f, 0.22f, 0.02f) } };
+		static_assert(UE_ARRAY_COUNT(Rows) == int32(EArenaINVMonsterType::Count));
 
-		// SkaarjPupae: Health 60, GroundSpeed 300, 28 x 12, MeleeRange 25, crawls (Crawl), bites, lunges.
+		// (the texts live as long as the game)
+		static TArray<TUniquePtr<FString>> Texts;
+		const auto Keep = [](FString&& Text) { return **Texts.Add_GetRef(MakeUnique<FString>(MoveTemp(Text))); };
+		TArray<FArenaINVMonsterDef> L;
+		for (const FRow& Row : Rows)
 		{
-			FArenaINVMonsterDef D = MakeDef(TEXT("Gnashling"), B::Swarmer, 60.f, 28.f, 12.f, 300.f, 1, false, false, 25.f, 8.f, 0.9f, TEXT("Gnash"));
-			FArenaINVVisual& V = D.Visual;
-			V.Mesh = TEXT("SkeletalMeshes/SkaarjPack_rc/Pupae1");
-			V.AnimPrefix = TEXT("Animations/SkaarjPack_rc/Pupae1_");
-			V.Idle = TEXT("Idle_Rest"); V.Walk = TEXT("Crawl"); V.Run = TEXT("Crawl"); V.Leap = TEXT("Lunge");
-			V.Melee = { TEXT("Bite"), TEXT("Stab") };
-			V.Hit = { TEXT("TakeHit") };
-			V.Death = { TEXT("Dead"), TEXT("Dead2"), TEXT("Dead3") };
-			V.RunAnimSpeed = 600.f; V.WalkAnimSpeed = 600.f;
-			D.Sounds.Hit = { TEXT("Sounds/SkaarjPack_rc/Pupae_injur1pp"), TEXT("Sounds/SkaarjPack_rc/Pupae_injur2pp") };
-			D.Sounds.Death = { TEXT("Sounds/SkaarjPack_rc/Pupae_death1pp") };
-			D.Sounds.Challenge = { TEXT("Sounds/SkaarjPack_rc/Pupae_hiss2pp"), TEXT("Sounds/SkaarjPack_rc/Pupae_hiss1pp"), TEXT("Sounds/SkaarjPack_rc/Pupae_roam1pp") };
-			D.Sounds.Melee = TEXT("Sounds/SkaarjPack_rc/Pupae_bite1pp");
-			D.BodyColor = FLinearColor(0.32f, 0.40f, 0.16f); D.GlowColor = FLinearColor(0.55f, 1.f, 0.1f);
-			L[int32(EArenaINVMonsterType::Gnashling)] = D;
+			FArenaINVMonsterDef& D = L.AddDefaulted_GetRef();
+			D.Name = Row.Name;
+			D.UE2Class = Keep(FString(TEXT("SkaarjPack.")) + Row.Class);
+			D.Kind = Row.Kind;
+			D.Health = Row.Health;
+			D.Radius = Row.Radius;
+			D.Height = Row.Height;
+			D.GroundSpeed = Row.Ground;
+			D.AirSpeed = Row.Air;
+			D.MeleeRange = Row.Range;
+			D.Points = Row.Points;
+			D.MeleeName = Row.Melee;
+			D.BodyColor = Row.Body;
+			D.GlowColor = Row.Glow;
+			D.bCanFly = Row.Kind == K::Razorfly || Row.Kind == K::Manta || Row.Kind == K::Gasbag || Row.Kind == K::WarLord;
+			D.bTryToWalk = D.bBoss = Row.Kind == K::WarLord;
+			D.bMeleeFighter = Row.Kind != K::Gasbag && Row.Kind != K::WarLord;
+			D.bCanStrafe = Row.Kind != K::Krall && Row.Kind != K::Brute && Row.Kind != K::Manta;
+			D.bAlwaysStrafe = Row.Kind == K::Pupae || Row.Kind == K::Razorfly;
+			D.bCanDodge = Row.Kind != K::Brute && Row.Kind != K::Behemoth && Row.Kind != K::Razorfly && Row.Kind != K::Manta;
+			D.Visual.Mesh = Keep(FString(TEXT("SkeletalMeshes/SkaarjPack_rc/")) + Row.Mesh);
+			D.Visual.AnimPrefix = Keep(FString(TEXT("Animations/SkaarjPack_rc/")) + Row.Mesh + TEXT("_"));
+			D.Visual.Skins[0] = Row.Skin ? Keep(FString(TEXT("SkaarjPackSkins/Skins_")) + Row.Skin) : nullptr;
+			D.Visual.Skins[1] = Row.Kind == K::Krall ? D.Visual.Skins[0] : nullptr;
+			ReadClass(D);
 		}
-		// Razorfly: Health 35, AirSpeed 300, 18 x 11, MeleeRange 40.
+
+		// Monster.AmmunitionClass.ProjectileClass, GetFireStart (a Krall's is that close to its middle) and FireSound
+		struct FShot { EArenaINVMonsterType Of; const TCHAR* Class; FVector From; float Speed, Damage, Radius, Size; const TCHAR* Style; const TCHAR* Name; const TCHAR* Sound; };
+		using T = EArenaINVMonsterType;
+		const auto Sized = [&L](T Of, const FVector& Ahead, double Up = 0.0) { const FArenaINVMonsterDef& D = L[int32(Of)]; return Ahead * D.Radius + FVector(0.0, 0.0, Up * D.Height); };
+		const FVector Arm(1.0, 0.7, 0.4), Claw(0.9, 0.9, 0.0), Staff(0.9, -0.5, 0.0);
+		const TCHAR* const Bolt = TEXT("WeaponSounds.ShockRifle.ShockRifleAltFire"), * const Rocket = TEXT("WeaponSounds.RocketLauncher.RocketLauncherFire");
+		const FShot Shots[] = {
+			{ T::Sputterpod, TEXT("SkaarjPack.KrallBolt"), Staff, 900, 20, 0, 10, TEXT("KrallBolt"), TEXT("Krall Bolt"), Bolt },
+			{ T::SputterpodElite, TEXT("SkaarjPack.EliteKrallBolt"), Staff, 900, 25, 0, 10, TEXT("EliteKrallBolt"), TEXT("Krall Bolt"), Bolt },
+			{ T::Whirrsting, TEXT("SkaarjPack.GasbagBelch"), FVector(0.5, 0.0, 0.0), 700, 30, 60, 22, TEXT("GasbagBelch"), TEXT("Belch"), TEXT("SkaarjPack_rc.Gasbag.yell3g") },
+			{ T::Slagbrute, TEXT("SkaarjPack.BruteRocket"), Sized(T::Slagbrute, Arm), 750, 55, 180, 14, TEXT("Rocket"), TEXT("Brute Rocket"), Rocket },
+			{ T::Slagtitan, TEXT("SkaarjPack.BruteRocket"), Sized(T::Slagtitan, Arm), 750, 55, 180, 14, TEXT("Rocket"), TEXT("Brute Rocket"), Rocket },
+			{ T::Vaultfang, TEXT("SkaarjPack.SkaarjProjectile"), Sized(T::Vaultfang, Claw, 0.4), 1000, 30, 150, 12, TEXT("SkaarjBolt"), TEXT("Skaarj Bolt"), nullptr },
+			{ T::FrostFang, TEXT("SkaarjPack.IceSkaarjProjectile"), Sized(T::FrostFang, Claw, 0.4), 1250, 25, 150, 12, TEXT("IceSkaarjBolt"), TEXT("Skaarj Bolt"), nullptr },
+			{ T::EmberFang, TEXT("SkaarjPack.FireSkaarjProjectile"), Sized(T::EmberFang, Claw, 0.4), 900, 45, 200, 12, TEXT("FireSkaarjBolt"), TEXT("Skaarj Bolt"), nullptr },
+			{ T::Cindermaw, TEXT("SkaarjPack.WarlordRocket"), Sized(T::Cindermaw, FVector(0.5, -0.5, 0.5)), 900, 70, 200, 18, TEXT("Rocket"), TEXT("Warlord Rocket"), Rocket } };
+		for (const FShot& Its : Shots)
 		{
-			FArenaINVMonsterDef D = MakeDef(TEXT("Razorwing"), B::FlyerMelee, 35.f, 18.f, 11.f, 300.f, 1, true, false, 40.f, 6.f, 0.8f, TEXT("Razor Bite"));
-			FArenaINVVisual& V = D.Visual;
-			V.Mesh = TEXT("SkeletalMeshes/SkaarjPack_rc/FlyM");
-			V.AnimPrefix = TEXT("Animations/SkaarjPack_rc/FlyM_");
-			V.Idle = TEXT("Fly"); V.Fly = TEXT("Fly");
-			V.Melee = { TEXT("Shoot1"), TEXT("Shoot2") };
-			V.Hit = { TEXT("TakeHit") };
-			V.Death = { TEXT("Dead") };
-			D.Sounds.Hit = { TEXT("Sounds/SkaarjPack_rc/Razorfly_injur1rf"), TEXT("Sounds/SkaarjPack_rc/Razorfly_injur2rf") };
-			D.Sounds.Death = { TEXT("Sounds/SkaarjPack_rc/Razorfly_death1rf") };
-			D.Sounds.Challenge = { TEXT("Sounds/SkaarjPack_rc/Razorfly_buzz3rf") };
-			D.BodyColor = FLinearColor(0.20f, 0.23f, 0.27f); D.GlowColor = FLinearColor(0.1f, 0.9f, 1.f);
-			L[int32(EArenaINVMonsterType::Razorwing)] = D;
+			FArenaINVShot& S = L[int32(Its.Of)].Shot;
+			S.UE2Class = Its.Class;
+			S.From = Its.From;
+			S.Speed = float(Its.Speed * UnitCm);
+			S.Damage = Its.Damage;
+			S.DamageRadius = float(Its.Radius * UnitCm);
+			S.Size = Its.Size;
+			S.Style = Its.Style;
+			S.Name = Its.Name;
+			S.Sound = Its.Sound;
+			S.bSeeks = Its.Of == T::Cindermaw;
 		}
-		// Manta: Health 100, AirSpeed 400, 25 x 12, MeleeRange 200 (its long tail), stings / whips.
-		{
-			FArenaINVMonsterDef D = MakeDef(TEXT("Skyray"), B::FlyerMelee, 100.f, 25.f, 12.f, 400.f, 1, true, false, 120.f, 14.f, 1.1f, TEXT("Tail Sting"));
-			FArenaINVVisual& V = D.Visual;
-			V.Mesh = TEXT("SkeletalMeshes/SkaarjPack_rc/Manta1");
-			V.AnimPrefix = TEXT("Animations/SkaarjPack_rc/Manta1_");
-			V.Idle = TEXT("Fly"); V.Fly = TEXT("Fly");
-			V.Melee = { TEXT("Sting"), TEXT("Whip") };
-			V.Hit = { TEXT("TakeHit") };
-			V.Death = { TEXT("Death") };
-			D.Sounds.Hit = { TEXT("Sounds/SkaarjPack_rc/Manta_injur1m"), TEXT("Sounds/SkaarjPack_rc/Manta_injur2m") };
-			D.Sounds.Death = { TEXT("Sounds/SkaarjPack_rc/Manta_death2m") };
-			D.Sounds.Challenge = { TEXT("Sounds/SkaarjPack_rc/Manta_call1m"), TEXT("Sounds/SkaarjPack_rc/Manta_call2m") };
-			D.Sounds.Melee = TEXT("Sounds/SkaarjPack_rc/Manta_sting1m");
-			D.BodyColor = FLinearColor(0.25f, 0.2f, 0.3f); D.GlowColor = FLinearColor(0.9f, 0.3f, 1.f);
-			L[int32(EArenaINVMonsterType::Skyray)] = D;
-		}
-		// Krall: Health 100, GroundSpeed 440, 25 x 44, ScoringValue 2, KrallBolt (LinkProjectile in yellow).
-		auto Krall = [&](const TCHAR* Name, int32 Points, const TCHAR* Skin, const TCHAR* Style, float ShotDamage)
-		{
-			FArenaINVMonsterDef D = MakeDef(Name, B::Spitter, 100.f, 25.f, 44.f, 440.f, Points, false, false, 90.f, 15.f, 1.2f, TEXT("Krall Staff"));
-			D.Shot = MakeShot(900.f, ShotDamage, 0.f, 10.f, 1, 1.6f, Style, TEXT("Krall Bolt"), TEXT("Sounds/WeaponSounds/ShockRifle_ShockRifleAltFire"));
-			FArenaINVVisual& V = D.Visual;
-			V.Mesh = TEXT("SkeletalMeshes/SkaarjPack_rc/KrallM");
-			V.AnimPrefix = TEXT("Animations/SkaarjPack_rc/KrallM_");
-			V.Skins[0] = Skin; V.Skins[1] = Skin;
-			V.Idle = TEXT("Breath2"); V.Walk = TEXT("WalkF"); V.Run = TEXT("RunF"); V.Leap = TEXT("Jump");
-			V.Melee = { TEXT("Strike1"), TEXT("Strike2"), TEXT("Strike3") };
-			V.Fire = { TEXT("Shoot1"), TEXT("Shoot3") };
-			V.Hit = { TEXT("HitF") };
-			V.Death = { TEXT("DeathB"), TEXT("DeathF"), TEXT("DeathL"), TEXT("DeathR") };
-			V.RunAnimSpeed = 880.f; V.WalkAnimSpeed = 300.f;
-			D.Sounds.Hit = { TEXT("Sounds/SkaarjPack_rc/Krall_injur1k"), TEXT("Sounds/SkaarjPack_rc/Krall_injur2k") };
-			D.Sounds.Death = { TEXT("Sounds/SkaarjPack_rc/Krall_death1k"), TEXT("Sounds/SkaarjPack_rc/Krall_death2k") };
-			D.Sounds.Challenge = { TEXT("Sounds/SkaarjPack_rc/Krall_chlng1k"), TEXT("Sounds/SkaarjPack_rc/Krall_chlng2k") };
-			D.Sounds.Melee = TEXT("Sounds/SkaarjPack_rc/Krall_hit2k");
-			D.BodyColor = FLinearColor(0.55f, 0.42f, 0.10f); D.GlowColor = FLinearColor(1.f, 0.75f, 0.05f);
-			return D;
-		};
-		L[int32(EArenaINVMonsterType::Sputterpod)] = Krall(TEXT("Sputterpod"), 2, nullptr, TEXT("KrallBolt"), 20.f);
-		// EliteKrall: ScoringValue 3, skin ekrall, EliteKrallBolt (Damage 25, blue trail).
-		L[int32(EArenaINVMonsterType::SputterpodElite)] = Krall(TEXT("Elite Sputterpod"), 3, TEXT("SkaarjPackSkins/Skins_ekrall"), TEXT("EliteKrallBolt"), 25.f);
-		// Gasbag: Health 150, AirSpeed 330, 47 x 36, ScoringValue 4, GasBagBelch fireballs, TwoPunch / Pound.
-		{
-			FArenaINVMonsterDef D = MakeDef(TEXT("Whirrsting"), B::Flyer, 150.f, 47.f, 36.f, 330.f, 4, true, false, 90.f, 20.f, 1.4f, TEXT("Gas Punch"));
-			D.Shot = MakeShot(700.f, 30.f, 60.f, 22.f, 1, 2.2f, TEXT("GasbagBelch"), TEXT("Belch"), TEXT("Sounds/SkaarjPack_rc/Gasbag_yell3g"));
-			FArenaINVVisual& V = D.Visual;
-			V.Mesh = TEXT("SkeletalMeshes/SkaarjPack_rc/GasBagM");
-			V.AnimPrefix = TEXT("Animations/SkaarjPack_rc/GasBagM_");
-			V.Idle = TEXT("Float"); V.Fly = TEXT("Float");
-			V.Melee = { TEXT("TwoPunch"), TEXT("Pound") };
-			V.Fire = { TEXT("Belch") };
-			V.Hit = { TEXT("TakeHit"), TEXT("Hit2") };
-			V.Death = { TEXT("Deflate"), TEXT("Dead2") };
-			D.Sounds.Hit = { TEXT("Sounds/SkaarjPack_rc/Gasbag_injur1g"), TEXT("Sounds/SkaarjPack_rc/Gasbag_injur2g") };
-			D.Sounds.Death = { TEXT("Sounds/SkaarjPack_rc/Gasbag_death1g") };
-			D.Sounds.Challenge = { TEXT("Sounds/SkaarjPack_rc/Gasbag_yell2g"), TEXT("Sounds/SkaarjPack_rc/Gasbag_nearby1g") };
-			D.Sounds.Melee = TEXT("Sounds/SkaarjPack_rc/Gasbag_twopunch1g");
-			D.BodyColor = FLinearColor(0.45f, 0.38f, 0.30f); D.GlowColor = FLinearColor(1.f, 0.45f, 0.1f);
-			L[int32(EArenaINVMonsterType::Whirrsting)] = D;
-		}
-		// Brute: Health 220, GroundSpeed 150, 47 x 52, MeleeRange 80, ScoringValue 5, BruteRocket (Speed 750, Damage 55,
-		// DamageRadius 180) from both arms; Behemoth: Health 260, ScoringValue 6, skin jBrute2.
-		auto Brute = [&](const TCHAR* Name, float Health, int32 Points, const TCHAR* Skin)
-		{
-			FArenaINVMonsterDef D = MakeDef(Name, B::Brute, Health, 47.f, 52.f, 150.f, Points, false, false, 80.f, 25.f, 1.4f, TEXT("Brute Fist"));
-			D.Shot = MakeShot(750.f, 55.f, 180.f, 14.f, 2, 3.f, TEXT("Rocket"), TEXT("Brute Rocket"), TEXT("Sounds/WeaponSounds/RocketLauncher_RocketLauncherFire"));
-			FArenaINVVisual& V = D.Visual;
-			V.Mesh = TEXT("SkeletalMeshes/SkaarjPack_rc/Brute1");
-			V.AnimPrefix = TEXT("Animations/SkaarjPack_rc/Brute1_");
-			V.Skins[0] = Skin;
-			V.Idle = TEXT("Idle_Rest"); V.Walk = TEXT("WalkF"); V.Run = TEXT("WalkF");
-			V.Melee = { TEXT("Punch"), TEXT("PistolWhip") };
-			V.Fire = { TEXT("StillFire") };
-			V.Hit = { TEXT("HitF"), TEXT("HitB") };
-			V.Death = { TEXT("DeathF"), TEXT("DeathB"), TEXT("DeathL"), TEXT("DeathR") };
-			V.RunAnimSpeed = 300.f; V.WalkAnimSpeed = 300.f;
-			D.Sounds.Hit = { TEXT("Sounds/SkaarjPack_rc/Brute_injur1br"), TEXT("Sounds/SkaarjPack_rc/Brute_injur2br") };
-			D.Sounds.Death = { TEXT("Sounds/SkaarjPack_rc/Brute_death1br"), TEXT("Sounds/SkaarjPack_rc/Brute_death2br") };
-			D.Sounds.Challenge = { TEXT("Sounds/SkaarjPack_rc/Brute_yell1br"), TEXT("Sounds/SkaarjPack_rc/Brute_nearby2br"), TEXT("Sounds/SkaarjPack_rc/Brute_yell2br") };
-			D.Sounds.Melee = TEXT("Sounds/SkaarjPack_rc/Brute_pwhip1br");
-			D.BodyColor = FLinearColor(0.12f, 0.11f, 0.10f); D.GlowColor = FLinearColor(1.f, 0.35f, 0.02f);
-			return D;
-		};
-		L[int32(EArenaINVMonsterType::Slagbrute)] = Brute(TEXT("Slagbrute"), 220.f, 5, nullptr);
-		L[int32(EArenaINVMonsterType::Slagtitan)] = Brute(TEXT("Slagtitan"), 260.f, 6, TEXT("SkaarjPackSkins/Skins_jBrute2"));
-		// Skaarj: Health 150, GroundSpeed 440, 25 x 44, MeleeRange 60, ScoringValue 6, two SkaarjProjectiles (Speed
-		// 1000, Damage 30, DamageRadius 150); IceSkaarj (skin 2, Speed 1250, Damage 25), FireSkaarj (skin 3, Speed 900,
-		// Damage 45, DamageRadius 200), ScoringValue 7.
-		auto Skaarj = [&](const TCHAR* Name, int32 Points, const TCHAR* Skin, float UTShotSpeed, float ShotDamage, float UTShotRadius, const TCHAR* Style)
-		{
-			FArenaINVMonsterDef D = MakeDef(Name, B::Leaper, 150.f, 25.f, 44.f, 440.f, Points, false, false, 60.f, 15.f, 0.9f, TEXT("Skaarj Claws"));
-			D.Shot = MakeShot(UTShotSpeed, ShotDamage, UTShotRadius, 12.f, 2, 2.4f, Style, TEXT("Skaarj Bolt"), TEXT("Sounds/WeaponSounds/ShockRifle_ShockRifleFire"));
-			FArenaINVVisual& V = D.Visual;
-			V.Mesh = TEXT("SkeletalMeshes/SkaarjPack_rc/Skaarjw");
-			V.AnimPrefix = TEXT("Animations/SkaarjPack_rc/Skaarjw_");
-			V.Skins[0] = Skin;
-			V.Idle = TEXT("Breath"); V.Walk = TEXT("WalkF"); V.Run = TEXT("RunF"); V.Leap = TEXT("FullJump");
-			V.Melee = { TEXT("Claw"), TEXT("Spin") };
-			V.Fire = { TEXT("Firing") };
-			V.Hit = { TEXT("HitF"), TEXT("HitB"), TEXT("HitL"), TEXT("HitR") };
-			V.Death = { TEXT("Death"), TEXT("Death2"), TEXT("Death3"), TEXT("Death4") };
-			V.RunAnimSpeed = 880.f; V.WalkAnimSpeed = 300.f;
-			D.Sounds.Hit = { TEXT("Sounds/SkaarjPack_rc/Skaarj_injur1sk"), TEXT("Sounds/SkaarjPack_rc/Skaarj_injur2sk"), TEXT("Sounds/SkaarjPack_rc/Skaarj_injur3sk") };
-			D.Sounds.Death = { TEXT("Sounds/SkaarjPack_rc/Skaarj_death1sk"), TEXT("Sounds/SkaarjPack_rc/Skaarj_death2sk") };
-			D.Sounds.Challenge = { TEXT("Sounds/SkaarjPack_rc/Skaarj_chalnge1s"), TEXT("Sounds/SkaarjPack_rc/Skaarj_chalnge3s"), TEXT("Sounds/SkaarjPack_rc/Skaarj_roam11s") };
-			D.Sounds.Melee = TEXT("Sounds/SkaarjPack_rc/Skaarj_clawhit1s");
-			D.BodyColor = FLinearColor(0.22f, 0.10f, 0.30f); D.GlowColor = FLinearColor(1.f, 0.15f, 0.8f);
-			return D;
-		};
-		L[int32(EArenaINVMonsterType::Vaultfang)] = Skaarj(TEXT("Vaultfang"), 6, nullptr, 1000.f, 30.f, 150.f, TEXT("SkaarjBolt"));
-		L[int32(EArenaINVMonsterType::FrostFang)] = Skaarj(TEXT("Frost Vaultfang"), 7, TEXT("SkaarjPackSkins/Skins_Skaarjw2"), 1250.f, 25.f, 150.f, TEXT("IceSkaarjBolt"));
-		L[int32(EArenaINVMonsterType::EmberFang)] = Skaarj(TEXT("Ember Vaultfang"), 7, TEXT("SkaarjPackSkins/Skins_Skaarjw3"), 900.f, 45.f, 200.f, TEXT("FireSkaarjBolt"));
-		// WarLord: Health 500, GroundSpeed 400 / AirSpeed 500, 47 x 78, MeleeRange 80, ScoringValue 10, WarlordRocket
-		// (seeking, MaxSpeed 1000, Damage 70, DamageRadius 200), two per FlyFire.
-		{
-			FArenaINVMonsterDef D = MakeDef(TEXT("Cindermaw"), B::Boss, 500.f, 47.f, 78.f, 400.f, 10, false, true, 80.f, 40.f, 2.f, TEXT("Warlord Strike"));
-			D.Shot = MakeShot(900.f, 70.f, 200.f, 18.f, 3, 4.5f, TEXT("Rocket"), TEXT("Warlord Rocket"), TEXT("Sounds/WeaponSounds/RocketLauncher_RocketLauncherFire"));
-			FArenaINVVisual& V = D.Visual;
-			V.Mesh = TEXT("SkeletalMeshes/SkaarjPack_rc/WarlordM");
-			V.AnimPrefix = TEXT("Animations/SkaarjPack_rc/WarlordM_");
-			V.Idle = TEXT("Idle_Rest"); V.Walk = TEXT("WalkF"); V.Run = TEXT("RunF"); V.Fly = TEXT("Fly");
-			V.Melee = { TEXT("Strike"), TEXT("GKick1"), TEXT("GPunch1") };
-			V.Fire = { TEXT("Fire") };
-			V.Hit = { TEXT("TakeHit") };
-			V.Death = { TEXT("Dead1"), TEXT("Dead2B") };
-			V.RunAnimSpeed = 800.f; V.WalkAnimSpeed = 350.f;
-			D.Sounds.Hit = { TEXT("Sounds/SkaarjPack_rc/WarLord_injur1WL"), TEXT("Sounds/SkaarjPack_rc/WarLord_injur2WL") };
-			D.Sounds.Death = { TEXT("Sounds/SkaarjPack_rc/WarLord_DeathCry1WL") };
-			D.Sounds.Challenge = { TEXT("Sounds/SkaarjPack_rc/WarLord_acquire1WL"), TEXT("Sounds/SkaarjPack_rc/WarLord_threat1WL"), TEXT("Sounds/SkaarjPack_rc/WarLord_laugh1WL") };
-			D.Sounds.Melee = TEXT("Sounds/SkaarjPack_rc/Brute_pwhip1br");
-			D.BodyColor = FLinearColor(0.07f, 0.03f, 0.03f); D.GlowColor = FLinearColor(1.f, 0.22f, 0.02f);
-			L[int32(EArenaINVMonsterType::Cindermaw)] = D;
-		}
-		static const TCHAR* const Classes[] = { TEXT("SkaarjPack.SkaarjPupae"), TEXT("SkaarjPack.Razorfly"), TEXT("SkaarjPack.Manta"), TEXT("SkaarjPack.Krall"), TEXT("SkaarjPack.EliteKrall"),
-			TEXT("SkaarjPack.Gasbag"), TEXT("SkaarjPack.Brute"), TEXT("SkaarjPack.Behemoth"), TEXT("SkaarjPack.Skaarj"), TEXT("SkaarjPack.IceSkaarj"), TEXT("SkaarjPack.FireSkaarj"), TEXT("SkaarjPack.WarLord") };
-		// (Monster.AmmunitionClass.ProjectileClass, GetFireStart: Krall 0.9 ahead and 0.5 to the left, Gasbag 0.5 ahead, the others by their CollisionRadius and CollisionHeight)
-		struct FShotOf { const TCHAR* Class; FVector From; };
-		constexpr double Big = 47.0, Slim = 25.0, Tall = 44.0;
-		const FVector FromArm = FVector(1.0, 0.7, 0.4) * Big, FromClaw(0.9 * Slim, 0.9 * Slim, 0.4 * Tall);
-		const FShotOf Shots[] = { {}, {}, {}, { TEXT("SkaarjPack.KrallBolt"), FVector(0.9, -0.5, 0.0) }, { TEXT("SkaarjPack.EliteKrallBolt"), FVector(0.9, -0.5, 0.0) },
-			{ TEXT("SkaarjPack.GasbagBelch"), FVector(0.5, 0.0, 0.0) }, { TEXT("SkaarjPack.BruteRocket"), FromArm }, { TEXT("SkaarjPack.BruteRocket"), FromArm },
-			{ TEXT("SkaarjPack.SkaarjProjectile"), FromClaw }, { TEXT("SkaarjPack.IceSkaarjProjectile"), FromClaw }, { TEXT("SkaarjPack.FireSkaarjProjectile"), FromClaw },
-			{ TEXT("SkaarjPack.WarlordRocket"), FVector(0.5, -0.5, 0.5) * Big } };
-		static_assert(UE_ARRAY_COUNT(Classes) == int32(EArenaINVMonsterType::Count) && UE_ARRAY_COUNT(Shots) == int32(EArenaINVMonsterType::Count));
-		for (int32 i = 0; i < L.Num(); ++i)
-		{
-			L[i].UE2Class = Classes[i];
-			L[i].Shot.UE2Class = Shots[i].Class;
-			L[i].Shot.From = Shots[i].From * UnitCm;
-		}
-		L[int32(EArenaINVMonsterType::Cindermaw)].Shot.bSeeks = true;
-		// (Brute, Behemoth, Warlord)
-		for (const EArenaINVMonsterType Loud : { EArenaINVMonsterType::Slagbrute, EArenaINVMonsterType::Slagtitan })
-		{
-			L[int32(Loud)].Sounds.Volume = 0.7f;
-			L[int32(Loud)].Sounds.Radius = 800.f;
-		}
-		L[int32(EArenaINVMonsterType::Cindermaw)].Sounds.Volume = 1.f;
-		L[int32(EArenaINVMonsterType::Cindermaw)].Sounds.Radius = 1500.f;
-		(void)Snd;
 		return L;
 	}
 
@@ -290,30 +189,84 @@ namespace ArenaINV
 		return Defs[Index];
 	}
 
-	void GetWave(int32 Wave, TArray<EArenaINVMonsterType>& OutTypes, int32& OutMaxMonsters)
+	void Preload(UWorld& World)
 	{
-		// Invasion.MonsterClass[16] and Invasion.Waves[16] (WaveMask = bits into MonsterClass, WaveMaxMonsters).
+		// (one that is made and goes at once has loaded all it needs)
+		const FTransform Away(FVector(0.0, 0.0, -900000.0));
+		for (int32 i = 0; i < int32(EArenaINVMonsterType::Count); ++i)
+		{
+			AArenaINV_Monster* const M = World.SpawnActorDeferred<AArenaINV_Monster>(AArenaINV_Monster::StaticClass(), Away, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+			if (!M)
+			{
+				return;
+			}
+			M->InitMonster(EArenaINVMonsterType(i));
+			M->FinishSpawning(Away);
+			if (UArenaScriptEffects* const Effects = IsValid(M) ? UArenaScriptEffects::Get(M) : nullptr)
+			{
+				Effects->GetPawn(*M);
+			}
+			M->Destroy();
+		}
+	}
+
+	FWave GetWave(int32 Wave)
+	{
+		// Invasion.MonsterClass[16] and Invasion.Waves[16] (WaveMask: bits into MonsterClass, WaveMaxMonsters, WaveDuration, WaveDifficulty)
 		using T = EArenaINVMonsterType;
 		static const T MonsterClass[16] = { T::Gnashling, T::Razorwing, T::Skyray, T::Sputterpod, T::SputterpodElite, T::Whirrsting, T::Slagbrute,
 			T::Vaultfang, T::Slagtitan, T::FrostFang, T::EmberFang, T::Cindermaw, T::Gnashling, T::Gnashling, T::Razorwing, T::Razorwing };
-		static const int32 WaveMask[16] = { 20491, 60, 105, 186, 225, 966, 4771, 917, 1689, 18260, 14340, 4021, 3729, 3972, 3712, 2048 };
-		static const int32 WaveMax[16] = { 16, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 8 };
-		const int32 W = FMath::Clamp(Wave - 1, 0, 15);
-		OutTypes.Reset();
+		struct FRow { int32 Mask, Most; float Seconds, Skill; };
+		static const FRow Rows[NumWaves] = { { 20491, 16, 90, 0.f }, { 60, 12, 90, 0.f }, { 105, 12, 90, 0.f }, { 186, 12, 90, 0.5f }, { 225, 12, 90, 0.5f }, { 966, 12, 90, 0.5f },
+			{ 4771, 12, 120, 1.f }, { 917, 12, 120, 1.f }, { 1689, 12, 120, 1.f }, { 18260, 12, 120, 1.f }, { 14340, 12, 180, 1.5f }, { 4021, 12, 180, 1.5f }, { 3729, 12, 180, 1.5f },
+			{ 3972, 12, 180, 2.f }, { 3712, 12, 180, 2.f }, { 2048, 8, 255, 2.f } };
+		const FRow Row = Wave > NumWaves ? FRow{ 2048 + FMath::RandHelper(2047), 15, 180, 3.f } : Rows[FMath::Max(Wave, 1) - 1];
+		FWave Its;
 		for (int32 Bit = 0; Bit < 16; ++Bit)
 		{
-			if (WaveMask[W] & (1 << Bit))
+			if (Row.Mask & (1 << Bit))
 			{
-				OutTypes.Add(MonsterClass[Bit]); // duplicates (Pupae / Razorfly twice) weight the pick like UT2004
+				Its.Types.Add(MonsterClass[Bit]);
 			}
 		}
-		OutMaxMonsters = WaveMax[W];
+		Its.MaxMonsters = Row.Most;
+		Its.Seconds = Row.Seconds;
+		Its.Skill = Row.Skill;
+		return Its;
 	}
 }
 
 // =============================================================================================
 // AArenaINV_Monster
 // =============================================================================================
+
+namespace ArenaINVLocal
+{
+	using ArenaINV::UnitCm;
+	constexpr int32 BaseChannel = 0;
+
+	/** What a sequence of theirs does on its way: its AnimNotify_Script. Only for when the animations themselves are not there. */
+	struct FDeed { FName Sequence, Does, AndThen; };
+	const FDeed* FindDeed(FName Sequence, EArenaINVKind Kind)
+	{
+		static const FDeed Deeds[] = {
+			{ TEXT("PistolWhip"), TEXT("WhipDamageTarget") }, { TEXT("Punch"), TEXT("WhipDamageTarget") }, { TEXT("StillFire"), TEXT("SpawnRightShot"), TEXT("SpawnLeftShot") },
+			{ TEXT("WalkFire"), TEXT("SpawnRightShot"), TEXT("SpawnLeftShot") }, { TEXT("Shoot1"), TEXT("SpawnShot") }, { TEXT("Shoot3"), TEXT("SpawnShot") },
+			{ TEXT("Strike1"), TEXT("StrikeDamageTarget") }, { TEXT("Strike2"), TEXT("StrikeDamageTarget") }, { TEXT("Strike3"), TEXT("StrikeDamageTarget") },
+			{ TEXT("Throw"), TEXT("ThrowDamageTarget"), TEXT("ThrowTarget") }, { TEXT("Claw"), TEXT("ClawDamageTarget"), TEXT("ClawDamageTarget") },
+			{ TEXT("Spin"), TEXT("SpinDamageTarget"), TEXT("SpinDamageTarget") }, { TEXT("Firing"), TEXT("SpawnTwoShots") }, { TEXT("JogFire"), TEXT("SpawnTwoShots") },
+			{ TEXT("StrafeLeftFr"), TEXT("SpawnTwoShots") }, { TEXT("StrafeRightFr"), TEXT("SpawnTwoShots") }, { TEXT("TwoPunch"), TEXT("PunchDamageTarget"), TEXT("PunchDamageTarget") },
+			{ TEXT("Pound"), TEXT("PoundDamageTarget") }, { TEXT("Belch"), TEXT("SpawnBelch") }, { TEXT("Fire"), TEXT("FireProjectile") },
+			{ TEXT("FlyFire"), TEXT("FireProjectile"), TEXT("FireProjectile") } };
+		static const FDeed SwimFire[] = { { TEXT("SwimFire"), TEXT("SpawnShot") }, { TEXT("SwimFire"), TEXT("SpawnTwoShots") } };
+		if (Sequence == SwimFire[0].Sequence)
+		{
+			return &SwimFire[Kind == EArenaINVKind::Skaarj ? 1 : 0];
+		}
+		const FDeed* const Its = Algo::FindBy(Deeds, Sequence, &FDeed::Sequence);
+		return Its && !(Kind == EArenaINVKind::Razorfly) ? Its : nullptr;
+	}
+}
 
 AArenaINV_Monster::AArenaINV_Monster()
 {
@@ -326,27 +279,70 @@ const FArenaINVMonsterDef& AArenaINV_Monster::GetDef() const
 	return ArenaINV::GetMonsterDef(MonsterType);
 }
 
-bool AArenaINV_Monster::IsFlyer() const
+AArenaINV_MonsterController* AArenaINV_Monster::GetMind() const
 {
-	return GetDef().bFlying;
+	return Cast<AArenaINV_MonsterController>(GetController());
 }
 
-bool AArenaINV_Monster::IsBoss() const
+bool AArenaINV_Monster::IsInAir() const
 {
-	return GetDef().bBoss;
+	return GetCharacterMovement()->IsFlying();
 }
 
-void AArenaINV_Monster::InitMonster(EArenaINVMonsterType InType, float InHealthScale, float InDamageScale)
+void AArenaINV_Monster::InitMonster(EArenaINVMonsterType InType)
 {
 	MonsterType = InType;
-	HealthScale = FMath::Max(0.1f, InHealthScale);
-	DamageScale = FMath::Max(0.1f, InDamageScale);
-	bConfigured = true;
 }
 
 FVector AArenaINV_Monster::GetFeetLocation() const
 {
 	return GetActorLocation() - FVector(0.f, 0.f, GetCapsuleComponent()->GetScaledCapsuleHalfHeight());
+}
+
+float AArenaINV_Monster::GetHalfHeight() const
+{
+	return float((bLegless ? 16.0 : GetDef().Height) * ArenaINV::UnitCm);
+}
+
+float AArenaINV_Monster::GetHalfWidth() const
+{
+	return float(GetDef().Radius * ArenaINV::UnitCm);
+}
+
+float AArenaINV_Monster::GetGroundSpeed() const
+{
+	return bLegless ? 100.f : GetDef().GroundSpeed;
+}
+
+float AArenaINV_Monster::GetUE2Mass() const
+{
+	return GetDef().Mass;
+}
+
+double AArenaINV_Monster::GetMeshHeight() const
+{
+	// (xPawn.PrePivot, and what Krall.SetAnimAction makes of it)
+	return (bLegless ? GetDef().Height - 16.0 : -5.0) * ArenaINV::UnitCm;
+}
+
+FString AArenaINV_Monster::GetGibGroup() const
+{
+	const FString Its = ArenaSP::GetStockValue(GetDef().UE2Class, TEXT("GibGroupClass"));
+	return Its.IsEmpty() ? Super::GetGibGroup() : Its;
+}
+
+bool AArenaINV_Monster::IsKinOf(const AArenaINV_Monster& Other) const
+{
+	using K = EArenaINVKind;
+	const auto Kin = [](K Kind) { return Kind == K::WarLord ? K::Skaarj : Kind == K::Behemoth ? K::Brute : Kind; };
+	return Kin(GetDef().Kind) == Kin(Other.GetDef().Kind);
+}
+
+void AArenaINV_Monster::SetSpeedShare(float Share)
+{
+	UCharacterMovementComponent* const Move = GetCharacterMovement();
+	Move->MaxWalkSpeed = float(GetGroundSpeed() * ArenaINV::UnitCm * Share);
+	Move->MaxFlySpeed = float(GetDef().AirSpeed * ArenaINV::UnitCm * Share);
 }
 
 void AArenaINV_Monster::BeginPlay()
@@ -356,27 +352,38 @@ void AArenaINV_Monster::BeginPlay()
 	// Body size and movement for this type (before the base class looks at anything).
 	GetCapsuleComponent()->SetCapsuleSize(Def.CapsuleRadius, Def.CapsuleHalfHeight);
 	BodyRoot->SetRelativeLocation(FVector(0.f, 0.f, -Def.CapsuleHalfHeight));
-	BaseEyeHeight = Def.CapsuleHalfHeight * 0.55f;
+	BaseEyeHeight = float(Def.EyeHeight * ArenaINV::UnitCm);
+	// Shots meet the cylinder that UT2004 has there, whatever it moves with
+	GetCapsuleComponent()->SetCollisionResponseToChannel(ECC_Projectile, ECR_Ignore);
+	GetCapsuleComponent()->SetCollisionResponseToChannel(ECC_Weapon, ECR_Ignore);
+	Shape = ArenaHitBoxes::AttachCylinder(*GetCapsuleComponent(), FVector2D(Def.Radius, Def.Height), *this);
+	if (Def.bFlying)
+	{
+		bStandsLow = false;
+		Rise = 0.0;
+	}
 
-	UCharacterMovementComponent* Move = GetCharacterMovement();
-	Move->MaxWalkSpeed = Def.Speed;
-	Move->MaxFlySpeed = Def.Speed;
+	UCharacterMovementComponent* const Move = GetCharacterMovement();
+	SetSpeedShare(1.f);
 	Move->MaxStepHeight = FMath::Min(ArenaTuning::MaxStepHeight, FMath::Max(20.f, Def.CapsuleHalfHeight * 0.8f));
 	Move->bOrientRotationToMovement = false;
 	Move->GetNavAgentPropertiesRef().bCanCrouch = false;
-	if (Def.Health >= 200.f)
+	Move->MaxAcceleration = float(Def.AccelRate * ArenaINV::UnitCm);
+	Move->JumpZVelocity = FMath::Max(float(Def.JumpZ * ArenaINV::UnitCm), 600.f); // (as high as the jumps in our bots' network of ways ask for)
+	if (UArenaCharacterMovement* const Its = Cast<UArenaCharacterMovement>(Move))
 	{
-		Move->MaxAcceleration = 2200.f;
-		Move->JumpZVelocity = 600.f;
-		Move->Mass = 400.f;
+		Its->bUE2Flying = true;
+		Its->WalkingPct = 0.3f; // (Monster.WalkingPct)
 	}
 	if (Def.bFlying)
 	{
-		Move->BrakingDecelerationFlying = 1400.f;
 		Move->DefaultLandMovementMode = MOVE_Flying;
 	}
+	// PostBeginPlay of Krall and WarLord
+	bSuperAggressive = Def.Kind == EArenaINVKind::Krall && FMath::FRand() < 0.5f;
+	bMeleeFighter = Def.Kind == EArenaINVKind::WarLord ? FMath::FRand() < 0.5f : Def.bMeleeFighter;
 
-	MaxHealth = Def.Health * HealthScale;
+	MaxHealth = Def.Health;
 	Health = MaxHealth;
 	// No spawn protection for monsters (AArenaCharacter::HasSpawnProtection checks this flag).
 	bFiredSinceSpawn = true;
@@ -394,6 +401,17 @@ void AArenaINV_Monster::BeginPlay()
 	if (Def.bFlying)
 	{
 		Move->SetMovementMode(MOVE_Flying);
+	}
+	// (what is heard of it all the time)
+	ArenaSounds::FHum Heard;
+	Heard.Sound = ArenaSP::GetStockValue(Def.UE2Class, TEXT("AmbientSound"));
+	Heard.Sound = Heard.Sound == TEXT("None") ? FString() : Heard.Sound;
+	if (!Heard.Sound.IsEmpty())
+	{
+		Heard.Radius = FCString::Atof(*ArenaSP::GetStockValue(Def.UE2Class, TEXT("SoundRadius")));
+		Heard.Volume = uint8(FMath::Clamp(FCString::Atoi(*ArenaSP::GetStockValue(Def.UE2Class, TEXT("SoundVolume"))), 0, 255));
+		Heard.Pitch = uint8(FMath::Clamp(FCString::Atoi(*ArenaSP::GetStockValue(Def.UE2Class, TEXT("SoundPitch"))), 1, 255));
+		SetHum(Heard);
 	}
 	AnimTime = FMath::FRandRange(0.f, 10.f);
 }
@@ -413,10 +431,686 @@ void AArenaINV_Monster::PossessedBy(AController* NewController)
 	{
 		GetMesh()->SetOwnerNoSee(false);
 	}
-	if (IsFlyer())
+	if (GetDef().bFlying)
 	{
 		GetCharacterMovement()->SetMovementMode(MOVE_Flying);
 	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// What it does: its class in UT2004's SkaarjPack
+// ---------------------------------------------------------------------------------------------
+
+double AArenaINV_Monster::GetRadius(const AArenaCharacter& Its)
+{
+	return Its.GetHalfWidth() / ArenaINV::UnitCm;
+}
+
+double AArenaINV_Monster::GetHeight(const AArenaCharacter& Its)
+{
+	return Its.GetHalfHeight() / ArenaINV::UnitCm;
+}
+
+void AArenaINV_Monster::Say(const FString& Sound, ArenaSounds::ESlot Slot) const
+{
+	if (USoundBase* const Its = Sound.IsEmpty() ? nullptr : ArenaRuntimeContent::LoadSoundByObjectPath(Sound))
+	{
+		ArenaSounds::Play(GetWorld(), Its, GetPlace(), GetDef().SoundVolume, GetDef().SoundRadius, 1.f, false, { this, Slot, false });
+	}
+}
+
+FString AArenaINV_Monster::Pick(const TCHAR* Property, int32 Count) const
+{
+	return ArenaSP::GetStockValue(GetDef().UE2Class, Property, FMath::RandRange(0, Count - 1));
+}
+
+void AArenaINV_Monster::Challenge() const
+{
+	if (UArenaScriptEffects* const Effects = UArenaScriptEffects::Get(this))
+	{
+		Effects->RunPawnAsGame(*this, TEXT("PlayChallengeSound"));
+	}
+}
+
+void AArenaINV_Monster::Root()
+{
+	bRooted = true;
+	Drive = FVector::ZeroVector;
+}
+
+void AArenaINV_Monster::SetShotAnim(bool bNow)
+{
+	bShotAnim = bNow;
+	UArenaScriptEffects* const Effects = UArenaScriptEffects::Get(this);
+	if (FUSObject* const Its = Effects ? Effects->GetPawn(*this) : nullptr)
+	{
+		USValues::Put<uint32>(Its, TEXT("bShotAnim"), bNow ? 1u : 0u); // (WarLord.PlayDirectionalHit)
+	}
+}
+
+void AArenaINV_Monster::Act(FName Sequence)
+{
+	if (bUsingImportedMesh && BodyAnim)
+	{
+		BodyAnim->Act(*this, Sequence);
+		return;
+	}
+	StandInAction = Sequence;
+	StandInEnd = GetWorld()->GetTimeSeconds() + 1.0;
+	StandInDeeds = 0;
+}
+
+void AArenaINV_Monster::Attack(AArenaCharacter& Its)
+{
+	using K = EArenaINVKind;
+	using EMove = AArenaINV_MonsterController::EMove;
+	using ESlot = ArenaSounds::ESlot;
+	AArenaINV_MonsterController* const Mind = GetMind();
+	if (!Mind || IsDead())
+	{
+		return;
+	}
+	Victim = &Its;
+	const FArenaINVMonsterDef& Def = GetDef();
+	if (bShotAnim && Def.Kind != K::Razorfly)
+	{
+		return;
+	}
+	UCharacterMovementComponent* const Move = GetCharacterMovement();
+	const FVector To = (Its.GetPlace() - GetPlace()) / ArenaINV::UnitCm;
+	const double Distance = To.Size(), Both = Def.Radius + GetRadius(Its);
+	const bool bNear = Distance < Def.MeleeRange + Both;
+	const bool bTo = Mind->GetMove() == EMove::To, bToward = Mind->GetMove() == EMove::Toward;
+
+	switch (Def.Kind)
+	{
+	case K::Behemoth:
+		if (bToward)
+		{
+			Act(TEXT("WalkFire"));
+			SetShotAnim(true);
+			return;
+		}
+		[[fallthrough]];
+	case K::Brute:
+		if (bNear)
+		{
+			Say(TEXT("SkaarjPack_rc.Brute.pwhip1br"), ESlot::Talk);
+			Act(FName(Pick(TEXT("MeleeAttack"), 4)));
+		}
+		else if (bTo)
+		{
+			return;
+		}
+		else
+		{
+			Act(TEXT("StillFire"));
+		}
+		Root();
+		break;
+
+	case K::WarLord:
+		if (Move->IsFlying())
+		{
+			Act(TEXT("FlyFire"));
+		}
+		else if (bNear)
+		{
+			Root();
+			Act(TEXT("Strike"));
+			if (Strike(45, 45000.0))
+			{
+				Say(TEXT("SkaarjPack_rc.WarLord.threat1WL"), ESlot::Talk);
+			}
+		}
+		else if (!bRooted && bToward)
+		{
+			Move->SetMovementMode(MOVE_Flying);
+			Act(TEXT("FlyFire"));
+		}
+		else
+		{
+			Act(TEXT("Fire"));
+			Root();
+		}
+		break;
+
+	case K::Skaarj:
+		SetShotAnim(true);
+		if (Move->IsSwimming())
+		{
+			Act(TEXT("SwimFire"));
+		}
+		else if (bNear && FMath::FRand() < 0.7f)
+		{
+			Act(TEXT("Spin"));
+			Say(TEXT("SkaarjPack_rc.Skaarj.Spin1s"), ESlot::Interact);
+			Drive = To.GetSafeNormal();
+		}
+		else if (bNear)
+		{
+			Act(TEXT("Claw"));
+			Say(TEXT("SkaarjPack_rc.Skaarj.Claw2s"), ESlot::Interact);
+			Root();
+		}
+		else if (GetVelocity().IsNearlyZero(1.0))
+		{
+			Act(TEXT("Firing"));
+			Root();
+		}
+		else
+		{
+			const FName Now = BodyAnim ? BodyAnim->GetChannel(ArenaINVLocal::BaseChannel).Name : NAME_None;
+			Act(Now == TEXT("RunL") ? TEXT("StrafeLeftFr") : Now == TEXT("RunR") ? TEXT("StrafeRightFr") : TEXT("JogFire"));
+		}
+		return;
+
+	case K::Krall:
+		if (bLegless)
+		{
+			Act(TEXT("Shoot3"));
+		}
+		else if (Move->IsSwimming())
+		{
+			Act(TEXT("SwimFire"));
+		}
+		else if (bNear)
+		{
+			Say(TEXT("SkaarjPack_rc.Krall.strike1k"), ESlot::Talk);
+			Act(FName(Pick(TEXT("MeleeAttack"), 5)));
+		}
+		else if ((bSuperAggressive && !bRooted && bToward) || bTo)
+		{
+			return;
+		}
+		else
+		{
+			Act(TEXT("Shoot1"));
+		}
+		Root();
+		break;
+
+	case K::Gasbag:
+		if (bNear)
+		{
+			Drive = (To + FVector(0.0, 0.0, GetHeight(Its))).GetSafeNormal();
+			Say(TEXT("SkaarjPack_rc.Gasbag.twopunch1g"), ESlot::Talk);
+			Act(FMath::FRand() < 0.5f ? TEXT("TwoPunch") : TEXT("Pound"));
+		}
+		else
+		{
+			Act(TEXT("Belch"));
+		}
+		break;
+
+	case K::Pupae:
+		if (Distance > 350.0)
+		{
+			return;
+		}
+		SetShotAnim(true);
+		Say(Pick(TEXT("ChallengeSound"), 4), ESlot::Interact);
+		if (bNear)
+		{
+			Act(FMath::FRand() < 0.5f ? TEXT("Bite") : TEXT("Stab"));
+			Strike(8, 0.0);
+			Root();
+			return;
+		}
+		// (lunge at enemy)
+		bLunging = true;
+		Act(TEXT("Lunge"));
+		{
+			FVector Leap = 500.0 * (To + FVector(0.0, 0.0, 0.75 * GetHeight(Its))).GetSafeNormal();
+			Leap.Z += Distance > Both + 35.0 ? 0.7 * Distance : 0.0;
+			Move->SetMovementMode(MOVE_Falling);
+			Move->Velocity = Leap * ArenaINV::UnitCm;
+		}
+		return;
+
+	case K::Razorfly:
+		if (bNear)
+		{
+			SetShotAnim(true);
+			if (BodyAnim && bUsingImportedMesh)
+			{
+				BodyAnim->Play(ArenaINVLocal::BaseChannel, TEXT("Shoot1"), 1.f, 0.f, false);
+			}
+			else
+			{
+				Act(TEXT("Shoot1"));
+			}
+			if (Strike(10, 15000.0))
+			{
+				Say(TEXT("SkaarjPack_rc.Razorfly.injur1rf"), ESlot::Talk);
+			}
+			FVector Away = 110.0 * (FMath::VRand() - To.GetSafeNormal());
+			Away.Z = 70.0;
+			Move->Velocity = Away.GetSafeNormal() * Def.AirSpeed * ArenaINV::UnitCm;
+			Mind->FlyOff(GetPlace() + Away * ArenaINV::UnitCm);
+		}
+		return;
+
+	case K::Manta:
+		if (To.Z >= GetHeight(Its) || Distance > Def.MeleeRange + Both - FMath::Max(0.0, 0.7 * FVector::DotProduct(Its.GetVelocity() / ArenaINV::UnitCm, To.GetSafeNormal())))
+		{
+			return;
+		}
+		SetShotAnim(true);
+		Drive = (To + FVector(0.0, 0.0, 0.8 * GetHeight(Its))).GetSafeNormal();
+		bStinging = true;
+		if (FMath::FRand() < 0.5f)
+		{
+			Act(TEXT("Sting"));
+			Say(TEXT("SkaarjPack_rc.Manta.whip1m"), ESlot::Interact);
+		}
+		else
+		{
+			Act(TEXT("Whip"));
+			Say(TEXT("SkaarjPack_rc.Manta.sting1m"), ESlot::Interact);
+		}
+		return;
+	}
+	SetShotAnim(true);
+}
+
+void AArenaINV_Monster::Bump(AArenaCharacter& Other)
+{
+	const FName Now = bUsingImportedMesh && BodyAnim ? BodyAnim->GetChannel(ArenaINVLocal::BaseChannel).Name : StandInAction;
+	if (GetDef().Kind == EArenaINVKind::Pupae && bShotAnim && bLunging)
+	{
+		bLunging = false;
+		if (Now == TEXT("Lunge"))
+		{
+			Strike(12, 20000.0);
+		}
+	}
+	else if (GetDef().Kind == EArenaINVKind::Manta && bShotAnim && bStinging)
+	{
+		bStinging = false;
+		if (Now == TEXT("Whip") || Now == TEXT("Sting"))
+		{
+			Strike(18, 20000.0);
+		}
+		// (it means to turn back as well, but the move that is under way sets its speed anew: it stays where it is)
+	}
+}
+
+bool AArenaINV_Monster::Strike(int32 Damage, double Push)
+{
+	AArenaCharacter* const Its = Victim.Get();
+	if (!Its || Its->IsDead())
+	{
+		return false;
+	}
+	const FArenaINVMonsterDef& Def = GetDef();
+	const UCharacterMovementComponent* const Move = GetCharacterMovement();
+	const FVector Own = GetPlace(), To = (Its->GetPlace() - Own) / ArenaINV::UnitCm;
+	const double High = GetHeight(*this), Other = GetHeight(*Its);
+	// (still in melee range)
+	if (To.Size() > Def.MeleeRange * 1.4 + Def.Radius + GetRadius(*Its)
+		|| !(Move->IsFlying() || Move->IsSwimming() || FMath::Abs(To.Z) <= FMath::Max(High, Other) + 0.5 * FMath::Min(High, Other))
+		|| !AArenaINV_MonsterController::IsFree(*GetWorld(), Own, Its->GetPlace()))
+	{
+		return false;
+	}
+	FArenaHitInfo Info;
+	Info.WeaponName = Def.MeleeName;
+	Info.DamageType = TEXT("SkaarjPack.MeleeDamage");
+	Info.Momentum = To.GetSafeNormal() * (Push / 100.0 * ArenaINV::UnitCm);
+	ArenaDamage::ApplyDamage(Its, float(Damage), GetController(), this, Info);
+	if (AArenaINV_MonsterController* const Mind = GetMind())
+	{
+		Mind->NoteStrike();
+	}
+	return true;
+}
+
+void AArenaINV_Monster::Launch(const FVector& Start, const FRotator& Direction)
+{
+	const FArenaINVMonsterDef& Def = GetDef();
+	const FArenaINVShot& Shot = Def.Shot;
+	const AArenaINV_MonsterController* const Mind = GetMind();
+	FArenaProjectileParams P;
+	P.Speed = P.MaxSpeed = Shot.Speed;
+	P.Damage = Shot.Damage;
+	P.DamageRadius = Shot.DamageRadius;
+	P.Momentum = Shot.DamageRadius > 0.f ? 400.f : 150.f;
+	P.LifeSpan = 6.f;
+	P.Size = Shot.Size;
+	P.Color = Def.GlowColor;
+	P.WeaponName = Shot.Name;
+	P.Style = Shot.Style;
+	P.ExplosionSound = TEXT("S_Explosion");
+	if (Shot.UE2Class && AArenaProjectile::ReadClass(Shot.UE2Class, P))
+	{
+		// (a Krall's bolt has a DamageRadius like every Projectile, but its Explode doesn't blow up: it hurts only whom it hits)
+		P.DamageRadius = Shot.DamageRadius > 0.f ? P.DamageRadius : 0.f;
+		if (Shot.bSeeks)
+		{
+			P.Kind = EArenaProjKind::Rocket;
+			P.SeekTarget = Mind ? Mind->GetEnemy() : nullptr;
+		}
+	}
+	if (AArenaProjectile* const Its = AArenaProjectile::Launch(P, FTransform(Direction, Start), this, GetController(), GetWorld()))
+	{
+		OnLaunched.Broadcast(*Its);
+	}
+}
+
+FVector AArenaINV_Monster::GetFireStart(double Side) const
+{
+	const FRotationMatrix Axes(GetBodyRotation());
+	const FVector& From = GetDef().Shot.From;
+	return GetPlace() + (Axes.GetUnitAxis(EAxis::X) * From.X + Axes.GetUnitAxis(EAxis::Y) * From.Y * Side + Axes.GetUnitAxis(EAxis::Z) * From.Z) * ArenaINV::UnitCm;
+}
+
+void AArenaINV_Monster::Shoot(double Side)
+{
+	if (AArenaINV_MonsterController* const Mind = GetMind())
+	{
+		const FVector Start = GetFireStart(Side);
+		FRotator Direction = Mind->AdjustAim(Start, Victim.Get());
+		if (GetDef().Kind == EArenaINVKind::WarLord)
+		{
+			Direction.Yaw += (bRocketDir ? 3072.0 : -3072.0) * 360.0 / 65536.0;
+			bRocketDir = !bRocketDir;
+		}
+		Launch(Start, Direction);
+		Say(GetDef().Shot.Sound, ArenaSounds::ESlot::Interact);
+	}
+}
+
+bool AArenaINV_Monster::Notify(FName What)
+{
+	using ESlot = ArenaSounds::ESlot;
+	struct FBlow { FName Event; int32 Damage; double Push; const TCHAR* Sound; };
+	static const FBlow Blows[] = {
+		{ TEXT("WhipDamageTarget"), 35, 40000.0, TEXT("SkaarjPack_rc.Brute.pwhip1br") }, { TEXT("StrikeDamageTarget"), 20, 21000.0, TEXT("SkaarjPack_rc.Krall.hit2k") },
+		{ TEXT("ThrowDamageTarget"), 30, 0.0, TEXT("SkaarjPack_rc.Krall.hit2k") }, { TEXT("SpinDamageTarget"), 20, 30000.0, TEXT("SkaarjPack_rc.Skaarj.clawhit1s") },
+		{ TEXT("ClawDamageTarget"), 25, 25000.0, TEXT("SkaarjPack_rc.Skaarj.clawhit1s") }, { TEXT("PunchDamageTarget"), 25, 39000.0, TEXT("SkaarjPack_rc.Gasbag.Hit1g") },
+		{ TEXT("PoundDamageTarget"), 35, 24000.0, TEXT("SkaarjPack_rc.Gasbag.Hit1g") } };
+	static const FName Shots[] = { TEXT("SpawnShot"), TEXT("SpawnBelch"), TEXT("FireProjectile"), TEXT("SpawnLeftShot") };
+	static const FName Right(TEXT("SpawnRightShot")), Two(TEXT("SpawnTwoShots")), Throw(TEXT("ThrowTarget"));
+	if (const FBlow* const Its = Algo::FindBy(Blows, What, &FBlow::Event))
+	{
+		bAttackSuccess = Strike(Its->Damage, Its->Push);
+		if (bAttackSuccess)
+		{
+			Say(Its->Sound, ESlot::Interact);
+		}
+		return true;
+	}
+	if (Algo::Find(Shots, What))
+	{
+		Shoot();
+		return true;
+	}
+	if (What == Right)
+	{
+		Shoot(-1.0);
+		return true;
+	}
+	if (What == Two)
+	{
+		if (AArenaINV_MonsterController* const Mind = GetMind())
+		{
+			// (the second one from the other claw, and a little to the right; nothing is heard of it but the projectiles)
+			const FVector Start = GetFireStart(1.0), Y = FRotationMatrix(GetBodyRotation()).GetUnitAxis(EAxis::Y);
+			FRotator Direction = Mind->AdjustAim(Start, Victim.Get());
+			Launch(Start, Direction);
+			Direction.Yaw += 400.0 * 360.0 / 65536.0;
+			Launch(Start - Y * (1.8 * GetDef().Radius * ArenaINV::UnitCm), Direction);
+		}
+		return true;
+	}
+	if (What == Throw)
+	{
+		AArenaCharacter* const Its = Victim.Get();
+		const FVector To = Its ? (Its->GetPlace() - GetPlace()) / ArenaINV::UnitCm : FVector::ZeroVector;
+		if (bAttackSuccess && Its && To.Size() < GetDef().Radius + GetRadius(*Its) + 1.5 * GetDef().MeleeRange)
+		{
+			Say(TEXT("SkaarjPack_rc.Krall.hit2k"), ESlot::Interact);
+			Its->AddVelocityUE2(50000.0 * (To.GetSafeNormal() + FVector::UpVector) / Its->GetUE2Mass() * ArenaINV::UnitCm);
+		}
+		return true;
+	}
+	return false;
+}
+
+bool AArenaINV_Monster::OnBodyEvent(const FArenaAnimNotify& Event)
+{
+	static const FName Script(TEXT("AnimNotify_Script"));
+	return !IsDead() && Event.Class == Script && Notify(Event.Props.Name(TEXT("NotifyName")));
+}
+
+void AArenaINV_Monster::OnBodyAnimEnd(int32 Channel)
+{
+	if (Channel != ArenaINVLocal::BaseChannel || IsDead())
+	{
+		return;
+	}
+	// Monster.AnimEnd (a razorfly's forgets that it has won)
+	if (bVictoryNext && GetDef().Kind != EArenaINVKind::Razorfly && !GetCharacterMovement()->IsFalling())
+	{
+		bVictoryNext = false;
+		PlayVictory();
+	}
+	else if (bShotAnim)
+	{
+		SetShotAnim(false);
+		bRooted = false;
+	}
+	if (AArenaINV_MonsterController* const Mind = GetMind())
+	{
+		Mind->OnAnimEnd();
+	}
+}
+
+void AArenaINV_Monster::PlayVictory()
+{
+	using K = EArenaINVKind;
+	using ESlot = ArenaSounds::ESlot;
+	const K Kind = GetDef().Kind;
+	if (bLegless)
+	{
+		return;
+	}
+	if (Kind == K::Manta || Kind == K::Gasbag)
+	{
+		Say(Kind == K::Gasbag ? TEXT("SkaarjPack_rc.Gasbag.twopunch1g") : TEXT(""), ESlot::Interact);
+		Act(Kind == K::Gasbag ? TEXT("Pound") : TEXT("Whip"));
+		return;
+	}
+	if (Kind == K::WarLord)
+	{
+		Descend();
+	}
+	Root();
+	SetShotAnim(true);
+	Say(Kind == K::WarLord ? TEXT("SkaarjPack_rc.WarLord.laugh1WL") : Kind == K::Skaarj ? TEXT("SkaarjPack_rc.Skaarj.hairflp2sk") : Kind == K::Krall ? TEXT("SkaarjPack_rc.Krall.staflp4k") : TEXT(""),
+		ESlot::Interact);
+	if (Kind == K::Pupae && BodyAnim && bUsingImportedMesh)
+	{
+		BodyAnim->Play(ArenaINVLocal::BaseChannel, TEXT("Stab"), 1.f, 0.1f, false);
+	}
+	else
+	{
+		Act(Kind == K::WarLord ? TEXT("Laugh") : Kind == K::Skaarj ? TEXT("HairFlip") : Kind == K::Krall ? TEXT("Twirl") : Kind == K::Pupae ? TEXT("Stab") : TEXT("StillLook"));
+	}
+	if (AArenaINV_MonsterController* const Mind = GetMind())
+	{
+		Mind->StandStill();
+	}
+}
+
+void AArenaINV_Monster::TurnOff()
+{
+	if (IsDead())
+	{
+		Super::TurnOff();
+		return;
+	}
+	bVictoryNext = true;
+	StopFire(0);
+	StopFire(1);
+}
+
+void AArenaINV_Monster::OnHurt(AController* By, float Damage)
+{
+	if (GetDef().Kind == EArenaINVKind::Krall && !bLegless)
+	{
+		// (Krall.PlayTakeHit; its script has it)
+		UArenaScriptEffects* const Effects = UArenaScriptEffects::Get(this);
+		const FUSObject* const Its = Effects ? Effects->GetPawn(*this) : nullptr;
+		if (Its && USValues::Read<uint32>(Its, TEXT("bLegless")) != 0)
+		{
+			LoseLegs();
+		}
+	}
+	if (AArenaINV_MonsterController* const Mind = GetMind())
+	{
+		Mind->OnHurt(By ? By->GetPawn() : nullptr, Damage);
+	}
+}
+
+void AArenaINV_Monster::LoseLegs()
+{
+	bLegless = bMeleeFighter = true;
+	// (Krall.SetAnimAction; the feet stay where they are)
+	UCapsuleComponent* const Capsule = GetCapsuleComponent();
+	const double Feet = GetFeetLocation().Z;
+	const float Half = GetHalfHeight();
+	Capsule->SetCapsuleSize(FMath::Min(Capsule->GetUnscaledCapsuleRadius(), Half), Half);
+	SetActorLocation(FVector(GetActorLocation().X, GetActorLocation().Y, Feet + Half), false, nullptr, ETeleportType::TeleportPhysics);
+	if (Shape)
+	{
+		Shape->DestroyComponent();
+	}
+	Shape = ArenaHitBoxes::AttachCylinder(*Capsule, FVector2D(GetDef().Radius, 16.0), *this);
+	if (AArenaINV_MonsterController* const Mind = GetMind())
+	{
+		Mind->SetSkill(Mind->GetSkill()); // (it is slower now)
+	}
+	if (BodyAnim)
+	{
+		BodyAnim->Relearn(*this);
+	}
+}
+
+void AArenaINV_Monster::Descend()
+{
+	bLetsFall = true;
+	GetCharacterMovement()->SetMovementMode(MOVE_Falling);
+}
+
+void AArenaINV_Monster::Evade(const FVector& Way)
+{
+	const EArenaINVKind Kind = GetDef().Kind;
+	AArenaINV_MonsterController* const Mind = GetMind();
+	if (Kind != EArenaINVKind::WarLord && Kind != EArenaINVKind::Gasbag)
+	{
+		DodgeWorld(Way);
+		return;
+	}
+	UCharacterMovementComponent* const Move = GetCharacterMovement();
+	if (Kind == EArenaINVKind::WarLord)
+	{
+		Move->SetMovementMode(MOVE_Flying);
+		if (!bShotAnim && FMath::FRand() < 0.3f)
+		{
+			SetShotAnim(true);
+			Act(TEXT("FDodgeUp"));
+		}
+	}
+	Move->Velocity = Way * (GetDef().AirSpeed * ArenaINV::UnitCm);
+	if (Mind)
+	{
+		Mind->FlyOff(GetPlace() + Way * (200.0 * ArenaINV::UnitCm));
+	}
+}
+
+void AArenaINV_Monster::MoveBlockedBy(const FHitResult& Impact)
+{
+	Super::MoveBlockedBy(Impact);
+	if (AArenaINV_MonsterController* const Mind = GetMind(); Mind && Impact.bBlockingHit && !IsDead())
+	{
+		Mind->OnHitWall(Impact.ImpactNormal);
+	}
+}
+
+void AArenaINV_Monster::Landed(const FHitResult& Hit)
+{
+	bLetsFall = false;
+	if (IsDead())
+	{
+		// Monster's state Dying
+		GetCharacterMovement()->DisableMovement();
+		UArenaScriptEffects* const Effects = UArenaScriptEffects::Get(this);
+		if (FUSObject* const Its = Effects ? Effects->GetPawn(*this) : nullptr)
+		{
+			USProps().Physics.Set<uint8>(Its, 0);
+			if (BodyAnim && !BodyAnim->IsPlaying(ArenaINVLocal::BaseChannel))
+			{
+				Effects->RunPawnAsGame(*this, TEXT("LandThump"));
+			}
+		}
+		return;
+	}
+	Super::Landed(Hit);
+	if (AArenaINV_MonsterController* const Mind = GetMind())
+	{
+		Mind->OnLanded();
+	}
+}
+
+bool AArenaINV_Monster::HandleDeathBody(bool bGib, const FVector& Velocity)
+{
+	const FArenaINVMonsterDef& Def = GetDef();
+	UArenaScriptEffects* const Effects = UArenaScriptEffects::Get(this);
+	UCharacterMovementComponent* const Move = GetCharacterMovement();
+	if (Shape)
+	{
+		Shape->DestroyComponent();
+		Shape = nullptr;
+	}
+	if (!bUsingImportedMesh)
+	{
+		return false; // procedural stand-in: break apart like any procedural body
+	}
+	// (ProcessHitFX may have torn it to pieces already)
+	if ((Effects && Effects->IsHidden(*this)) || (bGib && ((Effects && Effects->Burst(*this, LastDamageType, GetGibGroup()))
+		|| ArenaRagdoll::SpawnGibs(GetWorld(), GetActorLocation(), Velocity, ArenaRagdoll::EGibKind::Organic, Def.Radius * Def.Height / 1100.f)))) // (Monster.SpawnGiblet)
+	{
+		Move->DisableMovement();
+		Move->StopMovementImmediately();
+		GetMesh()->SetVisibility(false);
+		return true;
+	}
+	// These meshes have no bones for a ragdoll: an animation of its class, whose last frame it keeps. It falls until it lies on something.
+	const bool bOwnWay = Def.Kind == EArenaINVKind::Skaarj || Def.Kind == EArenaINVKind::Krall;
+	if (Effects && BodyAnim)
+	{
+		if (FUSObject* const Its = Effects->GetPawn(*this))
+		{
+			USProps().Physics.Set<uint8>(Its, Move->IsFlying() ? 4 : 2);
+			USProps().Velocity.Set<FUSVector>(Its, USUnits::ToUE2(Velocity));
+		}
+		if (bOwnWay)
+		{
+			FUSClass* const Kind = FUSRuntime::Get().FindClass(LastDamageType);
+			Effects->RunPawnAsGame(*this, TEXT("PlayDying"), [&](FUSParms& Parms) { Parms.Object(Kind).Vector(USUnits::ToUE2(LastHitPlace.IsZero() ? GetPlace() : LastHitPlace)); });
+		}
+		else
+		{
+			Effects->RunPawnAsGame(*this, TEXT("PlayDirectionalDeath"), [&](FUSParms& Parms) { Parms.Vector(USUnits::ToUE2(LastHitPlace.IsZero() ? GetPlace() : LastHitPlace)); });
+		}
+		BodyAnim->End();
+	}
+	Move->bRunPhysicsWithNoController = true;
+	Move->SetMovementMode(MOVE_Falling);
+	GetMesh()->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPose;
+	return true;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -435,10 +1129,16 @@ bool AArenaINV_Monster::SetupImportedBody()
 	}
 	USkeletalMeshComponent* Skel = GetMesh();
 	Skel->SetSkeletalMeshAsset(BodyMesh);
+	if (!Animate(V.AnimPrefix, Def.UE2Class))
+	{
+		UE_LOG(LogOpenUT2k4, Warning, TEXT("Invasion: no animations for %s (%s), using the procedural stand-in"), Def.Name, V.AnimPrefix);
+		Skel->SetSkeletalMeshAsset(nullptr);
+		return false;
+	}
 	// UE2: the mesh origin is the collision cylinder's centre (the converted mesh has MeshOrigin / RotOrigin baked in).
-	Skel->SetRelativeLocation(FVector::ZeroVector);
-	Skel->SetRelativeRotation(FRotator(0.f, V.Yaw, 0.f));
-	Skel->SetRelativeScale3D(FVector(V.DrawScale));
+	Skel->SetRelativeLocation(FVector(0.0, 0.0, GetMeshHeight() + Rise));
+	Skel->SetRelativeRotation(FRotator::ZeroRotator);
+	Skel->SetRelativeScale3D(FVector::OneVector);
 	Skel->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 	Skel->SetCanEverAffectNavigation(false);
 	Skel->SetGenerateOverlapEvents(false);
@@ -448,7 +1148,6 @@ bool AArenaINV_Monster::SetupImportedBody()
 	// vertex meshes: bounds of the reference pose do not cover every frame
 	Skel->SetBoundsScale(1.5f);
 	Skel->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::OnlyTickPoseWhenRendered;
-	Skel->SetAnimationMode(EAnimationMode::AnimationSingleNode);
 
 	// Skins (UT2004 Skins[]): a converted material, else the slot's material with the skin texture as its Base.
 	for (int32 Slot = 0; Slot < 2; ++Slot)
@@ -476,7 +1175,6 @@ bool AArenaINV_Monster::SetupImportedBody()
 		}
 	}
 	bUsingImportedMesh = true;
-	CurrentSeq = nullptr;
 	static TSet<EArenaINVMonsterType> Logged;
 	if (!Logged.Contains(MonsterType))
 	{
@@ -489,166 +1187,6 @@ bool AArenaINV_Monster::SetupImportedBody()
 		}
 		UE_LOG(LogOpenUT2k4, Log, TEXT("Invasion: %s uses %s, materials%s"), Def.Name, *BodyMesh->GetName(), *Mats);
 	}
-	PlaySequence(LoadSequence(Def.bFlying && V.Fly ? V.Fly : V.Idle), true);
-	return true;
-}
-
-UAnimSequence* AArenaINV_Monster::LoadSequence(const TCHAR* Name) const
-{
-	const FArenaINVVisual& V = GetDef().Visual;
-	if (!Name || !V.AnimPrefix)
-	{
-		return nullptr;
-	}
-	return ArenaArt::Load<UAnimSequence>(FString(V.AnimPrefix) + Name);
-}
-
-UAnimSequence* AArenaINV_Monster::PickSequence(const TArray<const TCHAR*>& Names) const
-{
-	return Names.Num() > 0 ? LoadSequence(Names[FMath::RandRange(0, Names.Num() - 1)]) : nullptr;
-}
-
-void AArenaINV_Monster::PlaySequence(UAnimSequence* Seq, bool bLoop, float Rate)
-{
-	if (!Seq || !bUsingImportedMesh)
-	{
-		return;
-	}
-	USkeletalMeshComponent* Skel = GetMesh();
-	if (Seq != CurrentSeq || !bLoop || !bCurrentLoops)
-	{
-		Skel->PlayAnimation(Seq, bLoop);
-		CurrentSeq = Seq;
-		bCurrentLoops = bLoop;
-	}
-	Skel->SetPlayRate(Rate);
-}
-
-void AArenaINV_Monster::PlayAction(EAction Action)
-{
-	if (!bUsingImportedMesh || IsDead())
-	{
-		return;
-	}
-	const FArenaINVVisual& V = GetDef().Visual;
-	UAnimSequence* Seq = nullptr;
-	switch (Action)
-	{
-	case EAction::Melee: Seq = PickSequence(V.Melee); break;
-	case EAction::Fire:  Seq = PickSequence(V.Fire.Num() ? V.Fire : V.Melee); break;
-	case EAction::Leap:  Seq = LoadSequence(V.Leap); break;
-	}
-	if (Seq)
-	{
-		PlaySequence(Seq, false);
-		OneShotEnd = GetWorld()->GetTimeSeconds() + FMath::Max(0.15f, Seq->GetPlayLength());
-	}
-}
-
-void AArenaINV_Monster::PlayMonsterSound(const TArray<const TCHAR*>& Sounds, ArenaSounds::ESlot Slot, float Times, float Radius) const
-{
-	if (Sounds.Num() > 0)
-	{
-		PlayMonsterSound(Sounds[FMath::RandRange(0, Sounds.Num() - 1)], Slot, Times, Radius);
-	}
-}
-
-void AArenaINV_Monster::PlayMonsterSound(const TCHAR* Sound, ArenaSounds::ESlot Slot, float Times, float Radius) const
-{
-	if (USoundBase* S = Sound ? ArenaArt::LoadOneShotSound(Sound) : nullptr)
-	{
-		const FArenaINVSounds& Its = GetDef().Sounds;
-		// (nothing ends the last cry)
-		ArenaSounds::Play(GetWorld(), S, GetActorLocation(), Its.Volume * Times, Radius > 0.f ? Radius : Its.Radius, 1.f, false,
-			{ this, Slot, Slot == ArenaSounds::ESlot::Pain && IsDead() });
-	}
-}
-
-void AArenaINV_Monster::TickAnimation(float DeltaSeconds)
-{
-	const FArenaINVMonsterDef& Def = GetDef();
-	const FArenaINVVisual& V = Def.Visual;
-	const float Now = GetWorld()->GetTimeSeconds();
-
-	// Hit reactions (AArenaCharacter counts hits) and their sounds
-	if (AnimEvents.HitCount != SeenHitCount)
-	{
-		SeenHitCount = AnimEvents.HitCount;
-		if (Now >= OneShotEnd && V.Hit.Num() > 0)
-		{
-			if (UAnimSequence* Seq = PickSequence(V.Hit))
-			{
-				PlaySequence(Seq, false);
-				OneShotEnd = Now + FMath::Clamp(Seq->GetPlayLength(), 0.12f, 0.5f);
-			}
-		}
-		if (Now - LastHitSoundTime > 0.6f)
-		{
-			LastHitSoundTime = Now;
-			PlayMonsterSound(Def.Sounds.Hit, ArenaSounds::ESlot::Pain, 2.f, 400.f); // (Monster.PlayTakeHit)
-		}
-	}
-	if (Now < OneShotEnd)
-	{
-		return;
-	}
-
-	// Movement: flight loop, else idle / walk / run by ground speed with the play rate following the speed
-	const float Speed = GetVelocity().Size2D();
-	const UCharacterMovementComponent* Move = GetCharacterMovement();
-	if (Def.bFlying || (Move->IsFalling() && V.Fly))
-	{
-		PlaySequence(LoadSequence(V.Fly ? V.Fly : V.Idle), true, 1.f);
-	}
-	else if (Move->IsFalling() && V.Leap && GetVelocity().Z > 200.f)
-	{
-		PlaySequence(LoadSequence(V.Leap), true, 1.f);
-	}
-	else if (Speed < 40.f || (!V.Walk && !V.Run))
-	{
-		PlaySequence(LoadSequence(V.Idle), true, 1.f);
-	}
-	else if (Speed < Def.Speed * 0.45f && V.Walk)
-	{
-		PlaySequence(LoadSequence(V.Walk), true, FMath::Clamp(Speed / FMath::Max(1.f, V.WalkAnimSpeed), 0.5f, 2.f));
-	}
-	else
-	{
-		PlaySequence(LoadSequence(V.Run ? V.Run : V.Walk), true, FMath::Clamp(Speed / FMath::Max(1.f, V.RunAnimSpeed), 0.5f, 2.f));
-	}
-}
-
-bool AArenaINV_Monster::HandleDeathBody(bool bGib, const FVector& Velocity)
-{
-	const FArenaINVMonsterDef& Def = GetDef();
-	bDeathHandled = true;
-	PlayMonsterSound(Def.Sounds.Death, ArenaSounds::ESlot::Pain, 2.5f, 500.f); // (PlayDyingSound)
-	if (!bUsingImportedMesh)
-	{
-		return false; // procedural stand-in: break apart like any procedural body
-	}
-	UCharacterMovementComponent* Move = GetCharacterMovement();
-	if (bGib)
-	{
-		// UT2004 monsters gib with the organic gib set; small ones throw small pieces.
-		const float SizeScale = FMath::Clamp(Def.CapsuleHalfHeight / 88.f, 0.4f, 1.6f);
-		if (ArenaRagdoll::SpawnGibs(GetWorld(), GetActorLocation(), Velocity, ArenaRagdoll::EGibKind::Organic, SizeScale))
-		{
-			Move->DisableMovement();
-			Move->StopMovementImmediately();
-			GetMesh()->SetVisibility(false);
-			return true;
-		}
-	}
-	// Vertex meshes have no bones to ragdoll: the death sequence plays and holds its last frame (as in UT2004),
-	// flyers drop to the floor.
-	PlaySequence(PickSequence(Def.Visual.Death), false);
-	OneShotEnd = TNumericLimits<float>::Max();
-	Move->bRunPhysicsWithNoController = true;
-	Move->Velocity.X *= 0.3f;
-	Move->Velocity.Y *= 0.3f;
-	Move->SetMovementMode(MOVE_Falling);
-	GetMesh()->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPose;
 	return true;
 }
 
@@ -680,18 +1218,20 @@ void AArenaINV_Monster::BuildMonsterBody()
 		return;
 	}
 	const FArenaINVMonsterDef& Def = GetDef();
-	// The stand-in shapes were drawn for these heights per behaviour; fit them to the capsule.
+	// The stand-in shapes were drawn for these heights; fit them to the capsule.
 	{
 		float RefHalfHeight = 60.f;
-		switch (Def.Behavior)
+		switch (Def.Kind)
 		{
-		case EArenaINVBehavior::Swarmer:    RefHalfHeight = 42.f; break;
-		case EArenaINVBehavior::Leaper:     RefHalfHeight = 60.f; break;
-		case EArenaINVBehavior::Spitter:    RefHalfHeight = 70.f; break;
-		case EArenaINVBehavior::Brute:      RefHalfHeight = 115.f; break;
-		case EArenaINVBehavior::Flyer:
-		case EArenaINVBehavior::FlyerMelee: RefHalfHeight = 34.f; break;
-		case EArenaINVBehavior::Boss:       RefHalfHeight = 170.f; break;
+		case EArenaINVKind::Pupae:    RefHalfHeight = 42.f; break;
+		case EArenaINVKind::Skaarj:   RefHalfHeight = 60.f; break;
+		case EArenaINVKind::Krall:    RefHalfHeight = 70.f; break;
+		case EArenaINVKind::Brute:
+		case EArenaINVKind::Behemoth: RefHalfHeight = 115.f; break;
+		case EArenaINVKind::Razorfly:
+		case EArenaINVKind::Manta:
+		case EArenaINVKind::Gasbag:   RefHalfHeight = 34.f; break;
+		case EArenaINVKind::WarLord:  RefHalfHeight = 170.f; break;
 		}
 		BodyRoot->SetRelativeScale3D(FVector(Def.CapsuleHalfHeight / RefHalfHeight));
 	}
@@ -715,9 +1255,9 @@ void AArenaINV_Monster::BuildMonsterBody()
 		AnimKind.Add(Kind);
 	};
 
-	switch (Def.Behavior)
+	switch (Def.Kind)
 	{
-	case EArenaINVBehavior::Swarmer:
+	case EArenaINVKind::Pupae:
 	{
 		// Low, many-legged scuttler with an oversized split jaw.
 		AddPart(Sphere, FVector(-6, 0, 40), FVector(95, 56, 42), 0);                             // body
@@ -739,7 +1279,7 @@ void AArenaINV_Monster::BuildMonsterBody()
 		AddPart(Cone, FVector(-60, 0, 52), FVector(14, 14, 30), 2, FRotator(80, 0, 0));          // glowing tail barb
 		break;
 	}
-	case EArenaINVBehavior::Leaper:
+	case EArenaINVKind::Skaarj:
 	{
 		// Lean, forward-tilted leaper with long spring legs and a crest of fins.
 		AddPart(Cube, FVector(4, 0, 74), FVector(86, 40, 34), 0, FRotator(18, 0, 0));            // torso
@@ -766,7 +1306,7 @@ void AArenaINV_Monster::BuildMonsterBody()
 		AddPart(Cone, FVector(-62, 0, 70), FVector(14, 14, 60), 1, FRotator(100, 0, 0));        // tail
 		break;
 	}
-	case EArenaINVBehavior::Spitter:
+	case EArenaINVKind::Krall:
 	{
 		// Bloated sac on stubby legs with glowing pustules and a forward spout.
 		UStaticMeshComponent* Sac = AddPart(Sphere, FVector(0, 0, 76), FVector(110, 100, 92), 0);
@@ -787,7 +1327,8 @@ void AArenaINV_Monster::BuildMonsterBody()
 		}
 		break;
 	}
-	case EArenaINVBehavior::Brute:
+	case EArenaINVKind::Brute:
+	case EArenaINVKind::Behemoth:
 	{
 		// Hulking slab of cooled slag with glowing seams and knuckle-dragging fists.
 		AddPart(Cube, FVector(0, 0, 150), FVector(80, 120, 90), 0, FRotator(10, 0, 0));          // chest
@@ -812,8 +1353,9 @@ void AArenaINV_Monster::BuildMonsterBody()
 		AddPart(Cone, FVector(-30, 40, 222), FVector(24, 24, 40), 2, FRotator(-20, 0, 0));
 		break;
 	}
-	case EArenaINVBehavior::Flyer:
-	case EArenaINVBehavior::FlyerMelee:
+	case EArenaINVKind::Razorfly:
+	case EArenaINVKind::Manta:
+	case EArenaINVKind::Gasbag:
 	{
 		// Hovering disc drone: central eye, three spinning rotor pods and a hanging stinger.
 		AddPart(Cyl, FVector(0, 0, 36), FVector(84, 84, 16), 0);                                 // disc
@@ -831,7 +1373,7 @@ void AArenaINV_Monster::BuildMonsterBody()
 		AddPart(Cone, FVector(10, 0, 12), FVector(14, 14, 34), 2, FRotator(155, 0, 0));          // stinger
 		break;
 	}
-	case EArenaINVBehavior::Boss:
+	case EArenaINVKind::WarLord:
 	default:
 	{
 		// Towering obsidian titan: pillar legs, furnace maw in the chest, horn crown and arm cannons.
@@ -877,46 +1419,68 @@ void AArenaINV_Monster::ApplyMonsterMaterials()
 	}
 }
 
-void AArenaINV_Monster::SetChargeGlow(float Alpha)
-{
-	Alpha = FMath::Clamp(Alpha, 0.f, 1.f);
-	if (FMath::IsNearlyEqual(Alpha, ChargeGlow, 0.02f))
-	{
-		return;
-	}
-	ChargeGlow = Alpha;
-	if (MonsterMats.IsValidIndex(2) && MonsterMats[2])
-	{
-		const FLinearColor G = GetDef().GlowColor;
-		MonsterMats[2]->SetVectorParameterValue(TEXT("Emissive"), G * (8.f + 40.f * Alpha));
-	}
-}
-
 void AArenaINV_Monster::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
-
 	if (IsDead())
 	{
 		return;
 	}
-
-	// Flyers: knockback (LaunchCharacter) switches to falling; keep hovering.
-	UCharacterMovementComponent* Move = GetCharacterMovement();
-	if (IsFlyer() && Move->MovementMode != MOVE_Flying)
+	const FArenaINVMonsterDef& Def = GetDef();
+	UCharacterMovementComponent* const Move = GetCharacterMovement();
+	// Falling: who can fly does when the ground ends, unless he has been thrown off it
+	if (Def.bCanFly && Move->IsFalling() && (Def.bFlying || (bWalked && !bLetsFall && GetVelocity().Z < 1.0)))
 	{
 		Move->SetMovementMode(MOVE_Flying);
 	}
-
-	if (bUsingImportedMesh)
+	bWalked = Move->IsMovingOnGround();
+	if (Shape && !FMath::IsNearlyEqual(Shape->GetRelativeLocation().Z, Rise, 0.05))
 	{
-		TickAnimation(DeltaSeconds);
+		Shape->SetRelativeLocation(FVector(0.0, 0.0, Rise));
+	}
+	if (!bUsingImportedMesh)
+	{
+		TickStandIn(DeltaSeconds);
 		return;
+	}
+	// (whatever happens to its animation: it doesn't wait for the end of one that doesn't go on)
+	const double Now = GetWorld()->GetTimeSeconds();
+	IdleSince = bShotAnim && BodyAnim && !BodyAnim->IsPlaying(ArenaINVLocal::BaseChannel) ? IdleSince : Now;
+	if (Now > IdleSince + 0.5)
+	{
+		IdleSince = Now;
+		OnBodyAnimEnd(ArenaINVLocal::BaseChannel);
+	}
+}
+
+void AArenaINV_Monster::TickStandIn(float DeltaSeconds)
+{
+	const double Now = GetWorld()->GetTimeSeconds();
+	if (!StandInAction.IsNone())
+	{
+		const ArenaINVLocal::FDeed* const Deed = ArenaINVLocal::FindDeed(StandInAction, GetDef().Kind);
+		for (; StandInDeeds < 2 && Now >= StandInEnd - 0.6 + 0.3 * StandInDeeds; ++StandInDeeds)
+		{
+			const FName Does = !Deed ? NAME_None : StandInDeeds == 0 ? Deed->Does : Deed->AndThen;
+			if (!Does.IsNone())
+			{
+				Notify(Does);
+			}
+		}
+		if (Now >= StandInEnd)
+		{
+			StandInAction = NAME_None;
+			OnBodyAnimEnd(ArenaINVLocal::BaseChannel);
+		}
+	}
+	else if (bVictoryNext)
+	{
+		OnBodyAnimEnd(ArenaINVLocal::BaseChannel);
 	}
 
 	// Procedural stand-in animation: legs swing with speed, rotors spin, sacs pulse.
 	const float Speed = GetVelocity().Size2D();
-	const float SpeedAlpha = FMath::Clamp(Speed / FMath::Max(100.f, GetDef().Speed), 0.f, 1.f);
+	const float SpeedAlpha = FMath::Clamp(Speed / FMath::Max(100.f, GetGroundSpeed() * ArenaINV::UnitCm), 0.f, 1.f);
 	AnimTime += DeltaSeconds * (2.f + 10.f * SpeedAlpha);
 	for (int32 i = 0; i < AnimParts.Num(); ++i)
 	{
@@ -955,7 +1519,7 @@ void AArenaINV_Monster::Tick(float DeltaSeconds)
 	}
 
 	// Flyers bob gently.
-	if (IsFlyer())
+	if (IsInAir())
 	{
 		BodyRoot->SetRelativeLocation(FVector(0.f, 0.f, -GetDef().CapsuleHalfHeight + 6.f * FMath::Sin(GetWorld()->GetTimeSeconds() * 2.5f)));
 	}
@@ -965,19 +1529,20 @@ void AArenaINV_Monster::Tick(float DeltaSeconds)
 // Showcase (test hook)
 // ---------------------------------------------------------------------------------------------
 
-void AArenaINV_Monster::DebugPlayRole(int32 AnimationRole)
+void AArenaINV_Monster::DebugShow(int32 Step)
 {
-	const FArenaINVVisual& V = GetDef().Visual;
-	const float Now = GetWorld()->GetTimeSeconds();
-	switch (AnimationRole)
+	using K = EArenaINVKind;
+	struct FRole { K Kind; const TCHAR* Names[5]; };
+	static const FRole Roles[] = {
+		{ K::Pupae, { TEXT("Bite"), TEXT("Lunge"), TEXT("Crawl"), TEXT("Stab"), TEXT("TakeHit") } }, { K::Razorfly, { TEXT("Fly"), TEXT("Shoot1"), TEXT("Fly"), TEXT("Shoot1"), TEXT("TakeHit") } },
+		{ K::Manta, { TEXT("Sting"), TEXT("Fly"), TEXT("Whip"), TEXT("Fly"), TEXT("TakeHit") } }, { K::Krall, { TEXT("Strike1"), TEXT("Shoot1"), TEXT("Throw"), TEXT("Twirl"), TEXT("HitF") } },
+		{ K::Gasbag, { TEXT("TwoPunch"), TEXT("Belch"), TEXT("Pound"), TEXT("Float"), TEXT("TakeHit") } }, { K::Brute, { TEXT("Punch"), TEXT("StillFire"), TEXT("PistolWhip"), TEXT("StillLook"), TEXT("HitF") } },
+		{ K::Behemoth, { TEXT("Punch"), TEXT("WalkFire"), TEXT("PistolWhip"), TEXT("StillLook"), TEXT("HitF") } }, { K::Skaarj, { TEXT("Claw"), TEXT("Firing"), TEXT("Spin"), TEXT("HairFlip"), TEXT("HitF") } },
+		{ K::WarLord, { TEXT("Strike"), TEXT("Fire"), TEXT("FlyFire"), TEXT("Laugh"), TEXT("TakeHit") } } };
+	const FRole* const Its = Algo::FindBy(Roles, GetDef().Kind, &FRole::Kind);
+	if (Its && !IsDead())
 	{
-	case 0: PlaySequence(LoadSequence(GetDef().bFlying && V.Fly ? V.Fly : V.Idle), true); OneShotEnd = 0.f; break;
-	case 1: PlaySequence(LoadSequence(V.Walk ? V.Walk : (V.Fly ? V.Fly : V.Idle)), true); OneShotEnd = Now + 2.f; break;
-	case 2: PlaySequence(LoadSequence(V.Run ? V.Run : (V.Fly ? V.Fly : V.Idle)), true); OneShotEnd = Now + 2.f; break;
-	case 3: PlayAction(EAction::Melee); break;
-	case 4: PlayAction(EAction::Fire); break;
-	case 5: PlaySequence(PickSequence(V.Hit), false); OneShotEnd = Now + 0.5f; break;
-	default: PlaySequence(PickSequence(V.Death), false); OneShotEnd = TNumericLimits<float>::Max(); break;
+		Act(Its->Names[Step % UE_ARRAY_COUNT(Its->Names)]);
 	}
 }
 
@@ -1035,7 +1600,7 @@ void ArenaINV::TickDebugShowcase(UWorld* World)
 			AArenaINV_Monster* M = World->SpawnActorDeferred<AArenaINV_Monster>(AArenaINV_Monster::StaticClass(), TM, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
 			if (M)
 			{
-				M->InitMonster(EArenaINVMonsterType(i), 1.f, 1.f);
+				M->InitMonster(EArenaINVMonsterType(i));
 				M->FinishSpawning(TM);
 				Shown.Add(M);
 				UE_LOG(LogOpenUT2k4, Log, TEXT("INVShowcase: %s (%s) at %s, capsule %.0f x %.0f, art %d"), Def.Name, Def.Visual.Mesh ? Def.Visual.Mesh : TEXT("-"),
@@ -1086,23 +1651,20 @@ void ArenaINV::TickDebugShowcase(UWorld* World)
 	{
 		LastRoleStep = RoleStep;
 		const bool bDeaths = K >= Num + 2;
-		static const int32 Roles[] = { 0, 3, 1, 4, 2, 5 };
 		for (int32 i = 0; i < Num; ++i)
 		{
-			if (AArenaINV_Monster* M = Shown[i].Get())
+			if (AArenaINV_Monster* M = Shown[i].Get(); M && !M->IsDead())
 			{
 				if (bDeaths)
 				{
-					static TSet<const AArenaINV_Monster*> Dead;
-					if (!Dead.Contains(M))
-					{
-						Dead.Add(M);
-						M->DebugPlayRole(6);
-					}
+					FArenaHitInfo Info;
+					Info.WeaponName = TEXT("Showcase");
+					Info.DamageType = TEXT("XWeapons.DamTypeShockBeam");
+					ArenaDamage::ApplyDamage(M, 9999.f / 12.f, nullptr, nullptr, Info);
 				}
 				else
 				{
-					M->DebugPlayRole(Roles[(RoleStep + i) % UE_ARRAY_COUNT(Roles)]);
+					M->DebugShow(RoleStep + i);
 				}
 			}
 		}

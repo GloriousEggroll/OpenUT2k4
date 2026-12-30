@@ -21,4 +21,6 @@ void AArenaAS_Info::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLif
 	DOREPLIFETIME(AArenaAS_Info, FirstTime);
 	DOREPLIFETIME(AArenaAS_Info, FirstStages);
 	DOREPLIFETIME(AArenaAS_Info, bOvertimePair);
+	DOREPLIFETIME(AArenaAS_Info, RoundWinner);
+	DOREPLIFETIME(AArenaAS_Info, RoundOverTime);
 }

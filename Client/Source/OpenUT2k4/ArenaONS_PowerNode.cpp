@@ -1,4 +1,5 @@
 #include "ArenaONS_PowerNode.h"
+#include "ArenaSPData.h"
 #include "OpenUT2k4.h"
 #include "ArenaRules_ONS.h"
 #include "ArenaONS_Vehicle.h"
@@ -38,9 +39,6 @@
 
 namespace ArenaONSNode
 {
-	constexpr float NodeHealth = 1000.f;
-	constexpr float CoreHealth = 2500.f;
-	constexpr float BuildTime = 10.f;
 	/** Of ONSPowerNodeEnergySphere above the node's Location, in UE2 units. */
 	constexpr double SphereHeight = 370.0;
 	/** So long the energy gathers before the sphere is there, and so long what is left of a node or core stays as it is (s). */
@@ -118,7 +116,13 @@ void AArenaONS_PowerNode::InitNode(UArenaRules_ONS* InRules, int32 InIndex, bool
 	NodeIndex = InIndex;
 	bIsCore = bInCore;
 	NodeName = InName;
-	MaxHealth = bIsCore ? CoreHealth : NodeHealth;
+	const auto Of = [this](float Own, const TCHAR* Property, float Fallback)
+	{
+		const float Its = Own > 0.f ? Own : FCString::Atof(*ArenaSP::GetStockValue(ClassOf(bIsCore), Property));
+		return Its > 0.f ? Its : Fallback;
+	};
+	MaxHealth = Of(OwnCapacity, TEXT("DamageCapacity"), bIsCore ? 4500.f : 2000.f);
+	BuildSeconds = Of(OwnSeconds, TEXT("ConstructionTime"), 30.f);
 	if (bIsCore)
 	{
 		Solid->SetCapsuleSize(190.f, 320.f);
@@ -188,6 +192,17 @@ void AArenaONS_PowerNode::SetNetworkFlags(bool bAttackableByRed, bool bAttackabl
 	}
 }
 
+bool AArenaONS_PowerNode::SetSevered(bool bNow)
+{
+	const bool bNew = bNow && !bSevered;
+	if (bNew && GetWorld())
+	{
+		NextWorkTime = GetWorld()->GetTimeSeconds() + 1.f;
+	}
+	bSevered = bNow;
+	return bNew;
+}
+
 // ---------------------------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------------------------
@@ -196,12 +211,11 @@ void AArenaONS_PowerNode::ResetNode(int32 InCoreTeam)
 {
 	Builder.Reset();
 	LastAttacker.Reset();
-	BuildRateBonus = 0.f;
+	Shares.Reset();
 	TGuardValue<bool> Guard(bResetting, true);
 	if (bIsCore)
 	{
 		Health = MaxHealth;
-		BuildProgress = 1.f;
 		const bool bAgain = Stage == EArenaONS_Stage::Active && HasActorBegunPlay();
 		SetState(EArenaONS_NodeState::Active, InCoreTeam);
 		if (bAgain)
@@ -212,7 +226,6 @@ void AArenaONS_PowerNode::ResetNode(int32 InCoreTeam)
 	else
 	{
 		Health = 0.f;
-		BuildProgress = 0.f;
 		SetState(EArenaONS_NodeState::Neutral, ArenaTeam::None);
 	}
 }
@@ -248,7 +261,7 @@ bool AArenaONS_PowerNode::PlayStageSound(const TCHAR* Property, float Volume, bo
 	USoundBase* Sound = Path.IsEmpty() ? nullptr : ArenaRuntimeContent::LoadSoundByObjectPath(Path);
 	if (Sound)
 	{
-		ArenaSounds::Play(GetWorld(), Sound, GetPlace(), Volume, ArenaSounds::DefaultRadius, 1.f, bCentred);
+		ArenaSounds::Play(GetWorld(), Sound, GetPlace(), Volume, ArenaSounds::DefaultRadius, 1.f, bCentred, ArenaSounds::FVoice(this, ArenaSounds::ESlot::Misc));
 	}
 	return Sound != nullptr;
 }
@@ -352,6 +365,15 @@ void AArenaONS_PowerNode::TickStage()
 		SetStage(Stage == EArenaONS_Stage::Starts ? EArenaONS_Stage::Building : EArenaONS_Stage::Neutral);
 		UpdateCollision();
 		UpdateLook();
+		if (Stage == EArenaONS_Stage::Building)
+		{
+			// (PowerCoreConstructing: from now on second by second)
+			NextWorkTime = Now + 1.f;
+			if (const UArenaRules_ONS* const R = Rules.Get())
+			{
+				R->Tell(23 + Team);
+			}
+		}
 	}
 	if (MapHeal.IsValid() && Now - LastHealTime > 0.5f)
 	{
@@ -405,8 +427,6 @@ void AArenaONS_PowerNode::SetNetState(EArenaONS_NodeState NewState, int32 NewTea
 		MaxHealth = NewMaxHealth;
 	}
 	Health = FMath::Clamp(NewHealth, 0.f, MaxHealth);
-	BuildProgress = NewState == EArenaONS_NodeState::Active ? 1.f
-		: (NewState == EArenaONS_NodeState::Constructing ? FMath::Clamp(Health / FMath::Max(1.f, MaxHealth), 0.f, 1.f) : 0.f);
 	if (bDamaged && World)
 	{
 		LastDamageTime = World->GetTimeSeconds();
@@ -448,8 +468,8 @@ bool AArenaONS_PowerNode::StartConstruction(int32 InTeam, AController* By)
 		return false;
 	}
 	Builder = By;
-	BuildProgress = 0.f;
-	Health = MaxHealth * 0.1f;
+	Health = 0.f;
+	Shares.Reset();
 	SetState(EArenaONS_NodeState::Constructing, InTeam);
 	if (UArenaRules_ONS* R = Rules.Get())
 	{
@@ -464,117 +484,142 @@ void AArenaONS_PowerNode::ForceOwner(int32 InTeam)
 	{
 		return;
 	}
-	BuildProgress = 1.f;
 	Health = MaxHealth;
 	SetState(EArenaONS_NodeState::Active, InTeam);
 }
 
-void AArenaONS_PowerNode::ReceiveLink(float Amount, AController* By)
+bool AArenaONS_PowerNode::Mend(int32 Amount, AController* Healer)
 {
-	if (!HasAuthority() || Amount <= 0.f)
+	const UWorld* const World = GetWorld();
+	if (!HasAuthority() || bNetDriven || !World || Health <= 0.f || Amount <= 0 || !Healer || !CanMend(ArenaONS::TeamOfController(Healer)))
 	{
-		return;
+		return false;
 	}
-	const UWorld* World = GetWorld();
-	const bool bThere = Stage == EArenaONS_Stage::Active || Stage == EArenaONS_Stage::Building;
-	if (World && bThere && Health < MaxHealth)
+	const float Now = World->GetTimeSeconds();
+	if (Health >= MaxHealth)
 	{
-		// (ONSPowerCore.HealDamage)
-		LastHealTime = World->GetTimeSeconds();
-		if (!MapHeal.IsValid() && GetNetMode() != NM_DedicatedServer)
+		if (Now - LastHealTime < 0.5f)
 		{
-			MapHeal = ArenaUE2Effects::SpawnEmitter(GetWorld(), TEXT("Onslaught.ONSNodeHealEffect"), GetPlace() + FVector(0.0, 0.0, 363.0 * ArenaUE2World::Scale), MapTurn, 0.f);
-			FArenaUE2ActorDesc Class, Effect;
-			if (MapHeal.IsValid() && ArenaUE2Effects::GetAnyClassDesc(ClassOf(bIsCore), Class) && ArenaUE2Effects::GetAnyClassDesc(TEXT("Onslaught.ONSNodeHealEffect"), Effect))
-			{
-				AArenaAmbientSound::Play(HealHum, *MapHeal->GetRootComponent(), { Class.Props.Str(TEXT("HealingSound")), float(Effect.Props.Num(TEXT("SoundRadius"), 64.0)),
-					uint8(Effect.Props.Num(TEXT("SoundVolume"), 128.0)), 64 });
-			}
+			PlayStageSound(TEXT("HealedSound"), 5.f);
+		}
+		return false;
+	}
+	const float Added = FMath::Min(float(Amount), MaxHealth - Health);
+	Health += Added;
+	LastHealTime = Now;
+	if (!MapHeal.IsValid() && GetNetMode() != NM_DedicatedServer)
+	{
+		MapHeal = ArenaUE2Effects::SpawnEmitter(GetWorld(), TEXT("Onslaught.ONSNodeHealEffect"), GetPlace() + FVector(0.0, 0.0, 363.0 * ArenaUE2World::Scale), MapTurn, 0.f);
+		FArenaUE2ActorDesc Class, Effect;
+		if (MapHeal.IsValid() && ArenaUE2Effects::GetAnyClassDesc(ClassOf(bIsCore), Class) && ArenaUE2Effects::GetAnyClassDesc(TEXT("Onslaught.ONSNodeHealEffect"), Effect))
+		{
+			AArenaAmbientSound::Play(HealHum, *MapHeal->GetRootComponent(), { Class.Props.Str(TEXT("HealingSound")), float(Effect.Props.Num(TEXT("SoundRadius"), 64.0)),
+				uint8(Effect.Props.Num(TEXT("SoundVolume"), 128.0)), 64 });
 		}
 	}
-	else if (World && bThere && World->GetTimeSeconds() - LastHealTime < 0.5f)
+	if (UArenaRules_ONS* const R = Rules.Get())
 	{
-		LastHealTime = -100.f; // (once)
-		PlayStageSound(TEXT("HealedSound"), 5.f);
+		R->NotifyHealed(Healer, Added / MaxHealth);
 	}
-	if (State == EArenaONS_NodeState::Constructing)
-	{
-		// Each beam tick keeps a construction speed bonus alive for a moment.
-		BuildRateBonus = FMath::Clamp(Amount * 0.2f, 0.5f, 2.f);
-		BuildRateBonusUntil = World ? World->GetTimeSeconds() + 0.25f : 0.f;
-	}
-	else if (State == EArenaONS_NodeState::Active && Health < MaxHealth)
-	{
-		Health = FMath::Min(MaxHealth, Health + Amount * 1.2f);
-	}
+	return true;
 }
 
 float AArenaONS_PowerNode::TakeDamage(float DamageAmount, FDamageEvent const& DamageEvent, AController* EventInstigator, AActor* DamageCauser)
 {
-	if (!HasAuthority() || bNetDriven || DamageAmount <= 0.f || State == EArenaONS_NodeState::Neutral)
+	// (ONSPowerCore.TakeDamage; what it loses by nobody's hand comes by Drain)
+	if (!HasAuthority() || bNetDriven || !EventInstigator || State == EArenaONS_NodeState::Neutral || Stage == EArenaONS_Stage::Destroyed)
 	{
 		return 0.f;
 	}
 	UWorld* World = GetWorld();
 	const AArenaGameState* GS = World ? World->GetGameState<AArenaGameState>() : nullptr;
-	if (GS && !GS->IsPlaying())
+	const FString Type = ArenaDamage::GetTypeDealt();
+	const float Damage = FMath::FloorToFloat(FMath::FloorToFloat(DamageAmount) * ArenaDamage::GetVehicleScale(Type));
+	if ((GS && !GS->IsPlaying()) || Damage <= 0.f)
 	{
 		return 0.f;
 	}
+	UArenaRules_ONS* const R = Rules.Get();
 	const int32 AttackerTeam = ArenaONS::TeamOfController(EventInstigator);
-
-	// Friendly Arc Linker beam: build / repair instead of damage.
-	if (AttackerTeam == Team && Cast<AWeap_ArcLinker>(DamageCauser))
+	if (AttackerTeam == Team)
 	{
-		ReceiveLink(DamageAmount, EventInstigator);
+		if (R && bIsCore && Type == TEXT("XWeapons.DamTypeLinkShaft"))
+		{
+			R->TellOne(30, EventInstigator); // (a core can't be healed)
+		}
 		return 0.f;
 	}
-	if (AttackerTeam == Team || !IsAttackableBy(AttackerTeam))
+	if (!IsAttackableBy(AttackerTeam))
 	{
+		if (R)
+		{
+			R->TellOne(5, EventInstigator);
+		}
 		if (IsShielded())
 		{
-			HitShield(DamageAmount, EventInstigator);
+			HitShield(Damage, EventInstigator);
 		}
 		return 0.f;
 	}
 
-	Health -= DamageAmount;
+	// (GameObjective.AddScorer)
+	TPair<TWeakObjectPtr<AController>, float>* Its = Shares.FindByPredicate([EventInstigator](const TPair<TWeakObjectPtr<AController>, float>& Share) { return Share.Key == EventInstigator; });
+	Its = Its ? Its : &Shares.Emplace_GetRef(EventInstigator, 0.f);
+	Its->Value += FMath::Min(Health, Damage) / MaxHealth;
+	Health -= Damage;
 	LastDamageTime = World ? World->GetTimeSeconds() : 0.f;
 	LastAttacker = EventInstigator;
+	if (R && bIsCore)
+	{
+		R->NotifyCoreDamaged(this, Damage, EventInstigator);
+	}
+	if (Health < 0.f)
+	{
+		BreakDown(EventInstigator);
+	}
+	else if (R && LastDamageTime > LastToldTime + 1.f)
+	{
+		LastToldTime = LastDamageTime;
+		R->TellAttacked(*this);
+	}
+	return Damage;
+}
 
+void AArenaONS_PowerNode::Drain(float Amount)
+{
+	Health -= FMath::FloorToFloat(Amount);
+	if (Health < 0.f)
+	{
+		BreakDown(nullptr);
+	}
+}
+
+void AArenaONS_PowerNode::BreakDown(AController* By)
+{
+	Health = 0.f;
+	UArenaRules_ONS* const R = Rules.Get();
 	if (bIsCore)
 	{
-		if (UArenaRules_ONS* R = Rules.Get())
+		SetStage(EArenaONS_Stage::Destroyed);
+		UpdateCollision();
+		UpdateLook();
+		if (R)
 		{
-			R->NotifyCoreDamaged(this, DamageAmount, EventInstigator);
+			R->NotifyCoreDestroyed(this, By);
 		}
 	}
-
-	if (Health <= 0.f)
+	else
 	{
-		Health = 0.f;
-		if (bIsCore)
+		// (ONSPowerCore.DisableObjective: one that has only been touched is no loss)
+		const int32 OldTeam = Team;
+		const bool bCounts = Stage != EArenaONS_Stage::Starts;
+		SetState(EArenaONS_NodeState::Neutral, ArenaTeam::None);
+		if (R)
 		{
-			SetStage(EArenaONS_Stage::Destroyed);
-			UpdateCollision();
-			UpdateLook();
-			if (UArenaRules_ONS* R = Rules.Get())
-			{
-				R->NotifyCoreDestroyed(this, EventInstigator);
-			}
-		}
-		else
-		{
-			const int32 OldTeam = Team;
-			BuildProgress = 0.f;
-			SetState(EArenaONS_NodeState::Neutral, ArenaTeam::None);
-			if (UArenaRules_ONS* R = Rules.Get())
-			{
-				R->NotifyNodeDestroyed(this, OldTeam, EventInstigator);
-			}
+			R->NotifyNodeDestroyed(this, OldTeam, By, bCounts);
 		}
 	}
-	return DamageAmount;
+	Shares.Reset();
 }
 
 void AArenaONS_PowerNode::TickTouch()
@@ -601,12 +646,20 @@ void AArenaONS_PowerNode::TickTouch()
 		const FVector P = C->GetActorLocation();
 		if (FVector::DistSquared2D(P, Loc) > R * R || P.Z < Loc.Z - 60.f || P.Z > Loc.Z + 320.f)
 		{
+			Refused.Remove(C);
 			continue;
 		}
 		const int32 T = C->GetTeam();
 		if (IsBuildableBy(T) && StartConstruction(T, C->GetController()))
 		{
+			Refused.Reset();
 			return;
+		}
+		bool bTold = false;
+		Refused.Add(C, &bTold);
+		if (UArenaRules_ONS* const Its = bTold ? nullptr : Rules.Get())
+		{
+			Its->TellOne(6, C->GetController());
 		}
 	}
 }
@@ -626,19 +679,25 @@ void AArenaONS_PowerNode::Tick(float DeltaSeconds)
 			TickTouch();
 		}
 		const AArenaGameState* GS = World ? World->GetGameState<AArenaGameState>() : nullptr;
-		if (State == EArenaONS_NodeState::Constructing && (!GS || GS->IsPlaying()))
+		if (State != EArenaONS_NodeState::Neutral && (bSevered || Stage == EArenaONS_Stage::Building) && (!GS || GS->IsPlaying()) && Now >= NextWorkTime)
 		{
-			const float Rate = 1.f + (Now < BuildRateBonusUntil ? BuildRateBonus : 0.f);
-			const float Delta = FMath::Min(DeltaSeconds * Rate / BuildTime, 1.f - BuildProgress);
-			BuildProgress += Delta;
-			Health = FMath::Min(MaxHealth, Health + MaxHealth * 0.9f * Delta);
-			if (BuildProgress >= 1.f - KINDA_SMALL_NUMBER)
+			NextWorkTime = Now + 1.f;
+			if (bSevered)
 			{
-				BuildProgress = 1.f;
-				SetState(EArenaONS_NodeState::Active, Team);
-				if (UArenaRules_ONS* R = Rules.Get())
+				Drain(30.f); // (SeveredDamagePerSecond)
+			}
+			else if (Now >= LastDamageTime + 1.f)
+			{
+				Health = FMath::FloorToFloat(Health + MaxHealth / BuildSeconds);
+				if (Health > MaxHealth)
 				{
-					R->NotifyNodeBuilt(this, Builder.Get());
+					Health = MaxHealth;
+					SetState(EArenaONS_NodeState::Active, Team);
+					Shares.Reset();
+					if (UArenaRules_ONS* R = Rules.Get())
+					{
+						R->NotifyNodeBuilt(this, Builder.Get());
+					}
 				}
 			}
 		}
@@ -660,7 +719,7 @@ void AArenaONS_PowerNode::Tick(float DeltaSeconds)
 		return;
 	}
 	const bool bActive = State == EArenaONS_NodeState::Active;
-	const float Progress = State == EArenaONS_NodeState::Neutral ? 0.f : (bActive ? 1.f : BuildProgress);
+	const float Progress = GetBuildProgress();
 	const float Spin = bActive ? 40.f : (State == EArenaONS_NodeState::Constructing ? 120.f : 12.f);
 	if (CrystalPart)
 	{
@@ -1291,9 +1350,9 @@ void AArenaONS_PowerNode::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& 
 	DOREPLIFETIME(AArenaONS_PowerNode, State);
 	DOREPLIFETIME(AArenaONS_PowerNode, Health);
 	DOREPLIFETIME(AArenaONS_PowerNode, MaxHealth);
-	DOREPLIFETIME(AArenaONS_PowerNode, BuildProgress);
 	DOREPLIFETIME(AArenaONS_PowerNode, AttackableMask);
 	DOREPLIFETIME(AArenaONS_PowerNode, BuildableMask);
+	DOREPLIFETIME(AArenaONS_PowerNode, bSevered);
 	DOREPLIFETIME(AArenaONS_PowerNode, bIsCore);
 	DOREPLIFETIME(AArenaONS_PowerNode, bMapPlace);
 	DOREPLIFETIME(AArenaONS_PowerNode, MapPlace);

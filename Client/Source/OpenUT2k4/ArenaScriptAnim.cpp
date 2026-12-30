@@ -94,8 +94,10 @@ bool FArenaScriptAnim::Show(USkeletalMeshComponent& Mesh, const FUSObject& Actor
 		for (const TPair<FName, FQuat>& Turn : *Turns)
 		{
 			// (scripts call many bones by an alias)
-			const USkeletalMeshSocket* Alias = Mesh.GetBoneIndex(Turn.Key) == INDEX_NONE ? Mesh.GetSocketByName(Turn.Key) : nullptr;
-			Player->Turns.Emplace(Alias ? Alias->BoneName : Turn.Key, Turn.Value);
+			if (const FName Bone = Mesh.GetSocketBoneName(ArenaRuntimeSkeletal::FindBone(Mesh, Turn.Key)); !Bone.IsNone())
+			{
+				Player->Turns.Emplace(Bone, Turn.Value);
+			}
 		}
 	}
 	const bool bEnds = End > 0.0 && Now >= End;

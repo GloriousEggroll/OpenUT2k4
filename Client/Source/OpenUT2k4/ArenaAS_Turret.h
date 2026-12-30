@@ -3,6 +3,8 @@
 #include "CoreMinimal.h"
 #include "GameFramework/Pawn.h"
 #include "AIController.h"
+#include "ArenaArtVehicles.h"
+#include "ArenaLinkFire.h"
 #include "ArenaScriptEffects.h"
 #include "ArenaTypes.h"
 #include "ArenaAS_Turret.generated.h"
@@ -44,6 +46,8 @@ struct FArenaASTurretDesc
 	FString ClassPath;
 	int32 Team = 1;
 	float Health = 500.f;
+	/** How much of what link beams give it mends it (ASVehicleFactory.VehicleLinkHealMult); 0: nothing does. */
+	float LinkHeal = 0.35f;
 	/** Fires at enemies by itself while nobody mans it (sentinels, bAutoTurret turrets). */
 	bool bAuto = false;
 	/** Players and bots can man it (UE2 bNonHumanControl false). */
@@ -63,6 +67,15 @@ struct FArenaASTurretDesc
 	/** Sentinels (UE2 ASVehicle_Sentinel): closed until an enemy shows up, then Open / IdleOpen / Fire, Close again
 	 *  a while after the last one (the gun, base and swivel meshes' own animations), with OpenCloseSound. */
 	bool bDeploys = false;
+	/** One that keeps the enemy out of where a team appears: always open, turned to whom it sees at once, and its shots do ten times as much (ASVehicle_Sentinel.bSpawnCampProtection). */
+	bool bKeepsOut = false;
+	/** Nobody can hurt it before somebody has sat in it (Vehicle.bSpawnProtected). */
+	bool bProtected = false;
+	/** Who destroys it while somebody is at it gets 5 points (bHighScoreKill, bKeyVehicle). */
+	bool bScores = false;
+	/** Only its team gets in (bTeamLocked), until somebody has got in (bEnterringUnlocks). */
+	bool bLocked = false;
+	bool bUnlocks = false;
 	FString OpenCloseSound;
 	FString SwivelMesh;
 	bool bSwivelSkeletal = false;
@@ -72,6 +85,9 @@ struct FArenaASTurretDesc
 	bool bHitscan = false;
 	float Damage = 20.f;
 	float DamageRadius = 0.f;
+	/** (FArenaProjectileParams) */
+	float BlastShare = 0.f;
+	float OnVehicles = 1.f;
 	float Momentum = 0.f;
 	float ProjSpeed = 8000.f;
 	/** Up to which it speeds up, by how much a second (cm). */
@@ -119,6 +135,8 @@ struct FArenaASTurretDesc
 		/** The class that shows the beam. Empty: it has none. */
 		FString Beam;
 		FString DamageType;
+		/** What its shots sound like while other beams feed it (FM_LinkTurret_Fire.LinkedFireSound). */
+		FString LinkedShot;
 		float Damage = 0.f;
 		float VehicleDamage = 1.f;
 		float Momentum = 0.f;
@@ -128,9 +146,9 @@ struct FArenaASTurretDesc
 		int32 Power = 0;
 		int32 Cost = 0;
 		float Step = 0.2f;
-		/** What one hears when it begins, and while it lasts with that SoundVolume (0: the turret's own). */
+		/** What one hears when it begins, and while it lasts with that SoundVolume (0: the turret's own); one for each number of links. */
 		FString FireSound;
-		FString Hum;
+		TArray<FString> Hums;
 		uint8 HumVolume = 0;
 	};
 	FHeld Held;
@@ -190,8 +208,17 @@ public:
 	bool IsDestroyedTurret() const { return bWrecked; }
 	float GetHealth() const { return Health; }
 	float GetHealthFraction() const { return Desc.Health > 0.f ? FMath::Clamp(Health / Desc.Health, 0.f, 1.f) : 0.f; }
+	/** A link beam of that team mends it; Mend: by so much, false: there is nothing to mend (Vehicle.TeamLink, HealDamage). */
+	bool CanMend(int32 ByTeam) const { return Desc.LinkHeal > 0.f && !bWrecked && Health > 0.f && ByTeam >= 0 && Team == ByTeam; }
+	bool Mend(int32 Amount, AController* Healer);
+	/** It is a link turret with somebody at it: beams can feed it. What its own has hold of. */
+	bool HasLinkGun() const { return !Desc.Held.Beam.IsEmpty() && !bWrecked && (Desc.bAuto || IsManned()); }
+	APawn* GetLinkedPawn() const { return bHolding ? Link.GetLinked() : nullptr; }
 	/** Turned off (UE2 factories disabled by the map's scripts / a passed stage). */
 	void SetActiveTurret(bool bInActive) { bActiveTurret = bInActive; }
+	/** For the gunner's HUD: how long the trigger is held, how long until it can fire again, and what is left for its shields. */
+	struct FStatus { float Held = 0.f, Wait = 0.f, Energy = 0.f; int32 Power = 0; };
+	FStatus GetStatus() const;
 	/** Which way it points: the Rotation of UT2004's turret (its Location is this actor's). */
 	const FRotator& GetAim() const { return AimRotation; }
 	/** Where to aim at to hit it: the middle of the largest of the parts that shots meet. */
@@ -206,10 +233,16 @@ public:
 	// ---- manning ----
 	bool CanBeEnteredBy(const AArenaCharacter* Char) const;
 	bool IsManned() const { return Gunner.IsValid(); }
+	/** Only its team gets in. */
+	bool IsLocked() const { return bTeamLocked; }
+	/** Where its gunner sits, if he is to be seen. */
+	TOptional<FVector> GetRiderPlace() const { return Rider.GetSeat(); }
 	AArenaCharacter* GetGunner() const { return Gunner.Get(); }
 	bool EnterTurret(AArenaCharacter* Char);
 	/** The gunner gets out (bForced: the turret was destroyed / reset). */
 	AArenaCharacter* LeaveTurret(bool bForced);
+	/** The match or the round is over: it stands still, with who sits at it. */
+	virtual void TurnOff() override;
 
 	/** Round reset: full health, empty, back in place. */
 	void ResetTurret();
@@ -262,6 +295,7 @@ protected:
 	int32 Team = 1;
 	float Health = 500.f;
 	bool bWrecked = false;
+	bool bTurnedOff = false;
 	bool bActiveTurret = true;
 	FRotator AimRotation = FRotator::ZeroRotator;
 	FRotator RestRotation = FRotator::ZeroRotator;
@@ -274,7 +308,11 @@ protected:
 	float LastEnergyUse = -100.f;
 	/** (ASVehicle.TakeDamage: one hit of an attacker at a time) */
 	float LastDamageTime = -1.f;
+	bool bWasManned = false;
+	bool bTeamLocked = false;
 	TWeakObjectPtr<AController> LastDamager;
+	/** UT2004's kind of the damage that it took last. */
+	FString LastDamageType;
 	/** Where it looks with nobody in sight, and until when; a sentinel gets level before it closes. */
 	FRotator ScanRotation = FRotator::ZeroRotator;
 	float NextScanTime = 0.f;
@@ -283,22 +321,27 @@ protected:
 	bool bOrdered = false, bOrderedFire = false, bOrderedAlt = false;
 	/** The other mode of fire is on; its trigger has been let go since it was last (WeaponFire.bWaitForRelease). */
 	bool bHolding = false, bAltReleased = true;
+	/** So many others feed its beam. */
+	int32 HeldLinks = 0;
 	float NextHeldTime = 0.f;
 	/** What is left for the shield (Ammo_BallTurret). */
 	int32 HeldPower = 0;
 	TWeakObjectPtr<class AArenaLinkBeam> HeldBeam;
-	/** Where the beam ends, and whether that is something, and something that can be hurt. */
-	FVector HeldEnd = FVector::ZeroVector;
-	bool bHeldHit = false, bHeldHurts = false;
+	/** What the beam does. */
+	FArenaLinkFire Link;
 	FVector OrderedAim = FVector::ZeroVector;
 	float NextTargetTime = 0.f;
 	TWeakObjectPtr<AActor> Target;
 	FVector TargetAim = FVector::ZeroVector;
 	TWeakObjectPtr<AArenaCharacter> Gunner;
 	TMap<TWeakObjectPtr<AActor>, bool> GunnerHidden;
+	/** Where he was when he got in. */
+	FVector GunnerCame = FVector::ZeroVector;
 	float EnterTime = 0.f;
 	FTransform HomeTransform;
 	TWeakObjectPtr<class AArenaAS_Objective> LinkedObjective;
+
+	void ShowRider();
 
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UCapsuleComponent> Solid;
 	UPROPERTY() TObjectPtr<UStaticMeshComponent> BaseComp;
@@ -306,6 +349,10 @@ protected:
 	UPROPERTY() TObjectPtr<UStaticMeshComponent> SwivelStatic;
 	UPROPERTY() TObjectPtr<USkeletalMeshComponent> SwivelSkel;
 	UPROPERTY() TObjectPtr<USceneComponent> GunRoot;
+	/** Who mans it, if he is to be seen. */
+	UPROPERTY() FArenaRider Rider;
+	/** What he sits on: it points where the turret does, also when UT2004's scripts draw that. */
+	UPROPERTY() TObjectPtr<USceneComponent> RiderRoot;
 	UPROPERTY() TObjectPtr<USkeletalMeshComponent> GunComp;
 	UPROPERTY() TObjectPtr<UStaticMeshComponent> StandIn;
 	UPROPERTY() TObjectPtr<USoundBase> FireSoundAsset;

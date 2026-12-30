@@ -32,6 +32,7 @@ public:
 	// identity / defaults
 	virtual bool IsTeamGame() const override { return true; }
 	virtual float GetKillAdrenaline() const override { return 2.f; }
+	virtual bool HasAdrenaline() const override { return false; }
 	virtual float GetSpawnProtectionTime() const override { return 3.f; }
 	virtual int32 GetDefaultGoalScore() const override { return 1; }
 	virtual int32 GetDefaultNumBots() const override { return 7; }
@@ -90,8 +91,12 @@ public:
 	virtual bool GetVehicleSiegeTarget(int32 Team, const FVector& Eye, float Range, AActor*& OutTarget, FVector& OutPoint) override;
 	virtual void OnPawnSpawned(AArenaCharacter* Character) override;
 
+	virtual void ShowEnd(AArenaPlayerController& Player, int32 WinTeam, const APlayerState* WinPlayer) const override;
+
 	// Team attacking this round (UT2004 Trigger_ASTeam asks it too).
 	int32 GetAttackingTeam() const;
+	/** Attack over (completed / time out). */
+	void FinishAttack(bool bSuccess);
 
 protected:
 	/** One objective as read from a map, before spawning. */
@@ -155,11 +160,32 @@ protected:
 	void ApplyRolesAndStage();
 	void SetStage(int32 NewStage);
 	void OnObjectiveCompleted(AArenaAS_Objective* Obj);
+	/** ASGameInfo: who has done it, and that it is done; what has to be done now; to a player, for which side he plays. */
+	void TellDone(const AArenaAS_Objective& Obj) const;
+	void TellNext(const AArenaAS_Objective& Done, bool bNewStage) const;
+	void TellRole(const AController* Player) const;
+	virtual bool TellsWinners() const override { return false; }
+	virtual void AnnounceEnd() const override;
+	virtual void AnnounceNextRound(int32 Seconds) const override;
+	virtual void Announce(const TCHAR* Property, int32 Index, const AController& To) const override;
 	/** UE2 events (ArenaUE2World): TriggeredObjectives complete when their Tag fires. */
 	void OnUE2Event(FName Event, AActor* Other, APawn* EventInstigator, bool bTrigger);
 	FDelegateHandle UE2EventHandle;
-	/** Attack over (completed / time out). */
-	void FinishAttack(bool bSuccess);
+	/** EndRound's ObjectiveFocus: what the attackers have to do now, else what they did last. */
+	const AArenaAS_Objective* GetObjectiveInFocus() const;
+	TWeakObjectPtr<const AArenaAS_Objective> LastDone;
+	/** GameObjective.EndCameraTag, by the objective's map actor. */
+	TMap<FString, FName> EndCameraTags;
+	/** ASCinematic_SceneManager: what the map shows once the attackers have won, camera by camera (UArenaViews::GetEndScene). */
+	struct FScene
+	{
+		FString First, Camera;
+		float Until = 0.f;
+		TFunction<void()> Then;
+	};
+	TOptional<FScene> Scene;
+	void ShowShot(const struct FArenaMapCamera& Camera);
+	void TickScene();
 	/** Completed stages + partial progress on the current stage. */
 	float GetAttackProgressScore() const;
 	void UpdateBotDestroyFire(float DeltaSeconds);
@@ -181,6 +207,7 @@ protected:
 		bool bTurret = true;
 		FArenaASTurretDesc Turret;
 		EArenaONS_VehicleType Type = EArenaONS_VehicleType::Bulwark;
+		AArenaONS_Vehicle::FMapRules Rules;
 		int32 RelTeam = 1;
 		FString VehicleEvent;
 		FString Source;

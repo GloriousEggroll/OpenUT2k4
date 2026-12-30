@@ -108,12 +108,16 @@ public:
 	UTexture2D* GetAtlas(int32 Index) const;
 	/** The "baked_light" colours of an actor or terrain record. */
 	bool GetColors(const TSharedPtr<FJsonObject>& Record, TArray<FColor>& OutColors) const;
+	/** What else a record refers to in lighting.bin, while the level is being built. Empty when it isn't there. */
+	TConstArrayView<uint8> GetBytes(int64 Offset, int64 Num) const;
 	/** The "ambient" light of an actor or terrain record, 1 = the texture itself. */
 	static FLinearColor GetAmbient(const TSharedPtr<FJsonObject>& Record);
 
 	/** A component whose materials or vertices carry baked light. */
 	void SetBaked(UPrimitiveComponent* Comp, EArenaSurfaceKind Kind, const FLinearColor& Ambient);
 	void SetFullBright(UPrimitiveComponent* Comp, EArenaSurfaceKind Kind);
+	/** Lamps count for it again (its actor's next look will see to that). */
+	void ClearFullBright(UPrimitiveComponent& Comp);
 	/**
 	 * A model that a menu shows, outside of the level: in the colours of its textures, as UE2 did (SpinnyWeap is bUnlit).
 	 * False on a level without baked light, where it needs lights.
@@ -137,6 +141,8 @@ public:
 
 	/** Actors in view that move and take projectors (bAcceptsProjectors), with the bounds of what they show. */
 	void GetProjectorTargets(TArray<TPair<AActor*, FBox>>& Out) const;
+	/** An actor looks another way at once: its materials, or how it is lit (otherwise that is seen within half a second). */
+	void LookAgain(const AActor& Actor);
 
 	/** The light that something of an actor is shown with now; null while nothing is known of it, or when no light changes it. */
 	const FArenaActorLight* GetLightOf(const USceneComponent& Comp) const;

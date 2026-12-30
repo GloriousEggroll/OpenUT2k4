@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "../ArenaSounds.h"
 #include "UObject/WeakObjectPtr.h"
 #include "UObject/WeakObjectPtrTemplates.h"
 
@@ -47,8 +48,6 @@ public:
 	/** Fire: the next player (ServerViewNextPlayer); alt fire: free camera (ServerViewSelf) and back. */
 	bool SpectatorFire(APlayerController* PC, bool bAltFire);
 	UWorld* GetWorld() const { return World.Get(); }
-	/** Name of the followed player (empty: free camera). */
-	FString GetViewedPlayerName() const;
 	/** GameReplicationInfo.ServerName. */
 	const FString& GetServerName() const { return ServerName; }
 	/** Actor channel of our own PlayerReplicationInfo (0 until the server named it). */
@@ -57,21 +56,34 @@ public:
 	AArenaPlayerState* PSForChannel(int32 PRIChannel);
 	/** Our AUE2NetPawn for a pawn channel (also torn-off ones until the channel closes), or null. */
 	class AUE2NetPawn* GetNetPawn(int32 PawnChannel) { return PawnForChannel(PawnChannel); }
-	/** Our actor for any channel (a vehicle's AUE2NetVehicle, a map actor we drive, a pawn ...), or null. */
 	/** Removes what we show for an actor without its end effects (our own guided warhead: Net/UE2NetPlay flies it). */
 	void DropNativeActor(int32 Channel);
+	/** Our actor for any channel (a vehicle's AUE2NetVehicle, a map actor we drive, a pawn ...), or null. */
 	AActor* GetNativeActor(int32 Channel) const { const FEntity* E = Channel ? Entities.Find(Channel) : nullptr; return E ? E->Native.Get() : nullptr; }
 	/** The vehicle that a channel stands for: one of its own, or the one a gunner's seat (ONSWeaponPawn) is on. */
 	AActor* GetVehicleActor(int32 Channel) const;
+	/** The vehicle or turret that is the very pawn of that channel, null: a gunner's seat on one. */
+	const AActor* GetDriven(int32 Channel) const { const FEntity* E = Channel ? Entities.Find(Channel) : nullptr; return E && E->bOwned ? E->Native.Get() : nullptr; }
+	/** What it hums (Actor.AmbientSound), and whether that is among what has changed. */
+	ArenaSounds::FHum GetHum(const FUE2NetActor& A) const;
+	static bool HumChanges(const TArray<FString>& Changed);
 	/** xPawn.ProcessHitFX: one of the hits that killed it has torn off its spine; then there is no body left. Being killed by what bAlwaysGibs does not
 	 *  do that by itself on a client (measured). */
 	static bool IsTornApart(const FUE2NetActor& Pawn);
 	/** Shows the hits that came for a pawn of the server right now. (Those that killed us came with our death, and tell what is left of the body.) */
 	void ShowHits(const FUE2NetActor& Pawn, class AArenaCharacter& Body);
+	/** A dead one that its server knows nothing of any more: it stays until nothing is left of it. */
+	void AddCorpse(AUE2NetPawn& Body);
 	/** It dies as the server says (Pawn.TornOff, xPawn.PlayDying): what glows on it, the push, the place of the last hit. */
 	static void LetDie(AUE2NetPawn& Body, const FUE2NetActor& Pawn);
 	/** The server has given us a pawn or a vehicle: we look from there, whatever it wanted us to look at before. */
 	void KeepOwnView() { PendingViewChannel = FollowPRI = FollowPawn = 0; }
+	/** A spectator's free camera: from there, or from where the view is now. */
+	void LookFreely(const FVector* From = nullptr);
+	/** It has told us to look at that as soon as we can. */
+	bool IsToBeSeen(int32 Channel) const { return Channel != 0 && PendingViewChannel == Channel; }
+	/** The one of the map's own pickups that stands for one of the server's; null: none does (a dropped weapon, what a mutator has put somewhere). */
+	class AArenaPickup* FindPickup(const FUE2NetActor& A) const;
 	/** Assault: how the round ended (the name of ASGameReplicationInfo's text), null while it goes on. */
 	const TCHAR* GetRoundWinner() const;
 	/** The component that shows an actor channel (a pawn's mesh, a vehicle's body or one of its guns, a decoration's mesh):
@@ -98,6 +110,8 @@ public:
 	static bool ShowsNothingOf(FUSClass* Class);
 	/** An effect that stays until the server ends it (the trail of a player with the speed combo, a turret's aiming beam): its script shows it (FUE2NetScriptHUD). */
 	static bool IsLastingEffect(FUSClass* Class);
+	/** One that the server sends once, and that goes by itself (UE2 bNetTemporary). */
+	static bool IsShortEffect(FUSClass* Class);
 
 private:
 	struct FEntity
@@ -122,8 +136,8 @@ private:
 		int32 LastExplosionCount = 0;
 		int32 LastHealth = INDEX_NONE;
 		bool bTornOff = false;
-		/** A pickup that somebody let drop: its own script moves and shows it. */
-		bool bDropped = false;
+		/** A pickup that somebody let drop, or that stands for none of the map's: its own script moves and shows it. */
+		bool bByScript = false;
 		/** ENetRole as seen by us (the server's Role and RemoteRole swapped). */
 		uint8 Role = 0;
 		uint8 RemoteRole = 0;
@@ -166,6 +180,8 @@ private:
 	class AUE2NetVehicle* VehicleForChannel(int32 Channel, int32 Depth = 0);
 	/** Seats the pawn of a vehicle / weapon pawn entity (E.PawnChannel) in its vehicle. */
 	void LinkSeat(FEntity& E, const FUE2NetActor& A);
+	/** Who sits there is out. */
+	void EmptySeat(FEntity& E);
 	// game objectives: ONS power nodes / cores, Assault objectives; the bombing run ball
 	void ApplyObjective(FEntity& E, const FUE2NetActor& A, const TArray<FString>& Changed, bool bInitial);
 	void ApplyPowerNode(FEntity& E, const FUE2NetActor& A, const TArray<FString>& Changed, bool bInitial);
@@ -218,7 +234,11 @@ private:
 	// controller calls
 	void ReceiveLocalizedMessage(const TArray<TPair<FName, FUE2NetValue>>& Params);
 	void HearSound(const TArray<TPair<FName, FUE2NetValue>>& Params, bool b2D);
+	/** What we look through (PlayerController.ViewTarget): our own pawn, vehicle or seat, or those of whom we follow. */
+	int32 GetViewChannel();
 	void SetViewTargetFromServer(const FUE2NetValue& Target);
+	/** A spectator looks at who has that channel: a player on foot, or what one sits in or flies. False: we show nothing of the kind there. */
+	bool Follow(int32 Channel);
 	void PlayAnnouncer(const FString& Name);
 	/** Announcements played (their first play is logged). */
 	TSet<FString> AnnouncedNames;
@@ -233,6 +253,8 @@ private:
 	FVector GetVec(const FUE2NetActor& A, const TCHAR* Key, const FVector& Default = FVector::ZeroVector) const;
 	/** Actor channel of an object property (0 for None or static objects). */
 	int32 GetRef(const FUE2NetActor& A, const TCHAR* Key) const;
+	/** The map's mover of that name ("DM-Deck17.Mover2"). */
+	class AArenaMover* GetMover(const FString& Path) const;
 	/** "Package.Name" of a static object property (classes, sounds, map actors); empty for None / actors. */
 	FString GetObjPath(const FUE2NetActor& A, const TCHAR* Key) const;
 	FString ObjPath(const FUE2NetValue& V) const;
@@ -252,8 +274,8 @@ private:
 	FUE2NetConnection* Connection = nullptr;
 	TWeakObjectPtr<UWorld> World;
 	TMap<int32, FEntity> Entities;
-	/** Torn-off pawns kept a few seconds after their channel closed (ragdolls). */
-	TArray<TPair<TWeakObjectPtr<AActor>, double>> Corpses;
+	/** The dead whose channel is closed, until nothing is left of them (AArenaCharacter::IsBodyGone). */
+	TArray<TWeakObjectPtr<class AUE2NetPawn>> Corpses;
 
 	int32 OwnPRIChannel = 0;
 	int32 GRIChannel = 0;
@@ -277,6 +299,8 @@ private:
 	// spectating
 	int32 FollowPRI = 0;
 	int32 FollowPawn = 0;
+	/** What he looks at when that is no player on foot. */
+	TWeakObjectPtr<class AUE2NetSeatView> SeatView;
 	/** ClientSetViewTarget named a pawn whose channel is not open yet. */
 	int32 PendingViewChannel = 0;
 	/** What of the map the server shows, seen from behind, from so far away (0: nothing), and whether we cannot turn the view. */
@@ -286,6 +310,8 @@ private:
 		FRotator Look = FRotator::ZeroRotator;
 		double Distance = 0.0;
 		bool bFixed = false;
+		/** The camera of the map that it is, if it is one. */
+		FString Camera;
 	};
 	FMapView MapView;
 	/** At the end of a match or a round. */
@@ -295,7 +321,8 @@ private:
 	void StopPawns(bool bStop);
 	bool bFreeCamera = true;
 	bool bWantFreeCamera = false;
-	double LastViewRequest = 0.0;
+	/** ClientSetViewTarget(None): ask the server again whom it has us follow. */
+	bool bAskViewTarget = false;
 	double LastVerifyTime = 0.0;
 
 	// statistics for the summary log

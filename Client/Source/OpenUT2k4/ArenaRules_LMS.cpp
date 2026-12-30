@@ -1,6 +1,7 @@
 #include "ArenaRules_LMS.h"
 #include "OpenUT2k4.h"
 #include "ArenaLMS_Beacon.h"
+#include "ArenaMessages.h"
 #include "ArenaGameMode.h"
 #include "ArenaGameState.h"
 #include "ArenaPlayerState.h"
@@ -29,8 +30,6 @@ namespace ArenaLMS
 	constexpr float SpawnAmmoFraction = 0.75f;
 	/** Warn this many seconds before a camper is exposed. */
 	constexpr float CampWarnLead = 10.f;
-	/** Eliminated humans keep looking at their wreck this long before the camera moves on. */
-	constexpr float SpectateSwitchDelay = 2.5f;
 
 	enum EObjectiveTag : int32
 	{
@@ -201,7 +200,6 @@ void UArenaRules_LMS::OnPlayerJoined(AController* Controller)
 
 void UArenaRules_LMS::OnPlayerLeft(AController* Controller)
 {
-	EliminatedAt.Remove(Controller);
 	if (GameMode && GameMode->IsPlaying())
 	{
 		// The leaver may have been one of the last two
@@ -358,7 +356,6 @@ void UArenaRules_LMS::OnKilled(AController* Killer, AController* Victim, AArenaC
 	if (Victim)
 	{
 		GameMode->CancelRespawn(Victim);
-		EliminatedAt.Add(Victim, GetWorld()->GetTimeSeconds());
 	}
 	int32 Remaining = 0;
 	for (const AArenaPlayerState* Other : GetParticipants())
@@ -436,10 +433,6 @@ void UArenaRules_LMS::Tick(float DeltaSeconds)
 	{
 		UpdateCamping(Now);
 	}
-	if (GS->Phase != EArenaMatchPhase::Ended)
-	{
-		UpdateSpectators(Now);
-	}
 
 	// Status line for logs / spectators (also replicated for clients)
 	StatusAccum += DeltaSeconds;
@@ -486,6 +479,7 @@ void UArenaRules_LMS::SetExposed(AArenaCharacter* Character, AArenaPlayerState* 
 		{
 			ArenaAssets::PlaySoundAt(Character, TEXT("S_Flag_Taken"), Character->GetActorLocation());
 			GameMode->SendCenterMessage(Character->GetController(), TEXT("You've been EXPOSED - get moving!"), AArenaLMS_Beacon::BeaconColor(), 3.f);
+			ArenaMessages::Send(GetWorld(), TEXT("BonusPack.LMSMessage"), 1, PS, nullptr, ArenaMessages::FValue(), ArenaMessages::FTo::Others(Character->GetController()));
 		}
 		UE_LOG(LogOpenUT2k4, Log, TEXT("LMS: %s exposed for camping"), PS ? *PS->GetPlayerName() : TEXT("?"));
 	}
@@ -567,58 +561,11 @@ void UArenaRules_LMS::UpdateCamping(float Now)
 		{
 			State->bWarned = true;
 			GameMode->SendCenterMessage(C->GetController(), TEXT("Keep moving or you'll be exposed"), AArenaLMS_Beacon::BeaconColor(), 2.5f);
+			ArenaMessages::Send(GetWorld(), TEXT("BonusPack.LMSMessage"), 0, nullptr, nullptr, ArenaMessages::FValue(), ArenaMessages::FTo::One(C->GetController()));
 		}
 		if (!State->bExposed && Stayed > CampTime)
 		{
 			SetExposed(C, PS, true);
-		}
-	}
-}
-
-AArenaCharacter* UArenaRules_LMS::FindNextAlive(const AArenaCharacter* After) const
-{
-	TArray<AArenaCharacter*> Alive;
-	for (TActorIterator<AArenaCharacter> It(GetWorld()); It; ++It)
-	{
-		if (It->IsAlive() && It->GetPlayerState())
-		{
-			Alive.Add(*It);
-		}
-	}
-	if (Alive.Num() == 0)
-	{
-		return nullptr;
-	}
-	Alive.Sort([](const AArenaCharacter& A, const AArenaCharacter& B) { return A.GetPlayerState()->GetPlayerId() < B.GetPlayerState()->GetPlayerId(); });
-	const int32 Index = After ? Alive.IndexOfByKey(After) : INDEX_NONE;
-	return Alive[(Index + 1) % Alive.Num()];
-}
-
-void UArenaRules_LMS::UpdateSpectators(float Now)
-{
-	for (FConstPlayerControllerIterator It = GetWorld()->GetPlayerControllerIterator(); It; ++It)
-	{
-		APlayerController* PC = It->Get();
-		const AArenaPlayerState* PS = PC ? PC->GetPlayerState<AArenaPlayerState>() : nullptr;
-		if (!PS || !PS->bEliminated || PC->GetPawn())
-		{
-			continue;
-		}
-		AArenaCharacter* Current = Cast<AArenaCharacter>(PC->GetViewTarget());
-		const bool bWatchingSomeone = Current && Current->IsAlive();
-		const bool bCycle = PC->IsLocalController()
-			&& (PC->WasInputKeyJustPressed(EKeys::LeftMouseButton) || PC->WasInputKeyJustPressed(EKeys::Gamepad_RightTrigger));
-		const float* When = EliminatedAt.Find(PC);
-		const bool bDelayOver = !When || Now - *When > ArenaLMS::SpectateSwitchDelay;
-		if (bCycle || (!bWatchingSomeone && bDelayOver))
-		{
-			if (AArenaCharacter* Next = FindNextAlive(bWatchingSomeone ? Current : nullptr))
-			{
-				if (Next != Current)
-				{
-					PC->SetViewTarget(Next);
-				}
-			}
 		}
 	}
 }

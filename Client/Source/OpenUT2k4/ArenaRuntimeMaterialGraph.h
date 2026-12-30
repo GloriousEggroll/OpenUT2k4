@@ -190,15 +190,28 @@ namespace ArenaRuntimeMaterials
 			Nodes.Reset();
 		}
 
+		/** A material that is in no package (ArenaRuntimeContent::AddMaterial). */
+		void Add(const FString& Path, const TSharedPtr<FJsonObject>& Doc)
+		{
+			FScopeLock Lock(&Mutex);
+			Added.Add(Path.ToLower(), Doc);
+		}
+		TSharedPtr<FJsonObject> FindAdded(const FString& Path)
+		{
+			FScopeLock Lock(&Mutex);
+			return Added.FindRef(Path.ToLower());
+		}
+
 	private:
 		FNodePtr Read(const FString& Path, bool bTexture)
 		{
 			const FString MatFile = bTexture ? FString() : FindByObjectPath(TEXT("materials"), Path);
 			const FString TexFile = FindByObjectPath(TEXT("textures"), Path);
 			TSharedPtr<FNode, ESPMode::ThreadSafe> N = MakeShared<FNode, ESPMode::ThreadSafe>();
-			if (!MatFile.IsEmpty())
+			const TSharedPtr<FJsonObject> Made = bTexture ? nullptr : FindAdded(Path);
+			if (Made.IsValid() || !MatFile.IsEmpty())
 			{
-				N->Doc = LoadJson(MatFile + TEXT(".json"));
+				N->Doc = Made.IsValid() ? Made : LoadJson(MatFile + TEXT(".json"));
 				if (!N->Doc.IsValid())
 				{
 					return nullptr;
@@ -258,6 +271,7 @@ namespace ArenaRuntimeMaterials
 
 		FCriticalSection Mutex;
 		TMap<FString, FNodePtr> Nodes;
+		TMap<FString, TSharedPtr<FJsonObject>> Added;
 	};
 
 	FGraph& Graph();

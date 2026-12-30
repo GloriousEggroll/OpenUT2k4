@@ -129,7 +129,7 @@ void AArenaHUD::DrawKillFeed()
 	{
 		Lines.RemoveAt(0);
 	}
-	const bool bTyping = ArenaChat::IsTyping();
+	const bool bTyping = ArenaChat::IsTyping() && !bScriptDrewHud; // (UT2004's HUD shows it itself)
 	if (Lines.Num() == 0 && !bTyping)
 	{
 		return;
@@ -155,7 +155,15 @@ void AArenaHUD::DrawKillFeed()
 	}
 	if (bTyping)
 	{
-		// HUD.DrawTypingPrompt: one line above ConsoleMessagePosY (under the messages), HUD.ConsoleColor
-		D.TextUT(Font, ArenaChat::GetPrompt(), float(XPos), float(YPos), FArenaDraw::UTColor(FColor(153, 216, 253, 255)));
+		// HUD.DrawTypingPrompt: one line above ConsoleMessagePosY (under the messages), HUD.ConsoleColor; the letter at the cursor is underlined
+		int32 Pos = 0;
+		const FString Typed = ArenaChat::GetTyped(Pos), Before = TEXT("(> ") + Typed.Left(Pos);
+		const FLinearColor PromptColor = FArenaDraw::UTColor(FColor(153, 216, 253, 255));
+		D.TextUT(Font, Before + (Pos < Typed.Len() ? Typed.Mid(Pos) : FString(TEXT("_"))), float(XPos), float(YPos), PromptColor);
+		if (Pos < Typed.Len())
+		{
+			const float Right = D.TextSizeUT(Font, Before + TEXT("_")).X - D.TextSizeUT(Font, TEXT("_")).X;
+			D.TextUT(Font, TEXT("_"), float(XPos) + Right, float(YPos), PromptColor);
+		}
 	}
 }

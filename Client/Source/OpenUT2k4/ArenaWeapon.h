@@ -17,7 +17,7 @@ class UAnimSequence;
 class UArenaViewEffects;
 class UMaterialInterface;
 namespace ArenaArt { struct FWeaponArt; }
-namespace ArenaWeaponHand { struct FViewParams; }
+namespace ArenaWeaponHand { struct FViewParams; struct FClassic; }
 
 /**
  * Net play: the server's weapon class this weapon stands in for when it is not a stock one (a mod weapon,
@@ -72,9 +72,6 @@ public:
 	/** Net play: our instant hit shots draw their own tracer (UE2 bullet attachments trace the owner's tracer along its
 	 *  own view; the hit effects come from the server's mHitLocation, beam weapons replicate a beam actor instead) */
 	UPROPERTY(EditDefaultsOnly, Category = "Weapon") bool bNetOwnerTracers = false;
-	/** Both modes are one UE2 fire mode object (Weapon.InitWeaponFires: FireModeClass[0] == FireModeClass[1]) with one
-	 *  refire time; net play times our shot effects by it */
-	UPROPERTY(EditDefaultsOnly, Category = "Weapon") bool bSharedFireMode = false;
 	/** Base desirability for auto-switch and bots, 0..1 */
 	UPROPERTY(EditDefaultsOnly, Category = "Weapon") float Priority = 0.5f;
 	/** Primary colour used for the view model and HUD icon */
@@ -132,6 +129,8 @@ public:
 	virtual bool HasAmmoFor(uint8 Mode) const;
 	void AddAmmo(int32 Amount);
 	void AddAltAmmo(int32 Amount);
+	/** Weapon.FillToInitialAmmo: at least as much as one gets with it. */
+	void FillToInitialAmmo();
 	/** Ammo of the type a mode uses. */
 	int32 GetAmmoFor(uint8 Mode) const { return Mode < 2 && FireModes[Mode].bUseAltAmmo ? AltAmmo : Ammo; }
 	/** Take Amount of the mode's ammo (shock combo cost); false when there wasn't enough. */
@@ -173,6 +172,12 @@ public:
 	 *  animation, the shield, the link beam and laser sights while held, a charged shot's effects on release when bReady.
 	 *  True when a released shot played its effects. */
 	bool SetNetFireHeld(uint8 Mode, bool bHeld, bool bReady);
+	/** Weapon.StartFire: it could start to fire now (a minigun only once its barrels stand still). */
+	virtual bool MayStart() const { return true; }
+	/** The mode that has been started can shoot (a minigun once its barrels have their speed). */
+	virtual bool MayShoot(uint8 Mode) const { return true; }
+	/** Net play, in every frame: whether the modes are being fired. */
+	virtual void TickNetFire(const bool (&bFires)[2], float DeltaSeconds) {}
 	/** Net play: the mode plays a shot at its fire rate while held (instant hit and projectile modes that don't charge). */
 	virtual bool IsNetAutoFire(uint8 Mode) const;
 	bool IsNetFireHeld(uint8 Mode) const { return Mode < 2 && bNetFireHeld[Mode]; }
@@ -230,12 +235,18 @@ public:
 
 	/** Imported / replacement art mapping for this weapon (nullptr if none). */
 	const ArenaArt::FWeaponArt* GetArt() const { return Art; }
+	/** Its classic model is the one in the player's hands (null: the newer one is). */
+	const ArenaWeaponHand::FClassic* GetClassic() const { return Classic; }
+	/** Where the model stands in the player's view. */
+	const ArenaWeaponHand::FViewParams& GetViewParams() const;
 	/** True when the imported first-person mesh replaces the procedural view model. */
 	bool HasImportedViewModel() const { return ViewMesh != nullptr; }
 	/** Its effects in first person (ArenaWeaponEffects.h); null without the player's packages or an imported view model. */
 	UArenaViewEffects* GetViewEffects() const { return ViewEffects; }
 	/** How far from the eye (cm) the farthest part of the imported view model is. */
 	double GetViewReach() const { return ViewReach; }
+	/** WeaponFire.FireRate: the time between two shots of this mode now. */
+	float GetFireRate(uint8 Mode) const { return FireModes[Mode].RefireTime * GetRefireScale(Mode) * GetModeRefireScale(Mode); }
 	/** When the button of a mode that charges went down. */
 	float GetHoldStart(uint8 Mode) const { return Mode < 2 ? ChargeStart[Mode] : 0.f; }
 	/** A mode's last shot is long enough ago for the next one. */
@@ -270,14 +281,19 @@ protected:
 	virtual void FireHitscan(uint8 Mode, float ChargeAlpha);
 	virtual void FireProjectile(uint8 Mode, float ChargeAlpha);
 	virtual void FireBeamTick(uint8 Mode, float DeltaSeconds);
+	/** The beam of that mode is held, in every frame (WeaponFire.ModeTick). */
+	virtual void HoldBeam(uint8 Mode, float DeltaSeconds) {}
 	virtual void FireMelee(uint8 Mode, float ChargeAlpha);
 
 	/** Eye location + aim direction of the owner (uses controller rotation). */
 	void GetAim(FVector& OutStart, FVector& OutDir) const;
 	/** Owner's damage multiplier (double damage / berserk). */
 	float GetDamageScale() const;
-	/** Owner's refire time multiplier (berserk). */
+	/** Owner's refire time multiplier (berserk), for those that it makes faster. */
 	float GetRefireScale() const;
+	float GetRefireScale(uint8 Mode) const;
+	/** After how long this mode is fully charged (FArenaFireMode::MaxChargeTime). */
+	float GetFullCharge(uint8 Mode) const;
 	void ConsumeAmmo(uint8 Mode);
 	/** UE2 fire timing after a shot of Mode at Now. */
 	void AdvanceFireTime(uint8 Mode, float Now);
@@ -286,6 +302,13 @@ protected:
 
 	/** Imported first-person mesh: creation and animation. */
 	void SetupImportedViewModel();
+	/** The newer or the classic model, as the player wants it now. */
+	void ChooseModel();
+	/** The player may have chosen the other model since (Weapon.RenderOverlays). */
+	void FollowModel();
+	/** Puts a model on the view mesh. */
+	void WearModel(class USkeletalMesh& Model);
+	void MakeViewEffects();
 	UAnimSequence* FindViewAnim(const TCHAR* Name);
 	/** Plays a view model sequence. Duration > 0 fits the sequence into that time, MinRateTime fits it only if longer. */
 	bool PlayViewAnim(const TCHAR* Name, bool bLoop, float Duration = 0.f, float MaxTime = 0.f, float Rate = 1.f, float TweenTime = 0.f);
@@ -298,8 +321,11 @@ protected:
 	int8 AppliedSmall = -1;
 	/** UT2004's fire sound of the mode if present, else our synthesized one. */
 	void PlayFireSound(uint8 Mode, const FVector& Location, float Volume, float Pitch);
+	/** What its owner hums from now on (Pawn.AmbientSound, SoundVolume, SoundRadius): one of those of a mode (FMode::Hums), that, or nothing. */
+	void HumOf(uint8 Mode, int32 Which = 0);
+	void Hum(const FString& Sound = FString(), uint8 Volume = 255, float Radius = 160.f);
 	class USoundBase* FindSelectSound() const;
-	/** Weapon.PlaySound, PlayOwnedSound: what the one we look through carries is heard right in the middle, wherever the gun is. */
+	/** Weapon.PlayOwnedSound: what the one we look through carries is heard right in the middle, wherever the gun is (ArenaSounds.h). */
 	void PlayItsSound(class USoundBase* Sound, ArenaSounds::ESlot Through, float Volume, float Radius, float Pitch = 1.f) const;
 	void PlayItsSound(const TCHAR* Sound, ArenaSounds::ESlot Through = ArenaSounds::ESlot::None, float Volume = ArenaSounds::DefaultVolume,
 		float Radius = ArenaSounds::DefaultRadius, float Pitch = 1.f) const;
@@ -344,6 +370,8 @@ protected:
 	virtual void NetFireHeldChanged(uint8 Mode, bool bHeld) {}
 	/** The fire mode being fired (FireShot); SpawnProjectiles uses its ProjSpawnOffset. */
 	uint8 SpawnMode = 0;
+	/** That shot costs no ammunition. */
+	bool bFreeShot = false;
 	float ChargeStart[2] = { 0.f, 0.f };
 	/** Time when the next shot may be fired (shared by both modes, like UT) */
 	float NextFireTime = 0.f;
@@ -377,9 +405,8 @@ protected:
 	/** Spawn Count projectiles with the given params (WeaponName is filled in) in a cone of SpreadDeg around the aim. */
 	TArray<class AArenaProjectile*> SpawnProjectiles(const FArenaProjectileParams& InParams, int32 Count, float SpreadDeg, uint8 SpreadStyle = 0,
 		float UE2Spread = 0.f, const FArenaProjectileParams* ChunkParams = nullptr);
-	/** Instant hit spread (UE2 vector spread) and damage scale of a mode; weapons with growing spread / berserk override. */
+	/** Instant hit spread (UE2 vector spread); weapons with growing spread override. */
 	virtual float GetHitscanSpread(uint8 Mode) const { return Mode < 2 ? FireModes[Mode].UE2Spread : 0.f; }
-	virtual float GetHitscanDamageScale(uint8 Mode) const { return 1.f; }
 	/** Fire rate multiplier of a mode (dual assault rifles). */
 	virtual float GetModeRefireScale(uint8 Mode) const { return 1.f; }
 	/** Continuous beam visual (Beam fire type), visible to everyone. */
@@ -425,6 +452,9 @@ protected:
 	float LastShotTime[2] = { -100.f, -100.f };
 	UPROPERTY() TMap<FName, TObjectPtr<UAnimSequence>> ViewAnims;
 	const ArenaArt::FWeaponArt* Art = nullptr;
+	const ArenaWeaponHand::FClassic* Classic = nullptr;
+	/** ArenaWeaponPrefs::GetRevision() when the model was chosen. */
+	uint32 ChosenAt = 0;
 	FArenaNetStandIn NetStandIn;
 	/** Keeps NetStandIn.Skins loaded. */
 	UPROPERTY() TArray<TObjectPtr<UMaterialInterface>> NetStandInSkins;

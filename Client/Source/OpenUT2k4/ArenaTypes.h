@@ -122,6 +122,9 @@ struct FArenaProjectileParams
 	UPROPERTY(EditAnywhere) FString UE2Class;
 	/** LinkProjectile.Links. */
 	UPROPERTY(EditAnywhere) int32 Links = 0;
+	/** What it does to everything around when it hits, as a share of what it does to what it hits (0: only that blast does damage), and how much more to vehicles (PROJ_LinkTurret_Plasma). */
+	UPROPERTY(EditAnywhere) float BlastShare = 0.f;
+	UPROPERTY(EditAnywhere) float OnVehicles = 1.f;
 
 	// ---- UT2004 projectile behaviour (all off by default) ----
 	/** Special behaviour of a UT2004 projectile class. */
@@ -217,6 +220,12 @@ struct FArenaFireMode
 	UPROPERTY(EditAnywhere) float UE2Spread = 0.f;
 	/** Seconds the fire button must be held before the first shot (minigun wind-up). */
 	UPROPERTY(EditAnywhere) float PreFireTime = 0.f;
+	/** What the berserk combo does to it (WeaponFire.StartBerserk): it shoots faster, is charged faster, hits harder. */
+	UPROPERTY(EditAnywhere) bool bBerserkRate = true;
+	UPROPERTY(EditAnywhere) bool bBerserkCharge = false;
+	UPROPERTY(EditAnywhere) bool bBerserkDamage = false;
+	/** And a server's GameReplicationInfo.WeaponBerserk (StartSuperBerserk): its time between shots is then this X plus this Y divided by that. */
+	UPROPERTY(EditAnywhere) FVector2f SuperBerserk = FVector2f(0.f, 1.f);
 	/** This mode uses the weapon's second ammo type (AltAmmo; assault rifle grenades). */
 	UPROPERTY(EditAnywhere) bool bUseAltAmmo = false;
 	/** UE2 InstantFire.bReflective (shock beams): a raised Shield Gun sends the beam on along the holder's view, up to 4 times. */
@@ -308,7 +317,6 @@ namespace ArenaTuning
 	static constexpr float MaxShield = 150.f;
 	static constexpr float ShieldAbsorb = 0.75f;
 	static constexpr float MaxAdrenaline = 100.f;
-	static constexpr float AdrenalinePerKill = 5.f;
 	static constexpr float ComboDuration = 16.f;
 	static constexpr float DoubleDamageDuration = 30.f;
 	static constexpr float SpawnProtectionTime = 2.f;

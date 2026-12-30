@@ -5,10 +5,14 @@
 #include "ArenaGameState.h"
 #include "ArenaPlayerState.h"
 #include "ArenaCharacter.h"
+#include "ArenaDamage.h"
+#include "ArenaSPData.h"
 #include "ArenaBotController.h"
 #include "ArenaHUD.h"
 #include "ArenaLevelBuilder.h"
+#include "ArenaMessages.h"
 #include "ArenaPickup.h"
+#include "ArenaPlayerController.h"
 #include "GameFramework/PlayerStart.h"
 #include "Engine/Canvas.h"
 #include "Engine/World.h"
@@ -342,10 +346,52 @@ float UArenaGameRules::GetRespawnDelay(AController* Controller) const
 	return bIsBot ? FMath::FRandRange(1.5f, 2.5f) : 1.0f;
 }
 
-float UArenaGameRules::GetForcedRespawnDelay(AController* Controller) const
+bool UArenaGameRules::ForcesRespawn() const
 {
-	const bool bIsBot = Cast<AArenaBotController>(Controller) != nullptr;
-	return bIsBot ? 0.f : 4.f;
+	return ArenaMessages::GetGameValue(GetWorld(), TEXT("bForceRespawn")).ToBool();
+}
+
+void UArenaGameRules::WatchNext(AArenaPlayerController& Player) const
+{
+	const AArenaGameState* const GS = GetGameState();
+	APlayerState *First = nullptr, *Next = nullptr;
+	bool bFound = false;
+	for (int32 i = GS ? GS->PlayerArray.Num() - 1 : -1; i >= 0 && !Next; --i)
+	{
+		const AArenaPlayerState* const Its = Cast<AArenaPlayerState>(GS->PlayerArray[i]);
+		if (Its && Its != Player.PlayerState && !Its->bEliminated && Its->GetPawn())
+		{
+			First = First ? First : GS->PlayerArray[i].Get();
+			Next = bFound ? GS->PlayerArray[i].Get() : nullptr;
+			bFound |= Player.GetViewTarget() == Its->GetPawn();
+		}
+	}
+	if (Next || First)
+	{
+		Player.Watch(Next ? *Next : *First);
+	}
+}
+
+const AActor* UArenaGameRules::GetEndFocus(int32 WinTeam, const APlayerState* WinPlayer) const
+{
+	const APlayerState* Seen = WinPlayer;
+	const AArenaGameState* const GS = GetGameState();
+	if (IsTeamGame() && GameMode && GS)
+	{
+		// TeamGame.CheckEndGame: who has just decided it, or when the time is up the winning team's best (of equals who came last)
+		Seen = GameMode->GetScorer();
+		for (int32 i = GS->PlayerArray.Num() - 1; i >= 0 && !GameMode->GetScorer(); --i)
+		{
+			const AArenaPlayerState* const Its = Cast<AArenaPlayerState>(GS->PlayerArray[i]);
+			Seen = Its && Its->Team == WinTeam && (!Seen || Its->GetScore() > Seen->GetScore()) ? Its : Seen;
+		}
+	}
+	return Seen ? Seen->GetPawn() : nullptr;
+}
+
+void UArenaGameRules::ShowEnd(AArenaPlayerController& Player, int32 WinTeam, const APlayerState* WinPlayer) const
+{
+	Player.SeeEnd(GetEndFocus(WinTeam, WinPlayer));
 }
 
 bool UArenaGameRules::AllowPickup(EArenaPickupType Type, TSubclassOf<AArenaWeapon> WeaponClass) const
@@ -361,6 +407,16 @@ bool UArenaGameRules::AllowPickup(EArenaPickupType Type, TSubclassOf<AArenaWeapo
 // Combat / scoring defaults
 // =============================================================================================
 
+bool UArenaGameRules::IsProtected(const AArenaCharacter& Victim)
+{
+	if (!Victim.HasSpawnProtection())
+	{
+		return false;
+	}
+	const FString& Type = ArenaDamage::GetTypeDealt();
+	return !ArenaSP::IsKindOf(Type, TEXT("Engine.DamageType")) || ArenaSP::IsKindOf(Type, TEXT("UnrealGame.WeaponDamageType")) || ArenaSP::IsKindOf(Type, TEXT("UnrealGame.VehicleDamageType"));
+}
+
 float UArenaGameRules::ModifyDamage(float Damage, AController* InstigatorController, AArenaCharacter* Victim) const
 {
 	if (!GameMode || !GameMode->IsPlaying() || !Victim)
@@ -369,7 +425,7 @@ float UArenaGameRules::ModifyDamage(float Damage, AController* InstigatorControl
 	}
 	const bool bSelf = InstigatorController && InstigatorController == Victim->GetController();
 	// DeathMatch.ReduceDamage: spawn protection stops weapon damage from others (not self damage or the world)
-	if (Victim->HasSpawnProtection() && InstigatorController && !bSelf)
+	if (InstigatorController && !bSelf && IsProtected(*Victim))
 	{
 		return 0.f;
 	}
@@ -432,6 +488,62 @@ void UArenaGameRules::CheckEndConditions()
 	}
 }
 
+float UArenaGameRules::GetSecond() const
+{
+	const AWorldSettings* const Settings = GetWorld() ? GetWorld()->GetWorldSettings() : nullptr;
+	return Settings ? FMath::Max(0.01f, Settings->GetEffectiveTimeDilation()) : 1.f;
+}
+
+bool UArenaGameRules::CountsDown(float Until, int32& Left) const
+{
+	const int32 Now = FMath::CeilToInt32((Until - GetWorld()->GetTimeSeconds()) / GetSecond());
+	const bool bNext = Now != Left;
+	Left = Now;
+	return bNext;
+}
+
+void UArenaGameRules::Announce(const TCHAR* Property, int32 Index, const AController& To) const
+{
+	ArenaMessages::Announce(GetWorld(), *ArenaMessages::GetGameValue(GetWorld(), Property, Index), ArenaMessages::FTo::One(&To));
+}
+
+bool UArenaGameRules::HasWon(const AArenaPlayerState& Player) const
+{
+	const AArenaGameState* const GS = GetGameState();
+	return GS && (GS->WinningTeam >= 0 ? Player.Team == GS->WinningTeam : GS->WinningPlayer == &Player);
+}
+
+void UArenaGameRules::AnnounceEnd() const
+{
+	const AArenaGameState* const GS = GetGameState();
+	if (!GS)
+	{
+		return;
+	}
+	// DeathMatch.PlayEndOfMatchMessage, TeamGame.PlayEndOfMatchMessage
+	const bool bTeams = GS->IsTeamGame();
+	const int32 Red = GS->TeamScores[0], Blue = GS->TeamScores[1];
+	const AArenaPlayerState* const Winner = Cast<AArenaPlayerState>(GS->WinningPlayer);
+	const bool bFlawless = bTeams ? (Red == 0 || Blue == 0) && Red + Blue >= 3 : Winner && Winner->Deaths == 0 && Winner->GetScore() >= 5.f;
+	ArenaMessages::ForEachPlayer(GetWorld(), [&](const AController& Player)
+	{
+		const AArenaPlayerState* const Its = Player.GetPlayerState<AArenaPlayerState>();
+		const bool bWon = Its && (bTeams ? Its->Team == (Red > Blue ? 0 : 1) : Its == Winner);
+		if (bFlawless)
+		{
+			Announce(TEXT("AltEndGameSoundName"), bWon || (Its && Its->IsOnlyASpectator()) ? 0 : 1, Player);
+		}
+		else if (bTeams)
+		{
+			Announce(TEXT("EndGameSoundName"), Red > Blue ? 0 : 1, Player);
+		}
+		else
+		{
+			Announce(TEXT("EndGameSoundName"), bWon ? 0 : 1, Player);
+		}
+	});
+}
+
 void UArenaGameRules::OnTimeLimitReached()
 {
 	AArenaGameState* GS = GetGameState();
@@ -454,6 +566,7 @@ void UArenaGameRules::OnTimeLimitReached()
 	{
 		GS->bOvertime = true;
 		GameMode->BroadcastCenterMessage(TEXT("Overtime! Next score wins."), FLinearColor(1.f, 0.6f, 0.1f), 3.f, TEXT("S_Countdown"));
+		GameMode->TellOvertime();
 		return;
 	}
 

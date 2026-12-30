@@ -50,6 +50,8 @@ struct OPENUT2K4_API FArenaPickupItem
 	float Radius = 0.f, HalfHeight = 0.f;
 
 	bool IsSet() const { return !Mesh.IsEmpty(); }
+	/** Gives a component its mesh and skins. False: the mesh isn't there. */
+	bool Dress(class UStaticMeshComponent& Comp) const;
 	/** From an entry of "pickups"; not set when the map was converted without items. */
 	static FArenaPickupItem Read(const TSharedPtr<class FJsonObject>& Pickup);
 };
@@ -67,6 +69,8 @@ public:
 	AArenaPickup();
 
 	void Setup(EArenaPickupType InType, TSubclassOf<AArenaWeapon> InWeaponClass = nullptr);
+	/** UT2004's pickup class that it stands for ("XPickups.HealthPack"); empty: there is none. */
+	const FString& GetUE2Class() const;
 	/** Whether the item sits on a pickup base / charger (imported maps know this; otherwise it depends on the type). */
 	void SetOnBase(bool bOnBase);
 
@@ -134,6 +138,7 @@ protected:
 
 	EArenaPickupType PickupType = EArenaPickupType::HealthPack;
 	UPROPERTY() TSubclassOf<AArenaWeapon> WeaponClass;
+	mutable FString UE2Class;
 	bool bAvailable = true;
 	float RespawnAt = 0.f;
 	/** DelaySpawn, before the match (Pickup.uc state WaitingForMatch). */

@@ -9,7 +9,6 @@ class USceneComponent;
 class UPoseableMeshComponent;
 class USkeletalMeshComponent;
 class USkeletalMesh;
-class UMaterialBillboardComponent;
 class UMaterialInstanceDynamic;
 class UMaterialInterface;
 class USoundBase;
@@ -73,16 +72,6 @@ namespace ArenaArtVehicles
 		bool bTeamSkin = true;
 	};
 
-	/** Additive glow sprite (hover jets, engine exhausts). Location in actor space. */
-	struct FGlow
-	{
-		FVector Location = FVector::ZeroVector;
-		float Size = 100.f;
-		const TCHAR* Texture = nullptr;
-		/** Scales with thrust (hover / flyer); otherwise constant. */
-		bool bThruster = true;
-	};
-
 	/** Skins[0] of the chassis and its guns by team, where it shows one of these materials (RedSkin, BlueSkin). */
 	struct FSkin
 	{
@@ -94,6 +83,8 @@ namespace ArenaArtVehicles
 	{
 		/** The class of UT2004 it looks and sounds like. */
 		const TCHAR* UE2Class = nullptr;
+		/** The class of its gunner's seat. */
+		const TCHAR* SeatClass = nullptr;
 		/** What builds it up at its bay, without the "Red" or "Blue" at the end (ONSVehicleFactory.RedBuildEffectClass). */
 		const TCHAR* BuildEffect = nullptr;
 		const TCHAR* Mesh = nullptr;
@@ -107,7 +98,6 @@ namespace ArenaArtVehicles
 		TArray<FWheel> Wheels;
 		TArray<FSpinner> Spinners;
 		TArray<FGun> Guns;
-		TArray<FGlow> Glows;
 		const TCHAR* Wreck = nullptr;
 
 		// ---- sounds ("Sounds/<Pkg>/<Name>") ----
@@ -118,20 +108,12 @@ namespace ArenaArtVehicles
 		/** Minimum seconds between two fire sounds per gun (long samples on rapid-fire guns). */
 		float GunSoundInterval[4] = { 0.f, 0.f, 0.f, 0.f };
 
-		// ---- driver ----
-		/** Seat the driver's model (Vehicle_Driving pose) instead of hiding it. Location / rotation in actor space. */
-		bool bShowDriver = false;
-		FVector DriverLocation = FVector::ZeroVector;
-		FRotator DriverRotation = FRotator::ZeroRotator;
-
 		// ---- tuning that fits the mesh (overrides the procedural spec) ----
 		FVector HalfExtent = FVector(150.f, 85.f, 30.f);
 		TArray<FVector> SuspensionPoints;
 		float RestLength = 40.f;
 		float RestCompression = 0.45f;
 		float WheelRadius = 0.f;
-		float CameraDistance = 600.f;
-		float CameraHeight = 180.f;
 		/** Turret pivots (actor space for the turret roots, turret-root space for the barrel roots). */
 		FVector TurretPivot = FVector::ZeroVector;
 		FVector BarrelPivot = FVector::ZeroVector;
@@ -164,9 +146,27 @@ namespace ArenaArtVehicles
 	/** One-shot sound by relative path (nullptr if missing). */
 	OPENUT2K4_API USoundBase* LoadSound(const TCHAR* Path);
 
-	/** "Vehicle_Driving" sequence for a player model mesh (nullptr if the model has none). */
-	OPENUT2K4_API UAnimSequence* FindDrivingAnim(const USkeletalMesh* CharacterMesh);
+	/** How that character sits in a vehicle (Vehicle.DriveAnim). Null: its model has no animations at all. */
+	OPENUT2K4_API UAnimSequence* FindDrivingAnim(const AArenaCharacter& Who);
 }
+
+/** The model of who sits in a vehicle or mans a gun of our own games, in UT2004's driving pose (Vehicle.AttachDriver, StartDriving). */
+USTRUCT()
+struct OPENUT2K4_API FArenaRider
+{
+	GENERATED_BODY()
+
+	/** Seats him so far from At, or from that bone of it (cm along its axes). Null: nobody is to be seen. */
+	void Show(const AArenaCharacter* Who, USceneComponent* At = nullptr, FName Bone = NAME_None, const FVector& Offset = FVector::ZeroVector, const FRotator& Turn = FRotator::ZeroRotator);
+	/** Where his model is. Not set: nobody is to be seen. */
+	TOptional<FTransform> GetPlace() const;
+	/** Where he sits (his Location in UT2004), if he is to be seen. */
+	TOptional<FVector> GetSeat() const;
+
+private:
+	UPROPERTY() TObjectPtr<USkeletalMeshComponent> Body;
+	TWeakObjectPtr<const AArenaCharacter> Sits;
+};
 
 /** Per-frame inputs of the bone rig. */
 struct FArenaVehicleArtPose
@@ -183,16 +183,12 @@ struct FArenaVehicleArtPose
 	float TurretPitch = 0.f;
 	float RearTurretYaw = 180.f;
 	float RearTurretPitch = 0.f;
-	/** 0..1 thruster output. */
-	float Thrust = 0.f;
 	float DeltaSeconds = 0.f;
-	/** World time (sprite flicker). */
-	float Time = 0.f;
 };
 
 /**
- * Runtime model built from an FVehicleArt: a poseable chassis, gun meshes on its bones, glow sprites, the engine
- * sound and an optional seated driver. Bones are posed directly (no animation blueprint needed).
+ * Runtime model built from an FVehicleArt: a poseable chassis, gun meshes on its bones, the engine
+ * sound and who is to be seen in it. Bones are posed directly (no animation blueprint needed).
  */
 USTRUCT()
 struct OPENUT2K4_API FArenaVehicleArtRig
@@ -201,10 +197,8 @@ struct OPENUT2K4_API FArenaVehicleArtRig
 
 	UPROPERTY() TObjectPtr<UPoseableMeshComponent> Chassis;
 	UPROPERTY() TArray<TObjectPtr<UPoseableMeshComponent>> Guns;
-	UPROPERTY() TArray<TObjectPtr<UMaterialBillboardComponent>> Glows;
-	UPROPERTY() TArray<TObjectPtr<UMaterialInstanceDynamic>> GlowMaterials;
-	/** Per skin: tinted diffuse material; shared team rim overlay. */
-	UPROPERTY() TObjectPtr<USkeletalMeshComponent> Driver;
+	/** Its driver and its gunner. */
+	UPROPERTY() FArenaRider Riders[2];
 
 	const ArenaArtVehicles::FVehicleArt* Art = nullptr;
 
@@ -216,8 +210,8 @@ struct OPENUT2K4_API FArenaVehicleArtRig
 	void UpdatePose(const FArenaVehicleArtPose& Pose);
 	/** The engine's sound, at that speed (cm/s). */
 	void UpdateEngine(bool bRunning, double Speed);
-	/** Seat (or clear, with nullptr) the driver's model. True if a model is shown. */
-	bool SetDriver(const AArenaCharacter* Char);
+	/** Who sits there (0: its driver, 1: its gunner; null: nobody), to be seen where the class of the seat shows him (bDrawDriverInTP, DrivePos). */
+	void SetRider(int32 Seat, const AArenaCharacter* Who);
 	/** World muzzle of a vehicle gun from the gun meshes, if one serves it. Shot alternates between barrels. */
 	bool GetMuzzle(int32 GunIndex, int32 Shot, FVector& OutLocation) const;
 	/** The gun mesh that serves a vehicle gun, null without. */
@@ -231,7 +225,14 @@ private:
 
 	int32 SkinTeam = -2;
 	TWeakObjectPtr<AArenaAmbientSound> EngineHum;
-	TWeakObjectPtr<const AArenaCharacter> SeatedChar;
+	struct FPlace
+	{
+		bool bKnown = false, bShows = false;
+		FVector Offset = FVector::ZeroVector;
+		FRotator Turn = FRotator::ZeroRotator;
+		FName Bone;
+	};
+	FPlace Places[2];
 	TArray<int32> WheelBones;
 	TArray<int32> SpinnerBones;
 	TArray<int32> GunYawBones;

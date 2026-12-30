@@ -790,9 +790,14 @@ float AArenaMover::TakeDamage(float DamageAmount, FDamageEvent const& DamageEven
 	return Out;
 }
 
+FTransform AArenaMover::GetFirstPose() const
+{
+	return KeyPos.IsValidIndex(InitialKeyNum) && KeyRot.IsValidIndex(InitialKeyNum) ? PoseAt(BasePos + KeyPos[InitialKeyNum], BaseRot + KeyRot[InitialKeyNum]) : GetActorTransform();
+}
+
 bool FArenaMoverRide::Follow(const UWorld* World, FTransform& Frame)
 {
-	const auto PlaceOf = [](const AArenaMover& M) { return FTransform(M.GetActorQuat(), M.GetActorLocation()); };
+	const auto PlaceOf = [](const FTransform& Pose) { return FTransform(Pose.GetRotation(), Pose.GetLocation()); };
 	if (!bLooked && World && !AttachTag.IsNone())
 	{
 		bLooked = true;
@@ -801,14 +806,14 @@ bool FArenaMoverRide::Follow(const UWorld* World, FTransform& Frame)
 			if (It->Tag == AttachTag)
 			{
 				Mover = *It;
-				Offset = Frame.GetRelativeTransform(PlaceOf(**It));
+				Offset = Frame.GetRelativeTransform(PlaceOf(It->GetFirstPose()));
 			}
 		}
 	}
 	const AArenaMover* M = Mover.Get();
 	if (M)
 	{
-		Frame = Offset * PlaceOf(*M);
+		Frame = Offset * PlaceOf(M->GetActorTransform());
 	}
 	return M != nullptr;
 }

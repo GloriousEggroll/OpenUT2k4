@@ -1134,8 +1134,9 @@ void FUE2NetConnection::CloseFileChannel(int32 Channel)
 	Channels.Remove(Channel);
 }
 
-void FUE2NetConnection::SetNetSpeed(int32 BytesPerSecond)
+void FUE2NetConnection::SetNetSpeed(int32 BytesPerSecond, bool bKeep)
 {
+	Settings.NetSpeed = bKeep ? BytesPerSecond : Settings.NetSpeed;
 	if (IsOpen())
 	{
 		SendControl(FString::Printf(TEXT("NETSPEED %d"), BytesPerSecond));

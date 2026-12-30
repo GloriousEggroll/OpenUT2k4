@@ -3,8 +3,10 @@
 
 #include "ArenaArt.h"
 #include "ArenaCharacter.h"
+#include "ArenaRuntimeContent.h"
 #include "ArenaScriptEffects.h"
 #include "ArenaSounds.h"
+#include "ArenaTerrain.h"
 #include "ArenaUE2Effects.h"
 #include "ArenaUE2World.h"
 #include "ArenaUserSettings.h"
@@ -12,8 +14,10 @@
 #include "ArenaWeaponEffects.h"
 #include "ArenaWorldZones.h"
 #include "Camera/PlayerCameraManager.h"
+#include "Components/StaticMeshComponent.h"
 #include "Engine/World.h"
 #include "GameFramework/PlayerController.h"
+#include "Materials/MaterialInstance.h"
 #include "OpenUT2k4.h"
 
 namespace ArenaHitsLocal
@@ -81,6 +85,19 @@ int32 ArenaHits::GetSurface(const AActor* Actor)
 		}
 	}
 	return 0;
+}
+
+int32 ArenaHits::GetSurfaceAt(const FHitResult& Hit)
+{
+	UStaticMeshComponent* Mesh = Cast<UStaticMeshComponent>(Hit.GetComponent());
+	if (const UArenaTerrainFloor* Floor = Mesh ? Mesh->GetAssetUserData<UArenaTerrainFloor>() : nullptr)
+	{
+		return ArenaRuntimeContent::GetSurfaceType(Floor->GetMaterialAt(Hit.ImpactPoint));
+	}
+	int32 Section = 0;
+	const FString Path = ArenaRuntimeContent::GetSourcePath(Mesh && Hit.FaceIndex != INDEX_NONE ? Mesh->GetMaterialFromCollisionFaceIndex(Hit.FaceIndex, Section) : nullptr);
+	int32 Suffix = INDEX_NONE;
+	return Path.IsEmpty() ? 0 : ArenaRuntimeContent::GetSurfaceType(Path.FindChar(TEXT('|'), Suffix) ? Path.Left(Suffix) : Path);
 }
 
 bool ArenaHits::Show(UWorld* World, EGun Gun, const FShot& Shot)
@@ -174,7 +191,7 @@ bool ArenaHits::Show(const AArenaWeapon& Weapon, uint8 Mode, const FHitResult* H
 		return false;
 	}
 	FShot Shot;
-	Shot.Start = Pawn->GetActorLocation();
+	Shot.Start = Pawn->GetPlace();
 	Shot.End = End;
 	Shot.Normal = Hit ? FVector(Hit->ImpactNormal) : FVector::ZeroVector;
 	Shot.Other = Hit ? Hit->GetActor() : nullptr;

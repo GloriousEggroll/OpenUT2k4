@@ -7,7 +7,7 @@ struct FUSObject;
 
 /**
  * Moves the actors a mod's client-side code spawned (Docs/UE2Net.md "Mod client-side code") as their Physics do in UT2004:
- * PHYS_Projectile, PHYS_Falling and PHYS_Rotating. The level stops what collides with it (bCollideWorld), and script is told:
+ * PHYS_Projectile, PHYS_Falling, PHYS_Flying and PHYS_Rotating. The level stops what collides with it (bCollideWorld), and script is told:
  * HitWall, Landed. Players do not stop it: whom a shot hits is for the server to say.
  *
  * PHYS_MovingBrush: a Mover on its way to its next key (Mover.InterpolateTo), KeyFrameReached when it is there. Only filmed scenes
@@ -22,4 +22,24 @@ namespace UE2NetScriptMovement
 	 * himself what is in its way (AUE2NetProjectile).
 	 */
 	void Move(FUSObject* Actor, float DeltaSeconds, const UWorld* World, FUSObject* Level, bool bThrough = false);
+
+	/**
+	 * A pawn flies (PHYS_Flying): its Acceleration turns it and makes it faster, up to its AirSpeed, and the air holds it back. The level lets
+	 * it go along what is in its way.
+	 */
+	void Fly(FUSObject* Pawn, float DeltaSeconds, const UWorld& World, FUSObject* Level);
+	/** Pawn.MinFlySpeed: no slower than that (Fly sees to it). */
+	void HoldSpeed(FUSObject& Pawn);
+
+	/** What a pawn feels in its way from one place to another: how far it gets there, and which way that faces. False: nothing. In units. */
+	using FFeel = TFunctionRef<bool(const FVector& From, const FVector& To, double& OutFree, FVector& OutNormal)>;
+	/**
+	 * A pawn's move (ULevel::MoveActor): it feels what is in its way 2 units farther ahead, and stops as much before it. Which part of the way that was.
+	 */
+	double Push(FFeel Feel, FVector& Place, const FVector& Way, FVector& OutNormal);
+	/**
+	 * Such a move that goes on along what it meets, and then along the edge that this makes with something else. Meets(its normal) says each time
+	 * whether it goes on. False: it met nothing, or it has ended.
+	 */
+	bool Slide(FFeel Feel, FVector& Place, const FVector& Way, TFunctionRef<bool(const FVector& Normal)> Meets);
 }

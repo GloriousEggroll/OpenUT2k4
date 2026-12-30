@@ -1,0 +1,142 @@
+#include "UScriptMap.h"
+
+#if OPENUT2K4_USCRIPT_ENABLED
+
+#include "UScriptBridge.h"
+#include "UScriptRuntime.h"
+#include "UScriptWorld.h"
+#include "../Convert/ArenaConvPackage.h"
+
+namespace
+{
+	/** The actors in the level of a map's package, in its order. */
+	TArray<int32> ListActors(FConvPackage& Map, int32 LevelIndex)
+	{
+		TArray<int32> Indices;
+		FConvObject* const Level = Map.GetObject(LevelIndex);
+		if (!Level)
+		{
+			return Indices;
+		}
+		FConvReader Reader = Level->NativeReader();
+		const int32 Count = Reader.I32();
+		Reader.I32(); // (what the array has room for)
+		if (Reader.bError || Count < 0 || Count > Reader.Remaining())
+		{
+			return Indices;
+		}
+		TBitArray<> Seen(false, Map.Exports.Num());
+		for (int32 i = 0; i < Count && !Reader.bError; ++i)
+		{
+			const int32 Ref = Reader.Index();
+			if (Ref > 0 && Map.Exports.IsValidIndex(Ref - 1) && !Seen[Ref - 1])
+			{
+				Seen[Ref - 1] = true;
+				Indices.Add(Ref - 1);
+			}
+		}
+		if (Reader.bError)
+		{
+			Indices.Reset();
+		}
+		return Indices;
+	}
+}
+
+TMap<int32, FUSObject*> USMap::LoadActors(FUSWorld& World, FUSObject& Level, FUSLinker& Linker, bool bOnServer, TFunctionRef<bool(FUSClass&)> Wanted)
+{
+	TMap<int32, FUSObject*> Actors;
+	const FUSRuntime& RT = FUSRuntime::Get();
+	const FUSEngineProps& P = USProps();
+	FConvPackage& Map = *Linker.Pkg;
+	FUSObject* const XLevel = P.XLevel.Get<FUSObject*>(&Level);
+	const TArray<int32> Levels = Map.ExportsOfClass({ TEXT("Level") });
+	const TArray<int32> Indices = XLevel && Levels.Num() > 0 ? ListActors(Map, Levels[0]) : TArray<int32>();
+	if (Indices.IsEmpty())
+	{
+		return Actors;
+	}
+	// they refer to each other in any order, so all of them have to be there before the first one gets its values
+	FUSObject* const Volume = P.PhysicsVolume.Get<FUSObject*>(&Level);
+	Actors.Add(Levels[0], XLevel);
+	int64 Room = 128 * 1024 * 1024;
+	for (const int32 Ei : Indices)
+	{
+		if (Actors.Contains(Ei))
+		{
+			continue;
+		}
+		FUSObject*& Actor = Actors.Add(Ei, nullptr);
+		const FConvExport& Export = Map.Exports[Ei];
+		FUSClass* const Class = (Export.Flags & (USFlags::RF_LoadForClient | USFlags::RF_NotForClient)) == USFlags::RF_LoadForClient ? Linker.GetExportClass(Ei) : nullptr;
+		if (!Class || !Wanted(*Class) || !Class->EnsureLoaded() || !Class->IsChildOf(RT.ActorClass))
+		{
+			continue;
+		}
+		if (Class == Level.Class)
+		{
+			Actor = &Level;
+		}
+		else if (Volume && Class == Volume->Class)
+		{
+			Actor = Volume;
+		}
+		else if (const int64 Size = sizeof(FUSObject) + int64(Class->PropertiesSize); Size <= Room)
+		{
+			Room -= Size;
+			Actor = World.ConstructObject(Class, Level.Outer, FName(*Export.Name));
+		}
+	}
+	// what the map says about its level: the list of its navigation points, the picture for Onslaught's radar ...
+	if (const int32* Info = Actors.FindKey(&Level))
+	{
+		const uint8 NetMode = P.NetMode.Get<uint8>(&Level);
+		Linker.LoadInstanceProperties(*Info, &Level, &Actors);
+		P.Level.Set<FUSObject*>(&Level, &Level);
+		P.XLevel.Set<FUSObject*>(&Level, XLevel);
+		P.PhysicsVolume.Set<FUSObject*>(&Level, Volume);
+		P.NetMode.Set<uint8>(&Level, NetMode);
+		P.TimeSeconds.Set<float>(&Level, 0.f);
+	}
+	FUSPropRef ClientAuthority;
+	ClientAuthority.Resolve(RT.ActorClass, TEXT("bClientAuthoritative"));
+	for (const TPair<int32, FUSObject*>& Item : Actors)
+	{
+		FUSObject* const Actor = Item.Value;
+		if (!Actor)
+		{
+			continue;
+		}
+		Actor->Linker = &Linker;
+		Actor->ExportIndex = Item.Key;
+		if (Actor == &Level || Actor == XLevel || Actor == Volume)
+		{
+			continue;
+		}
+		const bool bLoaded = Linker.LoadInstanceProperties(Item.Key, Actor, &Actors);
+		if (!bLoaded || (bOnServer && !P.bStatic.Get<uint32>(Actor) && !P.bNoDelete.Get<uint32>(Actor) && !Actor->IsA(TEXT("xEmitter"))))
+		{
+			World.MarkPendingKill(Actor);
+			continue;
+		}
+		Actor->ObjectFlags = (Map.Exports[Item.Key].Flags & USFlags::RF_LoadMask) | USFlags::RF_HasStack;
+		Actor->InitIdentityFields();
+		P.Level.Set<FUSObject*>(Actor, &Level);
+		P.XLevel.Set<FUSObject*>(Actor, XLevel);
+		P.SetInitialVolume(Actor, Volume);
+		if (bOnServer && !ClientAuthority.Get<uint32>(Actor))
+		{
+			const uint8 Role = P.Role.Get<uint8>(Actor);
+			P.Role.Set<uint8>(Actor, P.RemoteRole.Get<uint8>(Actor));
+			P.RemoteRole.Set<uint8>(Actor, Role);
+		}
+	}
+	for (TPair<int32, FUSObject*>& Item : Actors)
+	{
+		Item.Value = Item.Value && !Item.Value->IsPendingKill() ? Item.Value : nullptr;
+	}
+	World.CleanupDestroyed();
+	return Actors;
+}
+
+#endif // OPENUT2K4_USCRIPT_ENABLED

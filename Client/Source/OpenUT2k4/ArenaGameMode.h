@@ -65,6 +65,8 @@ public:
 	AArenaNavGraph* GetNavGraph() const { return NavGraph; }
 	AArenaGameState* GetArenaGameState() const;
 	int32 GetBotSkill() const { return BotSkill; }
+	/** Nobody else can join: the game is not hosted (LevelInfo.NetMode is NM_Standalone). */
+	static bool IsAlone(const UWorld* World);
 	int32 GetNumBots() const { return NumBots; }
 	int32 GetGoalScore() const { return GoalScore; }
 	int32 GetTimeLimitMinutes() const { return TimeLimitMinutes; }
@@ -83,26 +85,31 @@ public:
 	void Killed(AController* Killer, AController* Victim, AArenaCharacter* VictimPawn, const FString& WeaponName, bool bHeadshot);
 	/** Respawn request (fire pressed when dead, or bot timer). */
 	void RequestRespawn(AController* Controller);
+	/** TeamGame.ScoreKill's bLastSecondSave: an enemy has killed the carrier within 1000 units of the place where he would have scored. */
+	bool IsLastSecondSave(const AController* Carrier, const AController* Killer, const FVector& Goal) const;
 	/** Damage scaling hook (forwards to the rules). Returns final damage. */
 	float ModifyDamage(float Damage, AController* Instigator, AArenaCharacter* Victim) const;
 	/** Use key / bot use request (forwards to the rules). */
 	bool PlayerUse(AController* Controller);
 
 	/** CTF hooks from AArenaFlag (forwarded to UArenaRules_CTF when active) */
-	void FlagTaken(AArenaFlag* Flag, AController* By);
-	void FlagDropped(AArenaFlag* Flag, AController* By);
+	void FlagTaken(AArenaFlag* Flag, AController* By, bool bFromBase);
+	/** Killer: who has killed the carrier, if that is why. */
+	void FlagDropped(AArenaFlag* Flag, AController* By, const AController* Killer);
 	void FlagReturned(AArenaFlag* Flag, AController* By);
 	void FlagCaptured(AArenaFlag* Flag, AController* By);
 
 	// ---- API for game rules ----
-	/** End the match: phase Ended, winner text / team / player, back to the menu after 20 s. */
+	/** End the match: phase Ended, winner text / team / player; what follows comes by itself later on (Continue). */
 	void EndMatch(const FString& Winner, int32 WinTeam, APlayerState* WinPlayer);
 	/** Ask the rules whether the match (or round) is over. Call after anything that changes scores. */
 	void CheckEndConditions();
-	/** Add to a team's score (0 / 1). The result never goes below 0. */
-	void AddTeamScore(int32 Team, int32 Delta);
+	/** Add to a team's score (0 / 1). The result never goes below 0. By: whose doing it is. */
+	void AddTeamScore(int32 Team, int32 Delta, const AController* By = nullptr);
+	/** Who has scored for a team in this very moment, else null. */
+	const APlayerState* GetScorer() const;
 	void SetTeamScore(int32 Team, int32 Score);
-	/** Default kill scoring (frags, suicides, team kills, sprees, multi kills, first blood, team score if KillsAddTeamScore). */
+	/** Default kill scoring (frags, suicides, team kills, team score if KillsAddTeamScore). */
 	void ScoreKillDefault(AController* Killer, AController* Victim, bool bHeadshot);
 	/** Broadcast a centre-screen message to all human players. */
 	void BroadcastCenterMessage(const FString& Text, const FLinearColor& Color, float Duration = 3.f, FName Sound = NAME_None);
@@ -110,6 +117,8 @@ public:
 	void BroadcastTeamMessage(int32 Team, const FString& Text, const FLinearColor& Color, float Duration = 3.f, FName Sound = NAME_None);
 	/** Centre-screen message for one controller (ignored for bots). */
 	void SendCenterMessage(AController* To, const FString& Text, const FLinearColor& Color, float Duration = 3.f);
+	/** A sound of ours that goes with such words: silent while UT2004's scripts tell what happens (ArenaMessages.h). */
+	void PlayOwnSound(FName Sound) const;
 	/** Move a controller to a team (0 / 1, or ArenaTeam::None) and recolour its pawn. */
 	void SetPlayerTeam(AController* Controller, int32 Team);
 	/** Side (0 = red base, 1 = blue base) a team currently plays on; differs from Team after a side swap. */
@@ -127,8 +136,12 @@ public:
 	 * UArenaGameRules::ShouldSwapSides / OnRoundReset run, everyone respawns and a 3 s countdown starts the next round.
 	 */
 	void EndRound(int32 WinTeam, const FString& Message, float IntermissionSeconds = 6.f);
+	/** The intermission lasts so much longer from now on. */
+	void SetIntermission(float Seconds);
 	/** Start the next round now (normally called automatically after EndRound's intermission). */
 	void StartNextRound();
+	/** The match is over, and a player doesn't want to wait any longer (GameEnded.Fire). */
+	void Continue();
 	/** Replicated mode status lines (drawn by the default UArenaGameRules::DrawHUD). */
 	void SetModeStatusLines(const TArray<FString>& Lines);
 
@@ -136,6 +149,8 @@ public:
 	void ReturnToMenu();
 	/** Restart the same match with the same options. */
 	void RestartMatch();
+	/** "Overtime!" */
+	void TellOvertime() const;
 
 protected:
 	void BalanceTeam(AArenaPlayerState* PS, int32 PreferredTeam);
@@ -160,6 +175,22 @@ protected:
 	int32 PreferredHumanTeam = 0;
 	float PhaseTimer = 0.f;
 	float SecondAccum = 0.f;
+	bool bFirstBlood = false;
+	/** What the players have been told of the countdown, so that each second is told once; the seconds of the match that they have been told of. */
+	int32 CountTold = -1;
+	int32 SecondsPlayed = 0;
+	int32 SecondsEnded = 0;
+
+	/** DeathMatch.PlayStartupMessage: "3", "2", "1", "The match has begun!", "Overtime!" (UnrealGame.StartupMessage's switches). */
+	void TellStart(int32 Stage) const;
+	/** UnrealGame.CTFMessage: 0 captured, 1 returned by him, 2 dropped, 3 returned by itself, 4 picked up, 6 taken from its base. */
+	void TellFlag(const AArenaFlag& Flag, const AController* By, int32 Switch) const;
+	/** "<name> entered the game." */
+	void TellJoined(const AController* Player) const;
+	/** DeathMatch.Killed, what it does in every game: sprees, multi kills and first blood, and the adrenaline for them. */
+	void CountKill(AController* Killer, AController* Victim, const AArenaCharacter* VictimPawn);
+	/** DamageType.ScoreKill: words for the killer about his way of killing. */
+	void PraiseKill(const AController& Killer, AArenaPlayerState& Info, const AArenaCharacter& VictimPawn, bool bSuicide) const;
 	float EndTime = 0.f;
 	float RoundOverEndTime = 0.f;
 	bool bMatchStarted = false;
@@ -168,8 +199,17 @@ protected:
 	UPROPERTY() TObjectPtr<AArenaNavGraph> NavGraph;
 	UPROPERTY() TArray<TObjectPtr<AController>> Bots;
 
-	/** Controllers waiting to respawn and when they may/must. */
+	/** Controllers waiting to respawn and from when on they may; bots do so then. */
 	TMap<TWeakObjectPtr<AController>, float> RespawnTimes;
-	/** Extra wait after RespawnTimes before a waiting controller is respawned automatically. */
-	TMap<TWeakObjectPtr<AController>, float> ForcedRespawnDelays;
+	/** Players needn't ask for it either. */
+	bool bForceRespawn = false;
+	/** See GetScorer. */
+	TWeakObjectPtr<const APlayerState> LastScorer;
+	float LastScoreTime = -1.f;
+	/** The game or a round is over: everything stands still, and that is shown to each player. */
+	void FreezeAll();
+	void ShowEnd(int32 WinTeam, const APlayerState* WinPlayer) const;
+	/** So long after the end what follows comes when a player presses Fire, and by itself (game seconds). */
+	float GetEndWait(bool bByItself) const;
+	void GoOn();
 };

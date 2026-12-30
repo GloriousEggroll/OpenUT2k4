@@ -130,6 +130,23 @@ protected:
 	int32 Remaining = 2;
 };
 
+/** UE2 Trigger_ASMessageTrigger (Assault): the announcer says a word to one side or to all. */
+UCLASS()
+class OPENUT2K4_API AArenaAnnouncerTrigger : public AArenaUE2EventActor
+{
+	GENERATED_BODY()
+
+public:
+	virtual void InitFromUE2(const FArenaUE2ActorDesc& Desc) override;
+	virtual void Trigger(AActor* Other, APawn* EventInstigator) override;
+
+protected:
+	FName Word;
+	/** 0 the attackers, 1 the defenders, 2 everybody. */
+	int32 Side = 2;
+	uint8 Priority = 0;
+};
+
 /** UE2 TriggeredCondition: a flag other actors (scripted triggers, objectives) test. */
 UCLASS()
 class OPENUT2K4_API AArenaTriggeredCondition : public AArenaUE2EventActor

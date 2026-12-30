@@ -5,8 +5,13 @@
 #include "OpenUT2k4.h"
 #include "ArenaAssets.h"
 #include "ArenaArt.h"
+#include "ArenaAS_Turret.h"
+#include "ArenaBotController.h"
 #include "ArenaCharacter.h"
+#include "ArenaDamage.h"
+#include "ArenaGameMode.h"
 #include "ArenaGameState.h"
+#include "ArenaONS_Vehicle.h"
 #include "ArenaPlayerState.h"
 #include "ArenaNavGraph.h"
 #include "ArenaTypes.h"
@@ -29,8 +34,6 @@ namespace ArenaAS
 	constexpr float ZoneAbove = 380.f;
 	/** Bots keep "holding" Use as long as they call RequestUse at least this often. */
 	constexpr float BotUseHoldWindow = 0.35f;
-	/** A single hit never takes more than this fraction of a destroy objective's health (instagib). */
-	constexpr float MaxHitFraction = 0.2f;
 
 	static int32 TeamOfController(const AController* C)
 	{
@@ -195,7 +198,8 @@ void AArenaAS_Objective::ResetObjective()
 	bPendingCompletion = false;
 	LastHitTime = -100.f;
 	Users.Reset();
-	Contributors.Reset();
+	Shares.Reset();
+	DoneBy.Reset();
 	if (Type == EArenaASObjectiveType::Destroy && HitBox && !bVehicleLinked)
 	{
 		HitBox->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
@@ -294,11 +298,44 @@ bool AArenaAS_Objective::IsInUseRange(const AActor* Pawn) const
 	return Pawn && IsInZone(Pawn->GetActorLocation(), 40.f);
 }
 
-void AArenaAS_Objective::AddContributor(AController* C)
+AArenaAS_Objective::FShare& AArenaAS_Objective::ShareOf(AController* By)
 {
-	if (C)
+	FShare* const Its = Shares.FindByPredicate([By](const FShare& Share) { return Share.By == By; });
+	return Its ? *Its : Shares.Add_GetRef({ By });
+}
+
+void AArenaAS_Objective::KeepTime(TConstArrayView<AController*> Holders, float DeltaSeconds, float Now)
+{
+	for (FShare& Share : Shares)
 	{
-		Contributors.AddUnique(C);
+		Share.Since = Holders.Contains(Share.By.Get()) ? Share.Since : -1.f;
+	}
+	for (AController* const Holder : Holders)
+	{
+		if (Holder)
+		{
+			FShare& Its = ShareOf(Holder);
+			Its.Since = Its.Since < 0.f ? Now : Its.Since;
+			Its.Share += DeltaSeconds;
+		}
+	}
+}
+
+void AArenaAS_Objective::FinishHeld(float Now)
+{
+	float Sum = 0.f, Longest = -1.f;
+	for (const FShare& Share : Shares)
+	{
+		Sum += Share.Share;
+		if (Share.Since >= 0.f && Now - Share.Since > Longest)
+		{
+			Longest = Now - Share.Since;
+			DoneBy = Share.By;
+		}
+	}
+	for (FShare& Share : Shares)
+	{
+		Share.Share = Sum > 0.f ? Share.Share / Sum : 0.f;
 	}
 }
 
@@ -320,9 +357,43 @@ bool AArenaAS_Objective::NotifyUse(AController* User, float Now)
 	return true;
 }
 
+void AArenaAS_Objective::CompleteByEvent(AController* By)
+{
+	if (IsActive())
+	{
+		bCompleted = true;
+		Progress = 1.f;
+		Health = 0.f;
+		bPendingCompletion = true;
+		DoneBy = By;
+		if (By)
+		{
+			ShareOf(By).Share = 1.f; // (GameObjective.AwardAssaultScore)
+		}
+	}
+}
+
+void AArenaAS_Objective::SetVehicleHealth(float Share, AController* By)
+{
+	if (!HasAuthority() || !IsActive())
+	{
+		return;
+	}
+	Health = MaxHealth * FMath::Clamp(Share, 0.f, 1.f);
+	if (By)
+	{
+		LastHitTime = GetWorld()->GetTimeSeconds();
+	}
+	if (Health <= 0.f)
+	{
+		CompleteByEvent(By);
+	}
+}
+
 void AArenaAS_Objective::ApplyAttackDamage(float Damage, AController* By)
 {
-	if (!HasAuthority() || !IsActive() || Type != EArenaASObjectiveType::Destroy || Damage <= 0.f)
+	// (DestroyableObjective.TakeDamage, in whole numbers)
+	if (!HasAuthority() || !IsActive() || Type != EArenaASObjectiveType::Destroy || Damage <= 0.f || !By)
 	{
 		return;
 	}
@@ -331,16 +402,38 @@ void AArenaAS_Objective::ApplyAttackDamage(float Damage, AController* By)
 	{
 		return;
 	}
-	if (ArenaAS::TeamOfController(By) != AttackingTeam)
+	const APawn* const With = By->GetPawn();
+	const AArenaONS_Vehicle* const Vehicle = Cast<AArenaONS_Vehicle>(With);
+	Damage = FMath::FloorToFloat(Damage);
+	if (Vehicle || (With && (With->IsA<AArenaONS_VehicleSeat>() || With->IsA<AArenaAS_Turret>())))
+	{
+		Damage = FMath::FloorToFloat(Damage * ByVehicles);
+	}
+	Damage = FMath::FloorToFloat(Damage * ArenaDamage::GetVehicleScale(ArenaDamage::GetTypeDealt()));
+	if (OnlyVehicle != INDEX_NONE && !(Vehicle && int32(Vehicle->GetVehicleType()) == OnlyVehicle))
 	{
 		return;
 	}
-	Damage = FMath::Min(Damage, MaxHealth * ArenaAS::MaxHitFraction);
+	const int32 Team = ArenaAS::TeamOfController(By);
+	if (Team != AttackingTeam)
+	{
+		return;
+	}
+	if (By->IsA<AArenaBotController>() && AArenaGameMode::IsAlone(GetWorld()) && ArenaAS::TeamOfController(GetWorld()->GetFirstPlayerController()) != Team)
+	{
+		Damage = FMath::FloorToFloat(Damage * ByBots); // (ASGameInfo.AdjustDestroyObjectiveDamage)
+	}
+	if (Damage <= 0.f)
+	{
+		return;
+	}
+	ShareOf(By).Share += FMath::Min(Damage, Health) / FMath::Max(MaxHealth, 1.f);
 	Health = FMath::Max(0.f, Health - Damage);
 	LastHitTime = GetWorld()->GetTimeSeconds();
-	AddContributor(By);
-	if (Health <= 0.f && !bCompleted)
+	if (Health < 1.f)
 	{
+		Health = 0.f;
+		DoneBy = By;
 		bCompleted = true;
 		bPendingCompletion = true;
 		if (HitBox)
@@ -410,10 +503,8 @@ bool AArenaAS_Objective::ServerTick(float DeltaSeconds, float Now)
 		bWorked = AttackersIn > 0;
 		if (AttackersIn > 0)
 		{
-			for (AController* C : AttackersInZone)
-			{
-				AddContributor(C);
-			}
+			DoneBy = AttackersInZone[0];
+			ShareOf(AttackersInZone[0]).Share = 1.f; // (one is enough: GameObjective.AwardAssaultScore)
 			Progress = 1.f;
 			bCompleted = true;
 			bWorked = false;
@@ -429,17 +520,15 @@ bool AArenaAS_Objective::ServerTick(float DeltaSeconds, float Now)
 			// a few attackers together are a little faster
 			const float Rate = 1.f + 0.25f * FMath::Min(AttackersIn - 1, 2);
 			Progress = FMath::Min(1.f, Progress + DeltaSeconds * Rate / Duration);
-			for (AController* C : AttackersInZone)
-			{
-				AddContributor(C);
-			}
 		}
 		else if (AttackersIn == 0)
 		{
 			Progress = FMath::Max(0.f, Progress - DeltaSeconds * 0.5f / Duration);
 		}
+		KeepTime(AttackersInZone, DeltaSeconds, Now);
 		if (Progress >= 1.f)
 		{
+			FinishHeld(Now);
 			bCompleted = true;
 			bWorked = false;
 			bContested = false;
@@ -449,7 +538,7 @@ bool AArenaAS_Objective::ServerTick(float DeltaSeconds, float Now)
 
 	case EArenaASObjectiveType::Use:
 	{
-		int32 NumUsers = 0;
+		TArray<AController*, TInlineAllocator<8>> Holders;
 		for (auto It = Users.CreateIterator(); It; ++It)
 		{
 			AController* C = It.Key().Get();
@@ -475,10 +564,10 @@ bool AArenaAS_Objective::ServerTick(float DeltaSeconds, float Now)
 				It.RemoveCurrent();
 				continue;
 			}
-			++NumUsers;
-			AddContributor(C);
+			Holders.Add(C);
 		}
-		bWorked = NumUsers > 0;
+		KeepTime(Holders, DeltaSeconds, Now);
+		bWorked = Holders.Num() > 0;
 		if (bWorked)
 		{
 			Progress = FMath::Min(1.f, Progress + DeltaSeconds / Duration);
@@ -490,6 +579,7 @@ bool AArenaAS_Objective::ServerTick(float DeltaSeconds, float Now)
 		}
 		if (Progress >= 1.f)
 		{
+			FinishHeld(Now);
 			bCompleted = true;
 			bWorked = false;
 			Users.Reset();

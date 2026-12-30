@@ -7,9 +7,11 @@
 #include "ArenaGameState.h"
 #include "ArenaPlayerState.h"
 #include "ArenaPlayerController.h"
+#include "ArenaSPData.h"
 #include "ArenaCharacter.h"
 #include "ArenaBotController.h"
 #include "ArenaLevelBuilder.h"
+#include "ArenaMessages.h"
 #include "ArenaNavGraph.h"
 #include "ArenaHUD.h"
 #include "ArenaArtHUD.h"
@@ -266,6 +268,8 @@ bool UArenaRules_ONS::ParseImported(AArenaLevelBuilder* Builder, TArray<FONSNode
 		{
 			(*Own)->TryGetNumberField(TEXT("SoundVolume"), D.HumVolume);
 			(*Own)->TryGetNumberField(TEXT("SoundRadius"), D.HumRadius);
+			(*Own)->TryGetNumberField(TEXT("DamageCapacity"), D.Capacity);
+			(*Own)->TryGetNumberField(TEXT("ConstructionTime"), D.Seconds);
 		}
 		OutNodes.Add(D);
 	};
@@ -615,6 +619,7 @@ bool UArenaRules_ONS::OnLevelBuilt(AArenaLevelBuilder* Builder)
 			continue;
 		}
 		const FString Display = D.bCore ? FString::Printf(TEXT("%s Core"), *TeamName(D.Team)) : FString::Printf(TEXT("Node %d"), NodeNumber++);
+		Node->SetStrength(D.Capacity, D.Seconds);
 		Node->InitNode(this, Nodes.Num(), D.bCore, D.Team, Display);
 		Node->UE2SourceName = D.Name; // a UT2004 server's state finds its node by this (Net/UE2NetWorld.h)
 		if (D.MapPlace)
@@ -1041,13 +1046,6 @@ void UArenaRules_ONS::OnMatchStart()
 
 void UArenaRules_ONS::OnRoundEnd(int32 Round, int32 WinningTeam)
 {
-	for (const TWeakObjectPtr<AArenaONS_Vehicle>& V : Vehicles)
-	{
-		if (V.IsValid())
-		{
-			V->EjectAll();
-		}
-	}
 	SiegeBots.Reset();
 }
 
@@ -1128,6 +1126,11 @@ void UArenaRules_ONS::OnPlayerLeft(AController* Controller)
 // Network
 // =============================================================================================
 
+const AActor* UArenaRules_ONS::GetEndFocus(int32 WinTeam, const APlayerState* WinPlayer) const
+{
+	return WinTeam == 0 || WinTeam == 1 ? GetCore(1 - WinTeam) : nullptr; // (MainCoreDestroyed)
+}
+
 AArenaONS_PowerNode* UArenaRules_ONS::GetCore(int32 Team) const
 {
 	for (AArenaONS_PowerNode* Node : Nodes)
@@ -1142,34 +1145,17 @@ AArenaONS_PowerNode* UArenaRules_ONS::GetCore(int32 Team) const
 
 bool UArenaRules_ONS::IsNodeAttackableBy(const AArenaONS_PowerNode* Node, int32 Team) const
 {
-	if (!Node || (Team != 0 && Team != 1) || Node->IsNeutral() || Node->GetTeam() == Team)
-	{
-		return false;
-	}
-	for (const AArenaONS_PowerNode* L : Node->GetLinks())
-	{
-		if (L && L->IsOwnedBy(Team))
-		{
-			return true;
-		}
-	}
-	return false;
+	return Node && (Team == 0 || Team == 1) && !Node->IsNeutral() && Node->GetTeam() != Team && IsPoweredBy(*Node, Team);
 }
 
 bool UArenaRules_ONS::IsNodeBuildableBy(const AArenaONS_PowerNode* Node, int32 Team) const
 {
-	if (!Node || Node->IsCore() || !Node->IsNeutral() || (Team != 0 && Team != 1))
-	{
-		return false;
-	}
-	for (const AArenaONS_PowerNode* L : Node->GetLinks())
-	{
-		if (L && L->IsOwnedBy(Team))
-		{
-			return true;
-		}
-	}
-	return false;
+	return Node && (Team == 0 || Team == 1) && !Node->IsCore() && Node->IsNeutral() && IsPoweredBy(*Node, Team);
+}
+
+bool UArenaRules_ONS::IsPoweredBy(const AArenaONS_PowerNode& Node, int32 Team)
+{
+	return Node.GetLinks().ContainsByPredicate([Team](const AArenaONS_PowerNode* Link) { return Link && Link->IsOwnedBy(Team) && !Link->IsSevered(); });
 }
 
 int32 UArenaRules_ONS::GetFrontDistance(const AArenaONS_PowerNode* Node, int32 Team) const
@@ -1204,12 +1190,76 @@ int32 UArenaRules_ONS::GetFrontDistance(const AArenaONS_PowerNode* Node, int32 T
 
 void UArenaRules_ONS::RefreshNetwork()
 {
+	// ONSOnslaughtGame.UpdateSeveredLinks: what finished nodes of its team join to their core
+	TArray<const AArenaONS_PowerNode*> Joined;
+	for (const AArenaONS_PowerNode* Node : Nodes)
+	{
+		if (Node && Node->IsCore())
+		{
+			Joined.Add(Node);
+		}
+	}
+	for (int32 i = 0; i < Joined.Num(); ++i)
+	{
+		for (const AArenaONS_PowerNode* Next : Joined[i]->GetLinks())
+		{
+			if (Joined[i]->IsActive() && Next && !Next->IsNeutral() && Next->GetTeam() == Joined[i]->GetTeam())
+			{
+				Joined.AddUnique(Next);
+			}
+		}
+	}
+	for (AArenaONS_PowerNode* Node : Nodes)
+	{
+		if (Node && !Node->IsNetDriven() && Node->SetSevered(!Node->IsNeutral() && !Joined.Contains(Node)) && GameMode && GameMode->IsPlaying())
+		{
+			Tell(27 + Node->GetTeam());
+		}
+	}
 	for (AArenaONS_PowerNode* Node : Nodes)
 	{
 		if (Node && !Node->IsNetDriven())
 		{
+			const int32 Team = Node->GetTeam();
+			const bool bWasSafe = Node->IsCore() && !Node->IsAttackableBy(1 - Team);
 			Node->SetNetworkFlags(IsNodeAttackableBy(Node, 0), IsNodeAttackableBy(Node, 1), IsNodeBuildableBy(Node, 0), IsNodeBuildableBy(Node, 1));
+			if (bWasSafe && Node->IsAttackableBy(1 - Team))
+			{
+				Tell(20 + Team);
+			}
 		}
+	}
+}
+
+void UArenaRules_ONS::Tell(int32 Switch, const AArenaONS_PowerNode* Node, const AController* By) const
+{
+	ArenaMessages::Send(GetWorld(), TEXT("Onslaught.ONSOnslaughtMessage"), Switch, By ? By->PlayerState : nullptr, nullptr, Node ? ArenaMessages::FValue::Actor(Node) : ArenaMessages::FValue());
+}
+
+void UArenaRules_ONS::TellOne(int32 Switch, const AController* Player) const
+{
+	if (Player)
+	{
+		ArenaMessages::Send(GetWorld(), TEXT("Onslaught.ONSOnslaughtMessage"), Switch, nullptr, nullptr, ArenaMessages::FValue(), ArenaMessages::FTo::One(Player));
+	}
+}
+
+void UArenaRules_ONS::TellAttacked(const AArenaONS_PowerNode& Node) const
+{
+	const float Left = Node.GetHealthFraction();
+	Tell((!Node.IsCore() ? 9 : Left > 0.55f ? 7 : Left > 0.45f ? 25 : 18) + Node.GetTeam(), &Node);
+}
+
+void UArenaRules_ONS::AnnounceNextRound(int32 Seconds) const
+{
+	// (ONSOnslaughtGame.MatchInProgress.Timer: its ResetCountDown is one more)
+	if (Seconds == 7)
+	{
+		ArenaMessages::Announce(GetWorld(), TEXT("NewRoundIn"));
+	}
+	else if (Seconds >= 1 && Seconds <= 5)
+	{
+		ArenaMessages::CountDown(GetWorld(), Seconds);
 	}
 }
 
@@ -1311,8 +1361,9 @@ void UArenaRules_ONS::NotifyNodeBuilt(AArenaONS_PowerNode* Node, AController* By
 	if (AArenaPlayerState* PS = By ? By->GetPlayerState<AArenaPlayerState>() : nullptr)
 	{
 		PS->ObjectiveScore++;
-		PS->AddScore(5.f);
+		PS->AddScore(FCString::Atof(*ArenaSP::GetStockValue(TEXT("Onslaught.ONSPowerNodeNeutral"), TEXT("Score"))) * 0.5f);
 	}
+	Tell(2 + Node->GetTeam());
 	RefreshNetwork();
 	if (GameMode)
 	{
@@ -1320,17 +1371,46 @@ void UArenaRules_ONS::NotifyNodeBuilt(AArenaONS_PowerNode* Node, AController* By
 	}
 }
 
-void UArenaRules_ONS::NotifyNodeDestroyed(AArenaONS_PowerNode* Node, int32 OldTeam, AController* By)
+void UArenaRules_ONS::SharePoints(const AArenaONS_PowerNode& Node, float Points)
+{
+	for (const TPair<TWeakObjectPtr<AController>, float>& Share : Node.GetShares())
+	{
+		if (AArenaPlayerState* const PS = Share.Key.IsValid() ? Share.Key->GetPlayerState<AArenaPlayerState>() : nullptr)
+		{
+			PS->AddScore(Points * Share.Value);
+		}
+	}
+}
+
+void UArenaRules_ONS::NotifyHealed(AController* By, float Share)
+{
+	if (AArenaPlayerState* const PS = By ? By->GetPlayerState<AArenaPlayerState>() : nullptr)
+	{
+		float& Sum = HealBonus.FindOrAdd(PS);
+		Sum += Share * FCString::Atof(*ArenaSP::GetStockValue(TEXT("Onslaught.ONSPowerNodeNeutral"), TEXT("Score")));
+		if (Sum >= 1.f)
+		{
+			PS->AddScore(Sum);
+			Sum = 0.f;
+		}
+	}
+}
+
+void UArenaRules_ONS::NotifyNodeDestroyed(AArenaONS_PowerNode* Node, int32 OldTeam, AController* By, bool bCounts)
 {
 	++NumNodesDestroyed;
 	UE_LOG(LogOpenUT2k4, Log, TEXT("ONS: node destroyed: %s (%s) by %s"), *Node->GetNodeName(), *TeamName(OldTeam), *ControllerName(By));
-	if (AArenaPlayerState* PS = By ? By->GetPlayerState<AArenaPlayerState>() : nullptr)
+	if (bCounts)
 	{
-		PS->ObjectiveScore++;
-		PS->AddScore(5.f);
+		if (AArenaPlayerState* PS = By ? By->GetPlayerState<AArenaPlayerState>() : nullptr)
+		{
+			PS->ObjectiveScore++;
+		}
+		SharePoints(*Node, FCString::Atof(*ArenaSP::GetStockValue(TEXT("Onslaught.ONSPowerNodeNeutral"), TEXT("Score"))));
+		Tell(16 + OldTeam, nullptr, By);
 	}
 	RefreshNetwork();
-	if (GameMode)
+	if (GameMode && bCounts)
 	{
 		const int32 Attacker = OldTeam == 0 ? 1 : 0;
 		GameMode->BroadcastCenterMessage(FString::Printf(TEXT("%s team's %s was destroyed"), *TeamName(OldTeam), *Node->GetNodeName()), ArenaTeam::Color(Attacker), 2.5f, TEXT("S_Flag_Taken"));
@@ -1368,8 +1448,10 @@ void UArenaRules_ONS::NotifyCoreDestroyed(AArenaONS_PowerNode* Core, AController
 	if (AArenaPlayerState* PS = By ? By->GetPlayerState<AArenaPlayerState>() : nullptr)
 	{
 		PS->ObjectiveScore++;
-		PS->AddScore(10.f);
 	}
+	SharePoints(*Core, FCString::Atof(*ArenaSP::GetStockValue(TEXT("Onslaught.ONSPowerCoreRed"), TEXT("Score"))));
+	Tell(14 + Core->GetTeam(), nullptr, By);
+	Tell(Winner);
 	// UT2004 ONSOnslaughtGame.MainCoreDestroyed: a core kill is worth 2 points, 1 in overtime.
 	const AArenaGameState* ScoreGS = GetGameState();
 	GameMode->AddTeamScore(Winner, (ScoreGS && ScoreGS->bOvertime) ? 1 : 2);
@@ -1397,58 +1479,45 @@ void UArenaRules_ONS::EndWithCoreDestroyed(int32 WinnerTeam, AArenaONS_PowerNode
 
 void UArenaRules_ONS::CheckEndConditions()
 {
-	const AArenaGameState* GS = GetGameState();
-	if (!GameMode || !GS || !GS->IsPlaying())
-	{
-		return;
-	}
-	if (GS->bOvertime && GS->TeamScores[0] != GS->TeamScores[1])
-	{
-		const int32 W = GS->TeamScores[0] > GS->TeamScores[1] ? 0 : 1;
-		GameMode->EndMatch(FString::Printf(TEXT("%s Team wins!"), *TeamName(W)), W, nullptr);
-	}
+	// (only a core decides)
 }
 
 void UArenaRules_ONS::OnTimeLimitReached()
 {
-	AArenaGameState* GS = GetGameState();
-	if (!GS || !GameMode)
+	AArenaGameState* const GS = GetGameState();
+	if (GS && GameMode && !GS->bOvertime)
 	{
-		return;
+		// ONSOnslaughtGame.CheckEndGame: the round goes on, from now on both cores lose their power
+		GS->bOvertime = true;
+		NextDrainTime = GetWorld()->GetTimeSeconds() + GetSecond();
+		GameMode->BroadcastCenterMessage(TEXT("Overtime! The cores are draining."), FLinearColor(1.f, 0.6f, 0.1f), 3.f, TEXT("S_Countdown"));
+		GameMode->TellOvertime();
+		Tell(29);
 	}
-	// Time out: the stronger core takes the round, then the team with more nodes.
-	const AArenaONS_PowerNode* C0 = GetCore(0);
-	const AArenaONS_PowerNode* C1 = GetCore(1);
-	const float H0 = C0 ? C0->GetHealthFraction() : 0.f;
-	const float H1 = C1 ? C1->GetHealthFraction() : 0.f;
-	int32 Winner = -1;
-	if (FMath::Abs(H0 - H1) > 0.01f)
+}
+
+void UArenaRules_ONS::DrainCores()
+{
+	// ONSOnslaughtGame.MatchInProgress.Timer: the less, the more of the nodes the team has
+	int32 Total = 0, Has[2] = {};
+	for (const AArenaONS_PowerNode* Node : Nodes)
 	{
-		Winner = H0 > H1 ? 0 : 1;
-	}
-	else
-	{
-		int32 Count[2] = { 0, 0 };
-		for (const AArenaONS_PowerNode* N : Nodes)
+		if (Node && !Node->IsCore())
 		{
-			if (N && !N->IsCore() && N->IsActive() && (N->GetTeam() == 0 || N->GetTeam() == 1))
-			{
-				Count[N->GetTeam()]++;
-			}
-		}
-		if (Count[0] != Count[1])
-		{
-			Winner = Count[0] > Count[1] ? 0 : 1;
+			++Total;
+			Has[0] += Node->IsOwnedBy(0);
+			Has[1] += Node->IsOwnedBy(1);
 		}
 	}
-	if (Winner < 0)
+	const float Most = FCString::Atof(*ArenaMessages::GetGameValue(GetWorld(), TEXT("OvertimeCoreDrainPerSec")));
+	for (int32 Team = 0; Team < 2; ++Team)
 	{
-		Super::OnTimeLimitReached(); // tie: overtime
-		return;
+		if (AArenaONS_PowerNode* const Core = GetCore(Team))
+		{
+			const float All = Most > 0.f ? Most : 20.f;
+			Core->Drain(All - All * float(Has[Team]) / FMath::Max(Total, 1));
+		}
 	}
-	UE_LOG(LogOpenUT2k4, Log, TEXT("ONS: time limit: %s team takes the round (core health %.0f%% / %.0f%%)"), *TeamName(Winner), H0 * 100.f, H1 * 100.f);
-	GameMode->AddTeamScore(Winner, 1);
-	EndWithCoreDestroyed(Winner, nullptr);
 }
 
 // =============================================================================================
@@ -1463,6 +1532,11 @@ void UArenaRules_ONS::Tick(float DeltaSeconds)
 		return;
 	}
 	const float Now = World->GetTimeSeconds();
+	if (const AArenaGameState* const GS = GetGameState(); GS && GS->bOvertime && GS->IsPlaying() && Now >= NextDrainTime)
+	{
+		NextDrainTime += GetSecond();
+		DrainCores();
+	}
 	ProcessVehicleEntries();
 	if (Now >= NextStatusTime)
 	{
@@ -1786,6 +1860,16 @@ bool UArenaRules_ONS::OnPlayerUse(AController* Controller)
 			{
 				++NumVehicleEntries;
 				return true;
+			}
+		}
+		// (ONSVehicle.VehicleLocked)
+		for (const TWeakObjectPtr<AArenaONS_Vehicle>& Other : Vehicles)
+		{
+			if (Other.IsValid() && !Other->IsDestroyedVehicle() && Other->IsLocked() && Other->IsEmpty() && Other->GetTeam() != Char->GetTeam()
+				&& FVector::Dist(Other->GetActorLocation(), Char->GetActorLocation()) < UseReach + Other->GetSpec().HalfExtent.X)
+			{
+				TellOne(4, Controller);
+				break;
 			}
 		}
 		return false;
@@ -2147,9 +2231,10 @@ bool UArenaRules_ONS::DrawScoreInfo(AArenaHUD* HUD, UCanvas* Canvas)
 			U.Stage = N->IsActive() ? 0 : (N->IsConstructing() ? 2 : 4);
 			U.bFinalCore = N->IsCore();
 			U.bUnderAttack = N->IsUnderAttack();
+			U.bSevered = N->IsSevered();
 			U.bAttackable = MyTeam >= 0 && (N->IsAttackableBy(MyTeam) || N->IsBuildableBy(MyTeam));
 			U.NodeNum = N->IsCore() ? 0 : ++Num;
-			U.Health = N->IsConstructing() ? N->GetBuildProgress() * N->GetMaxHealth() : N->GetHealth();
+			U.Health = N->GetHealth();
 			U.MaxHealth = N->GetMaxHealth();
 			HudNodes.Add(U);
 		}

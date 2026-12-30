@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "ArenaArt.h"
 
 class AController;
 
@@ -32,6 +33,20 @@ namespace ArenaWeaponHand
 		float BobDamping = 0.96f;
 	};
 	OPENUT2K4_API const FViewParams& GetViewParams(const UClass* WeaponClass);
+
+	/**
+	 * The older model of a weapon in the player's hands (Weapon.OldMesh: the assault rifle, the link gun and the shock rifle have
+	 * one), which stands there in its own way (OldPlayerViewOffset, OldPlayerViewPivot, ...). All else about the weapon stays.
+	 */
+	struct FClassic
+	{
+		ArenaArt::FWeaponArt Art;
+		FViewParams View;
+		/** (what the art names) */
+		FString Mesh, Anims;
+	};
+	/** For who chose it on Settings | Weapons; null: not chosen, or there is none. Class: UT2004's; Art, View: what the weapon has otherwise. */
+	OPENUT2K4_API const FClassic* FindClassic(const FString& Class, const ArenaArt::FWeaponArt& Art, const FViewParams& View);
 
 	/** UE2 class of one of our weapons ("XWeapons.FlakCannon"), empty when unknown. */
 	OPENUT2K4_API FString UE2WeaponClass(const UClass* WeaponClass);

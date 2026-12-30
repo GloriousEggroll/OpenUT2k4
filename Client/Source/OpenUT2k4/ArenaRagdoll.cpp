@@ -3,8 +3,10 @@
 #include "ArenaArt.h"
 #include "ArenaArtFX.h"
 #include "ArenaRuntimeContent.h"
+#include "ArenaRuntimeSkeletal.h"
 #include "ArenaScriptEffects.h"
 #include "ArenaSounds.h"
+#include "ArenaSPData.h"
 #include "ArenaTypes.h"
 #include "ArenaUE2World.h"
 #include "ArenaWorldZones.h"
@@ -472,6 +474,116 @@ namespace ArenaRagdollPrivate
 		{ TEXT("StaticMeshes/XEffects/GibOrganicForearm"),  TEXT("StaticMeshes/XEffects/GibBotForearm"),  30.f },
 		{ TEXT("StaticMeshes/XEffects/GibOrganicForearm"),  TEXT("StaticMeshes/XEffects/GibBotForearm"),  30.f },
 	};
+	/** A body that has gone limp. */
+	struct FLimp
+	{
+		TWeakObjectPtr<USkeletalMeshComponent> Body;
+		/** KSetActorGravScale. */
+		float Gravity = 1.f;
+		/** Another one took its place: it stops as soon as it has come to rest. */
+		bool bStops = false;
+		struct FLifter
+		{
+			FName Bone;
+			ArenaRagdoll::FCurve Speed, Softness;
+			float Friction = 0.f, Seconds = 0.f;
+			/** Where it should be by now (cm), and how fast. */
+			double Height = 0.0, Rise = 0.0;
+		};
+		TArray<FLifter> Lifters;
+		/** How its parts moved before this frame's physics: what they strike changes that at once. */
+		struct FMotion
+		{
+			FVector Center = FVector::ZeroVector, Speed = FVector::ZeroVector, Spin = FVector::ZeroVector;
+		};
+		TArray<FMotion> Before;
+	};
+	/** Those there are, the oldest first. */
+	TArray<FLimp> Limp;
+	/** LevelInfo.MaxRagdolls (no map of UT2004 has another number). */
+	constexpr int32 MaxLimp = 4;
+	/** Slower than that (cm per second) it lies still. */
+	constexpr double Rest = 30.0;
+
+	FLimp* FindLimp(const USkeletalMeshComponent& Body)
+	{
+		return Limp.FindByPredicate([&Body](const FLimp& L) { return L.Body == &Body; });
+	}
+
+	float Eval(const ArenaRagdoll::FCurve& Curve, float In)
+	{
+		if (Curve.IsEmpty() || In <= Curve[0].X)
+		{
+			return Curve.IsEmpty() ? 0.f : Curve[0].Y;
+		}
+		for (int32 i = 1; i < Curve.Num(); ++i)
+		{
+			if (In < Curve[i].X)
+			{
+				return FMath::Lerp(Curve[i - 1].Y, Curve[i].Y, (In - Curve[i - 1].X) / (Curve[i].X - Curve[i - 1].X));
+			}
+		}
+		return Curve.Last().Y;
+	}
+
+	/** Makes room for another one (KMakeRagdollAvailable). */
+	void AddLimp(USkeletalMeshComponent& Body)
+	{
+		Limp.RemoveAll([&Body](const FLimp& L) { return !L.Body.IsValid() || L.Body == &Body; });
+		int32 Num = 0;
+		for (const FLimp& L : Limp)
+		{
+			Num += !L.bStops && L.Body->GetWorld() == Body.GetWorld() ? 1 : 0;
+		}
+		const APlayerController* PC = Body.GetWorld()->GetFirstPlayerController();
+		for (FLimp& L : Limp)
+		{
+			if (Num >= MaxLimp && !L.bStops && L.Body->GetWorld() == Body.GetWorld() && !(PC && PC->GetViewTarget() == L.Body->GetOwner()))
+			{
+				L.bStops = true;
+				--Num;
+			}
+		}
+		Limp.AddDefaulted_GetRef().Body = &Body;
+	}
+
+	/**
+	 * Measured: the bones that are lifted do not follow the speed at once, but come nearer to it by the share DeltaSeconds / Softness of what is
+	 * missing, and what hangs on them does not hold them back. The air does, by a quarter of their speed per second.
+	 */
+	void LiftUp(USkeletalMeshComponent& Body, FLimp& L, float DeltaSeconds, float TimeScale)
+	{
+		for (FLimp::FLifter& Lifter : L.Lifters)
+		{
+			FBodyInstance* Part = nullptr;
+			for (FName Bone = Lifter.Bone; !Bone.IsNone() && !Part; Bone = Body.GetParentBone(Bone))
+			{
+				Part = Body.GetBodyInstance(Bone);
+				Part = Part && Part->IsInstanceSimulatingPhysics() ? Part : nullptr;
+			}
+			if (!Part)
+			{
+				continue;
+			}
+			const FVector Speed = Part->GetUnrealWorldVelocity();
+			const double Height = Part->GetCOMPosition().Z;
+			if (Lifter.Seconds == 0.f)
+			{
+				Lifter.Height = Height;
+				Lifter.Rise = Speed.Z;
+			}
+			Lifter.Seconds += DeltaSeconds;
+			const double Rate = 1.0 / FMath::Max(double(Eval(Lifter.Softness, Lifter.Seconds)), 0.01), Before = Lifter.Rise;
+			const double Wanted = Eval(Lifter.Speed, Lifter.Seconds) * TimeScale * ArenaUE2World::Scale * Rate / (Rate + 0.25);
+			Lifter.Rise = FMath::Lerp(Wanted, Before, FMath::Exp(-DeltaSeconds * (Rate + 0.25)));
+			Lifter.Height += (Before + Lifter.Rise) * 0.5 * DeltaSeconds;
+			// (where it should be in a tenth of a second)
+			const double Up = Lifter.Rise + (Lifter.Height - Height) * 10.0 - Speed.Z;
+			const FVector Held = FVector(-Speed.X, -Speed.Y, 0.0).GetClampedToMaxSize(Lifter.Friction * FMath::Abs(Up));
+			Part->SetLinearVelocity(Speed + Held + FVector(0.0, 0.0, Up), false);
+		}
+	}
+
 	/** xPawnGibGroup.GibSounds */
 	const TCHAR* const GibSounds[] = {
 		TEXT("Sounds/PlayerSounds/Final_Giblets1"), TEXT("Sounds/PlayerSounds/Final_Giblets2"), TEXT("Sounds/PlayerSounds/Final_Giblets3") };
@@ -496,6 +608,70 @@ UPhysicsAsset* ArenaRagdoll::GetPhysicsAsset(USkeletalMesh* Mesh)
 	}
 	Cache.Add(Mesh, TStrongObjectPtr<UPhysicsAsset>(PA));
 	return PA;
+}
+
+namespace ArenaRagdollPrivate
+{
+	/**
+	 * KarmaParamsSkel.KStartLinVel and KStartAngVel, Actor.KSetSkelVel, in UE2's units (65536 are a turn): that is how the whole body moves from now on.
+	 * Its part nearest to Near.
+	 */
+	FBodyInstance* SetSpeed(USkeletalMeshComponent& Body, const FVector& SpeedUU, const FVector& SpinUU, float TimeScale, const FVector& Near)
+	{
+		// (KarmaParamsSkel.KMaxAngularSpeed 10)
+		const FVector Speed = SpeedUU * TimeScale * ArenaUE2World::Scale, Spin = (SpinUU * (UE_TWO_PI / 65536.0)).GetClampedToMaxSize(10.0) * TimeScale;
+		const FVector Middle = Body.GetSkeletalCenterOfMass();
+		FBodyInstance* Nearest = nullptr;
+		double Least = 0.0;
+		for (FBodyInstance* Part : Body.Bodies)
+		{
+			if (!Part || !Part->IsInstanceSimulatingPhysics())
+			{
+				continue;
+			}
+			const FVector Place = Part->GetCOMPosition();
+			Part->SetLinearVelocity(Speed + (Spin ^ (Place - Middle)), false);
+			Part->SetAngularVelocityInRadians(Spin, false);
+			if (const double Far = FVector::DistSquared(Place, Near); !Nearest || Far < Least)
+			{
+				Nearest = Part;
+				Least = Far;
+			}
+		}
+		return Nearest;
+	}
+
+	/** xPawn.RagShootStrength; measured is how much faster the chest gets: 60 units per second. */
+	void Push(FBodyInstance* Part, const FVector& Way)
+	{
+		if (Part && !Way.IsZero())
+		{
+			Part->AddImpulse(Way * 60.0 * ArenaUE2World::Scale, true);
+		}
+	}
+}
+
+void ArenaRagdoll::Strike(USkeletalMeshComponent& Body, const FString& DamageType, const FVector& Way, const FVector& Location, float TimeScale)
+{
+	if (!IsLimp(Body))
+	{
+		return;
+	}
+	const FVector Shot = Way.GetSafeNormal();
+	if (ArenaSP::GetStockValue(DamageType, TEXT("bThrowRagdoll")).ToBool())
+	{
+		ArenaRagdollPrivate::SetSpeed(Body, Shot * 200.0 + FVector(0.0, 0.0, 250.0), (Shot ^ FVector::UpVector).GetSafeNormal() * -18000.0, TimeScale, Location);
+		return;
+	}
+	FBodyInstance* Hit = nullptr;
+	for (FBodyInstance* Part : Body.Bodies)
+	{
+		if (Part && Part->IsInstanceSimulatingPhysics() && (!Hit || FVector::DistSquared(Part->GetCOMPosition(), Location) < FVector::DistSquared(Hit->GetCOMPosition(), Location)))
+		{
+			Hit = Part;
+		}
+	}
+	ArenaRagdollPrivate::Push(Hit, Shot);
 }
 
 bool ArenaRagdoll::Drop(USkeletalMeshComponent& Body, const FVector& Center, const FBlow& Blow)
@@ -541,41 +717,63 @@ bool ArenaRagdoll::Drop(USkeletalMeshComponent& Body, const FVector& Center, con
 	{
 		Speed.Z += Throw.Kick;
 	}
-	// (RagSpinScale 2.5 sideways, RagInvInertia 4; 65536 units are a turn; KarmaParamsSkel.KMaxAngularSpeed 10)
+	// (RagSpinScale 2.5 sideways, RagInvInertia 4)
 	const FVector Arm = (Blow.Location - Center) / ArenaUE2World::Scale * FVector(2.5, 2.5, 1.0);
-	FVector Spin = (Way.IsZero() ? FMath::VRand() * 18000.0 : 4.0 * (Arm ^ Shot)) * (UE_TWO_PI / 65536.0);
-	Spin = Spin.GetClampedToMaxSize(10.0) * Throw.TimeScale;
-	Speed *= Throw.TimeScale * ArenaUE2World::Scale;
-
-	const FVector Middle = Body.GetSkeletalCenterOfMass();
-	FBodyInstance* Hit = nullptr;
-	double Nearest = 0.0;
-	for (FBodyInstance* Part : Body.Bodies)
-	{
-		if (!Part || !Part->IsInstanceSimulatingPhysics())
-		{
-			continue;
-		}
-		const FVector Place = Part->GetCOMPosition();
-		Part->SetLinearVelocity(Speed + (Spin ^ (Place - Middle)), false);
-		Part->SetAngularVelocityInRadians(Spin, false);
-		if (const double Far = FVector::DistSquared(Place, Blow.Location); !Hit || Far < Nearest)
-		{
-			Hit = Part;
-			Nearest = Far;
-		}
-	}
-	if (Hit && !Way.IsZero())
-	{
-		// RagShootStrength; measured is how much faster the chest gets: 60 units per second
-		Hit->AddImpulse(Way * 60.0 * ArenaUE2World::Scale, true);
-	}
+	const FVector Spin = Way.IsZero() ? FMath::VRand() * 18000.0 : 4.0 * (Arm ^ Shot);
+	ArenaRagdollPrivate::Push(ArenaRagdollPrivate::SetSpeed(Body, Speed, Spin, Throw.TimeScale, Blow.Location), Way);
+	// (GetImpact; its parts only tell when the component as a whole does)
+	Body.BodyInstance.SetInstanceNotifyRBCollision(true);
+	Body.SetNotifyRigidBodyCollision(true);
+	ArenaRagdollPrivate::AddLimp(Body);
 	return true;
+}
+
+bool ArenaRagdoll::IsLimp(const USkeletalMeshComponent& Body)
+{
+	const ArenaRagdollPrivate::FLimp* L = Body.IsSimulatingPhysics() ? ArenaRagdollPrivate::FindLimp(Body) : nullptr;
+	return L && !L->bStops;
+}
+
+void ArenaRagdoll::Lift(USkeletalMeshComponent& Body, FName Bone, const FCurve& Speed, float Friction, const FCurve& Softness)
+{
+	const FName Real = Body.GetSocketBoneName(ArenaRuntimeSkeletal::FindBone(Body, Bone));
+	if (ArenaRagdollPrivate::FLimp* L = Real.IsNone() ? nullptr : ArenaRagdollPrivate::FindLimp(Body))
+	{
+		LetDown(Body, Bone);
+		ArenaRagdollPrivate::FLimp::FLifter& Lifter = L->Lifters.AddDefaulted_GetRef();
+		Lifter.Bone = Real;
+		Lifter.Speed = Speed;
+		Lifter.Softness = Softness;
+		Lifter.Friction = Friction;
+	}
+}
+
+void ArenaRagdoll::LetDown(USkeletalMeshComponent& Body, FName Bone)
+{
+	if (ArenaRagdollPrivate::FLimp* L = ArenaRagdollPrivate::FindLimp(Body))
+	{
+		const FName Real = Body.GetSocketBoneName(ArenaRuntimeSkeletal::FindBone(Body, Bone));
+		L->Lifters.RemoveAll([&](const ArenaRagdollPrivate::FLimp::FLifter& Lifter) { return Bone.IsNone() || Lifter.Bone == Real; });
+	}
+}
+
+void ArenaRagdoll::SetGravity(USkeletalMeshComponent& Body, float Share)
+{
+	if (ArenaRagdollPrivate::FLimp* L = ArenaRagdollPrivate::FindLimp(Body))
+	{
+		L->Gravity = Share;
+		Body.SetEnableGravity(Share != 0.f);
+	}
+}
+
+void ArenaRagdoll::PassThroughAll(USkeletalMeshComponent& Body)
+{
+	Body.SetCollisionResponseToAllChannels(ECR_Ignore);
 }
 
 void ArenaRagdoll::TearOff(USkeletalMeshComponent& Body, FName Bone)
 {
-	if (const FName Real = Body.GetSocketBoneName(Bone); !Real.IsNone())
+	if (const FName Real = Body.GetSocketBoneName(ArenaRuntimeSkeletal::FindBone(Body, Bone)); !Real.IsNone())
 	{
 		Body.HideBoneByName(Real, PBO_Term);
 	}
@@ -584,13 +782,54 @@ void ArenaRagdoll::TearOff(USkeletalMeshComponent& Body, FName Bone)
 void ArenaRagdoll::Fall(USkeletalMeshComponent& Body, float TimeScale)
 {
 	const UWorld* World = Body.GetWorld();
+	if (!World || !Body.IsSimulatingPhysics())
+	{
+		return;
+	}
+	using namespace ArenaRagdollPrivate;
+	FLimp* L = FindLimp(Body);
+	const bool bLifted = L && L->Lifters.Num() > 0, bRests = Body.GetPhysicsLinearVelocity().SizeSquared() <= FMath::Square(Rest);
+	if (L && L->bStops && bRests && !bLifted)
+	{
+		Body.PutAllRigidBodiesToSleep();
+		return;
+	}
+	if (bLifted)
+	{
+		Body.WakeAllRigidBodies();
+		LiftUp(Body, *L, World->GetDeltaSeconds(), TimeScale);
+	}
+	if (L)
+	{
+		L->Before.SetNum(Body.Bodies.Num());
+		for (int32 i = 0; i < Body.Bodies.Num(); ++i)
+		{
+			const FBodyInstance* Part = Body.Bodies[i];
+			L->Before[i] = Part && Part->IsInstanceSimulatingPhysics() ? FLimp::FMotion{ Part->GetCOMPosition(), Part->GetUnrealWorldVelocity(), Part->GetUnrealWorldAngularVelocityInRadians() }
+				: FLimp::FMotion();
+		}
+	}
 	// (what lies still may go to sleep)
-	if (World && Body.IsSimulatingPhysics() && Body.IsAnyRigidBodyAwake() && Body.GetPhysicsLinearVelocity().SizeSquared() > FMath::Square(30.0))
+	const float Share = L ? L->Gravity : 1.f;
+	if (Share != 0.f && Body.IsAnyRigidBodyAwake() && !bRests)
 	{
 		const UArenaWorldZoneSubsystem* Zones = UArenaWorldZoneSubsystem::Get(World);
 		const FVector Usual(0.0, 0.0, World->GetGravityZ()), Gravity = Zones && Zones->HasVolumes() ? Zones->GetGravityAt(Body.GetComponentLocation()) : Usual;
-		Body.AddForceToAllBodiesBelow(Gravity * ArenaTuning::GravityScale * FMath::Square(double(TimeScale)) - Usual, NAME_None, true, true);
+		Body.AddForceToAllBodiesBelow(Gravity * ArenaTuning::GravityScale * Share * FMath::Square(double(TimeScale)) - Usual, NAME_None, true, true);
 	}
+}
+
+FVector ArenaRagdoll::GetImpact(const USkeletalMeshComponent& Body, const FHitResult& Hit, float TimeScale)
+{
+	const ArenaRagdollPrivate::FLimp* L = ArenaRagdollPrivate::FindLimp(Body);
+	const int32 Part = L ? Body.Bodies.IndexOfByKey(Body.GetBodyInstance(Hit.MyBoneName)) : INDEX_NONE;
+	if (!L || !L->Before.IsValidIndex(Part))
+	{
+		return FVector::ZeroVector;
+	}
+	const ArenaRagdollPrivate::FLimp::FMotion& M = L->Before[Part];
+	const FVector Theirs = Hit.GetComponent() ? Hit.GetComponent()->GetComponentVelocity() : FVector::ZeroVector;
+	return (M.Speed + (M.Spin ^ (Hit.ImpactPoint - M.Center)) - Theirs) / TimeScale;
 }
 
 ArenaRagdoll::EGibKind ArenaRagdoll::GetGibKind(const FString& MeshPath)

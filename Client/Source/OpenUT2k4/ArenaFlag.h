@@ -5,6 +5,7 @@
 #include "ArenaFlag.generated.h"
 
 class USphereComponent;
+class USkeletalMeshComponent;
 class UStaticMeshComponent;
 class UPointLightComponent;
 class AArenaCharacter;
@@ -39,7 +40,10 @@ public:
 	 */
 	void SetMapBase(const FTransform& Place, int32 Glow, bool bUnlit);
 	/** What is seen is the flag on such a base, lit like that actor. */
-	bool IsBaseShown() const { return MapBase.IsSet() && State == EArenaFlagState::Home; }
+	bool IsBaseShown() const { return MapBase.IsSet() && IsSeenAtBase(); }
+	/** CTFGame.CheckEndGame: in the end the winners' flag is seen on its base, wherever it is. */
+	void ShowAtBase(bool bShow = true);
+	bool IsSeenAtBase() const { return bAtBase || State == EArenaFlagState::Home; }
 	FArenaActorLook GetBaseLook() const;
 	/** Where the light of the flag is. */
 	FVector GetLightLocation() const;
@@ -52,7 +56,7 @@ public:
 	bool IsHome() const { return State == EArenaFlagState::Home; }
 
 	/** Called by AArenaCharacter when its holder dies or is destroyed. */
-	void Drop(AController* By);
+	void Drop(AController* By, const AController* Killer = nullptr);
 	/** Send back to base (auto-return, own-team touch, match reset). */
 	void ReturnHome(AController* By);
 	/** Re-applies the team symbol (AArenaGameState::TeamSymbols changed). */
@@ -112,4 +116,7 @@ protected:
 	bool bCheckOverlaps = false;
 	/** Driven by a UT2004 server (SetNetState). */
 	bool bNetDriven = false;
+	bool bAtBase = false;
+	/** The body of whom it is seen on. */
+	USkeletalMeshComponent* GetCarrierBody() const;
 };

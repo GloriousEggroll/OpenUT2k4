@@ -2,11 +2,18 @@
 #include "ArenaViewShake.h"
 #include "OpenUT2k4.h"
 #include "ArenaCharacter.h"
+#include "ArenaDamage.h"
+#include "ArenaSPData.h"
 #include "ArenaWeapon.h"
 #include "ArenaTranslocator.h"
 #include "ArenaGameMode.h"
 #include "ArenaGameState.h"
+#include "ArenaMessages.h"
+#include "ArenaONS_PowerNode.h"
+#include "ArenaONS_Vehicle.h"
+#include "ArenaPlaceView.h"
 #include "ArenaPlayerState.h"
+#include "ArenaScriptHUD.h"
 #include "ArenaUserSettings.h"
 #include "ArenaAssets.h"
 #include "ArenaArt.h"
@@ -399,6 +406,18 @@ void AArenaPlayerController::OnPossess(APawn* InPawn)
 {
 	Super::OnPossess(InPawn);
 	bSnapView = true;
+	if (ViewHeldUntil > 0.f)
+	{
+		// back to life (Dead.EndState)
+		ViewHeldUntil = ScoresDue = 0.f;
+		bBehindView = bShowScores = false;
+		Watched = nullptr;
+	}
+	if (PlaceView)
+	{
+		PlaceView->Destroy();
+		PlaceView = nullptr;
+	}
 	if (IsLocalController() && !bPauseMenuOpen)
 	{
 		SetInputMode(FInputModeGameOnly());
@@ -437,7 +456,7 @@ bool AArenaPlayerController::IsPawnInputBlocked() const
 	}
 	if (const AArenaGameState* GS = GetWorld() ? GetWorld()->GetGameState<AArenaGameState>() : nullptr)
 	{
-		if (GS->Phase == EArenaMatchPhase::Ended)
+		if (GS->Phase == EArenaMatchPhase::Ended || GS->Phase == EArenaMatchPhase::RoundOver)
 		{
 			return true;
 		}
@@ -447,15 +466,215 @@ bool AArenaPlayerController::IsPawnInputBlocked() const
 
 bool AArenaPlayerController::IsScoreboardVisible() const
 {
-	if (bScoreboardHeld)
+	if (bShowScores)
 	{
 		return true;
 	}
 	if (const AArenaGameState* GS = GetWorld() ? GetWorld()->GetGameState<AArenaGameState>() : nullptr)
 	{
-		return GS->Phase == EArenaMatchPhase::Ended;
+		// (UT2004 shows none by itself)
+		const UArenaScriptHUD* const Scripts = UArenaScriptHUD::Get(this);
+		return GS->Phase == EArenaMatchPhase::Ended && !(Scripts && Scripts->Tells());
 	}
 	return false;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Without a body
+// ---------------------------------------------------------------------------------------------
+
+void AArenaPlayerController::LookDown(float HoldSeconds)
+{
+	// (FindGoodView tries sixteen directions and takes the one with the most room. But within a frame PlayerCalcView gives the same answer again, so
+	// that is always the first: he goes on looking the same way. Measured: 56000, his yaw.)
+	SetControlRotation(FRotator(FRotator::NormalizeAxis(56000.0 * 360.0 / 65536.0), GetControlRotation().Yaw, 0.0));
+	ViewHeldUntil = float(GetWorld()->GetTimeSeconds()) + HoldSeconds;
+}
+
+bool AArenaPlayerController::IsViewHeld() const
+{
+	return ViewHeldUntil > 0.f && float(GetWorld()->GetTimeSeconds()) < ViewHeldUntil;
+}
+
+void AArenaPlayerController::SeeDeath(AArenaCharacter& Body)
+{
+	SetViewTarget(&Body);
+	LastPlace = Body.GetPlace();
+	Watched = nullptr;
+	bBehindView = true;
+	bLiesStill = false;
+	TurnAway(LastPlace, Body.GetActorRotation().Yaw, Body.GetVelocity().Size());
+	LookDown(1.f);
+	ScoresDue = float(GetWorld()->GetTimeSeconds()) + 3.f;
+}
+
+void AArenaPlayerController::TurnAway(const FVector& Place, double Yaw, double Speed)
+{
+	// The view is taken somewhere around the pawn (FindFloatingCam), and turned from there to what CameraTrack looks at. Nothing ever says what that is, so
+	// it is the map's origin. The view is back with the pawn at once, but goes on looking that way.
+	constexpr double S = ArenaUE2World::Scale, Turns = 360.0 / 65536.0;
+	const double Wide = Speed < 100.0 * S ? 24000.0 : 12000.0;
+	FVector Somewhere = Place;
+	for (int32 i = 0; i < 10; ++i)
+	{
+		const FVector Way = FRotator((FMath::FRand() * 12000.0 - 2000.0) * Turns, Yaw + FMath::FRand() * Wide * Turns, 0.0).Vector();
+		FHitResult Hit;
+		const bool bHit = ArenaDamage::TraceLevel(GetWorld(), Place + Way * 50.0 * S, Place + Way * 2000.0 * S, FCollisionQueryParams(SCENE_QUERY_STAT(ArenaFloatingCam), false), Hit);
+		Somewhere = bHit ? FVector(Hit.Location) - Way * 50.0 * S : Place + Way * 2000.0 * S;
+		if (bHit && Hit.Distance > 250.0 * S)
+		{
+			break;
+		}
+	}
+	SetControlRotation(FRotator(0.0, (-Somewhere).Rotation().Yaw, 0.0));
+}
+
+void AArenaPlayerController::SeeWreck(const AActor& Its, const FString& Class, const FVector& LookAt, const FVector& Above, double From, const FRotator* Look)
+{
+	if (Look)
+	{
+		SetControlRotation(*Look);
+	}
+	else
+	{
+		TurnAway(Its.GetActorLocation(), Its.GetActorRotation().Yaw, Its.GetVelocity().Size());
+		LookDown(1.f);
+	}
+	const FString Range = ArenaSP::GetStockValue(Class, TEXT("TPCamDistRange"));
+	const auto Limit = [&Range](const TCHAR* Key, double Default)
+	{
+		const FString Text = ArenaSP::StructField(Range, Key);
+		return Text.IsEmpty() ? Default : FCString::Atod(*Text);
+	};
+	const double Nearest = Limit(TEXT("Min"), 50.0), Farthest = Limit(TEXT("Max"), 1500.0);
+	ShowPlace(Its.GetActorLocation(), GetControlRotation(), 0.0, false);
+	if (PlaceView)
+	{
+		constexpr double Most = 40.0; // (PlayerController.CameraDistRange)
+		const double Goal = (Nearest + (Farthest - Nearest) * AArenaPlaceView::CameraDist / Most) * ArenaUE2World::Scale;
+		PlaceView->Of = &Its;
+		PlaceView->Wreck = AArenaPlaceView::FWreck{ LookAt, Above, From > 0.0 ? From : Goal, Goal };
+	}
+}
+
+void AArenaPlayerController::Watch(APlayerState& Other)
+{
+	Watched = &Other;
+	SetViewTarget(Other.GetPawn());
+	bBehindView = true;
+	bShowScores = false; // (Dead.EndState)
+	ScoresDue = 0.f;
+}
+
+void AArenaPlayerController::TickDeath()
+{
+	if (ViewHeldUntil > 0.f && !GetPawn() && !ArenaUE2World::IsUE2NetWorld(GetWorld()))
+	{
+		// (RealViewTarget: a player is watched, not a pawn)
+		APawn* const His = Watched.IsValid() ? Watched->GetPawn() : nullptr;
+		const AActor* const Now = GetViewTarget();
+		if (His && His != Now)
+		{
+			SetViewTarget(His);
+		}
+		else if (His)
+		{
+			LastPlace = His->GetActorLocation();
+		}
+		else if (!Now || Now == this)
+		{
+			constexpr double Radius = 22.0; // (of a controller: that is the actor that is seen then)
+			ShowPlace(AArenaPlaceView::GetPivot(LastPlace), GetControlRotation(), AArenaPlaceView::CameraDist * Radius * ArenaUE2World::Scale, false);
+		}
+	}
+	if (ScoresDue <= 0.f || float(GetWorld()->GetTimeSeconds()) < ScoresDue)
+	{
+		return;
+	}
+	const AActor* const Seen = GetViewTarget();
+	if (bLiesStill)
+	{
+		bShowScores = true;
+		ScoresDue = 0.f;
+	}
+	else if (!Seen || Seen->GetVelocity().Size() < ArenaUE2World::Scale)
+	{
+		bLiesStill = true;
+		ScoresDue += 1.f;
+	}
+	else
+	{
+		ScoresDue += 3.f;
+	}
+}
+
+void AArenaPlayerController::ShowPlace(const FVector& Place, const FRotator& Look, double Distance, bool bFixed, const FString& Camera)
+{
+	if (!PlaceView)
+	{
+		FActorSpawnParameters Params;
+		Params.ObjectFlags |= RF_Transient;
+		PlaceView = GetWorld()->SpawnActor<AArenaPlaceView>(Place, Look, Params);
+	}
+	if (PlaceView)
+	{
+		PlaceView->SetActorLocationAndRotation(Place, Look);
+		PlaceView->Distance = Distance;
+		PlaceView->bFixed = bFixed;
+		PlaceView->Camera = Camera;
+		PlaceView->Of = nullptr;
+		PlaceView->Wreck.Reset();
+		SetViewTarget(PlaceView);
+	}
+}
+
+void AArenaPlayerController::BeginEnd()
+{
+	if (ScoresDue > 0.f || (bBehindView && IsPawnDead()))
+	{
+		bShowScores = false; // (Dead.EndState)
+	}
+	ScoresDue = 0.f;
+	bBehindView = true;
+	ViewHeldUntil = float(GetWorld()->GetTimeSeconds());
+}
+
+void AArenaPlayerController::SeeEnd(const AActor* Focus)
+{
+	BeginEnd();
+	if (const APawn* const Someone = Cast<APawn>(Focus); Someone && !Focus->IsA<AArenaONS_PowerNode>())
+	{
+		SetViewTarget(const_cast<APawn*>(Someone));
+	}
+	else if (Focus)
+	{
+		constexpr double Radius = 60.0; // (a flag's base)
+		FVector Place = AArenaPlaceView::GetPivot(Focus->GetActorLocation());
+		FRotator Look = Focus->GetActorRotation();
+		double Distance = AArenaPlaceView::CameraDist * Radius * ArenaUE2World::Scale;
+		if (const UArenaScriptHUD* const Scripts = UArenaScriptHUD::Get(this))
+		{
+			Scripts->FindView(*Focus, Place, Look, Distance);
+		}
+		ShowPlace(Place, Look, Distance, false);
+		if (PlaceView)
+		{
+			PlaceView->Of = Focus;
+		}
+	}
+	LookDown(0.f);
+}
+
+void AArenaPlayerController::SeeEnd(const FString& Camera)
+{
+	UArenaViews* const Views = UArenaViews::Get(this);
+	const FArenaMapCamera* const Its = Views ? Views->FindCamera(Camera) : nullptr;
+	BeginEnd();
+	if (Its)
+	{
+		const FTransform Frame = Views->GetFrame(Camera);
+		ShowPlace(AArenaPlaceView::GetPivot(Frame.GetLocation()), Frame.Rotator(), AArenaPlaceView::CameraDist * Its->Radius, true, Camera);
+	}
 }
 
 float AArenaPlayerController::GetCameraFOV() const
@@ -589,12 +808,22 @@ void AArenaPlayerController::ExpireMessages()
 	DamageIndicators.RemoveAll([Now](const FDamageIndicator& D) { return Now - D.Time > PCDamageIndicatorLifetime; });
 }
 
+void AArenaPlayerController::UpdateRotation(float DeltaTime)
+{
+	// (who flies a fighter on a server looks where that has turned)
+	if (FUE2NetPlay* const Play = FUE2NetPlay::Get(); !Play || !Play->Fly(DeltaTime, RotationInput))
+	{
+		Super::UpdateRotation(DeltaTime);
+	}
+}
+
 void AArenaPlayerController::PlayerTick(float DeltaTime)
 {
 	Super::PlayerTick(DeltaTime);
 
 	ExpireMessages();
 	UpdateStartupMessages();
+	TickDeath();
 #if !UE_BUILD_SHIPPING
 	TickTestMessages();
 #endif
@@ -620,9 +849,14 @@ void AArenaPlayerController::PlayerTick(float DeltaTime)
 
 int32 AArenaPlayerController::MessageDisplayHold = 0;
 
+bool AArenaPlayerController::IsQuiet() const
+{
+	return MessageDisplayHold > 0 || ArenaMessages::IsUsed(GetWorld());
+}
+
 void AArenaPlayerController::AddKillMessage(APlayerState* Killer, APlayerState* Victim, const FString& WeaponName, bool bHeadshot)
 {
-	if (MessageDisplayHold > 0)
+	if (IsQuiet())
 	{
 		return;
 	}
@@ -649,12 +883,16 @@ void AArenaPlayerController::AddKillMessage(APlayerState* Killer, APlayerState* 
 	if (!bSuicide && Killer == PlayerState && Victim && Victim != PlayerState)
 	{
 		AddLocalMessage(EArenaLocalMessage::Killer, 0, Victim);
+		if (const AArenaPlayerState* const Own = GetPlayerState<AArenaPlayerState>(); Own && Own->MultiKillCount >= 2)
+		{
+			AddLocalMessage(EArenaLocalMessage::MultiKill, Own->MultiKillCount - 1);
+		}
 	}
 }
 
 void AArenaPlayerController::AddNamedKillMessage(const FString& KillerName, APlayerState* Victim, const FString& WeaponName, const FString& ConsoleText)
 {
-	if (MessageDisplayHold > 0)
+	if (IsQuiet())
 	{
 		return;
 	}
@@ -678,7 +916,7 @@ void AArenaPlayerController::AddNamedKillMessage(const FString& KillerName, APla
 
 void AArenaPlayerController::AddConsoleLine(const FString& Text, const FColor& Color)
 {
-	if (MessageDisplayHold > 0)
+	if (IsQuiet())
 	{
 		return;
 	}
@@ -699,7 +937,7 @@ void AArenaPlayerController::AddConsoleLine(const FString& Text, const FColor& C
 
 void AArenaPlayerController::AddLocalMessage(EArenaLocalMessage Kind, int32 Switch, const APlayerState* Name1, const APlayerState* Name2)
 {
-	if (MessageDisplayHold > 0)
+	if (IsQuiet())
 	{
 		return;
 	}
@@ -738,7 +976,7 @@ void AArenaPlayerController::AddLocalMessage(EArenaLocalMessage Kind, int32 Swit
 
 void AArenaPlayerController::AddCustomLocalMessage(const FString& Text, const ArenaLocalMessages::FStyle& Style, int32 FontSize, FName ClassName)
 {
-	if (MessageDisplayHold > 0)
+	if (IsQuiet())
 	{
 		return;
 	}
@@ -815,6 +1053,10 @@ void AArenaPlayerController::TickTestMessages()
 void AArenaPlayerController::ReceiveStartupMessage(int32 Stage)
 {
 	// UnrealGame.StartupMessage.ClientReceive
+	if (IsQuiet())
+	{
+		return;
+	}
 	AddLocalMessage(EArenaLocalMessage::Startup, Stage);
 	const auto Hear = [this](const TCHAR* Name, float Volume)
 	{
@@ -874,10 +1116,14 @@ void AArenaPlayerController::UpdateStartupMessages()
 
 void AArenaPlayerController::AddCenterMessage(const FString& Text, const FLinearColor& Color, float Duration)
 {
-	if (MessageDisplayHold > 0)
+	if (!IsQuiet())
 	{
-		return;
+		AddNotice(Text, Color, Duration);
 	}
+}
+
+void AArenaPlayerController::AddNotice(const FString& Text, const FLinearColor& Color, float Duration)
+{
 	if (Text.IsEmpty())
 	{
 		return;
@@ -901,7 +1147,8 @@ void AArenaPlayerController::NotifyHitEnemy(float Damage, bool bHeadshot)
 {
 	const float Now = GetWorld()->GetTimeSeconds();
 	// Multi-pellet weapons report many hits in one frame: only one sound per short window
-	if (Now - LastHitEnemyTime > 0.06f || (bHeadshot && !bLastHitHeadshot))
+	// (UT2004 has none at all)
+	if (!IsQuiet() && (Now - LastHitEnemyTime > 0.06f || (bHeadshot && !bLastHitHeadshot)))
 	{
 		ArenaAssets::PlaySound2D(this, TEXT("S_Hit"), 0.7f, bHeadshot ? 1.35f : 1.f);
 	}
@@ -977,8 +1224,7 @@ void AArenaPlayerController::OnMove(const FInputActionValue& Value)
 
 bool AArenaPlayerController::IsLookInputIgnored() const
 {
-	const FUE2NetPlay* Net = FUE2NetPlay::Get();
-	return Super::IsLookInputIgnored() || (Net && Net->IsViewHeld());
+	return Super::IsLookInputIgnored() || IsViewHeld();
 }
 
 void AArenaPlayerController::OnLook(const FInputActionValue& Value)
@@ -1016,6 +1262,10 @@ void AArenaPlayerController::OnJumpPressed()
 	if (IsPawnInputBlocked())
 	{
 		return;
+	}
+	if (AskToGoOn())
+	{
+		return; // (Dead.PlayerMove: it counts as Fire)
 	}
 	if (AArenaCharacter* Char = GetArenaCharacter())
 	{
@@ -1088,6 +1338,20 @@ void AArenaPlayerController::OnDodgePressed()
 	}
 }
 
+bool AArenaPlayerController::AskToGoOn()
+{
+	if (!IsPawnDead())
+	{
+		return false;
+	}
+	AArenaGameMode* const GM = GetWorld()->GetAuthGameMode<AArenaGameMode>();
+	if (GM && !IsViewHeld())
+	{
+		GM->RequestRespawn(this);
+	}
+	return true;
+}
+
 void AArenaPlayerController::OnFirePressed()
 {
 	if (ArenaNet::HandleSpectatorFire(this, false))
@@ -1096,19 +1360,19 @@ void AArenaPlayerController::OnFirePressed()
 	}
 	if (IsPawnInputBlocked())
 	{
+		if (AArenaGameMode* const GM = bPauseMenuOpen ? nullptr : GetWorld()->GetAuthGameMode<AArenaGameMode>())
+		{
+			GM->Continue();
+		}
 		return; // pause menu clicks are handled by HUD hit boxes
 	}
-	if (IsPawnDead())
+	if (AskToGoOn())
 	{
-		if (AArenaGameMode* GM = GetWorld()->GetAuthGameMode<AArenaGameMode>())
-		{
-			GM->RequestRespawn(this);
-		}
 		return;
 	}
 	if (AArenaCharacter* Char = GetArenaCharacter())
 	{
-		Char->StartFire(0);
+		Char->PressFire(0);
 	}
 }
 
@@ -1122,7 +1386,7 @@ void AArenaPlayerController::OnFireReleased()
 	{
 		if (Char->IsAlive())
 		{
-			Char->StopFire(0);
+			Char->ReleaseFire(0);
 		}
 	}
 }
@@ -1135,19 +1399,19 @@ void AArenaPlayerController::OnAltFirePressed()
 	}
 	if (IsPawnInputBlocked())
 	{
+		if (AArenaGameMode* const GM = bPauseMenuOpen ? nullptr : GetWorld()->GetAuthGameMode<AArenaGameMode>())
+		{
+			GM->Continue();
+		}
 		return;
 	}
-	if (IsPawnDead())
+	if (AskToGoOn())
 	{
-		if (AArenaGameMode* GM = GetWorld()->GetAuthGameMode<AArenaGameMode>())
-		{
-			GM->RequestRespawn(this);
-		}
 		return;
 	}
 	if (AArenaCharacter* Char = GetArenaCharacter())
 	{
-		Char->StartFire(1);
+		Char->PressFire(1);
 	}
 }
 
@@ -1161,7 +1425,7 @@ void AArenaPlayerController::OnAltFireReleased()
 	{
 		if (Char->IsAlive())
 		{
-			Char->StopFire(1);
+			Char->ReleaseFire(1);
 		}
 	}
 }
@@ -1267,6 +1531,11 @@ void AArenaPlayerController::OnNextWeapon()
 	{
 		return; // playing on a UT2004 server (Net/UE2NetPlay.h)
 	}
+	if (AArenaONS_Vehicle* Vehicle = Cast<AArenaONS_Vehicle>(GetPawn()))
+	{
+		Vehicle->MoveCamera(1);
+		return;
+	}
 	if (AArenaCharacter* Char = GetArenaCharacter())
 	{
 		if (Char->IsAlive())
@@ -1295,6 +1564,11 @@ void AArenaPlayerController::OnPrevWeapon()
 	if (ArenaNet::HandleNetPlayInput(this, int32(FUE2NetPlay::EInput::PrevWeapon)))
 	{
 		return; // playing on a UT2004 server (Net/UE2NetPlay.h)
+	}
+	if (AArenaONS_Vehicle* Vehicle = Cast<AArenaONS_Vehicle>(GetPawn()))
+	{
+		Vehicle->MoveCamera(-1);
+		return;
 	}
 	if (AArenaCharacter* Char = GetArenaCharacter())
 	{
@@ -1378,12 +1652,17 @@ void AArenaPlayerController::OnTranslocatorKey()
 
 void AArenaPlayerController::OnScoreboardPressed()
 {
-	bScoreboardHeld = true;
+	// HUD.ShowScores: every press turns it over. (Who holds the key for a moment wants it for as long as that.)
+	bShowScores = !bShowScores;
+	ScoresPressedAt = FPlatformTime::Seconds();
 }
 
 void AArenaPlayerController::OnScoreboardReleased()
 {
-	bScoreboardHeld = false;
+	if (FPlatformTime::Seconds() - ScoresPressedAt > 0.3)
+	{
+		bShowScores = false;
+	}
 }
 
 void AArenaPlayerController::OnUse()
@@ -1485,8 +1764,8 @@ void AArenaPlayerController::SetPauseMenuOpen(bool bOpen)
 		{
 			if (Char->IsAlive())
 			{
-				Char->StopFire(0);
-				Char->StopFire(1);
+				Char->ReleaseFire(0);
+				Char->ReleaseFire(1);
 			}
 			Char->StopJumping();
 		}
@@ -1666,7 +1945,7 @@ void AArenaPlayerController::AdjustSensitivityHotkey(int32 Dir)
 	// Replace any previous sensitivity readout instead of stacking them
 	const FString Prefix = TEXT("Mouse sensitivity");
 	CenterMessages.RemoveAll([&Prefix](const FArenaCenterMessage& M) { return M.Text.StartsWith(Prefix); });
-	AddCenterMessage(FString::Printf(TEXT("%s %.2f"), *Prefix, S->MouseSensitivity), FLinearColor(0.6f, 0.85f, 1.f), 1.2f);
+	AddNotice(FString::Printf(TEXT("%s %.2f"), *Prefix, S->MouseSensitivity), FLinearColor(0.6f, 0.85f, 1.f), 1.2f);
 	ArenaAssets::PlaySound2D(this, TEXT("S_MenuMove"), 0.5f, Dir >= 0 ? 1.08f : 0.94f);
 }
 
@@ -1732,7 +2011,7 @@ void AArenaPlayerController::ActivatePauseItem(int32 Index)
 		else
 		{
 			SetPauseMenuOpen(false);
-			AddCenterMessage(TEXT("Could not save your tournament profile."), FLinearColor::Red, 4.f);
+			AddNotice(TEXT("Could not save your tournament profile."), FLinearColor::Red, 4.f);
 		}
 		break;
 

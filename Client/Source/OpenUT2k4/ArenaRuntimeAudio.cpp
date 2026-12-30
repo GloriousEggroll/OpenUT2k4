@@ -56,14 +56,21 @@ namespace ArenaRuntimeAudio
 
 	using FDataPtr = TSharedPtr<const FArenaRuntimeAudioData, ESPMode::ThreadSafe>;
 
-	/** Plays shared PCM; loops over [LoopStart, LoopEnd) when looping. */
+	/** Plays shared PCM; loops over [LoopStart, LoopEnd) when looping. From: so many seconds into it. */
 	class FPcmGenerator : public ISoundGenerator
 	{
 	public:
-		FPcmGenerator(FDataPtr InData, bool bInLooping, const FString& Name, float InRate = 1.f, float InGain = 1.f)
+		FPcmGenerator(FDataPtr InData, bool bInLooping, const FString& Name, float InRate = 1.f, float InGain = 1.f, double From = 0.0)
 			: Data(MoveTemp(InData)), bLooping(bInLooping), Rate(FMath::Clamp(InRate, 0.25f, 4.f)), Gain(FMath::Max(0.f, InGain))
 		{
 			Probe.Init(Name, Data->SampleRate, Data->NumChannels);
+			const int64 At = int64(From * Data->SampleRate);
+			const int32 End = GetEnd();
+			if (At > 0 && End > Data->LoopStart)
+			{
+				Frame = int32(At < End ? At : Data->LoopStart + (At - Data->LoopStart) % (End - Data->LoopStart));
+				Pos = Frame;
+			}
 		}
 
 		virtual int32 OnGenerateAudio(float* Out, int32 NumSamples) override
@@ -73,12 +80,10 @@ namespace ArenaRuntimeAudio
 				return GenerateResampled(Out, NumSamples);
 			}
 			const int32 Ch = Data->NumChannels;
-			const int32 Frames = Data->Pcm.Num() / Ch;
-			const int32 LoopEnd = Data->LoopEnd > Data->LoopStart ? FMath::Min(Data->LoopEnd, Frames) : Frames;
+			const int32 End = GetEnd();
 			int32 Written = 0;
 			while (Written < NumSamples)
 			{
-				const int32 End = bLooping ? LoopEnd : Frames;
 				if (Frame >= End)
 				{
 					if (!bLooping || End <= Data->LoopStart)
@@ -113,13 +118,18 @@ namespace ArenaRuntimeAudio
 		virtual bool IsFinished() const override { return bFinished; }
 
 	private:
+		/** Where it is over, or a loop goes back. */
+		int32 GetEnd() const
+		{
+			const int32 Frames = Data->Pcm.Num() / Data->NumChannels;
+			return bLooping && Data->LoopEnd > Data->LoopStart ? FMath::Min(Data->LoopEnd, Frames) : Frames;
+		}
+
 		/** Procedural sounds: linear-interpolated playback at Rate (pitch), scaled by Gain (volume). */
 		int32 GenerateResampled(float* Out, int32 NumSamples)
 		{
 			const int32 Ch = Data->NumChannels;
-			const int32 Frames = Data->Pcm.Num() / Ch;
-			const int32 LoopEnd = Data->LoopEnd > Data->LoopStart ? FMath::Min(Data->LoopEnd, Frames) : Frames;
-			const int32 End = bLooping ? LoopEnd : Frames;
+			const int32 End = GetEnd();
 			const float Scale = Gain / 32768.f;
 			int32 Written = 0;
 			const bool bLoop = bLooping && End - Data->LoopStart >= 2;
@@ -347,7 +357,7 @@ ISoundGeneratorPtr UArenaRuntimeSoundWave::CreateSoundGenerator(const FSoundGene
 	{
 		return MakeShared<FPcmGenerator, ESPMode::ThreadSafe>(Data, bLooping != 0, GetName(), (100.f + PitchModification + FMath::FRand() * PitchVariance) / 100.f);
 	}
-	return MakeShared<FPcmGenerator, ESPMode::ThreadSafe>(Data, bLooping != 0, GetName());
+	return MakeShared<FPcmGenerator, ESPMode::ThreadSafe>(Data, bLooping != 0, GetName(), 1.f, 1.f, bLooping ? ArenaSounds::TakeLoop(InParams.AudioComponentId) : 0.0);
 }
 
 void UArenaRuntimeSoundWave::SetProcedural(float InPitchModification, float InPitchVariance)

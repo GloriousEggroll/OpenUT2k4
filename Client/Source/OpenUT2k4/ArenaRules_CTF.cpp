@@ -9,6 +9,7 @@
 #include "ArenaHUD.h"
 #include "ArenaArtHUD.h"
 #include "ArenaLevelBuilder.h"
+#include "ArenaMessages.h"
 #include "ArenaNavGraph.h"
 #include "ArenaPickup.h"
 #include "ArenaUE2World.h"
@@ -137,8 +138,23 @@ void UArenaRules_CTF::OnFlagReturned(AArenaFlag* Flag, AController* By)
 	{
 		PS->Returns++;
 		PS->AddScore(1.f);
+		AArenaCharacter::AwardAdrenaline(By, 5.f);
 	}
 	GameMode->BroadcastCenterMessage(FString::Printf(TEXT("The %s flag was returned"), *ArenaTeam::Name(Flag->GetTeam())), ArenaTeam::Color(Flag->GetTeam()), 2.f, TEXT("S_Flag_Returned"));
+}
+
+const AActor* UArenaRules_CTF::GetEndFocus(int32 WinTeam, const APlayerState* WinPlayer) const
+{
+	return GetFlag(WinTeam); // (its base)
+}
+
+void UArenaRules_CTF::OnMatchEnd(const FString& WinnerText, int32 WinningTeam, APlayerState* WinningPlayer)
+{
+	Super::OnMatchEnd(WinnerText, WinningTeam, WinningPlayer);
+	if (AArenaFlag* const Own = GetFlag(WinningTeam))
+	{
+		Own->ShowAtBase();
+	}
 }
 
 void UArenaRules_CTF::OnFlagCaptured(AArenaFlag* Flag, AController* By)
@@ -148,15 +164,17 @@ void UArenaRules_CTF::OnFlagCaptured(AArenaFlag* Flag, AController* By)
 	const int32 ScoringTeam = 1 - Flag->GetTeam();
 	if (GameMode->IsPlaying())
 	{
-		GameMode->AddTeamScore(ScoringTeam, 1);
+		GameMode->AddTeamScore(ScoringTeam, 1, By);
 	}
 	if (PS)
 	{
 		PS->Captures++;
 		PS->AddScore(5.f);
+		AArenaCharacter::AwardAdrenaline(By, 25.f);
 	}
 	GameMode->BroadcastCenterMessage(FString::Printf(TEXT("%s captured the %s flag!"), PS ? *PS->GetPlayerName() : TEXT("Someone"), *ArenaTeam::Name(Flag->GetTeam())),
 		ArenaTeam::Color(ScoringTeam), 3.f, TEXT("S_Flag_Captured"));
+	ArenaMessages::AnnounceScore(GetWorld(), ScoringTeam);
 	GameMode->CheckEndConditions();
 }
 

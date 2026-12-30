@@ -3,6 +3,7 @@
 
 #include "UScriptCore.h"
 #if OPENUT2K4_USCRIPT_ENABLED
+#include "UScriptRotation.h"
 #include "UScriptRuntime.h"
 #include "UScriptWorld.h"
 
@@ -20,32 +21,8 @@ namespace
 
 	FORCEINLINE FUSObject* Live(FUSObject* O) { return (O && !O->IsPendingKill()) ? O : nullptr; }
 
-	constexpr float RotToRad = PI / 32768.f;
-
-	FRotator ToFRotator(const FUSRotator& R)
-	{
-		return FRotator(R.Pitch * (360.0 / 65536.0), R.Yaw * (360.0 / 65536.0), R.Roll * (360.0 / 65536.0));
-	}
-
-	FUSRotator FromFRotator(const FRotator& R)
-	{
-		auto C = [](double Deg) { return int32(FMath::RoundToInt(Deg * 65536.0 / 360.0)) & 0xFFFF; };
-		return FUSRotator(C(R.Pitch), C(R.Yaw), C(R.Roll));
-	}
-
-	FUSVector Rotate(const FUSVector& V, const FUSRotator& R) { return FUSVector(FRotationMatrix(ToFRotator(R)).TransformVector(V.ToFVector())); }
-	FUSVector Unrotate(const FUSVector& V, const FUSRotator& R) { return FUSVector(FRotationMatrix(ToFRotator(R)).InverseTransformVector(V.ToFVector())); }
-
-	FUSVector SafeNormal(const FUSVector& V)
-	{
-		const float S = V.SizeSquared();
-		if (S < 1e-8f)
-		{
-			return FUSVector();
-		}
-		const float Inv = 1.f / FMath::Sqrt(S);
-		return V * Inv;
-	}
+	using USRotation::Turn;
+	using USRotation::TurnBack;
 
 	/** UE2 FString::Mid / Left / Right clamping. */
 	FString UMid(const FString& S, int32 Start, int32 Count)
@@ -59,7 +36,6 @@ namespace
 	FString ULeft(const FString& S, int32 N) { return S.Left(FMath::Clamp(N, 0, S.Len())); }
 	FString URight(const FString& S, int32 N) { return S.Right(FMath::Clamp(N, 0, S.Len())); }
 
-	struct FUSQuat { float X = 0, Y = 0, Z = 0, W = 1; };
 	FQuat ToFQuat(const FUSQuat& Q) { return FQuat(Q.X, Q.Y, Q.Z, Q.W); }
 	FUSQuat FromFQuat(const FQuat& Q) { FUSQuat R; R.X = float(Q.X); R.Y = float(Q.Y); R.Z = float(Q.Z); R.W = float(Q.W); return R; }
 
@@ -134,24 +110,25 @@ namespace USCoreNatives
 	FLOAT_BINOP(Subtract_FloatFloat, A - B)
 	FLOAT_BINOP(Add_FloatFloat, A + B)
 	FLOAT_BINOP(Multiply_FloatFloat, A * B)
-	FLOAT_BINOP(Divide_FloatFloat, B != 0.f ? A / B : 0.f)
-	FLOAT_BINOP(Percent_FloatFloat, B != 0.f ? FMath::Fmod(A, B) : 0.f)
-	FLOAT_BINOP(MultiplyMultiply_FloatFloat, FMath::Pow(A, B))
-	FLOAT_BINOP(FMin, FMath::Min(A, B))
-	FLOAT_BINOP(FMax, FMath::Max(A, B))
+	// (measured: UT2004 computes like the processor, 1 / 0 is infinite and 0 / 0 no number, and mods get along with what follows from that)
+	FLOAT_BINOP(Divide_FloatFloat, A / B)
+	FLOAT_BINOP(Percent_FloatFloat, fmodf(A, B))
+	FLOAT_BINOP(MultiplyMultiply_FloatFloat, powf(A, B))
+	FLOAT_BINOP(FMin, A < B ? A : B)
+	FLOAT_BINOP(FMax, A > B ? A : B)
 	FLOAT_UNARY(Abs, FMath::Abs(A))
 	FLOAT_UNARY(Sin, FMath::Sin(A))
-	FLOAT_UNARY(Asin, FMath::Asin(FMath::Clamp(A, -1.f, 1.f)))
+	FLOAT_UNARY(Asin, asinf(A))
 	FLOAT_UNARY(Cos, FMath::Cos(A))
-	FLOAT_UNARY(Acos, FMath::Acos(FMath::Clamp(A, -1.f, 1.f)))
+	FLOAT_UNARY(Acos, acosf(A))
 	FLOAT_UNARY(Tan, FMath::Tan(A))
 	FLOAT_UNARY(Exp, FMath::Exp(A))
-	FLOAT_UNARY(Loge, A > 0.f ? FMath::Loge(A) : 0.f)
-	FLOAT_UNARY(Sqrt, A > 0.f ? FMath::Sqrt(A) : 0.f)
+	FLOAT_UNARY(Loge, logf(A))
+	FLOAT_UNARY(Sqrt, sqrtf(A))
 	FLOAT_UNARY(Square, A * A)
 	FLOAT_UNARY(Subtract_PreFloat, -A)
-	FLOAT_UNARY(Ceil, FMath::CeilToFloat(A))
-	FLOAT_UNARY(Round, float(FMath::RoundToInt(A)))
+	FLOAT_UNARY(Ceil, float(USToInt(FMath::CeilToFloat(A))))
+	FLOAT_UNARY(Round, float(USToInt(FMath::FloorToFloat(A + 0.5f))))
 	US_NATIVE(RoundWithFractionalCarry)
 	{
 		USP_GET_FLOAT(In);
@@ -176,11 +153,11 @@ namespace USCoreNatives
 		USP_GET_FLOAT(Min); USP_GET_FLOAT(Max); USP_FINISH;
 		US_RESULT(float) = Min + (Max - Min) * FMath::FRand();
 	}
-	US_NATIVE(FClamp) { USP_GET_FLOAT(V); USP_GET_FLOAT(A); USP_GET_FLOAT(B); USP_FINISH; US_RESULT(float) = FMath::Clamp(V, A, B); }
+	US_NATIVE(FClamp) { USP_GET_FLOAT(V); USP_GET_FLOAT(A); USP_GET_FLOAT(B); USP_FINISH; US_RESULT(float) = V < A ? A : V < B ? V : B; }
 	US_NATIVE(Lerp)
 	{
 		USP_GET_FLOAT(Alpha); USP_GET_FLOAT(A); USP_GET_FLOAT(B); USP_GET_UBOOL_OPTX(bClamp, false); USP_FINISH;
-		if (bClamp) { Alpha = FMath::Clamp(Alpha, 0.f, 1.f); }
+		if (bClamp) { Alpha = Alpha < 0.f ? 0.f : Alpha < 1.f ? Alpha : 1.f; }
 		US_RESULT(float) = A + Alpha * (B - A);
 	}
 	US_NATIVE(Smerp)
@@ -228,8 +205,8 @@ namespace USCoreNatives
 	US_NATIVE(AddAdd_PreInt) { USP_GET_INT_REF(A); USP_FINISH; US_RESULT(int32) = ++(*A); }
 	US_NATIVE(SubtractEqual_IntInt) { USP_GET_INT_REF(A); USP_GET_INT(B); USP_FINISH; *A -= B; US_RESULT(int32) = *A; }
 	US_NATIVE(AddEqual_IntInt) { USP_GET_INT_REF(A); USP_GET_INT(B); USP_FINISH; *A += B; US_RESULT(int32) = *A; }
-	US_NATIVE(DivideEqual_IntFloat) { USP_GET_INT_REF(A); USP_GET_FLOAT(B); USP_FINISH; *A = B != 0.f ? int32(*A / B) : 0; US_RESULT(int32) = *A; }
-	US_NATIVE(MultiplyEqual_IntFloat) { USP_GET_INT_REF(A); USP_GET_FLOAT(B); USP_FINISH; *A = int32(*A * B); US_RESULT(int32) = *A; }
+	US_NATIVE(DivideEqual_IntFloat) { USP_GET_INT_REF(A); USP_GET_FLOAT(B); USP_FINISH; *A = B != 0.f ? USToInt(*A / B) : 0; US_RESULT(int32) = *A; }
+	US_NATIVE(MultiplyEqual_IntFloat) { USP_GET_INT_REF(A); USP_GET_FLOAT(B); USP_FINISH; *A = USToInt(*A * B); US_RESULT(int32) = *A; }
 	US_NATIVE(Subtract_PreInt) { USP_GET_INT(A); USP_FINISH; US_RESULT(int32) = -A; }
 	US_NATIVE(Complement_PreInt) { USP_GET_INT(A); USP_FINISH; US_RESULT(int32) = ~A; }
 	US_NATIVE(ClockwiseFrom_IntInt)
@@ -247,7 +224,7 @@ namespace USCoreNatives
 	US_NATIVE(AddAdd_PreByte) { USP_GET_BYTE_REF(A); USP_FINISH; US_RESULT(uint8) = ++(*A); }
 	US_NATIVE(SubtractEqual_ByteByte) { USP_GET_BYTE_REF(A); USP_GET_BYTE(B); USP_FINISH; *A -= B; US_RESULT(uint8) = *A; }
 	US_NATIVE(AddEqual_ByteByte) { USP_GET_BYTE_REF(A); USP_GET_BYTE(B); USP_FINISH; *A += B; US_RESULT(uint8) = *A; }
-	US_NATIVE(DivideEqual_ByteByte) { USP_GET_BYTE_REF(A); USP_GET_BYTE(B); USP_FINISH; *A = B ? *A / B : 0; US_RESULT(uint8) = *A; }
+	US_NATIVE(DivideEqual_ByteByte) { USP_GET_BYTE_REF(A); USP_GET_BYTE(B); USP_FINISH; *A = B ? *A / B : *A; US_RESULT(uint8) = *A; }
 	US_NATIVE(MultiplyEqual_ByteByte) { USP_GET_BYTE_REF(A); USP_GET_BYTE(B); USP_FINISH; *A = uint8(*A * B); US_RESULT(uint8) = *A; }
 
 	// ---- bool ----
@@ -293,11 +270,11 @@ namespace USCoreNatives
 	US_NATIVE(Multiply_VectorFloat) { USP_GET_VECTOR(A); USP_GET_FLOAT(B); USP_FINISH; US_RESULT(FUSVector) = A * B; }
 	US_NATIVE(Multiply_FloatVector) { USP_GET_FLOAT(A); USP_GET_VECTOR(B); USP_FINISH; US_RESULT(FUSVector) = B * A; }
 	US_NATIVE(Multiply_VectorVector) { USP_GET_VECTOR(A); USP_GET_VECTOR(B); USP_FINISH; US_RESULT(FUSVector) = FUSVector(A.X * B.X, A.Y * B.Y, A.Z * B.Z); }
-	US_NATIVE(Divide_VectorFloat) { USP_GET_VECTOR(A); USP_GET_FLOAT(B); USP_FINISH; US_RESULT(FUSVector) = B != 0.f ? A * (1.f / B) : FUSVector(); }
+	US_NATIVE(Divide_VectorFloat) { USP_GET_VECTOR(A); USP_GET_FLOAT(B); USP_FINISH; US_RESULT(FUSVector) = A * (1.f / B); }
 	US_NATIVE(Add_VectorVector) { USP_GET_VECTOR(A); USP_GET_VECTOR(B); USP_FINISH; US_RESULT(FUSVector) = A + B; }
 	US_NATIVE(Subtract_VectorVector) { USP_GET_VECTOR(A); USP_GET_VECTOR(B); USP_FINISH; US_RESULT(FUSVector) = A - B; }
-	US_NATIVE(LessLess_VectorRotator) { USP_GET_VECTOR(A); USP_GET_ROTATOR(B); USP_FINISH; US_RESULT(FUSVector) = Unrotate(A, B); }
-	US_NATIVE(GreaterGreater_VectorRotator) { USP_GET_VECTOR(A); USP_GET_ROTATOR(B); USP_FINISH; US_RESULT(FUSVector) = Rotate(A, B); }
+	US_NATIVE(LessLess_VectorRotator) { USP_GET_VECTOR(A); USP_GET_ROTATOR(B); USP_FINISH; US_RESULT(FUSVector) = TurnBack(A, B); }
+	US_NATIVE(GreaterGreater_VectorRotator) { USP_GET_VECTOR(A); USP_GET_ROTATOR(B); USP_FINISH; US_RESULT(FUSVector) = Turn(A, B); }
 	US_NATIVE(EqualEqual_VectorVector) { USP_GET_VECTOR(A); USP_GET_VECTOR(B); USP_FINISH; US_RESULT(uint32) = (A.X == B.X && A.Y == B.Y && A.Z == B.Z) ? 1u : 0u; }
 	US_NATIVE(NotEqual_VectorVector) { USP_GET_VECTOR(A); USP_GET_VECTOR(B); USP_FINISH; US_RESULT(uint32) = (A.X != B.X || A.Y != B.Y || A.Z != B.Z) ? 1u : 0u; }
 	US_NATIVE(Dot_VectorVector) { USP_GET_VECTOR(A); USP_GET_VECTOR(B); USP_FINISH; US_RESULT(float) = A.X * B.X + A.Y * B.Y + A.Z * B.Z; }
@@ -308,11 +285,11 @@ namespace USCoreNatives
 	}
 	US_NATIVE(MultiplyEqual_VectorFloat) { USP_GET_VECTOR_REF(A); USP_GET_FLOAT(B); USP_FINISH; *A = *A * B; US_RESULT(FUSVector) = *A; }
 	US_NATIVE(MultiplyEqual_VectorVector) { USP_GET_VECTOR_REF(A); USP_GET_VECTOR(B); USP_FINISH; *A = FUSVector(A->X * B.X, A->Y * B.Y, A->Z * B.Z); US_RESULT(FUSVector) = *A; }
-	US_NATIVE(DivideEqual_VectorFloat) { USP_GET_VECTOR_REF(A); USP_GET_FLOAT(B); USP_FINISH; *A = B != 0.f ? *A * (1.f / B) : FUSVector(); US_RESULT(FUSVector) = *A; }
+	US_NATIVE(DivideEqual_VectorFloat) { USP_GET_VECTOR_REF(A); USP_GET_FLOAT(B); USP_FINISH; *A = *A * (1.f / B); US_RESULT(FUSVector) = *A; }
 	US_NATIVE(AddEqual_VectorVector) { USP_GET_VECTOR_REF(A); USP_GET_VECTOR(B); USP_FINISH; *A = *A + B; US_RESULT(FUSVector) = *A; }
 	US_NATIVE(SubtractEqual_VectorVector) { USP_GET_VECTOR_REF(A); USP_GET_VECTOR(B); USP_FINISH; *A = *A - B; US_RESULT(FUSVector) = *A; }
 	US_NATIVE(VSize) { USP_GET_VECTOR(A); USP_FINISH; US_RESULT(float) = A.Size(); }
-	US_NATIVE(Normal) { USP_GET_VECTOR(A); USP_FINISH; US_RESULT(FUSVector) = SafeNormal(A); }
+	US_NATIVE(Normal) { USP_GET_VECTOR(A); USP_FINISH; US_RESULT(FUSVector) = USRotation::Normal(A); }
 	US_NATIVE(Invert)
 	{
 		USP_GET_VECTOR_REF(X); USP_GET_VECTOR_REF(Y); USP_GET_VECTOR_REF(Z); USP_FINISH;
@@ -326,7 +303,7 @@ namespace USCoreNatives
 	US_NATIVE(MirrorVectorByNormal)
 	{
 		USP_GET_VECTOR(V); USP_GET_VECTOR(N); USP_FINISH;
-		N = SafeNormal(N);
+		N = USRotation::Normal(N);
 		const float D = V.X * N.X + V.Y * N.Y + V.Z * N.Z;
 		US_RESULT(FUSVector) = V - N * (2.f * D);
 	}
@@ -334,18 +311,18 @@ namespace USCoreNatives
 	// ---- rotator ----
 	US_NATIVE(EqualEqual_RotatorRotator) { USP_GET_ROTATOR(A); USP_GET_ROTATOR(B); USP_FINISH; US_RESULT(uint32) = (A.Pitch == B.Pitch && A.Yaw == B.Yaw && A.Roll == B.Roll) ? 1u : 0u; }
 	US_NATIVE(NotEqual_RotatorRotator) { USP_GET_ROTATOR(A); USP_GET_ROTATOR(B); USP_FINISH; US_RESULT(uint32) = (A.Pitch != B.Pitch || A.Yaw != B.Yaw || A.Roll != B.Roll) ? 1u : 0u; }
-	US_NATIVE(Multiply_RotatorFloat) { USP_GET_ROTATOR(A); USP_GET_FLOAT(B); USP_FINISH; US_RESULT(FUSRotator) = FUSRotator(int32(A.Pitch * B), int32(A.Yaw * B), int32(A.Roll * B)); }
-	US_NATIVE(Multiply_FloatRotator) { USP_GET_FLOAT(A); USP_GET_ROTATOR(B); USP_FINISH; US_RESULT(FUSRotator) = FUSRotator(int32(B.Pitch * A), int32(B.Yaw * A), int32(B.Roll * A)); }
+	US_NATIVE(Multiply_RotatorFloat) { USP_GET_ROTATOR(A); USP_GET_FLOAT(B); USP_FINISH; US_RESULT(FUSRotator) = FUSRotator(USToInt(A.Pitch * B), USToInt(A.Yaw * B), USToInt(A.Roll * B)); }
+	US_NATIVE(Multiply_FloatRotator) { USP_GET_FLOAT(A); USP_GET_ROTATOR(B); USP_FINISH; US_RESULT(FUSRotator) = FUSRotator(USToInt(B.Pitch * A), USToInt(B.Yaw * A), USToInt(B.Roll * A)); }
 	US_NATIVE(Divide_RotatorFloat)
 	{
 		USP_GET_ROTATOR(A); USP_GET_FLOAT(B); USP_FINISH;
-		US_RESULT(FUSRotator) = B != 0.f ? FUSRotator(int32(A.Pitch / B), int32(A.Yaw / B), int32(A.Roll / B)) : FUSRotator();
+		US_RESULT(FUSRotator) = FUSRotator(USToInt(A.Pitch / B), USToInt(A.Yaw / B), USToInt(A.Roll / B));
 	}
-	US_NATIVE(MultiplyEqual_RotatorFloat) { USP_GET_ROTATOR_REF(A); USP_GET_FLOAT(B); USP_FINISH; *A = FUSRotator(int32(A->Pitch * B), int32(A->Yaw * B), int32(A->Roll * B)); US_RESULT(FUSRotator) = *A; }
+	US_NATIVE(MultiplyEqual_RotatorFloat) { USP_GET_ROTATOR_REF(A); USP_GET_FLOAT(B); USP_FINISH; *A = FUSRotator(USToInt(A->Pitch * B), USToInt(A->Yaw * B), USToInt(A->Roll * B)); US_RESULT(FUSRotator) = *A; }
 	US_NATIVE(DivideEqual_RotatorFloat)
 	{
 		USP_GET_ROTATOR_REF(A); USP_GET_FLOAT(B); USP_FINISH;
-		if (B != 0.f) { *A = FUSRotator(int32(A->Pitch / B), int32(A->Yaw / B), int32(A->Roll / B)); }
+		*A = FUSRotator(USToInt(A->Pitch / B), USToInt(A->Yaw / B), USToInt(A->Roll / B));
 		US_RESULT(FUSRotator) = *A;
 	}
 	US_NATIVE(Add_RotatorRotator) { USP_GET_ROTATOR(A); USP_GET_ROTATOR(B); USP_FINISH; US_RESULT(FUSRotator) = FUSRotator(A.Pitch + B.Pitch, A.Yaw + B.Yaw, A.Roll + B.Roll); }
@@ -355,16 +332,17 @@ namespace USCoreNatives
 	US_NATIVE(GetAxes)
 	{
 		USP_GET_ROTATOR(A); USP_GET_VECTOR_REF(X); USP_GET_VECTOR_REF(Y); USP_GET_VECTOR_REF(Z); USP_FINISH;
-		*X = Rotate(FUSVector(1, 0, 0), A);
-		*Y = Rotate(FUSVector(0, 1, 0), A);
-		*Z = Rotate(FUSVector(0, 0, 1), A);
+		const USRotation::FAxes Axes = USRotation::GetAxes(A);
+		*X = Axes.X;
+		*Y = Axes.Y;
+		*Z = Axes.Z;
 	}
 	US_NATIVE(GetUnAxes)
 	{
 		USP_GET_ROTATOR(A); USP_GET_VECTOR_REF(X); USP_GET_VECTOR_REF(Y); USP_GET_VECTOR_REF(Z); USP_FINISH;
-		*X = Unrotate(FUSVector(1, 0, 0), A);
-		*Y = Unrotate(FUSVector(0, 1, 0), A);
-		*Z = Unrotate(FUSVector(0, 0, 1), A);
+		*X = TurnBack(FUSVector(1, 0, 0), A);
+		*Y = TurnBack(FUSVector(0, 1, 0), A);
+		*Z = TurnBack(FUSVector(0, 0, 1), A);
 	}
 	US_NATIVE(RotRand)
 	{
@@ -375,8 +353,7 @@ namespace USCoreNatives
 	US_NATIVE(OrthoRotation)
 	{
 		USP_GET_VECTOR(X); USP_GET_VECTOR(Y); USP_GET_VECTOR(Z); USP_FINISH;
-		const FMatrix M(X.ToFVector(), Y.ToFVector(), Z.ToFVector(), FVector::ZeroVector);
-		US_RESULT(FUSRotator) = FromFRotator(M.Rotator());
+		US_RESULT(FUSRotator) = USRotation::OfAxes({ X, Y, Z });
 	}
 	US_NATIVE(Normalize)
 	{
@@ -386,9 +363,9 @@ namespace USCoreNatives
 	}
 
 	// ---- quaternions / curves ----
-	US_NATIVE(QuatProduct) { USP_GET_STRUCT(FUSQuat, A); USP_GET_STRUCT(FUSQuat, B); USP_FINISH; US_RESULT(FUSQuat) = FromFQuat(ToFQuat(A) * ToFQuat(B)); }
+	US_NATIVE(QuatProduct) { USP_GET_STRUCT(FUSQuat, A); USP_GET_STRUCT(FUSQuat, B); USP_FINISH; US_RESULT(FUSQuat) = USRotation::Multiply(A, B); }
 	US_NATIVE(QuatInvert) { USP_GET_STRUCT(FUSQuat, A); USP_FINISH; US_RESULT(FUSQuat) = FromFQuat(ToFQuat(A).Inverse()); }
-	US_NATIVE(QuatRotateVector) { USP_GET_STRUCT(FUSQuat, A); USP_GET_VECTOR(B); USP_FINISH; US_RESULT(FUSVector) = FUSVector(ToFQuat(A).RotateVector(B.ToFVector())); }
+	US_NATIVE(QuatRotateVector) { USP_GET_STRUCT(FUSQuat, A); USP_GET_VECTOR(B); USP_FINISH; US_RESULT(FUSVector) = Turn(B, A); }
 	US_NATIVE(QuatFindBetween)
 	{
 		USP_GET_VECTOR(A); USP_GET_VECTOR(B); USP_FINISH;
@@ -399,16 +376,11 @@ namespace USCoreNatives
 		const bool bBack = FVector::DotProduct(A.ToFVector(), B.ToFVector()) < 0.0;
 		US_RESULT(FUSQuat) = FromFQuat(Sine > 1e-3 ? FQuat(Cross / Sine, bBack ? UE_DOUBLE_PI - Angle : Angle) : FQuat::Identity);
 	}
-	US_NATIVE(QuatFromAxisAndAngle) { USP_GET_VECTOR(Axis); USP_GET_FLOAT(Angle); USP_FINISH; US_RESULT(FUSQuat) = FromFQuat(FQuat(SafeNormal(Axis).ToFVector(), Angle)); }
+	US_NATIVE(QuatFromAxisAndAngle) { USP_GET_VECTOR(Axis); USP_GET_FLOAT(Angle); USP_FINISH; US_RESULT(FUSQuat) = USRotation::About(Axis, Angle); }
 	// A quaternion of UE2 stands for the turn back (measured): QuatRotateVector(QuatFromRotator(R), V) is V << R. So the turn that comes first is
 	// on the right of a product of quaternions made from axes, and on the left of one of quaternions made from rotators.
-	US_NATIVE(QuatFromRotator)
-	{
-		USP_GET_ROTATOR(A); USP_FINISH;
-		const FQuat Back = ToFRotator(A).Quaternion().Inverse();
-		US_RESULT(FUSQuat) = FromFQuat(Back.W < 0.0 ? Back * -1.0 : Back);
-	}
-	US_NATIVE(QuatToRotator) { USP_GET_STRUCT(FUSQuat, A); USP_FINISH; US_RESULT(FUSRotator) = FromFRotator(ToFQuat(A).Inverse().Rotator()); }
+	US_NATIVE(QuatFromRotator) { USP_GET_ROTATOR(A); USP_FINISH; US_RESULT(FUSQuat) = USRotation::ToQuat(A); }
+	US_NATIVE(QuatToRotator) { USP_GET_STRUCT(FUSQuat, A); USP_FINISH; US_RESULT(FUSRotator) = USRotation::OfQuat(A); }
 	US_NATIVE(QuatSlerp) { USP_GET_STRUCT(FUSQuat, A); USP_GET_STRUCT(FUSQuat, B); USP_GET_FLOAT(Alpha); USP_FINISH; US_RESULT(FUSQuat) = FromFQuat(FQuat::Slerp(ToFQuat(A), ToFQuat(B), Alpha)); }
 
 	/** InterpCurve { array<InterpCurvePoint {InVal, OutVal}> Points; } */
@@ -887,7 +859,16 @@ namespace USCoreNatives
 			FUSRuntime::Get().SaveConfig(C, C->Defaults.GetData());
 		}
 	}
-	US_NATIVE(NoOpStr) { USP_GET_STR_OPTX(S, FString()); USP_FINISH; }
+	/** Object.ResetConfig, StaticClearConfig (static) and ClearConfig: what was saved is forgotten (FUSRuntime::ResetConfig). */
+	US_NATIVE(ResetConfig)
+	{
+		USP_GET_STR_OPTX(PropName, FString());
+		USP_FINISH;
+		if (FUSClass* C = Self && (Self->Flags & USF_Field) ? static_cast<FUSClass*>(Self) : (Self ? Self->Class : nullptr))
+		{
+			FUSRuntime::Get().ResetConfig(C, PropName);
+		}
+	}
 	US_NATIVE(StopWatch) { USP_GET_UBOOL_OPTX(B, false); USP_FINISH; }
 	US_NATIVE(ReturnFalse) { USP_FINISH; US_RESULT(uint32) = 0; }
 	US_NATIVE(PlatformIs64Bit) { USP_FINISH; US_RESULT(uint32) = 1u; } // UE is 64-bit only (PLATFORM_64BITS is deprecated)
@@ -1077,8 +1058,8 @@ void USNatives::RegisterCore()
 		N(StopWatch), N(PlatformIs64Bit), N(PlatformIsWindows), N(PlatformIsUnix), N(PlatformIsMacOS), N(GetPerObjectNames),
 		N(GetReferencers), N(AllObjects), N(AllPackageFiles),
 		{ TEXT("Object"), TEXT("SaveConfig"), &SaveConfig }, { TEXT("Object"), TEXT("StaticSaveConfig"), &StaticSaveConfig },
-		{ TEXT("Object"), TEXT("ResetConfig"), &NoOpStr }, { TEXT("Object"), TEXT("ClearConfig"), &NoOpStr },
-		{ TEXT("Object"), TEXT("StaticClearConfig"), &NoOpStr }, { TEXT("Object"), TEXT("IsOnConsole"), &ReturnFalse },
+		{ TEXT("Object"), TEXT("ResetConfig"), &ResetConfig }, { TEXT("Object"), TEXT("ClearConfig"), &ResetConfig },
+		{ TEXT("Object"), TEXT("StaticClearConfig"), &ResetConfig }, { TEXT("Object"), TEXT("IsOnConsole"), &ReturnFalse },
 		{ TEXT("Object"), TEXT("IsSoaking"), &ReturnFalse },
 	};
 #undef N

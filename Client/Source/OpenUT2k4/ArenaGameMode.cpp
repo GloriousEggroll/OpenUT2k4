@@ -15,6 +15,10 @@
 #include "ArenaHUD.h"
 #include "ArenaUserSettings.h"
 #include "ArenaLevelBuilder.h"
+#include "ArenaMessages.h"
+#include "ArenaONS_Vehicle.h"
+#include "ArenaWeaponActors.h"
+#include "ArenaSPData.h"
 #include "ArenaContent.h"
 #include "ArenaRuntimeMap.h"
 #include "ArenaUserContent.h"
@@ -27,6 +31,7 @@
 #include "ArenaRules_CTF.h"
 #include "ArenaWeapons.h"
 #include "UScript/ArenaUScript.h"
+#include "Net/UE2Server.h"
 #include "Net/UE2ServerWorld.h"
 #include "GameFramework/PlayerStart.h"
 #include "Camera/CameraActor.h"
@@ -49,30 +54,6 @@ namespace
 		TEXT("Vexa"), TEXT("Korrin"), TEXT("Dace"), TEXT("Mirel"), TEXT("Tavik"), TEXT("Sorn"), TEXT("Quill"), TEXT("Brannoc"),
 		TEXT("Ilsa"), TEXT("Rook"), TEXT("Kestrel"), TEXT("Juno"), TEXT("Malak"), TEXT("Oryn"), TEXT("Petra"), TEXT("Zeph"),
 	};
-
-	FString SpreeMessage(int32 Spree)
-	{
-		switch (Spree)
-		{
-		case 5:  return TEXT("is on fire!");
-		case 10: return TEXT("is relentless!");
-		case 15: return TEXT("is unchained!");
-		case 20: return TEXT("is an apex predator!");
-		case 25: return TEXT("is legendary!");
-		default: return FString();
-		}
-	}
-
-	FString MultiKillMessage(int32 Count)
-	{
-		switch (Count)
-		{
-		case 2:  return TEXT("Double Frag!");
-		case 3:  return TEXT("Triple Frag!");
-		case 4:  return TEXT("Quad Frag!");
-		default: return Count >= 5 ? TEXT("Frag Frenzy!") : FString();
-		}
-	}
 
 	template <typename Func>
 	void ForEachArenaPC(UWorld* World, Func&& F)
@@ -135,6 +116,11 @@ FString AArenaGameMode::GetModeId() const
 EArenaGameType AArenaGameMode::GetGameType() const
 {
 	return Rules ? Rules->GetLegacyGameType() : EArenaGameType::Deathmatch;
+}
+
+bool AArenaGameMode::IsAlone(const UWorld* World)
+{
+	return World && World->GetNetMode() == NM_Standalone && !FUE2Server::IsRunning();
 }
 
 bool AArenaGameMode::IsTeamGame() const
@@ -297,6 +283,13 @@ void AArenaGameMode::InitGame(const FString& MapName, const FString& Options, FS
 void AArenaGameMode::InitGameState()
 {
 	Super::InitGameState();
+	if (AWorldSettings* const Settings = GetWorldSettings(); Settings && !GetWorld()->URL.HasOption(TEXT("UE2Net")))
+	{
+		// UT2004's games run a little faster than the clock on the wall (GameInfo.SetGameSpeed: Level.TimeDilation)
+		constexpr float GameSpeed = 1.1f;
+		Settings->SetTimeDilation(GameSpeed);
+		Settings->MaxUndilatedFrameTime = 0.4f / GameSpeed; // (a frame, however long, counts as 0.4 of its seconds at most)
+	}
 	if (AArenaGameState* GS = GetArenaGameState())
 	{
 		GS->GameType = GetGameType();
@@ -328,6 +321,8 @@ void AArenaGameMode::InitGameState()
 		if (Rules)
 		{
 			Rules->InitGameState(GS);
+			const FString Options = TEXT("?") + MatchOptions;
+			bForceRespawn = UGameplayStatics::HasOption(Options, TEXT("ForceRespawn")) ? UGameplayStatics::GetIntOption(Options, TEXT("ForceRespawn"), 0) != 0 : Rules->ForcesRespawn();
 		}
 	}
 }
@@ -437,7 +432,6 @@ void AArenaGameMode::Logout(AController* Exiting)
 		Rules->OnPlayerLeft(Exiting);
 	}
 	RespawnTimes.Remove(Exiting);
-	ForcedRespawnDelays.Remove(Exiting);
 	Bots.Remove(Exiting);
 	Super::Logout(Exiting);
 }
@@ -448,7 +442,7 @@ void AArenaGameMode::BalanceTeam(AArenaPlayerState* PS, int32 PreferredTeam)
 	{
 		return;
 	}
-	PS->Team = Rules ? Rules->ChooseTeam(PS, PreferredTeam) : ArenaTeam::None;
+	PS->SetTeam(Rules ? Rules->ChooseTeam(PS, PreferredTeam) : ArenaTeam::None);
 }
 
 void AArenaGameMode::SetPlayerTeam(AController* Controller, int32 Team)
@@ -458,7 +452,7 @@ void AArenaGameMode::SetPlayerTeam(AController* Controller, int32 Team)
 	{
 		return;
 	}
-	PS->Team = (Team == 0 || Team == 1) ? Team : ArenaTeam::None;
+	PS->SetTeam((Team == 0 || Team == 1) ? Team : ArenaTeam::None);
 	if (AArenaCharacter* C = Cast<AArenaCharacter>(Controller->GetPawn()))
 	{
 		C->UpdateTeamColors();
@@ -532,6 +526,10 @@ AArenaBotController* AArenaGameMode::AddBot(int32 Index, int32 PreferredTeam)
 	if (Rules)
 	{
 		Rules->OnPlayerJoined(Bot);
+	}
+	if (bMatchStarted)
+	{
+		TellJoined(Bot);
 	}
 	return Bot;
 }
@@ -616,15 +614,18 @@ void AArenaGameMode::RestartPlayer(AController* NewPlayer)
 	if (Rules && !Rules->CanRespawn(NewPlayer))
 	{
 		RespawnTimes.Remove(NewPlayer);
-		ForcedRespawnDelays.Remove(NewPlayer);
 		return;
 	}
 	RespawnTimes.Remove(NewPlayer);
-	ForcedRespawnDelays.Remove(NewPlayer);
 	Super::RestartPlayer(NewPlayer);
 	if (AArenaCharacter* C = Cast<AArenaCharacter>(NewPlayer->GetPawn()))
 	{
 		C->UpdateTeamColors();
+		if (AArenaPlayerState* const Info = NewPlayer->GetPlayerState<AArenaPlayerState>())
+		{
+			C->Adrenaline = Info->KeptAdrenaline;
+			Info->KeptAdrenaline = 0.f;
+		}
 		if (Rules)
 		{
 			Rules->OnPawnSpawned(C);
@@ -648,7 +649,11 @@ void AArenaGameMode::RequestRespawn(AController* Controller)
 	}
 	const float Now = GetWorld()->GetTimeSeconds();
 	const float* When = RespawnTimes.Find(Controller);
-	if (!When || Now >= *When)
+	if (AArenaPlayerController* const Player = Cast<AArenaPlayerController>(Controller); Player && Rules && !Rules->CanRespawn(Player))
+	{
+		Rules->WatchNext(*Player);
+	}
+	else if (!When || Now >= *When)
 	{
 		RestartPlayer(Controller);
 	}
@@ -661,18 +666,30 @@ void AArenaGameMode::ScheduleRespawn(AController* Controller, float DelaySeconds
 		return;
 	}
 	RespawnTimes.Add(Controller, GetWorld()->GetTimeSeconds() + DelaySeconds);
-	ForcedRespawnDelays.Add(Controller, Rules ? Rules->GetForcedRespawnDelay(Controller) : 0.f);
 }
 
 void AArenaGameMode::CancelRespawn(AController* Controller)
 {
 	RespawnTimes.Remove(Controller);
-	ForcedRespawnDelays.Remove(Controller);
 }
 
 void AArenaGameMode::RemovePawn(AController* Controller)
 {
 	APawn* Pawn = Controller ? Controller->GetPawn() : nullptr;
+	// what he sits in, or guides, is not himself
+	if (AArenaONS_Vehicle* const Vehicle = ArenaONS::GetControlledVehicle(Controller))
+	{
+		Pawn = Vehicle->LeaveSeat(ArenaONS::GetControlledSeat(Controller), true);
+	}
+	else if (AArenaAS_Turret* const Turret = Cast<AArenaAS_Turret>(Pawn))
+	{
+		Pawn = Turret->LeaveTurret(true);
+	}
+	else if (AArenaGuidedWarhead* const Warhead = Cast<AArenaGuidedWarhead>(Pawn))
+	{
+		Pawn = Warhead->GetOldPawn();
+		Warhead->Destroy();
+	}
 	if (!Pawn)
 	{
 		return;
@@ -720,6 +737,17 @@ void AArenaGameMode::Killed(AController* Killer, AController* Victim, AArenaChar
 
 	if (IsPlaying())
 	{
+		CountKill(Killer, Victim, VictimPawn);
+	}
+	if (VictimPS && !VictimPS->IsInactive())
+	{
+		// GameInfo.BroadcastDeathMessage. The class' own code tells the killer and the victim, and speaks of multi kills
+		FString Class = ArenaMessages::GetGameValue(GetWorld(), TEXT("DeathMessageClass"));
+		ArenaMessages::Send(GetWorld(), Class.IsEmpty() ? TEXT("XGame.xDeathMessage") : *Class, bSuicide ? 1 : 0, bSuicide ? nullptr : AArenaPlayerState::OfPlayer(Killer), VictimPS,
+			ArenaMessages::FValue::Asset(VictimPawn ? VictimPawn->LastDamageType : FString()));
+	}
+	if (IsPlaying())
+	{
 		if (!Rules || !Rules->ScoreKill(Killer, Victim, bHeadshot))
 		{
 			ScoreKillDefault(Killer, Victim, bHeadshot);
@@ -762,7 +790,7 @@ void AArenaGameMode::Killed(AController* Killer, AController* Victim, AArenaChar
 		Rules->OnKilled(Killer, Victim, VictimPawn, WeaponName, bHeadshot);
 	}
 	ArenaUScriptHooks::Killed(Killer, Victim, VictimPawn);
-	UE2ServerHooks::Killed(Killer, Victim, VictimPawn, WeaponName, bHeadshot);
+	UE2ServerHooks::Died(VictimPawn);
 
 	if (Victim && (!Rules || Rules->CanRespawn(Victim)))
 	{
@@ -770,6 +798,131 @@ void AArenaGameMode::Killed(AController* Killer, AController* Victim, AArenaChar
 	}
 
 	CheckEndConditions();
+}
+
+void AArenaGameMode::CountKill(AController* Killer, AController* Victim, const AArenaCharacter* VictimPawn)
+{
+	AArenaPlayerState* const VictimPS = AArenaPlayerState::OfPlayer(Victim);
+	AArenaPlayerState* const KillerPS = AArenaPlayerState::OfPlayer(Killer);
+	const UWorld* const World = GetWorld();
+	const bool bSuicide = Killer && Killer == Victim;
+	const bool bTeams = IsTeamGame() || (!bSuicide && Killer && Victim && AreOnSameTeam(Killer, Victim));
+	const bool bEnemyKill = !bTeams || (KillerPS && VictimPS && !bSuicide && KillerPS->Team != VictimPS->Team);
+	const auto Award = [](const AController* To, float Amount) { AArenaCharacter::AwardAdrenaline(To, Amount); };
+	const auto TellSpree = [this, World](int32 Switch, const APlayerState* First, const APlayerState* Second)
+	{
+		ArenaMessages::Send(World, TEXT("UnrealGame.KillingSpreeMessage"), Switch, First, Second);
+		PlayOwnSound(TEXT("S_Spree"));
+	};
+
+	if (VictimPS)
+	{
+		if (VictimPS->Spree > 4)
+		{
+			if (bEnemyKill)
+			{
+				Award(Killer, 10.f);
+			}
+			// (EndSpree: 1 is one's own end of it)
+			const bool bAlone = !KillerPS || bSuicide;
+			TellSpree(bAlone ? 1 : 0, bAlone ? nullptr : VictimPS, bAlone ? VictimPS : KillerPS);
+		}
+		VictimPS->Spree = 0;
+	}
+	if (!KillerPS || !VictimPS)
+	{
+		return;
+	}
+	if (!KillerPS->IsABot())
+	{
+		// UnrealPlayer.LogMultiKills
+		const float Now = World->GetTimeSeconds();
+		const bool bAnother = bEnemyKill && Now - KillerPS->LastKillTime < 4.f;
+		KillerPS->MultiKillCount = bAnother ? KillerPS->MultiKillCount + 1 : 1;
+		if (bAnother)
+		{
+			Award(Killer, 10.f);
+		}
+		if (bEnemyKill)
+		{
+			KillerPS->LastKillTime = Now;
+		}
+	}
+	if (bEnemyKill && VictimPawn)
+	{
+		PraiseKill(*Killer, *KillerPS, *VictimPawn, bSuicide);
+		if (!bSuicide && VictimPawn->bDiedCarrying)
+		{
+			Award(Killer, 10.f); // (TeamGame.ScoreKill)
+		}
+	}
+	if (bEnemyKill && !bSuicide && !bFirstBlood)
+	{
+		bFirstBlood = true;
+		Award(Killer, 10.f);
+		ArenaMessages::Send(World, TEXT("UnrealGame.FirstBloodMessage"), 0, KillerPS);
+		PlayOwnSound(TEXT("S_Spree"));
+	}
+	if (bSuicide || !bEnemyKill)
+	{
+		Award(Killer, bSuicide ? -2.f : -5.f);
+		return;
+	}
+	Award(Killer, Rules ? Rules->GetKillAdrenaline() : 5.f);
+	const APawn* const Pawn = Killer->GetPawn();
+	const AArenaCharacter* const Figure = Cast<AArenaCharacter>(Pawn);
+	if (Pawn && (!Figure || !Figure->IsDead()) && ++KillerPS->Spree % 5 == 0 && KillerPS->Spree <= 30)
+	{
+		Award(Killer, 10.f);
+		TellSpree(KillerPS->Spree / 5 - 1, KillerPS, nullptr);
+	}
+}
+
+void AArenaGameMode::PraiseKill(const AController& Killer, AArenaPlayerState& Info, const AArenaCharacter& VictimPawn, bool bSuicide) const
+{
+	using namespace ArenaMessages;
+	const FString& Type = VictimPawn.LastDamageType;
+	const UWorld* const World = GetWorld();
+	const FTo Him = FTo::One(&Killer);
+	const auto Count = [&](int32& Counter, int32 Goal, FName Word)
+	{
+		if (++Counter == Goal)
+		{
+			Call(World, Him, TEXT("ClientDelayedAnnouncementNamed"), { FValue::Name(Word), FValue::Byte(15) });
+		}
+		return Counter == Goal;
+	};
+	// (DamTypeSniperHeadShot, DamTypeClassicHeadshot and those of mods)
+	if (const FString Message = ArenaSP::GetStockValue(Type, TEXT("KillerMessage")); !Message.IsEmpty())
+	{
+		Send(World, *Message, 0, &Info, nullptr, FValue(), Him);
+		Count(Info.HeadShots, 15, TEXT("HeadHunter"));
+	}
+	else if (ArenaSP::IsKindOf(Type, TEXT("XWeapons.DamTypeFlakChunk")))
+	{
+		Count(Info.FlakKills, 15, TEXT("FlackMonkey"));
+	}
+	else if (ArenaSP::IsKindOf(Type, TEXT("XWeapons.DamTypeShockCombo")))
+	{
+		Count(Info.ComboKills, 15, TEXT("ComboWhore"));
+	}
+	else if (!bSuicide && ArenaSP::IsKindOf(Type, TEXT("Onslaught.DamTypeRoadkill")))
+	{
+		if (!Count(Info.RunOver, 10, TEXT("RoadRampage")))
+		{
+			const auto Number = [&Type](const TCHAR* Name) { return FCString::Atoi(*ArenaSP::GetStockValue(Type, Name)); };
+			Send(World, *ArenaSP::GetStockValue(Type, TEXT("MessageClass")), FMath::RandHelper(FMath::Max(1, Number(TEXT("NumMessages")))) + Number(TEXT("MessageSwitchBase")),
+				nullptr, nullptr, FValue(), Him);
+		}
+	}
+	else if (!bSuicide && ArenaSP::GetStockValue(VictimPawn.KilledInside, TEXT("bCanFly")).ToBool())
+	{
+		const bool bTank = ArenaSP::IsKindOf(Type, TEXT("Onslaught.DamTypeTankShell"));
+		if (bTank || ArenaSP::IsKindOf(Type, TEXT("Onslaught.DamTypeAttackCraftMissle")) || ArenaSP::IsKindOf(Type, TEXT("Onslaught.DamTypeAttackCraftPlasma")))
+		{
+			Send(World, TEXT("Onslaught.ONSVehicleKillMessage"), bTank ? 5 : 6, nullptr, nullptr, FValue(), Him);
+		}
+	}
 }
 
 void AArenaGameMode::ScoreKillDefault(AController* Killer, AController* Victim, bool bHeadshot)
@@ -780,39 +933,9 @@ void AArenaGameMode::ScoreKillDefault(AController* Killer, AController* Victim, 
 	const bool bTeamKill = !bSuicide && AreOnSameTeam(Killer, Victim);
 	const bool bTeamScore = Rules && Rules->KillsAddTeamScore();
 
-	// UE2 DeathMatch.Killed adrenaline: ADR_Kill (rules), ADR_MajorKill 10 for first blood / ending a spree /
-	// multi kills / each 5 kills, ADR_MinorError -2 for a suicide, ADR_KillTeamMate -5
-	auto Award = [](AController* C, float Amount)
-	{
-		if (AArenaCharacter* P = C ? Cast<AArenaCharacter>(C->GetPawn()) : nullptr)
-		{
-			P->AwardAdrenaline(Amount);
-		}
-	};
-	if (VictimPS && VictimPS->Spree > 4 && !bSuicide && !bTeamKill)
-	{
-		Award(Killer, 10.f);
-	}
-	if (bSuicide && Killer)
-	{
-		Award(Killer, -2.f);
-	}
-	else if (bTeamKill)
-	{
-		Award(Killer, -5.f);
-	}
-
 	if (VictimPS)
 	{
 		VictimPS->Deaths++;
-		if (VictimPS->Spree >= 5 && KillerPS && !bSuicide)
-		{
-			// UT2004 KillingSpreeMessage: RelatedPRI_1 = whose spree ended, RelatedPRI_2 = who ended it
-			ForEachArenaPC(GetWorld(), [&](AArenaPlayerController* PC) { PC->AddLocalMessage(EArenaLocalMessage::KillingSpree, 0, VictimPS, KillerPS); });
-			UE2ServerHooks::LocalMessage(TEXT("UnrealGame.KillingSpreeMessage"), 0, VictimPS, KillerPS, nullptr);
-		}
-		VictimPS->Spree = 0;
-		VictimPS->MultiKillCount = 0;
 	}
 
 	if (bSuicide || bTeamKill)
@@ -828,7 +951,7 @@ void AArenaGameMode::ScoreKillDefault(AController* Killer, AController* Victim, 
 		}
 		if (bTeamScore && Penalized && Penalized->Team >= 0)
 		{
-			AddTeamScore(Penalized->Team, -1);
+			AddTeamScore(Penalized->Team, -1, Penalized->GetOwningController());
 		}
 		return;
 	}
@@ -840,71 +963,26 @@ void AArenaGameMode::ScoreKillDefault(AController* Killer, AController* Victim, 
 
 	KillerPS->Kills++;
 	KillerPS->AddScore(1.f);
-	KillerPS->Spree++;
 	if (bTeamScore && KillerPS->Team >= 0)
 	{
-		AddTeamScore(KillerPS->Team, 1);
-	}
-
-	// First kill of the match
-	static TWeakObjectPtr<UWorld> FirstBloodWorld;
-	if (FirstBloodWorld.Get() != GetWorld())
-	{
-		FirstBloodWorld = GetWorld();
-		Award(Killer, 10.f);
-		ForEachArenaPC(GetWorld(), [&](AArenaPlayerController* PC) { PC->AddLocalMessage(EArenaLocalMessage::FirstBlood, 0, KillerPS); });
-		UE2ServerHooks::LocalMessage(TEXT("UnrealGame.FirstBloodMessage"), 0, KillerPS, nullptr, nullptr);
-		ArenaAssets::PlaySound2D(this, TEXT("S_Spree"));
-	}
-
-	Award(Killer, Rules ? Rules->GetKillAdrenaline() : 5.f);
-	if (KillerPS->Spree > 0 && KillerPS->Spree % 5 == 0)
-	{
-		Award(Killer, 10.f);
-	}
-
-	const FString Spree = SpreeMessage(KillerPS->Spree);
-	if (!Spree.IsEmpty())
-	{
-		// UT2004 KillingSpreeMessage switch: 0 at 5 kills, one more every 5
-		ForEachArenaPC(GetWorld(), [&](AArenaPlayerController* PC) { PC->AddLocalMessage(EArenaLocalMessage::KillingSpree, KillerPS->Spree / 5 - 1, KillerPS); });
-		UE2ServerHooks::LocalMessage(TEXT("UnrealGame.KillingSpreeMessage"), KillerPS->Spree / 5 - 1, KillerPS, nullptr, nullptr);
-		ArenaAssets::PlaySound2D(this, TEXT("S_Spree"));
-	}
-
-	const float Now = GetWorld()->GetTimeSeconds();
-	if (Now - KillerPS->LastKillTime < 4.f)
-	{
-		Award(Killer, 10.f);   // UnrealPlayer.LogMultiKills
-	}
-	KillerPS->MultiKillCount = (Now - KillerPS->LastKillTime < 4.f) ? KillerPS->MultiKillCount + 1 : 1;
-	KillerPS->LastKillTime = Now;
-	if (!MultiKillMessage(KillerPS->MultiKillCount).IsEmpty())
-	{
-		UE2ServerHooks::LocalMessage(TEXT("XGame.MultiKillMessage"), KillerPS->MultiKillCount - 1, nullptr, nullptr, Killer);
-	}
-	if (AArenaPlayerController* KillerPC = Cast<AArenaPlayerController>(Killer))
-	{
-		const FString Multi = MultiKillMessage(KillerPS->MultiKillCount);
-		if (!Multi.IsEmpty())
-		{
-			// UT2004 MultiKillMessage switch = MultiKillLevel (1 = the second kill)
-			KillerPC->AddLocalMessage(EArenaLocalMessage::MultiKill, KillerPS->MultiKillCount - 1);
-		}
-		else if (bHeadshot)
-		{
-			KillerPC->AddLocalMessage(EArenaLocalMessage::SpecialKill);
-		}
+		AddTeamScore(KillerPS->Team, 1, Killer);
 	}
 }
 
-void AArenaGameMode::AddTeamScore(int32 Team, int32 Delta)
+void AArenaGameMode::AddTeamScore(int32 Team, int32 Delta, const AController* By)
 {
 	AArenaGameState* GS = GetArenaGameState();
 	if (GS && (Team == 0 || Team == 1))
 	{
 		GS->TeamScores[Team] = FMath::Max(0, GS->TeamScores[Team] + Delta);
+		LastScorer = By ? By->PlayerState : nullptr;
+		LastScoreTime = GetWorld()->GetTimeSeconds();
 	}
+}
+
+const APlayerState* AArenaGameMode::GetScorer() const
+{
+	return LastScoreTime == GetWorld()->GetTimeSeconds() ? LastScorer.Get() : nullptr;
 }
 
 void AArenaGameMode::SetTeamScore(int32 Team, int32 Score)
@@ -941,6 +1019,16 @@ void AArenaGameMode::CheckTimeLimit()
 	}
 }
 
+void AArenaGameMode::TellStart(int32 Stage) const
+{
+	ArenaMessages::Call(GetWorld(), ArenaMessages::FTo(), TEXT("PlayStartupMessage"), { ArenaMessages::FValue::Byte(Stage) });
+}
+
+void AArenaGameMode::TellOvertime() const
+{
+	TellStart(7);
+}
+
 void AArenaGameMode::StartMatch()
 {
 	AArenaGameState* GS = GetArenaGameState();
@@ -951,15 +1039,78 @@ void AArenaGameMode::StartMatch()
 	GS->Phase = EArenaMatchPhase::Playing;
 	GS->CountdownRemaining = 0;
 	GS->RemainingTime = GS->TimeLimit;
-	// "the match has begun" and the announcement: AArenaPlayerController::UpdateStartupMessages
-	if (Rules)
+	if (!bMatchStarted)
 	{
-		if (!bMatchStarted)
+		bMatchStarted = true;
+		TellStart(5);
+		// (UT2004 makes its bots now)
+		for (const AController* Bot : Bots)
 		{
-			bMatchStarted = true;
+			TellJoined(Bot);
+		}
+		if (Rules)
+		{
 			Rules->OnMatchStart();
 		}
+	}
+	if (Rules)
+	{
 		Rules->OnRoundStart(GS->Round);
+	}
+}
+
+void AArenaGameMode::TellJoined(const AController* Player) const
+{
+	if (Player && Player->PlayerState)
+	{
+		ArenaMessages::Send(GetWorld(), TEXT("Engine.GameMessage"), 1, Player->PlayerState);
+	}
+}
+
+void AArenaGameMode::FreezeAll()
+{
+	// GameEnded.BeginState, RoundEnded.BeginState
+	for (TActorIterator<APawn> It(GetWorld()); It; ++It)
+	{
+		It->TurnOff();
+	}
+}
+
+void AArenaGameMode::ShowEnd(int32 WinTeam, const APlayerState* WinPlayer) const
+{
+	for (FConstPlayerControllerIterator It = GetWorld()->GetPlayerControllerIterator(); It; ++It)
+	{
+		AArenaPlayerController* const Player = Cast<AArenaPlayerController>(It->Get());
+		if (Player && Rules && Player->IsLocalController())
+		{
+			Rules->ShowEnd(*Player, WinTeam, WinPlayer);
+		}
+	}
+}
+
+float AArenaGameMode::GetEndWait(bool bByItself) const
+{
+	// GameEnded.BeginState's bFrozen; DeathMatch.EndTimeDelay and RestartWait
+	constexpr float Frozen = 5.f, Delay = 4.f;
+	const FString Wait = ArenaMessages::GetGameValue(GetWorld(), TEXT("RestartWait"));
+	return !bByItself ? Frozen : Delay + (Wait.IsEmpty() ? 30.f : FMath::Clamp(FCString::Atof(*Wait), 0.f, 60.f));
+}
+
+void AArenaGameMode::Continue()
+{
+	const AArenaGameState* const GS = GetArenaGameState();
+	if (GS && GS->Phase == EArenaMatchPhase::Ended && GetWorld()->GetTimeSeconds() - EndTime >= GetEndWait(false))
+	{
+		GoOn();
+	}
+}
+
+void AArenaGameMode::GoOn()
+{
+	// hosting for UT2004 clients: the next map of the rotation, the clients follow (UE2 ServerTravel)
+	if (!UE2ServerHooks::TravelToNextMap(this))
+	{
+		ReturnToMenu();
 	}
 }
 
@@ -977,21 +1128,20 @@ void AArenaGameMode::EndMatch(const FString& Winner, int32 WinTeam, APlayerState
 	EndTime = GetWorld()->GetTimeSeconds();
 	BroadcastCenterMessage(Winner, WinTeam >= 0 ? ArenaTeam::Color(WinTeam) : FLinearColor(1.f, 0.85f, 0.2f), 8.f, TEXT("S_Flag_Captured"));
 
-	// Freeze everyone in place (GameEnded: Pawn.TurnOff, Velocity 0 and PHYS_None, so bots and players stand still and
-	// the end scoreboard comes up once the view target stops)
-	for (TActorIterator<AArenaCharacter> It(GetWorld()); It; ++It)
-	{
-		It->StopFire(0);
-		It->StopFire(1);
-		if (UCharacterMovementComponent* Move = It->GetCharacterMovement())
-		{
-			Move->StopMovementImmediately();
-			Move->DisableMovement();
-		}
-	}
+	FreezeAll();
+	ShowEnd(WinTeam, WinPlayer);
 	UE_LOG(LogOpenUT2k4, Log, TEXT("Arena: match ended - %s"), *Winner);
 	if (Rules)
 	{
+		// DeathMatch.CheckEndGame: the bar at the bottom says whether he has won
+		ArenaMessages::ForEachPlayer(GetWorld(), [&](const AController& Player)
+		{
+			const AArenaPlayerState* const Its = Player.GetPlayerState<AArenaPlayerState>();
+			if (Its && !Its->IsOnlyASpectator() && Rules->TellsWinners())
+			{
+				ArenaMessages::Call(GetWorld(), ArenaMessages::FTo::One(&Player), TEXT("PlayWinMessage"), { ArenaMessages::FValue::Bool(Rules->HasWon(*Its)) });
+			}
+		});
 		Rules->OnMatchEnd(Winner, WinTeam, WinPlayer);
 	}
 }
@@ -1008,22 +1158,24 @@ void AArenaGameMode::EndRound(int32 WinTeam, const FString& Message, float Inter
 		return;
 	}
 	GS->Phase = EArenaMatchPhase::RoundOver;
-	RoundOverEndTime = GetWorld()->GetTimeSeconds() + FMath::Max(0.f, IntermissionSeconds);
+	SetIntermission(IntermissionSeconds);
 	if (!Message.IsEmpty())
 	{
 		BroadcastCenterMessage(Message, (WinTeam == 0 || WinTeam == 1) ? ArenaTeam::Color(WinTeam) : FLinearColor(1.f, 0.85f, 0.2f),
-			FMath::Max(2.f, IntermissionSeconds - 1.f), TEXT("S_Flag_Captured"));
+			FMath::Clamp(IntermissionSeconds - 1.f, 2.f, 6.f), TEXT("S_Flag_Captured"));
 	}
-	for (TActorIterator<AArenaCharacter> It(GetWorld()); It; ++It)
-	{
-		It->StopFire(0);
-		It->StopFire(1);
-	}
+	FreezeAll();
+	ShowEnd(WinTeam, nullptr);
 	UE_LOG(LogOpenUT2k4, Log, TEXT("Arena: round %d ended (winner team %d) - %s"), GS->Round, WinTeam, *Message);
 	if (Rules)
 	{
 		Rules->OnRoundEnd(GS->Round, WinTeam);
 	}
+}
+
+void AArenaGameMode::SetIntermission(float Seconds)
+{
+	RoundOverEndTime = GetWorld()->GetTimeSeconds() + FMath::Max(0.f, Seconds) * GetWorldSettings()->GetEffectiveTimeDilation();
 }
 
 void AArenaGameMode::StartNextRound()
@@ -1050,7 +1202,6 @@ void AArenaGameMode::StartNextRound()
 		RemovePawn(C);
 	}
 	RespawnTimes.Reset();
-	ForcedRespawnDelays.Reset();
 
 	if (Rules)
 	{
@@ -1068,6 +1219,10 @@ void AArenaGameMode::StartNextRound()
 		AController* C = PS ? Cast<AController>(PS->GetOwner()) : nullptr;
 		if (C && !PS->IsOnlyASpectator())
 		{
+			if (AArenaPlayerState* const Info = Cast<AArenaPlayerState>(PS))
+			{
+				Info->KeptAdrenaline = 0.f; // (Controller.Reset)
+			}
 			RestartPlayer(C);
 		}
 	}
@@ -1284,7 +1439,9 @@ void AArenaGameMode::Tick(float DeltaSeconds)
 		return; // watching a UT2004 server: its game state drives the match (Net/UE2NetWorld.h), no local rules or timers
 	}
 
-	SecondAccum += DeltaSeconds;
+	// (the match is timed by the clock on the wall)
+	const float Second = GetWorldSettings()->GetEffectiveTimeDilation();
+	SecondAccum += DeltaSeconds / FMath::Max(Second, UE_KINDA_SMALL_NUMBER);
 	const bool bSecondTick = SecondAccum >= 1.f;
 	if (bSecondTick)
 	{
@@ -1294,6 +1451,24 @@ void AArenaGameMode::Tick(float DeltaSeconds)
 	if (Rules)
 	{
 		Rules->Tick(DeltaSeconds);
+	}
+
+	if (GS->Phase == EArenaMatchPhase::Countdown || GS->Phase == EArenaMatchPhase::RoundOver)
+	{
+		// the next round starts after the intermission and a countdown of three seconds
+		const int32 Seconds = GS->Phase == EArenaMatchPhase::Countdown ? GS->CountdownRemaining : FMath::CeilToInt((RoundOverEndTime - Now) / Second) + 3;
+		if (Seconds != CountTold && Seconds > 0)
+		{
+			CountTold = Seconds;
+			if (!bMatchStarted)
+			{
+				TellStart(5 - Seconds);
+			}
+			else if (Rules)
+			{
+				Rules->AnnounceNextRound(Seconds);
+			}
+		}
 	}
 
 	switch (GS->Phase)
@@ -1310,6 +1485,10 @@ void AArenaGameMode::Tick(float DeltaSeconds)
 		break;
 
 	case EArenaMatchPhase::Playing:
+		if (bSecondTick && ++SecondsPlayed == 1)
+		{
+			TellStart(6);
+		}
 		if (bSecondTick && GS->TimeLimit > 0 && !GS->bOvertime)
 		{
 			GS->RemainingTime = FMath::Max(0, GS->RemainingTime - 1);
@@ -1329,18 +1508,18 @@ void AArenaGameMode::Tick(float DeltaSeconds)
 		return; // no respawns between rounds: StartNextRound respawns everyone
 
 	case EArenaMatchPhase::Ended:
-		if (Now - EndTime > 20.f)
+		if (bSecondTick && Rules && ++SecondsEnded == FMath::Max(1, FCString::Atoi(*ArenaMessages::GetGameValue(GetWorld(), TEXT("EndMessageWait")))))
 		{
-			// hosting for UT2004 clients: the next map of the rotation, the clients follow (UE2 ServerTravel)
-			if (!UE2ServerHooks::TravelToNextMap(this))
-			{
-				ReturnToMenu();
-			}
+			Rules->AnnounceEnd();
+		}
+		if (Now - EndTime > GetEndWait(true))
+		{
+			GoOn();
 		}
 		return;
 	}
 
-	// Respawns: when the timer plus the forced delay runs out (bots: no extra delay, humans: 4 s by default)
+	// Respawns: bots when their time has come, players when they ask for it (RequestRespawn), or in games where they must
 	TArray<TWeakObjectPtr<AController>> ToRespawn;
 	for (auto It = RespawnTimes.CreateIterator(); It; ++It)
 	{
@@ -1350,8 +1529,7 @@ void AArenaGameMode::Tick(float DeltaSeconds)
 			It.RemoveCurrent();
 			continue;
 		}
-		const float* Forced = ForcedRespawnDelays.Find(It.Key());
-		if (Now >= It.Value() + (Forced ? *Forced : 0.f))
+		if (C->IsA<AArenaBotController>() ? Now >= It.Value() : bForceRespawn && bSecondTick)
 		{
 			ToRespawn.Add(It.Key());
 		}
@@ -1369,18 +1547,38 @@ void AArenaGameMode::Tick(float DeltaSeconds)
 // CTF (forwarded to the CTF rules)
 // ---------------------------------------------------------------------------
 
-void AArenaGameMode::FlagTaken(AArenaFlag* Flag, AController* By)
+void AArenaGameMode::TellFlag(const AArenaFlag& Flag, const AController* By, int32 Switch) const
 {
-	UE2ServerHooks::FlagEvent(Flag, By, 4);
+	ArenaMessages::Send(GetWorld(), TEXT("UnrealGame.CTFMessage"), Switch, By ? By->PlayerState : nullptr, nullptr, ArenaMessages::FValue::Team(Flag.GetTeam()));
+}
+
+bool AArenaGameMode::IsLastSecondSave(const AController* Carrier, const AController* Killer, const FVector& Goal) const
+{
+	const APawn* const Pawn = Carrier ? Carrier->GetPawn() : nullptr;
+	return Pawn && Killer && Killer != Carrier && !AreOnSameTeam(Killer, Carrier) && FVector::Dist(Pawn->GetActorLocation(), Goal) < 1000.0 * ArenaUE2World::Scale;
+}
+
+void AArenaGameMode::FlagTaken(AArenaFlag* Flag, AController* By, bool bFromBase)
+{
+	TellFlag(*Flag, By, bFromBase ? 6 : 4);
 	if (UArenaRules_CTF* CTF = Cast<UArenaRules_CTF>(Rules))
 	{
 		CTF->OnFlagTaken(Flag, By);
 	}
 }
 
-void AArenaGameMode::FlagDropped(AArenaFlag* Flag, AController* By)
+void AArenaGameMode::FlagDropped(AArenaFlag* Flag, AController* By, const AController* Killer)
 {
-	UE2ServerHooks::FlagEvent(Flag, By, 2);
+	const AArenaGameState* const GS = GetArenaGameState();
+	const AArenaFlag* const Own = GS ? GS->Flags[1 - FMath::Clamp(Flag->GetTeam(), 0, 1)] : nullptr;
+	if (Own && Own->GetState() == EArenaFlagState::Home && IsLastSecondSave(By, Killer, Own->GetHomeLocation()))
+	{
+		ArenaMessages::Send(GetWorld(), TEXT("UnrealGame.LastSecondMessage"), 1, By->PlayerState, nullptr, ArenaMessages::FValue::Team(Flag->GetTeam()));
+	}
+	else
+	{
+		TellFlag(*Flag, By, 2);
+	}
 	if (UArenaRules_CTF* CTF = Cast<UArenaRules_CTF>(Rules))
 	{
 		CTF->OnFlagDropped(Flag, By);
@@ -1389,8 +1587,7 @@ void AArenaGameMode::FlagDropped(AArenaFlag* Flag, AController* By)
 
 void AArenaGameMode::FlagReturned(AArenaFlag* Flag, AController* By)
 {
-	// UE2 CTFMessage: 1 returned by a player, 3 returned by itself
-	UE2ServerHooks::FlagEvent(Flag, By, By ? 1 : 3);
+	TellFlag(*Flag, By, By ? 1 : 3);
 	if (UArenaRules_CTF* CTF = Cast<UArenaRules_CTF>(Rules))
 	{
 		CTF->OnFlagReturned(Flag, By);
@@ -1399,7 +1596,7 @@ void AArenaGameMode::FlagReturned(AArenaFlag* Flag, AController* By)
 
 void AArenaGameMode::FlagCaptured(AArenaFlag* Flag, AController* By)
 {
-	UE2ServerHooks::FlagEvent(Flag, By, 0);
+	TellFlag(*Flag, By, 0);
 	if (UArenaRules_CTF* CTF = Cast<UArenaRules_CTF>(Rules))
 	{
 		CTF->OnFlagCaptured(Flag, By);
@@ -1410,16 +1607,21 @@ void AArenaGameMode::FlagCaptured(AArenaFlag* Flag, AController* By)
 // Messaging / flow
 // ---------------------------------------------------------------------------
 
+void AArenaGameMode::PlayOwnSound(FName Sound) const
+{
+	if (!Sound.IsNone() && !ArenaMessages::IsUsed(GetWorld()))
+	{
+		ArenaAssets::PlaySound2D(this, Sound);
+	}
+}
+
 void AArenaGameMode::BroadcastCenterMessage(const FString& Text, const FLinearColor& Color, float Duration, FName Sound)
 {
 	ForEachArenaPC(GetWorld(), [&](AArenaPlayerController* PC)
 	{
 		PC->AddCenterMessage(Text, Color, Duration);
 	});
-	if (!Sound.IsNone())
-	{
-		ArenaAssets::PlaySound2D(this, Sound);
-	}
+	PlayOwnSound(Sound);
 }
 
 void AArenaGameMode::BroadcastTeamMessage(int32 Team, const FString& Text, const FLinearColor& Color, float Duration, FName Sound)
@@ -1434,9 +1636,9 @@ void AArenaGameMode::BroadcastTeamMessage(int32 Team, const FString& Text, const
 			bAny = true;
 		}
 	});
-	if (bAny && !Sound.IsNone())
+	if (bAny)
 	{
-		ArenaAssets::PlaySound2D(this, Sound);
+		PlayOwnSound(Sound);
 	}
 }
 

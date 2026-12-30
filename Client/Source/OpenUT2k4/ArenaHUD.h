@@ -8,6 +8,7 @@
 class UCanvas;
 class UFont;
 class AArenaCharacter;
+class AArenaWeapon;
 class AArenaGameState;
 class AArenaPlayerController;
 class AArenaPlayerState;
@@ -222,7 +223,8 @@ protected:
 	void DrawUTAdrenaline(const AArenaCharacter* Char);
 	void DrawUTTimer();
 	void DrawUTUDamage(const AArenaCharacter* Char);
-	void DrawUTCrosshair(const AArenaCharacter* Char);
+	/** Weapon: the one in the hands; null: none, a vehicle is driven. */
+	void DrawUTCrosshair(const AArenaWeapon* Weapon);
 	/** HudBase.DisplayHit / DrawDamageIndicators: red gradients along the screen edges towards the damage. */
 	void DrawUTDamageIndicators(const AArenaCharacter* Char);
 	/** HUD.DrawSpectatingHud of HudCDeathmatch: the bar at the bottom while dead, spectating or after the match. */
@@ -240,6 +242,8 @@ protected:
 	void DrawZoomFade();
 
 	bool bUTHud = false;
+	/** The server's HUD class drew itself this frame (Net/UE2NetScriptHUD.h). */
+	bool bScriptDrewHud = false;
 	/** The weapon shows its optics in place of the crosshair. */
 	bool bLightningScope = false;
 	ArenaHudUT::FHudFrame UTFrame;

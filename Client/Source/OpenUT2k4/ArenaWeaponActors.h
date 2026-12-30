@@ -121,6 +121,8 @@ public:
 	virtual float TakeDamage(float DamageAmount, struct FDamageEvent const& DamageEvent, AController* EventInstigator, AActor* DamageCauser) override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	void BlowUp(const FVector& At);
+	/** The match or the round is over: it hangs where it is. */
+	virtual void TurnOff() override { SetActorTickEnabled(false); }
 	/** RedeemerWarhead.DrawHUD: the scope overlay; static noise after the explosion. */
 	bool IsStaticScreen() const { return bStaticScreen; }
 	/** Roll of the warhead (banking), degrees: the scope's outer ring turns with it. */

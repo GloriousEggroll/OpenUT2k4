@@ -38,8 +38,8 @@ namespace ArenaChat
 	OPENUT2K4_API void OpenTyping(AArenaPlayerController* PC, bool bTeam);
 	OPENUT2K4_API void CloseTyping();
 	OPENUT2K4_API bool IsTyping();
-	/** The prompt as HUD.DrawTypingPrompt draws it: "(> " + text with the cursor. */
-	OPENUT2K4_API FString GetPrompt();
+	/** The text so far, and where its cursor stands (Console.TypedStr, TypedStrPos). */
+	OPENUT2K4_API FString GetTyped(int32& OutPos);
 
 	/** Typing line input (the focus widget's events; test hooks feed the same). True when used. */
 	OPENUT2K4_API bool HandleKey(const FKey& Key);

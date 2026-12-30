@@ -27,7 +27,7 @@ UE_DEFINE_PRIVATE_MEMBER_PTR(int16, GArenaTranslucencySortPriority, FPrimitiveSc
 namespace ArenaDrawOrderLocal
 {
 	/** Numbers of the sky and of the level: those with bDisableSorting and what is solid come first, then the others. */
-	constexpr int32 SkyFirst = 1, SkyLast = 63, LevelFirst = 64, LevelLast = 239;
+	constexpr int32 SkyFirst = 1, SkyLast = UArenaDrawOrder::LastInSky - 1, LevelFirst = UArenaDrawOrder::LastInSky + 1, LevelLast = UArenaDrawOrder::LastInLevel - 1;
 	/** Of solid mesh particles, and of all other particles (+ the number of solid ones that are drawn before). */
 	constexpr int32 SplinterFirst = 240, NumSplinters = 16, ParticleFirst = 256;
 	/** How many can have a place in the priorities between DrawSorted and DrawMeshes, and between DrawUnsorted and DrawProjectors. */

@@ -4,6 +4,7 @@
 #include "ArenaGUI2K4Pages.h"
 #include "ArenaArtItems.h"
 #include "OpenUT2k4.h"
+#include "UScript/UScriptBridge.h"
 #include "UScript/ArenaUScript.h"
 #include "UScript/UScriptCore.h"
 #include "Misc/FileHelper.h"
@@ -596,6 +597,23 @@ const ArenaSP::FPlayerRecord* ArenaSP::FindPlayer(const FString& Name)
 	return Get().Players.FindByPredicate([&Name](const FPlayerRecord& P) { return P.DefaultName.Equals(Name, ESearchCase::IgnoreCase); });
 }
 
+const ArenaSP::FPlayerRecord* ArenaSP::FindPlayerByLook(const FString& Mesh, const FString& BodySkin)
+{
+	const FPlayerRecord* Best = nullptr;
+	for (const FPlayerRecord& P : Get().Players)
+	{
+		if (Mesh.EndsWith(P.Mesh.Replace(TEXT("."), TEXT("/")), ESearchCase::IgnoreCase))
+		{
+			if (P.BodySkin.EndsWith(TEXT(".") + BodySkin, ESearchCase::IgnoreCase))
+			{
+				return &P;
+			}
+			Best = Best ? Best : &P;
+		}
+	}
+	return Best;
+}
+
 FString ArenaSP::GameTypeToMode(const FString& GameType)
 {
 	FString Short = GameType;
@@ -866,6 +884,35 @@ FString ArenaSP::GetStockValue(const FString& Class, const TCHAR* Prop, int32 In
 	}
 #endif
 	return FString();
+}
+
+void ArenaSP::KeepStockNumber(const FString& Class, const TCHAR* Prop, float Value)
+{
+#if OPENUT2K4_USCRIPT_ENABLED
+	FUSClass* const Its = ArenaUScript::EnsureRuntime() ? FUSRuntime::Get().FindClass(Class) : nullptr;
+	if (FUSObject* const Defaults = Its && Its->EnsureLoaded() ? Its->GetDefaultObject() : nullptr)
+	{
+		USValues::Put<float>(Defaults, Prop, Value);
+		FUSRuntime::Get().SaveConfig(Its, Defaults->Data);
+	}
+#endif
+}
+
+bool ArenaSP::IsKindOf(const FString& Class, const TCHAR* Super)
+{
+	if (Class.IsEmpty() || Class.Equals(Super, ESearchCase::IgnoreCase))
+	{
+		return !Class.IsEmpty();
+	}
+#if OPENUT2K4_USCRIPT_ENABLED
+	if (ArenaUScript::EnsureRuntime())
+	{
+		FUSClass* const Its = FUSRuntime::Get().FindClass(Class);
+		FUSClass* const Wanted = Its && Its->EnsureLoaded() ? FUSRuntime::Get().FindClass(Super) : nullptr;
+		return Wanted && Its->IsChildOf(Wanted);
+	}
+#endif
+	return false;
 }
 
 FColor ArenaSP::ToColor(const FString& StructText)

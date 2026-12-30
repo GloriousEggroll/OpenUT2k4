@@ -114,7 +114,7 @@ private:
 		double TexelsPerCm = 1.0;
 		/** EProjectorBlending. */
 		int32 MaterialOp = 0, FrameOp = 1;
-		/** "ProjRange" z: 0 no fading, 1 linear, 2 by a texture. */
+		/** "ProjRange" z: 0 no fading, 1 linear, 2 by the texture Gradient, 3 by it only where the strength depends on the camera. */
 		int32 Fade = 0;
 		FString Gradient;
 		/** FOV 0. */
@@ -185,6 +185,8 @@ private:
 		TWeakObjectPtr<const AActor> Actor;
 		FBoxDraw Draw;
 		TWeakObjectPtr<UTexture2D> Texture;
+		/** "ProjRange" z. */
+		float Fade = 1.f;
 	};
 	/** What casts a shadow, and how: ShadowProjector's values, in UE2 units. */
 	struct FCaster
@@ -198,7 +200,7 @@ private:
 		/** The mesh's render bounds. */
 		double Radius = 60.0;
 	};
-	static bool GetCaster(const AActor& Actor, const APlayerController* Viewer, FCaster& Out);
+	static bool GetCaster(const AActor& Actor, FCaster& Out);
 	void DrawShadows(const FVector& Camera, const APlayerController* Viewer);
 
 	/** A surface of the level that marks can come onto, and the tree with its polygons. */
