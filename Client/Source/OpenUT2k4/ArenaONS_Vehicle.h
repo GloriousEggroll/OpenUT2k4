@@ -239,6 +239,9 @@ public:
 	/** Where the one in that seat sits, if he is to be seen. */
 	TOptional<FVector> GetRiderPlace(int32 Seat) const { return Seat >= 0 && Seat < int32(UE_ARRAY_COUNT(ArtRig.Riders)) ? ArtRig.Riders[Seat].GetSeat() : TOptional<FVector>(); }
 	float GetSpeed() const;
+	/** Vehicle.LastHornTime (the time of the world). */
+	float LastHornTime = -100.f;
+	bool bHornHeld[2] = { false, false };
 	/** When it jumped last (the time of the world). */
 	float GetLastJumpTime() const { return LastJumpTime; }
 	AArenaONS_VehicleFactory* GetFactory() const { return Factory.Get(); }

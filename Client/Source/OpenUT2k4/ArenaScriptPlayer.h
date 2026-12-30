@@ -67,6 +67,22 @@ protected:
 	 */
 	void ProcessInteractions(const TCHAR* Event, FUSObject* CanvasArg, float DeltaSeconds, bool bGlobal = false);
 
+public:
+	// ---- its speech menu ----
+	/** ExtendedConsole.SpeechMenuToggle: opens it, or closes it. The voice and the gestures in it are those of the player's character. */
+	void ToggleSpeechMenu();
+	bool IsSpeechMenuOpen() const;
+	/** Console.KeyEvent, with UE2's code of the key. True: the menu has taken it. */
+	bool SpeechMenuKey(uint8 Key, bool bPressed);
+	/** The console's PostRender, which draws nothing but that menu. */
+	void DrawSpeechMenu(UCanvas* Canvas, APlayerController* Native);
+
+protected:
+	/** The voice of a player: what SpeciesType.Setup gives him when his pawn puts its figure on. */
+	void GiveVoice(FUSObject* PRI);
+	/** The gestures of his species, from there, too. */
+	void GiveTaunts(FUSObject* Pawn, FUSObject* PRI);
+
 	// ---- the HUD ----
 	/** LevelInfo's clock: UE2 sets it from the system's time every tick. */
 	static void SetClock(FUSObject* LevelInfo);

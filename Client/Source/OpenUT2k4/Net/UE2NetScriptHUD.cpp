@@ -2741,45 +2741,6 @@ struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 		}
 	}
 
-	/** The voice of a player: what SpeciesType.Setup gives him when his pawn puts its figure on. */
-	void GiveVoice(FUSObject* PRI)
-	{
-		FUSObject** const Voice = PRI && PRI->Data ? PropPtr<FUSObject*>(PRI, TEXT("VoiceType")) : nullptr;
-		if (!Voice || *Voice)
-		{
-			return;
-		}
-		const FUSProperty* const Rec = PRI->FindProperty(TEXT("Rec"));
-		const FUSStruct* const Record = Rec && Rec->Type == EUSType::Struct ? Rec->Struct : nullptr;
-		const auto Member = [&](const TCHAR* Name) -> const uint8*
-		{
-			const FUSProperty* P = Record ? Record->FindPropertyByName(Name) : nullptr;
-			return P ? PRI->Data + Rec->Offset + P->Offset : nullptr;
-		};
-		const auto Text = [](const uint8* At) { return At ? *reinterpret_cast<const FString*>(At) : FString(); };
-		if (Text(Member(TEXT("DefaultName"))).IsEmpty())
-		{
-			USActors::CallEvent(PRI, TEXT("UpdateCharacter"));
-		}
-		const FString* const Own = PropPtr<FString>(PRI, TEXT("VoiceTypeName"));
-		const FString Names[] = { Own ? *Own : FString(), Text(Member(TEXT("VoiceClassName"))) };
-		FUSRuntime& RT = FUSRuntime::Get();
-		for (const FString& Name : Names)
-		{
-			*Voice = *Voice || Name.IsEmpty() ? *Voice : RT.FindClass(Name);
-		}
-		if (!*Voice)
-		{
-			// (SpeciesType.GetVoiceType)
-			const uint8* const At = Member(TEXT("Species"));
-			FUSObject* const Species = At ? *reinterpret_cast<FUSObject* const*>(At) : nullptr;
-			const FUSObject* const Default = Species && (Species->Flags & USF_Field) ? static_cast<FUSClass*>(Species)->GetDefaultObject() : nullptr;
-			const bool bFemale = Text(Member(TEXT("Sex"))).Equals(TEXT("Female"), ESearchCase::IgnoreCase);
-			const FString Its = Default ? USValues::Read<FString>(Default, bFemale ? TEXT("FemaleVoice") : TEXT("MaleVoice")) : FString();
-			*Voice = Its.IsEmpty() ? nullptr : RT.FindClass(Its);
-		}
-	}
-
 	/**
 	 * What a server tells an actor that otherwise runs none of its code here: the driver of a vehicle which guns it has
 	 * (ONSVehicle.ClientRegisterVehicleWeapon), a player of Onslaught which nodes are linked (its HUD listens: OnReceiveLink),
@@ -6000,6 +5961,10 @@ bool FUE2NetScriptHUD::DrawMenus(AHUD* Hud, UCanvas* Canvas) { return Impl->bRea
 EArenaOptics FUE2NetScriptHUD::DrawWeaponOverlay(AHUD* Hud, UCanvas* Canvas) { return Impl->bReady ? Impl->DrawWeaponOverlayImpl(Hud, Canvas) : EArenaOptics::Own; }
 bool FUE2NetScriptHUD::RunZoom(EZoom What, float Value, FArenaZoom& Zoom) { return Impl->bReady && Impl->RunZoomImpl(What, Value, Zoom); }
 bool FUE2NetScriptHUD::HasZoom(int32 VehicleChannel) const { return Impl->bReady && Impl->HasZoomImpl(VehicleChannel); }
+void FUE2NetScriptHUD::ToggleSpeechMenu() { if (Impl->bReady) { Impl->ToggleSpeechMenu(); } }
+bool FUE2NetScriptHUD::IsSpeechMenuOpen() const { return Impl->bReady && Impl->IsSpeechMenuOpen(); }
+bool FUE2NetScriptHUD::SpeechMenuKey(uint8 Key, bool bPressed) { return Impl->bReady && Impl->IsSpeechMenuOpen() && Impl->SendKey(Key, bPressed); }
+void FUE2NetScriptHUD::DrawSpeechMenu(AHUD* Hud, UCanvas* Canvas) { if (Impl->bReady) { Impl->DrawSpeechMenu(Canvas, Hud ? Hud->PlayerOwner.Get() : nullptr); } }
 bool FUE2NetScriptHUD::TurnWheel(bool bUp) { return Impl->TurnWheelImpl(bUp); }
 bool FUE2NetScriptHUD::MenuKey(uint8 Key, uint8 Action, float Delta) { return Impl->bReady && Impl->Gui && Impl->Gui->KeyEvent(Key, Action, Delta); }
 bool FUE2NetScriptHUD::MenuType(uint8 Key, const FString& Unicode) { return Impl->bReady && Impl->Gui && Impl->Gui->KeyType(Key, Unicode); }
@@ -6141,6 +6106,10 @@ bool FUE2NetScriptHUD::DrawMenus(AHUD*, UCanvas*) { return false; }
 EArenaOptics FUE2NetScriptHUD::DrawWeaponOverlay(AHUD*, UCanvas*) { return EArenaOptics::Own; }
 bool FUE2NetScriptHUD::RunZoom(EZoom, float, FArenaZoom&) { return false; }
 bool FUE2NetScriptHUD::HasZoom(int32) const { return false; }
+void FUE2NetScriptHUD::ToggleSpeechMenu() {}
+bool FUE2NetScriptHUD::IsSpeechMenuOpen() const { return false; }
+bool FUE2NetScriptHUD::SpeechMenuKey(uint8, bool) { return false; }
+void FUE2NetScriptHUD::DrawSpeechMenu(AHUD*, UCanvas*) {}
 bool FUE2NetScriptHUD::TurnWheel(bool) { return false; }
 bool FUE2NetScriptHUD::MenuKey(uint8, uint8, float) { return false; }
 bool FUE2NetScriptHUD::MenuType(uint8, const FString&) { return false; }

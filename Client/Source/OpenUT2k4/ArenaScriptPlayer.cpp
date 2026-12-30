@@ -4,6 +4,7 @@
 
 #include "ArenaChat.h"
 #include "ArenaPlaceView.h"
+#include "ArenaSPData.h"
 #include "ArenaUE2World.h"
 #include "ArenaUserSettings.h"
 #include "ArenaWeaponPrefs.h"
@@ -217,6 +218,130 @@ void FArenaScriptPlayer::ProcessInteractions(const TCHAR* Event, FUSObject* Canv
 		*reinterpret_cast<float*>(Parms.ParmAddr(1)) = DeltaSeconds;
 	}
 	Parms.Call(InteractionMaster);
+}
+
+// ---- its speech menu ----
+
+void FArenaScriptPlayer::ToggleSpeechMenu()
+{
+	FUSObject* const Console = GetObj(PlayerObj, TEXT("Console"));
+	FUSObject* const PC = GetObj(PlayerObj, TEXT("Actor"));
+	FUSObject* const PRI = GetObj(PC, TEXT("PlayerReplicationInfo"));
+	if (!Console || !PRI || ArenaChat::IsTyping())
+	{
+		return;
+	}
+	GiveVoice(PRI);
+	FUSObject* const Pawn = GetObj(PC, TEXT("Pawn"));
+	FUSObject* const Driver = GetObj(Pawn, TEXT("Driver"));
+	GiveTaunts(Driver ? Driver : Pawn, PRI);
+	CallWith(Console, TEXT("SpeechMenuToggle"), [](FUSParms&) {});
+}
+
+bool FArenaScriptPlayer::IsSpeechMenuOpen() const
+{
+	const FUSObject* const Console = GetObj(PlayerObj, TEXT("Console"));
+	return Console && Console->StateFrame && Console->StateFrame->StateNode && Console->StateFrame->StateNode->Name == TEXT("SpeechMenuVisible");
+}
+
+bool FArenaScriptPlayer::SpeechMenuKey(uint8 Key, bool bPressed)
+{
+	FUSObject* const Console = IsSpeechMenuOpen() ? GetObj(PlayerObj, TEXT("Console")) : nullptr;
+	FUSFunction* const F = Console ? USVM::FindFunction(Console, TEXT("KeyEvent")) : nullptr;
+	if (!F)
+	{
+		return false;
+	}
+	FUSParms P(F);
+	P.Byte(Key).Byte(bPressed ? 1 : 3).Float(0.f);
+	P.Call(Console);
+	return P.ReturnBool();
+}
+
+void FArenaScriptPlayer::DrawSpeechMenu(UCanvas* Canvas, APlayerController* Native)
+{
+	if (Canvas && CanvasObj && IsSpeechMenuOpen())
+	{
+		Backend.Begin(CanvasObj, Canvas, Native, true);
+		CallWith(GetObj(PlayerObj, TEXT("Console")), TEXT("PostRender"), [this](FUSParms& P) { P.Object(CanvasObj); });
+		Backend.End();
+	}
+}
+
+void FArenaScriptPlayer::GiveVoice(FUSObject* PRI)
+{
+	FUSObject** const Voice = PRI && PRI->Data ? PropPtr<FUSObject*>(PRI, TEXT("VoiceType")) : nullptr;
+	if (!Voice || *Voice)
+	{
+		return;
+	}
+	const FUSProperty* const Rec = PRI->FindProperty(TEXT("Rec"));
+	const FUSStruct* const Record = Rec && Rec->Type == EUSType::Struct ? Rec->Struct : nullptr;
+	const auto Member = [&](const TCHAR* Name) -> const uint8*
+	{
+		const FUSProperty* P = Record ? Record->FindPropertyByName(Name) : nullptr;
+		return P ? PRI->Data + Rec->Offset + P->Offset : nullptr;
+	};
+	const auto Text = [](const uint8* At) { return At ? *reinterpret_cast<const FString*>(At) : FString(); };
+	if (Text(Member(TEXT("DefaultName"))).IsEmpty())
+	{
+		USActors::CallEvent(PRI, TEXT("UpdateCharacter"));
+	}
+	const FString* const Own = PropPtr<FString>(PRI, TEXT("VoiceTypeName"));
+	const FString Names[] = { Own ? *Own : FString(), Text(Member(TEXT("VoiceClassName"))) };
+	FUSRuntime& RT = FUSRuntime::Get();
+	for (const FString& Name : Names)
+	{
+		*Voice = *Voice || Name.IsEmpty() ? *Voice : RT.FindClass(Name);
+	}
+	if (!*Voice)
+	{
+		// (SpeciesType.GetVoiceType)
+		const uint8* const At = Member(TEXT("Species"));
+		FUSObject* const Species = At ? *reinterpret_cast<FUSObject* const*>(At) : nullptr;
+		const FUSObject* const Default = Species && (Species->Flags & USF_Field) ? static_cast<FUSClass*>(Species)->GetDefaultObject() : nullptr;
+		const bool bFemale = Text(Member(TEXT("Sex"))).Equals(TEXT("Female"), ESearchCase::IgnoreCase);
+		const FString Its = Default ? USValues::Read<FString>(Default, bFemale ? TEXT("FemaleVoice") : TEXT("MaleVoice")) : FString();
+		*Voice = Its.IsEmpty() ? nullptr : RT.FindClass(Its);
+	}
+}
+
+void FArenaScriptPlayer::GiveTaunts(FUSObject* Pawn, FUSObject* PRI)
+{
+	FUSProperty* const Taunts = Pawn && Pawn->Data ? Pawn->FindProperty(TEXT("TauntAnims")) : nullptr;
+	FUSScriptArray* const Own = Taunts && Taunts->Type == EUSType::Array && Taunts->Inner && Taunts->Inner->ElementSize == int32(sizeof(FName))
+		? reinterpret_cast<FUSScriptArray*>(Pawn->Data + Taunts->Offset) : nullptr;
+	if (!Own || Own->Num > 0)
+	{
+		return;
+	}
+	FUSProperty* const Names = Pawn->FindProperty(TEXT("TauntAnimNames"));
+	const FString Character = USValues::Read<FString>(PRI, TEXT("CharacterName"));
+	const ArenaSP::FPlayerRecord* const Record = ArenaSP::FindPlayer(Character.IsEmpty() ? FString(TEXT("Jakob")) : Character);
+	FUSClass* Species = Record && !Record->Species.IsEmpty() ? FUSRuntime::Get().FindClass(Record->Species) : nullptr;
+	Species = Species ? Species : FUSRuntime::Get().FindClass(TEXT("XGame.SpeciesType"));
+	const FUSObject* const Default = Species && Species->EnsureLoaded() ? Species->GetDefaultObject() : nullptr;
+	constexpr int32 Most = 16;
+	if (!Default)
+	{
+		return;
+	}
+	Own->Data = static_cast<uint8*>(FMemory::Realloc(Own->Data, Most * sizeof(FName), 16)); // (as the VM does: execLet)
+	Own->Max = Most;
+	for (int32 i = 0; i < Most; ++i)
+	{
+		const FName Taunt = USValues::ReadAt<FName>(Default, TEXT("TauntAnims"), i, NAME_None);
+		if (Taunt.IsNone())
+		{
+			continue;
+		}
+		new (Own->Data + Own->Num * sizeof(FName)) FName(Taunt);
+		if (Names && Names->Type == EUSType::Str && Own->Num < Names->ArrayDim)
+		{
+			reinterpret_cast<FString*>(Pawn->Data + Names->Offset)[Own->Num] = USValues::ReadAt<FString>(Default, TEXT("TauntAnimNames"), i);
+		}
+		++Own->Num;
+	}
 }
 
 // ---- the HUD ----

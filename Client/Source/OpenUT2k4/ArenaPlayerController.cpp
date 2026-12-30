@@ -1,4 +1,7 @@
 #include "ArenaPlayerController.h"
+#include "ArenaCommands.h"
+#include "ArenaScriptHUD.h"
+#include "Net/UE2NetModMenus.h"
 #include "ArenaViewShake.h"
 #include "OpenUT2k4.h"
 #include "ArenaCharacter.h"
@@ -233,6 +236,10 @@ void AArenaPlayerController::ConfigureInputMappings()
 
 	UInputAction* Suicide = Add(TEXT("Suicide"), EInputActionValueType::Boolean);
 	MapBinding(Suicide, TEXT("Suicide"));
+	for (const TCHAR* const Name : { TEXT("SpeechMenu"), TEXT("ThrowWeapon"), TEXT("DropFlag"), TEXT("Horn") })
+	{
+		MapBinding(Add(Name, EInputActionValueType::Boolean), Name);
+	}
 
 	UInputAction* Use = Add(TEXT("Use"), EInputActionValueType::Boolean);
 	MapBinding(Use, TEXT("Use"));
@@ -272,6 +279,14 @@ void AArenaPlayerController::ConfigureInputMappings()
 	MapBinding(SensDown, TEXT("SensitivityDown"));
 	UInputAction* SensUp = Add(TEXT("SensitivityUp"), EInputActionValueType::Boolean);
 	MapBinding(SensUp, TEXT("SensitivityUp"));
+	if (PlayerInput)
+	{
+		// a key of the player's does not also run what the engine has on it for its developers (the semicolon: ToggleDebugCamera)
+		PlayerInput->DebugExecBindings.RemoveAll([IMC](const FKeyBind& B)
+		{
+			return !B.Control && !B.Shift && !B.Alt && !B.Cmd && IMC->GetMappings().ContainsByPredicate([&B](const FEnhancedActionKeyMapping& M) { return M.Key == B.Key; });
+		});
+	}
 }
 
 void AArenaPlayerController::RefreshKeyboardBindings()
@@ -358,6 +373,10 @@ void AArenaPlayerController::SetupInputComponent()
 	EIC->BindAction(A(TEXT("Scoreboard")), ETriggerEvent::Completed, this, &AArenaPlayerController::OnScoreboardReleased);
 	EIC->BindAction(A(TEXT("Pause")), ETriggerEvent::Started, this, &AArenaPlayerController::OnPausePressed);
 	EIC->BindAction(A(TEXT("Suicide")), ETriggerEvent::Started, this, &AArenaPlayerController::OnSuicide);
+	EIC->BindAction(A(TEXT("SpeechMenu")), ETriggerEvent::Started, this, &AArenaPlayerController::OnSpeechMenu);
+	EIC->BindAction(A(TEXT("ThrowWeapon")), ETriggerEvent::Started, this, &AArenaPlayerController::OnThrowWeapon);
+	EIC->BindAction(A(TEXT("DropFlag")), ETriggerEvent::Started, this, &AArenaPlayerController::OnDropFlag);
+	EIC->BindAction(A(TEXT("Horn")), ETriggerEvent::Started, this, &AArenaPlayerController::OnHorn);
 	EIC->BindAction(A(TEXT("Use")), ETriggerEvent::Started, this, &AArenaPlayerController::OnUse);
 	EIC->BindAction(A(TEXT("Translocator")), ETriggerEvent::Started, this, &AArenaPlayerController::OnTranslocatorKey);
 	EIC->BindAction(A(TEXT("Talk")), ETriggerEvent::Started, this, &AArenaPlayerController::Talk);
@@ -787,6 +806,26 @@ void AArenaPlayerController::TickZoom(float DeltaTime)
 
 bool AArenaPlayerController::InputKey(const FInputKeyEventArgs& Params)
 {
+	// UT2004's speech menu takes the numbers, the wheel and Escape while it is open (and a key that it has taken until that is let go)
+	if (Params.Key == SpeechMenuHeld)
+	{
+		if (Params.Event == IE_Repeat)
+		{
+			return true;
+		}
+		SpeechMenuHeld = EKeys::Invalid;
+	}
+	if ((Params.Event == IE_Pressed || Params.Event == IE_DoubleClick) && !bPauseMenuOpen)
+	{
+		FUE2NetScriptHUD* const Theirs = FUE2NetScriptHUD::Get();
+		UArenaScriptHUD* const Own = Theirs ? nullptr : UArenaScriptHUD::Get(this);
+		const uint8 Code = (Theirs && Theirs->IsSpeechMenuOpen()) || (Own && Own->IsSpeechMenuOpen()) ? UE2NetModMenus::KeyCode(Params.Key) : 0;
+		if (Code && (Theirs ? Theirs->SpeechMenuKey(Code, true) : Own->SpeechMenuKey(Code, true)))
+		{
+			SpeechMenuHeld = Params.Key;
+			return true;
+		}
+	}
 	// A server's interactions have the wheel before it changes the weapon: some zoom with it (IK_STORM_V4b.ZoomInteraction)
 	if (Params.Event == IE_Pressed && (Params.Key == EKeys::MouseScrollUp || Params.Key == EKeys::MouseScrollDown) && Zoom.IsZoomed())
 	{
@@ -1681,6 +1720,46 @@ void AArenaPlayerController::OnUse()
 		{
 			Char->Use();
 		}
+	}
+}
+
+void AArenaPlayerController::OnSpeechMenu()
+{
+	if (IsPawnInputBlocked())
+	{
+		return;
+	}
+	if (FUE2NetScriptHUD* const Theirs = FUE2NetScriptHUD::Get())
+	{
+		Theirs->ToggleSpeechMenu();
+	}
+	else if (UArenaScriptHUD* const Own = UArenaScriptHUD::Get(this))
+	{
+		Own->ToggleSpeechMenu();
+	}
+}
+
+void AArenaPlayerController::OnThrowWeapon()
+{
+	if (!IsPawnInputBlocked() && !ArenaNet::HandleNetPlayInput(this, int32(FUE2NetPlay::EInput::ThrowWeapon)))
+	{
+		ArenaCommands::ThrowWeapon(*this);
+	}
+}
+
+void AArenaPlayerController::OnDropFlag()
+{
+	if (!IsPawnInputBlocked() && !ArenaNet::HandleNetPlayInput(this, int32(FUE2NetPlay::EInput::DropFlag)))
+	{
+		ArenaCommands::DropFlag(*this);
+	}
+}
+
+void AArenaPlayerController::OnHorn()
+{
+	if (!IsPawnInputBlocked() && !ArenaNet::HandleNetPlayInput(this, int32(FUE2NetPlay::EInput::Horn)))
+	{
+		ArenaCommands::Taunt(*this, TEXT("gesture_point"));
 	}
 }
 

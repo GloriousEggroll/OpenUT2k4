@@ -261,6 +261,11 @@ public:
 	bool HasZoom(int32 VehicleChannel) const;
 	/** The mouse wheel for the server's interactions (IK_STORM_V4b.ZoomInteraction). True: one of them takes it. */
 	bool TurnWheel(bool bUp);
+	/** The speech menu of UT2004's console (FArenaScriptPlayer). A key goes to all interactions, as every real one does there. */
+	void ToggleSpeechMenu();
+	bool IsSpeechMenuOpen() const;
+	bool SpeechMenuKey(uint8 Key, bool bPressed);
+	void DrawSpeechMenu(AHUD* Hud, UCanvas* Canvas);
 	/** A console command for the mod's code: an exec function of our controller, pawn or weapon in the mirror (BW's
 	 *  reload / weapon special binds ...). True when one ran. bModOnly: only exec functions a mod's class declares
 	 *  (console commands we do not know: UTComp's "mymenu"). */

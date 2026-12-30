@@ -3,6 +3,12 @@
 #include "ArenaMover.h"
 #include "OpenUT2k4.h"
 #include "ArenaCharacter.h"
+#include "ArenaONS_Vehicle.h"
+#include "ArenaScriptEffects.h"
+#include "ArenaSPData.h"
+#include "ArenaUE2World.h"
+#include "Components/CapsuleComponent.h"
+#include "TimerManager.h"
 #include "ArenaWeapon.h"
 #include "ArenaWeapons.h"
 #include "ArenaWeaponsExtra.h"
@@ -594,6 +600,8 @@ void AArenaBotController::UpdateGoal(float DeltaSeconds)
 	AArenaGameMode* GM = World->GetAuthGameMode<AArenaGameMode>();
 	UArenaGameRules* Rules = GM ? GM->GetRules() : nullptr;
 
+	BoardLeader();
+
 	// ---- refresh the current goal ----
 	bool bForce = GoalKind == EArenaBotGoal::None;
 	AActor* CurGoalActor = GoalActor.Get();
@@ -791,6 +799,60 @@ void AArenaBotController::SetOrders(EOrder Order, AController* Giver)
 		bDefender = Order == EOrder::Defend;
 	}
 	NextGoalTime = 0.f;
+}
+
+void AArenaBotController::SetTemporaryOrders(EOrder Order, AController* Giver)
+{
+	if (!OldOrders.IsSet())
+	{
+		OldOrders = FOldOrders{ Orders, OrderGiver, HoldPlace, bDefender };
+	}
+	SetOrders(Order, Giver);
+}
+
+void AArenaBotController::ClearTemporaryOrders()
+{
+	if (OldOrders.IsSet())
+	{
+		Orders = OldOrders->Orders;
+		OrderGiver = OldOrders->Giver;
+		HoldPlace = OldOrders->HoldPlace;
+		bDefender = OldOrders->bDefender;
+		OldOrders.Reset();
+		NextGoalTime = 0.f;
+	}
+}
+
+void AArenaBotController::BoardLeader()
+{
+	const AController* const Giver = Orders == EOrder::Follow ? OrderGiver.Get() : nullptr;
+	AArenaONS_Vehicle* const Vehicle = Giver ? Cast<AArenaONS_Vehicle>(Giver->GetPawn()) : nullptr;
+	AArenaCharacter* const Figure = GetArenaPawn();
+	if (!Vehicle || !Figure || Vehicle->GetFreeSeat() < 1 || !Vehicle->CanBeEnteredBy(Figure))
+	{
+		return;
+	}
+	const auto Number = [](const FString& Class, const TCHAR* Name, double Default)
+	{
+		const FString Value = ArenaSP::GetStockValue(Class, Name);
+		return Value.IsEmpty() ? Default : FCString::Atod(*Value);
+	};
+	const FString Class = UArenaScriptEffects::GetClassOf(*Vehicle), Seat = UArenaScriptEffects::GetClassOf(*Vehicle->GetSeatPawn());
+	FVector Place;
+	FRotator Turn;
+	UArenaScriptEffects::GetPlaceOf(*Vehicle->GetSeatPawn(), Place, Turn);
+	const double Reach = (Number(Class, TEXT("CollisionRadius"), 180.0) + Number(Seat, TEXT("EntryRadius"), 50.0)) * ArenaUE2World::Scale + Figure->GetCapsuleComponent()->GetScaledCapsuleRadius();
+	if (FVector::Dist(Figure->GetPlace(), Place) < Reach)
+	{
+		// (not in the middle of its own turn: it gets another pawn by that)
+		GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(Vehicle, [Vehicle, Its = TWeakObjectPtr<AArenaCharacter>(Figure)]()
+		{
+			if (const int32 Free = Vehicle->GetFreeSeat(); Its.IsValid() && Free > 0 && Vehicle->CanBeEnteredBy(Its.Get()))
+			{
+				Vehicle->EnterSeat(Its.Get(), Free);
+			}
+		}));
+	}
 }
 
 void AArenaBotController::SetGoal(const FArenaBotObjective& Objective)

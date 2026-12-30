@@ -1,5 +1,6 @@
 #include "UE2ServerWorld.h"
 
+#include "../ArenaCommands.h"
 #include "UE2BoxPawn.h"
 #include "UE2Server.h"
 
@@ -681,6 +682,13 @@ void FUE2ServerWorld::Refresh(float DeltaSeconds)
 			It.RemoveCurrent();
 		}
 	}
+	for (auto It = TauntsShown.CreateIterator(); It; ++It)
+	{
+		if (!Server.FindActor(It.Key()))
+		{
+			It.RemoveCurrent();
+		}
+	}
 	// shot effects: sent for a moment, then gone (their clients keep bNetTemporary ones)
 	const double NowTemp = FPlatformTime::Seconds();
 	for (auto It = TempActors.CreateIterator(); It; ++It)
@@ -917,9 +925,9 @@ void FUE2ServerWorld::RefreshPlayerStates(AArenaGameState* GS)
 			A->Set(TEXT("bIsFemale"), UE2Codec::Bool(Rec && Rec->Sex.Equals(TEXT("Female"), ESearchCase::IgnoreCase)));
 		}
 		A->Set(TEXT("PlayerID"), UE2Codec::Int(PS->GetPlayerId()), FUE2SvProp::InitialOnly);
-		if (Whose && !Whose->Voice.IsEmpty())
+		if (!PS->VoiceName.IsEmpty())
 		{
-			A->Set(TEXT("VoiceTypeName"), UE2Codec::Str(Whose->Voice), FUE2SvProp::InitialOnly);
+			A->Set(TEXT("VoiceTypeName"), UE2Codec::Str(PS->VoiceName), FUE2SvProp::InitialOnly);
 		}
 		if (const UArenaRules_ONS* const Ons = Cast<UArenaRules_ONS>(RulesOf(World.Get())); Ons && !PS->IsABot())
 		{
@@ -1128,6 +1136,11 @@ void FUE2ServerWorld::RefreshPawns(float DeltaSeconds)
 		if (Monster)
 		{
 			continue; // monsters fight with their own (client side) attacks: no weapon or attachment
+		}
+		if (int32& Shown = TauntsShown.FindOrAdd(A->Id, 0); Shown != Ch->NumTaunts)
+		{
+			Shown = Ch->NumTaunts;
+			A->Set(TEXT("AnimAction"), UE2Codec::Name(Ch->TauntShown));
 		}
 		// inventory (owner only) and the third person weapon
 		AArenaWeapon* Current = Ch->GetCurrentWeapon();
@@ -2222,6 +2235,125 @@ void FUE2ServerWorld::PlayerJoined(FUE2ServerConnection& Conn)
 	SpawnRemotePlayer(P, Conn);
 }
 
+int32 FUE2ServerWorld::PickTeam(const AArenaPlayerState& Player, const AArenaGameState& GS, const FString& Wish)
+{
+	if (const int32 Team = FCString::Atoi(*Wish); !Wish.IsEmpty() && (Team == 0 || Team == 1))
+	{
+		return Team;
+	}
+	int32 Count[2] = { 0, 0 };
+	for (const APlayerState* const Other : GS.PlayerArray)
+	{
+		const AArenaPlayerState* const Its = Cast<AArenaPlayerState>(Other);
+		if (Its && Its != &Player && (Its->Team == 0 || Its->Team == 1))
+		{
+			++Count[Its->Team];
+		}
+	}
+	return Count[1] < Count[0] ? 1 : 0;
+}
+
+void FUE2ServerWorld::BecomeSpectator(FRemotePlayer& P, FUE2ServerConnection& Conn)
+{
+	UWorld* const W = World.Get();
+	AUE2RemoteController* const C = P.Controller.Get();
+	AArenaPlayerState* const PS = C ? C->GetPlayerState<AArenaPlayerState>() : nullptr;
+	AArenaGameMode* const GM = W ? W->GetAuthGameMode<AArenaGameMode>() : nullptr;
+	const AArenaGameState* const GS = GM ? GM->GetArenaGameState() : nullptr;
+	const FString Messages = TEXT("Engine.GameMessage");
+	// GameInfo.BecomeSpectator
+	if (!PS || !GS || GS->Phase != EArenaMatchPhase::Playing || P.bSpectator || !Server.HasRoom(Conn, true))
+	{
+		ArenaMessages::Send(W, *Messages, 12, nullptr, nullptr, ArenaMessages::FValue(), ArenaMessages::FTo::One(C));
+		return;
+	}
+	// PlayerController.BecomeSpectator: the pawn dies, and be it the vehicle that he drives
+	if (AArenaONS_Vehicle* const Driven = Cast<AArenaONS_Vehicle>(C->GetPawn()))
+	{
+		Driven->Explode(C, FString());
+	}
+	else if (AArenaONS_Vehicle* const Ridden = ArenaONS::GetControlledVehicle(C))
+	{
+		Ridden->LeaveSeat(ArenaONS::GetControlledSeat(C), true);
+	}
+	if (AArenaCharacter* const Ch = Cast<AArenaCharacter>(C->GetPawn()); Ch && !Ch->IsDead())
+	{
+		P.SpectatorLocation = Ch->GetActorLocation();
+		Ch->Suicide(TEXT("Engine.DamageType"));
+	}
+	if (UArenaGameRules* const Rules = GM->GetRules())
+	{
+		Rules->OnPlayerLeft(C);
+	}
+	GM->CancelRespawn(C);
+	P.bSpectator = Conn.bSpectatorOnly = C->bRemoteSpectator = true;
+	P.bWatching = false;
+	PS->SetIsSpectator(true);
+	PS->SetIsOnlyASpectator(true);
+	GM->SetPlayerTeam(C, -1);
+	PS->SetScore(0.f);
+	PS->Deaths = PS->Kills = PS->Captures = PS->ObjectiveScore = 0;
+	// (ServerSpectate: from where he was)
+	P.ViewTargetActor = 0;
+	UpdatePossession(P);
+	ArenaMessages::Send(W, *Messages, 14, PS);
+	CallPC(P.ConnId, TEXT("ClientBecameSpectator"), {});
+	UE_LOG(LogUE2Net, Log, TEXT("UE2Server: %s became a spectator"), *PS->GetPlayerName());
+}
+
+void FUE2ServerWorld::BecomeActivePlayer(FRemotePlayer& P, FUE2ServerConnection& Conn)
+{
+	UWorld* const W = World.Get();
+	AUE2RemoteController* const C = P.Controller.Get();
+	AArenaPlayerState* const PS = C ? C->GetPlayerState<AArenaPlayerState>() : nullptr;
+	AArenaGameMode* const GM = W ? W->GetAuthGameMode<AArenaGameMode>() : nullptr;
+	const AArenaGameState* const GS = GM ? GM->GetArenaGameState() : nullptr;
+	const FString Messages = TEXT("Engine.GameMessage");
+	// GameInfo.AllowBecomeActivePlayer: not into a game whose players have only so many lives
+	const bool bLives = ModeId.Equals(TEXT("LMS"), ESearchCase::IgnoreCase) || FCString::Atoi(*ArenaMessages::GetGameValue(W, TEXT("MaxLives"))) > 0;
+	if (!PS || !GS || GS->Phase != EArenaMatchPhase::Playing || !P.bSpectator || bLives || !Server.HasRoom(Conn, false))
+	{
+		ArenaMessages::Send(W, *Messages, 13, nullptr, nullptr, ArenaMessages::FValue(), ArenaMessages::FTo::One(C));
+		return;
+	}
+	// (PlayerController.SwitchCount)
+	if (const float Now = W->GetTimeSeconds(); Now - P.SwitchTime < 60.f)
+	{
+		if (P.NumSwitches > 10)
+		{
+			return;
+		}
+		++P.NumSwitches;
+	}
+	else
+	{
+		P.NumSwitches = 0;
+		P.SwitchTime = Now;
+	}
+	HandleViewChange(P, false);
+	P.bSpectator = Conn.bSpectatorOnly = C->bRemoteSpectator = false;
+	P.bWatching = false;
+	PS->SetIsSpectator(false);
+	PS->SetIsOnlyASpectator(false);
+	PS->Reset();
+	PS->KeptAdrenaline = 0.f;
+	ArenaMessages::Send(W, *Messages, 1, PS);
+	if (GS->IsTeamGame())
+	{
+		GM->SetPlayerTeam(C, PickTeam(*PS, *GS, UGameplayStatics::ParseOption(Conn.LoginOptions, TEXT("Team"))));
+		ArenaMessages::Send(W, *Messages, 3, PS, nullptr, ArenaMessages::FValue::Team(PS->Team)); // (TeamGame.ChangeTeam)
+	}
+	if (UArenaGameRules* const Rules = GM->GetRules())
+	{
+		Rules->OnPlayerJoined(C);
+	}
+	// (they come in with Fire, ServerRestartPlayer, as on UT2004's servers: its RestartPlayer(PlayerController(Owner)) is for nobody)
+	P.State = P.LastSentState = TEXT("PlayerWaiting");
+	CallPC(P.ConnId, TEXT("ClientGotoState"), { UE2Codec::Name(P.State), UE2Codec::Name(NAME_None) });
+	CallPC(P.ConnId, TEXT("ClientBecameActivePlayer"), {});
+	UE_LOG(LogUE2Net, Log, TEXT("UE2Server: %s became a player%s"), *PS->GetPlayerName(), GS->IsTeamGame() ? *FString::Printf(TEXT(", team %d"), PS->Team) : TEXT(""));
+}
+
 void FUE2ServerWorld::SpawnRemotePlayer(FRemotePlayer& P, FUE2ServerConnection& Conn)
 {
 	UWorld* W = World.Get();
@@ -2272,7 +2404,7 @@ void FUE2ServerWorld::SpawnRemotePlayer(FRemotePlayer& P, FUE2ServerConnection& 
 		// the connection goes by the name the game gave the player (the admin list, logs)
 		Conn.PlayerName = Name;
 		PS->CharacterName = Option(TEXT("Character"));
-		P.Voice = Option(TEXT("Voice")).Left(64);
+		PS->VoiceName = Option(TEXT("Voice")).Left(64);
 		if (P.bSpectator)
 		{
 			PS->SetIsSpectator(true);
@@ -2281,23 +2413,7 @@ void FUE2ServerWorld::SpawnRemotePlayer(FRemotePlayer& P, FUE2ServerConnection& 
 	}
 	if (GS->IsTeamGame() && !P.bSpectator && PS)
 	{
-		int32 Team = FCString::Atoi(*Option(TEXT("Team")));
-		if (Option(TEXT("Team")).IsEmpty() || (Team != 0 && Team != 1))
-		{
-			int32 Count[2] = { 0, 0 };
-			for (APlayerState* Other : GS->PlayerArray)
-			{
-				if (const AArenaPlayerState* O = Cast<AArenaPlayerState>(Other))
-				{
-					if (O != PS && (O->Team == 0 || O->Team == 1))
-					{
-						++Count[O->Team];
-					}
-				}
-			}
-			Team = Count[1] < Count[0] ? 1 : 0;
-		}
-		GM->SetPlayerTeam(C, Team);
+		GM->SetPlayerTeam(C, PickTeam(*PS, *GS, Option(TEXT("Team"))));
 	}
 	// the game info and the players first: the controller, its weapons and HUD refer to them (Weapon.PutDown reads the GRI)
 	RefreshGame(GM, GS);
@@ -2753,6 +2869,7 @@ void FUE2ServerWorld::ClientFunction(FUE2ServerConnection& Conn, int32 ActorId, 
 		if (GM && PS && GM->IsTeamGame() && (Team == 0 || Team == 1) && PS->Team != Team)
 		{
 			GM->SetPlayerTeam(C, Team);
+			ArenaMessages::Send(World.Get(), TEXT("Engine.GameMessage"), 3, PS, nullptr, ArenaMessages::FValue::Team(PS->Team));
 			if (Ch && !Ch->IsDead())
 			{
 				Ch->Suicide();
@@ -2785,36 +2902,53 @@ void FUE2ServerWorld::ClientFunction(FUE2ServerConnection& Conn, int32 ActorId, 
 	}
 	else if (Name == TEXT("ServerThrowWeapon"))
 	{
-		const int32 Id = Ch && Ch->GetCurrentWeapon() ? NativeActors.FindRef(Ch->GetCurrentWeapon()) : 0;
-		if (Id && Ch->ThrowWeapon())
+		if (C && ArenaCommands::ThrowWeapon(*C))
 		{
-			P->WeaponsSet.Remove(Id);
-			CallActor(P->ConnId, Id, TEXT("ClientWeaponThrown"), {});
 			CallPC(P->ConnId, TEXT("ClientSwitchToBestWeapon"), {});
 		}
 	}
 	else if (Name == TEXT("ServerDropFlag"))
 	{
-		if (Ch && !Ch->IsDead())
+		if (C)
 		{
-			Ch->DropCarried();
+			ArenaCommands::DropFlag(*C);
 		}
 	}
 	else if (Name == TEXT("ServerPlayVehicleHorn"))
 	{
-		if (const double Now = FPlatformTime::Seconds(); Now - P->LastTaunt > 0.3)
+		if (C)
 		{
-			P->LastTaunt = Now;
-			PlayHorn(*P, Arg(0).I);
+			ArenaCommands::PlayHorn(*C, Arg(0).I);
 		}
 	}
 	else if (Name == TEXT("ServerPlayHorn"))
 	{
-		PlayHorn(*P, Arg(0).I);
+		if (AArenaONS_Vehicle* const Vehicle = C ? Cast<AArenaONS_Vehicle>(C->GetPawn()) : nullptr)
+		{
+			ArenaCommands::SoundHorn(*Vehicle, Arg(0).I);
+		}
+	}
+	else if (Name == TEXT("ServerTaunt"))
+	{
+		if (C)
+		{
+			ArenaCommands::Taunt(*C, Arg(0).N);
+		}
 	}
 	else if (Name == TEXT("ServerSpeech"))
 	{
-		Speak(*P, Arg(0).N, Arg(1).I, Arg(2).S);
+		if (C)
+		{
+			ArenaCommands::Speak(*C, Arg(0).N, Arg(1).I, Arg(2).S);
+		}
+	}
+	else if (Name == TEXT("BecomeSpectator"))
+	{
+		BecomeSpectator(*P, Conn);
+	}
+	else if (Name == TEXT("BecomeActivePlayer"))
+	{
+		BecomeActivePlayer(*P, Conn);
 	}
 	else if (Name == TEXT("SetStartCore") || Name == TEXT("TeleportTo"))
 	{
@@ -3435,109 +3569,22 @@ AArenaONS_PowerNode* FUE2ServerWorld::FindNode(const FUE2ObjectRef& Ref)
 	return nullptr;
 }
 
-void FUE2ServerWorld::PlayHorn(FRemotePlayer& P, int32 Horn)
+void FUE2ServerWorld::OnHorn(const AActor& Vehicle, const FString& Sound, float Volume, float Radius)
 {
-	const AUE2RemoteController* const C = P.Controller.Get();
-	AArenaONS_Vehicle* const Vehicle = C ? Cast<AArenaONS_Vehicle>(C->GetPawn()) : nullptr;
-	const FUE2SvActor* const A = Vehicle ? Server.FindActor(NativeActors.FindRef(Vehicle)) : nullptr;
-	if (!A)
+	if (const FUE2SvActor* const A = Server.FindActor(NativeActors.FindRef(const_cast<AActor*>(&Vehicle))))
 	{
-		return;
+		UE_CLOG(Server.bTrace, LogUE2Net, Log, TEXT("UE2ServerTrace: horn %s of actor %d"), *Sound, A->Id);
+		HearSound(FindShared(Sound), A->Location, Volume, Radius, 0, A->Id * 16 + int32(ArenaSounds::ESlot::Interact) * 2, true);
 	}
-	const TArray<FUE2ObjectRef> Horns = DefaultObjectArray(A->ClassPath, TEXT("HornSounds"));
-	const double Now = FPlatformTime::Seconds();
-	if (!Horns.IsValidIndex(Horn) || Now - HornTimes.FindRef(A->Id) <= 3.0)
-	{
-		return;
-	}
-	HornTimes.Add(A->Id, Now);
-	UE_CLOG(Server.bTrace, LogUE2Net, Log, TEXT("UE2ServerTrace: horn %s of actor %d"), *Server.GetMasterMap().GetObjectPath(Horns[Horn]), A->Id);
-	const FString Own = ArenaSP::GetStockValue(A->ClassPath, TEXT("TransientSoundVolume"));
-	const float Volume = 3.5f * (Own.IsEmpty() ? ArenaSounds::DefaultVolume : FCString::Atof(*Own));
-	HearSound(Horns[Horn], A->Location, Volume, 800.f, 0, A->Id * 16 + int32(ArenaSounds::ESlot::Interact) * 2, true);
-	ArenaSounds::Play(World.Get(), ArenaRuntimeContent::LoadSoundByObjectPath(Server.GetMasterMap().GetObjectPath(Horns[Horn])), Vehicle->GetActorLocation(), Volume, 800.f, 1.f, false,
-		{ Vehicle, ArenaSounds::ESlot::Interact, false });
 }
 
-void FUE2ServerWorld::SendVoice(const APlayerState& Sender, const APlayerState* Recipient, FName Type, int32 Index, bool bToAll)
+void FUE2ServerWorld::OnWeaponThrown(const AArenaCharacter& Figure, const AArenaWeapon& Weapon)
 {
-	using ArenaMessages::FValue;
-	const AArenaPlayerState* const From = Cast<AArenaPlayerState>(&Sender);
-	ArenaMessages::ForEachPlayer(World.Get(), [&](const AController& Player)
+	FRemotePlayer* const P = FindPlayerByController(Figure.GetController());
+	if (const int32 Id = P ? NativeActors.FindRef(const_cast<AArenaWeapon*>(&Weapon)) : 0)
 	{
-		const AArenaPlayerState* const Its = Player.GetPlayerState<AArenaPlayerState>();
-		if (Its && (Its == &Sender || Its == Recipient || (!Recipient && (bToAll || (From && From->Team == Its->Team)))))
-		{
-			ArenaMessages::Call(World.Get(), ArenaMessages::FTo::One(&Player), TEXT("ClientVoiceMessage"),
-				{ FValue::Actor(&Sender), FValue::Actor(Recipient), FValue::Name(Type), FValue::Byte(Index) });
-		}
-	});
-}
-
-void FUE2ServerWorld::Speak(FRemotePlayer& P, FName Type, int32 Index, const FString& CallSign)
-{
-	AUE2RemoteController* const C = P.Controller.Get();
-	const AArenaPlayerState* const From = C ? C->GetPlayerState<AArenaPlayerState>() : nullptr;
-	const AArenaGameState* const GS = World.IsValid() ? World->GetGameState<AArenaGameState>() : nullptr;
-	AArenaGameMode* const GM = World.IsValid() ? World->GetAuthGameMode<AArenaGameMode>() : nullptr;
-	if (!From || !GS || !GM || Type.IsNone() || Index < 0 || Index > 255)
-	{
-		return;
-	}
-	if (Server.bTrace)
-	{
-		UE_LOG(LogUE2Net, Log, TEXT("UE2ServerTrace: %s says %s %d to '%s'"), *From->GetPlayerName(), *Type.ToString(), Index, *CallSign);
-	}
-	const FName Order(TEXT("ORDER"));
-	const bool bTeams = GS->IsTeamGame();
-	const bool bToAll = !bTeams || !(Type == Order || Type == TEXT("ACK") || Type == TEXT("FRIENDLYFIRE") || Type == TEXT("OTHER"));
-	const AArenaPlayerState* Recipient = nullptr;
-	if (Type == Order)
-	{
-		// OrderToIndex of the game: "attack" and "defend" in its own words
-		static const TMap<FString, TPair<int32, int32>> Own = { { TEXT("CTF"), { 11, 10 } }, { TEXT("DOM"), { 12, 13 } }, { TEXT("BR"), { 0, 14 } } };
-		if (const TPair<int32, int32>* const Its = Own.Find(ModeId.ToUpper()); Its && (Index == 0 || Index == 2))
-		{
-			Index = Index == 0 ? Its->Key : Its->Value;
-		}
-		for (const APlayerState* const Other : GS->PlayerArray)
-		{
-			const AArenaPlayerState* const Its = Cast<AArenaPlayerState>(Other);
-			if (bTeams && !CallSign.IsEmpty() && Its && Its->Team == From->Team && Its->GetPlayerName().Equals(CallSign, ESearchCase::CaseSensitive))
-			{
-				Recipient = Its;
-				break;
-			}
-		}
-	}
-
-	// PlayerController.AllowVoiceMessage
-	const double Now = FPlatformTime::Seconds(), Since = Now - P.LastVoice;
-	if (Since < 1.0 || (Since < 3.0 && (Type == TEXT("TAUNT") || Type == TEXT("AUTOTAUNT"))))
-	{
-		return;
-	}
-	P.LastVoice = Since < 6.0 ? Now + 3.0 : Now;
-	SendVoice(*From, Recipient, Type, Index, bToAll);
-
-	// Bot.BotVoiceMessage
-	if (Type != Order || !bTeams)
-	{
-		return;
-	}
-	using EOrder = AArenaBotController::EOrder;
-	static const TMap<int32, EOrder> Orders = { { 0, EOrder::Defend }, { 1, EOrder::Hold }, { 2, EOrder::Attack }, { 3, EOrder::Follow }, { 4, EOrder::Freelance },
-		{ 10, EOrder::Attack }, { 11, EOrder::Defend }, { 12, EOrder::Defend }, { 13, EOrder::Attack }, { 14, EOrder::Attack } };
-	const EOrder* const Told = Orders.Find(Index);
-	for (AController* const Other : GM->GetBots())
-	{
-		AArenaBotController* const Bot = Cast<AArenaBotController>(Other);
-		const AArenaPlayerState* const Its = Bot ? Bot->GetPlayerState<AArenaPlayerState>() : nullptr;
-		if (Told && Its && Its->Team == From->Team && (!Recipient || Recipient == Its))
-		{
-			Bot->SetOrders(*Told, C);
-			SendVoice(*Its, From, TEXT("ACK"), 0, false);
-		}
+		P->WeaponsSet.Remove(Id);
+		CallActor(P->ConnId, Id, TEXT("ClientWeaponThrown"), {});
 	}
 }
 
@@ -3607,6 +3654,35 @@ FString FUE2ServerWorld::DescribeSummary() const
 // =================================================================================================
 // Hooks (always compiled)
 // =================================================================================================
+
+bool UE2ServerHooks::IsHosting()
+{
+#if OPENUT2K4_UE2SERVER_BUILD
+	return FUE2Server::Get() != nullptr;
+#else
+	return false;
+#endif
+}
+
+void UE2ServerHooks::Horn(const AActor& Vehicle, const FString& Sound, float Volume, float Radius)
+{
+#if OPENUT2K4_UE2SERVER_BUILD
+	if (FUE2ServerWorld* const W = FUE2Server::Get() ? FUE2Server::Get()->GetServerWorld() : nullptr)
+	{
+		W->OnHorn(Vehicle, Sound, Volume, Radius);
+	}
+#endif
+}
+
+void UE2ServerHooks::WeaponThrown(const AArenaCharacter& Figure, const AArenaWeapon& Weapon)
+{
+#if OPENUT2K4_UE2SERVER_BUILD
+	if (FUE2ServerWorld* const W = FUE2Server::Get() ? FUE2Server::Get()->GetServerWorld() : nullptr)
+	{
+		W->OnWeaponThrown(Figure, Weapon);
+	}
+#endif
+}
 
 void UE2ServerHooks::Died(AArenaCharacter* Victim)
 {

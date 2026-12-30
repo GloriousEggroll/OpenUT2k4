@@ -21,6 +21,7 @@
 #include "ArenaPlayerState.h"
 #include "ArenaPlayerController.h"
 #include "ArenaBotController.h"
+#include "ArenaCommands.h"
 #include "ArenaNavGraph.h"
 #include "ArenaArt.h"
 #include "ArenaArtVehicles.h"
@@ -1297,6 +1298,10 @@ AArenaCharacter* AArenaONS_Vehicle::LeaveSeat(int32 Seat, bool bForced)
 		SeatPawn->Rider.Reset();
 		ArenaONS::RestoreRider(Char, Exit, Yaw, SeatPawn->RiderAttachedHidden);
 		SeatPawn->RiderAttachedHidden.Reset();
+		if (AArenaBotController* const Bot = Cast<AArenaBotController>(C))
+		{
+			Bot->ClearTemporaryOrders();
+		}
 	}
 	if (C)
 	{
@@ -2213,6 +2218,18 @@ void AArenaONS_Vehicle::UpdateWeapons(float DeltaSeconds)
 	if (bHasTurret)
 	{
 		UpdateTurretAim(Input.AimRotation, DeltaSeconds, false);
+	}
+	// ONSPRV.VehicleFire: its driver has no gun, both buttons are the horn
+	if (const bool bHeld[] = { Input.bFire, Input.bAltFire }; C && !C->IsA<AArenaBotController>() && !FindGun(0, 0) && !FindGun(0, 1)
+		&& UArenaScriptEffects::GetClassOf(*this) == TEXT("Onslaught.ONSPRV"))
+	{
+		const bool bPressed = (bHeld[0] && !bHornHeld[0]) || (bHeld[1] && !bHornHeld[1]);
+		bHornHeld[0] = bHeld[0];
+		bHornHeld[1] = bHeld[1];
+		if (bPressed)
+		{
+			ArenaCommands::SoundHorn(*this, 0);
+		}
 	}
 	for (int32 i = 0; i < S.Guns.Num() && i < 4; ++i)
 	{

@@ -401,6 +401,7 @@ void AArenaGameMode::PostLogin(APlayerController* NewPlayer)
 	if (AArenaPlayerState* PS = NewPlayer ? NewPlayer->GetPlayerState<AArenaPlayerState>() : nullptr)
 	{
 		const FString Name = UArenaUserSettings::Get()->PlayerName;
+		PS->VoiceName = NewPlayer->IsLocalController() ? UArenaUserSettings::Get()->VoiceType : FString();
 		ChangeName(NewPlayer, Name.IsEmpty() ? TEXT("Player") : Name, false);
 		BalanceTeam(PS, PreferredHumanTeam);
 	}

@@ -1,4 +1,5 @@
 #include "ArenaScriptHUD.h"
+#include "ArenaCommands.h"
 
 #include "UScript/UScriptCore.h"
 
@@ -220,7 +221,7 @@ public:
 	}
 	virtual void LinkController(FUSObject* Controller, bool bAdd) override { USProps().LinkController(Level, Controller, bAdd); }
 
-	/** What the player's code asks of a server is asked in vain: the game here is our own. */
+	/** What the player's code asks of a server our own game does (CallRemote), as far as it is for it. */
 	virtual bool IsRemoteCall(FUSObject* Actor, FUSFunction* Function) override
 	{
 		if (Actor != PC)
@@ -231,6 +232,37 @@ public:
 		TGuardValue<uint8> AsClient(*USProps().Role.Ptr<uint8>(PC), Owned);
 		return USVM::EvalNetCondition(PC, Function);
 	}
+
+	virtual void CallRemote(FUSObject* Actor, FUSFunction* Function, uint8* Parms) override
+	{
+		AController* const Player = Native.Get();
+		if (!Player || Actor != PC || !Parms)
+		{
+			return;
+		}
+		const auto At = [Function, Parms](int32 Index) { return Function->Parms.IsValidIndex(Index) ? Parms + Function->Parms[Index]->Offset : nullptr; };
+		if (Function->Name == TEXT("ServerSpeech") && Function->Parms.Num() >= 3)
+		{
+			ArenaCommands::Speak(*Player, *reinterpret_cast<const FName*>(At(0)), *reinterpret_cast<const int32*>(At(1)), *reinterpret_cast<const FString*>(At(2)));
+		}
+		else if (Function->Name == TEXT("ServerTaunt") && Function->Parms.Num() >= 1)
+		{
+			ArenaCommands::Taunt(*Player, *reinterpret_cast<const FName*>(At(0)));
+		}
+		else if (Function->Name == TEXT("ServerPlayVehicleHorn") && Function->Parms.Num() >= 1)
+		{
+			ArenaCommands::PlayHorn(*Player, *reinterpret_cast<const int32*>(At(0)));
+		}
+		else if (Function->Name == TEXT("ServerThrowWeapon"))
+		{
+			ArenaCommands::ThrowWeapon(*Player);
+		}
+		else if (Function->Name == TEXT("ServerDropFlag"))
+		{
+			ArenaCommands::DropFlag(*Player);
+		}
+	}
+
 
 	virtual FUSObject* SpawnActor(FUSClass* Class, FUSObject* Owner, FName Tag, const FUSVector* Location, const FUSRotator* Rotation, FUSObject* Spawner) override
 	{
@@ -744,6 +776,11 @@ private:
 		Stand(Native.Get(), PC);
 		SetObj(PC, TEXT("Player"), PlayerObj);
 		SetObj(PC, TEXT("GameReplicationInfo"), GRI);
+		if (FUSObject* const Talk = Make(RT.FindClass(TEXT("Engine.VoiceChatReplicationInfo"))))
+		{
+			PutBool(Talk, TEXT("bEnableVoiceChat"), false); // (nobody's microphone is on here)
+			SetObj(PC, TEXT("VoiceReplicationInfo"), Talk);
+		}
 		SetObj(PC, TEXT("ViewTarget"), PC);
 		SetObj(PlayerObj, TEXT("Actor"), PC);
 		SetObj(PlayerObj, TEXT("OldActor"), PC);
@@ -910,6 +947,12 @@ private:
 				PutBool(O, TEXT("bIsFemale"), Record && Record->Sex.Equals(TEXT("Female"), ESearchCase::IgnoreCase));
 				CallWith(O, TEXT("SetCharacterName"), [&Name](FUSParms& Parms) { Parms.Str(Name); });
 			}
+			if (!PS->VoiceName.IsEmpty() && PS->VoiceName != Read<FString>(O, TEXT("VoiceTypeName")))
+			{
+				PutString(O, TEXT("VoiceTypeName"), PS->VoiceName);
+				SetObj(O, TEXT("VoiceType"), nullptr);
+			}
+			GiveVoice(O);
 			const APawn* const Pawn = PS->GetPawn();
 			const AArenaCharacter* const Figure = Cast<AArenaCharacter>(Pawn);
 			const bool bAlive = Pawn && !(Figure && Figure->IsDead());
@@ -1616,6 +1659,25 @@ UArenaScriptHUD::FResult UArenaScriptHUD::Draw(AHUD* Hud, UCanvas* Canvas, bool 
 	return Scripts ? Scripts->Draw(Hud, Canvas, bShowScores) : FResult();
 }
 
+void UArenaScriptHUD::ToggleSpeechMenu()
+{
+	if (Scripts)
+	{
+		Scripts->ToggleSpeechMenu();
+	}
+}
+
+bool UArenaScriptHUD::IsSpeechMenuOpen() const { return Scripts && Scripts->IsSpeechMenuOpen(); }
+bool UArenaScriptHUD::SpeechMenuKey(uint8 Key, bool bPressed) { return Scripts && Scripts->SpeechMenuKey(Key, bPressed); }
+
+void UArenaScriptHUD::DrawSpeechMenu(AHUD* Hud, UCanvas* Canvas)
+{
+	if (Scripts)
+	{
+		Scripts->DrawSpeechMenu(Canvas, Hud ? Hud->PlayerOwner.Get() : nullptr);
+	}
+}
+
 bool UArenaScriptHUD::Tells() const
 {
 	return bTried ? Scripts && !Scripts->HasFailed() : !IsOff() && !IsRunningDedicatedServer() && GetWorld()->GetAuthGameMode<AArenaGameMode>() != nullptr;
@@ -1692,6 +1754,10 @@ class UArenaScriptHUD::FScripts
 
 UArenaScriptHUD* UArenaScriptHUD::Get(const UObject*) { return nullptr; }
 UArenaScriptHUD::FResult UArenaScriptHUD::Draw(AHUD*, UCanvas*, bool) { return FResult(); }
+void UArenaScriptHUD::ToggleSpeechMenu() {}
+bool UArenaScriptHUD::IsSpeechMenuOpen() const { return false; }
+bool UArenaScriptHUD::SpeechMenuKey(uint8, bool) { return false; }
+void UArenaScriptHUD::DrawSpeechMenu(AHUD*, UCanvas*) {}
 bool UArenaScriptHUD::Tells() const { return false; }
 void UArenaScriptHUD::Call(const FString&, const TArray<ArenaMessages::FValue>&) {}
 void UArenaScriptHUD::ShowHit(const FVector&, float, const FString&) {}

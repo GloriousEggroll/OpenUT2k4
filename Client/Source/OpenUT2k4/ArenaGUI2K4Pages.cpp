@@ -1099,7 +1099,15 @@ const TArray<FMutatorInfo>& ArenaGUI2K4Pages::GetMutators()
 
 bool FAutomation::Claim() const
 {
+	// (the main menu's is done when a server's match has begun: the match menu's takes over then)
 	static const FAutomation* Owner = this;
+	static double LastSeen = 0.0;
+	const double Now = FPlatformTime::Seconds();
+	if (Owner == this || Now - LastSeen > 2.0)
+	{
+		Owner = this;
+		LastSeen = Now;
+	}
 	return Owner == this;
 }
 

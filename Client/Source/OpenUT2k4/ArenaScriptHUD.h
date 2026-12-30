@@ -45,6 +45,12 @@ public:
 	/** HUD.DisplayHit: the player has been hit from there. */
 	void ShowHit(const FVector& From, float Damage, const FString& DamageType);
 
+	/** The speech menu of UT2004's console (FArenaScriptPlayer); key: UE2's code. */
+	void ToggleSpeechMenu();
+	bool IsSpeechMenuOpen() const;
+	bool SpeechMenuKey(uint8 Key, bool bPressed);
+	void DrawSpeechMenu(AHUD* Hud, UCanvas* Canvas);
+
 	virtual bool DoesSupportWorldType(const EWorldType::Type WorldType) const override;
 	virtual void Deinitialize() override;
 	virtual void Tick(float DeltaTime) override;

@@ -300,6 +300,18 @@ void AArenaHUD::DrawUTHud(AArenaCharacter* Char, bool bAlive, bool bEnded, bool 
 			UTFrame.HudRed = UTFrame.HudBlue = FColor(200, 0, 128, 100);
 		}
 	}
+	ON_SCOPE_EXIT
+	{
+		// (the console's speech menu is over all of it)
+		if (FUE2NetScriptHUD* const Theirs = FUE2NetScriptHUD::Get())
+		{
+			Theirs->DrawSpeechMenu(this, Canvas);
+		}
+		else if (UArenaScriptHUD* const Own = UArenaScriptHUD::Get(this))
+		{
+			Own->DrawSpeechMenu(this, Canvas);
+		}
+	};
 	// a modded UT2004 server's own HUD / scoreboard classes, drawn by their UnrealScript (Net/UE2NetScriptHUD.h); ours
 	// draws what they leave out (messages, kill feed, chat, our notices) and every element they cannot draw
 	FUE2NetScriptHUD::FDrawResult Script;

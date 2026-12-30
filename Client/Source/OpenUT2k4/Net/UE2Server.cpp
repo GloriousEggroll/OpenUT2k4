@@ -636,6 +636,20 @@ int32 FUE2Server::GetNumPlayers(bool bCountSpectators) const
 // Connections
 // =================================================================================================
 
+bool FUE2Server::HasRoom(const FUE2ServerConnection& For, bool bSpectator) const
+{
+	int32 Players = 0, Spectators = 0;
+	for (const TUniquePtr<FUE2ServerConnection>& C : Connections)
+	{
+		if (C.Get() != &For && !C->IsClosed() && (C->GetState() == FUE2ServerConnection::EState::Welcomed || C->IsJoined()))
+		{
+			++(C->bSpectatorOnly ? Spectators : Players);
+		}
+	}
+	// the local players of a listen server and the bots do not count, as in UT2004 (bots make room)
+	return bSpectator ? Spectators < Settings.MaxSpectators : Players < Settings.MaxPlayers;
+}
+
 void FUE2Server::ConnectionLogin(FUE2ServerConnection& Conn, const FString& Url, FString& OutFailCode, FString& OutFailText)
 {
 	FString Name = DecodeOption(UrlOption(Url, TEXT("Name"))).Replace(TEXT("_"), TEXT(" ")).Left(20).TrimStartAndEnd();
@@ -674,16 +688,7 @@ void FUE2Server::ConnectionLogin(FUE2ServerConnection& Conn, const FString& Url,
 			return;
 		}
 	}
-	int32 Players = 0, Spectators = 0;
-	for (const TUniquePtr<FUE2ServerConnection>& C : Connections)
-	{
-		if (C.Get() != &Conn && !C->IsClosed() && (C->GetState() == FUE2ServerConnection::EState::Welcomed || C->IsJoined()))
-		{
-			++(C->bSpectatorOnly ? Spectators : Players);
-		}
-	}
-	// the local players of a listen server and the bots do not count, as in UT2004 (bots make room)
-	if (Conn.bSpectatorOnly ? Spectators >= Settings.MaxSpectators : Players >= Settings.MaxPlayers)
+	if (!HasRoom(Conn, Conn.bSpectatorOnly))
 	{
 		OutFailCode = TEXT("SERVERFULL");
 		OutFailText = TEXT("Server is full.");

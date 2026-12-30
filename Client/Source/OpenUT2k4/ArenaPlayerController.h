@@ -225,6 +225,12 @@ protected:
 	void OnMenuUp();
 	void OnMenuDown();
 	void OnMenuAccept();
+	void OnSpeechMenu();
+	/** The key that the speech menu has taken last. */
+	FKey SpeechMenuHeld;
+	void OnThrowWeapon();
+	void OnDropFlag();
+	void OnHorn();
 	void OnSuicide();
 	void OnUse();
 	void OnCrouchPressed();

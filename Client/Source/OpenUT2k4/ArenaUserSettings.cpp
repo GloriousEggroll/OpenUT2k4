@@ -117,6 +117,10 @@ const TArray<FArenaBindingDefinition>& UArenaUserSettings::GetBindingDefinitions
 			{ TEXT("Scoreboard"), TEXT("Scoreboard"), { EKeys::Tab, {} } },
 			{ TEXT("Talk"), TEXT("Chat"), { EKeys::T, {} } },
 			{ TEXT("TeamTalk"), TEXT("Team chat"), { EKeys::R, EKeys::Y } },
+			{ TEXT("SpeechMenu"), TEXT("Speech menu"), { EKeys::B, {} } },
+			{ TEXT("ThrowWeapon"), TEXT("Throw weapon"), { EKeys::Backslash, {} } },
+			{ TEXT("DropFlag"), TEXT("Drop flag or ball"), { EKeys::G, {} } },
+			{ TEXT("Horn"), TEXT("Point / vehicle horn"), { EKeys::Semicolon, {} } },
 			{ TEXT("Suicide"), TEXT("Suicide"), { EKeys::K, {} } },
 			{ TEXT("SensitivityDown"), TEXT("Decrease sensitivity"), { EKeys::LeftBracket, {} } },
 			{ TEXT("SensitivityUp"), TEXT("Increase sensitivity"), { EKeys::RightBracket, {} } }

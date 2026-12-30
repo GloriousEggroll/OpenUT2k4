@@ -133,6 +133,10 @@ public:
 	bool IsOwnBody(int32 Channel) const { return Channel != 0 && Channel == OwnPawnChannel; }
 	/** True while we play (a pawn, dead or waiting to respawn) rather than spectate. */
 	bool IsPlaying() const;
+	/** What the player has asked for last: to watch, or to play. */
+	bool bWantsToWatch = false;
+	/** Joined as a spectator and has asked to play since then. */
+	bool bAskedToPlay = false;
 	/** A pawn was given to us at least once on this map. */
 	bool HasSpawned() const { return Spawns > 0; }
 	/** The prediction tick and the local controller's PlayerTick share one timeout transition. */
@@ -151,7 +155,7 @@ public:
 	 *  agreement not answered yet): Fire cannot spawn us. */
 	bool IsHeldAsSpectator() const;
 
-	enum class EInput : uint8 { Fire, AltFire, FireRelease, AltFireRelease, NextWeapon, PrevWeapon, Slot, Use, Suicide };
+	enum class EInput : uint8 { Fire, AltFire, FireRelease, AltFireRelease, NextWeapon, PrevWeapon, Slot, Use, Suicide, ThrowWeapon, DropFlag, Horn };
 	/** PlayerController.FindGoodView: he looks down at what is left of him, or at the winner. Dead he cannot turn (nor start again) for the first second. */
 	void LookDown(float HoldSeconds);
 	/** PlayerController.bFrozen */
@@ -302,6 +306,12 @@ private:
 public:
 	/** PlayerController.Mutate's server call (ServerMutate). */
 	void Mutate(const FString& Text);
+	/** PlayerController.BecomeSpectator, or BecomeActivePlayer for one who watches: the server says whether they may. */
+	void SwitchSpectating();
+	/** Watches: joined that way, or the server has made us a spectator. */
+	bool IsWatching() const { return !IsPlaying() || IsHeldAsSpectator(); }
+	/** Watches because the player wanted to. */
+	bool HasChosenToWatch() const { return IsWatching() && bWantsToWatch; }
 private:
 	/** World time of the last stand-in fire-mode tick (Net/UE2NetScriptHUD: the mod's fire timing). */
 	float LastStandInTick = 0.f;

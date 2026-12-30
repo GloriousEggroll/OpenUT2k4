@@ -8,6 +8,7 @@
 #include "ArenaGUI2K4Pages.h"
 #include "ArenaPlayerController.h"
 #include "ArenaPlayerState.h"
+#include "Net/UE2NetPlay.h"
 #include "Net/UE2Server.h"
 #include "Net/UE2NetJoin.h"
 #include "Net/UE2NetMapVote.h"
@@ -478,6 +479,18 @@ void ArenaMidGameMenu::DrawPauseMenu(AHUD* HUD, UCanvas* Canvas, AArenaPlayerCon
 		{
 			S.Tab = VoteTab;
 			S.VoteSel = -1;
+		}
+		// (UT2K4Tab_PlayerLoginControls' Spectate / Join: from playing to watching and back)
+		if (FUE2NetPlay* const Play = bOnServer ? FUE2NetPlay::Get() : nullptr; Play)
+		{
+			const bool bWatches = Play->IsWatching();
+			const FString Text = bWatches ? Loc(TEXT("GUI2K4"), Sec, TEXT("JoinGameButtonText"), TEXT("Join")) : Loc(TEXT("GUI2K4"), Sec, TEXT("SpectateButtonText"), TEXT("Spectate"));
+			if (G.Button(FGUI::Id(TEXT("MidSpectateBtn")), Panel.Sub(0.375f, 0.855f, 0.25f, 0.06f), TEXT("SquareMenuButton"), Text,
+				bWatches ? TEXT("Play in this match") : TEXT("Watch the others play")) && PC)
+			{
+				Play->SwitchSpectating();
+				PC->SetPauseMenuOpen(false);
+			}
 		}
 		const FBtn Btns[] = {
 			{ 0, nullptr, TEXT("Resume"), TEXT("Back to the match"), 0.025f, 0.765f },

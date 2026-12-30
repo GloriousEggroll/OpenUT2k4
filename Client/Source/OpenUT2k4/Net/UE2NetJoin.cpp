@@ -897,7 +897,7 @@ namespace ArenaNet
 		// packages left out of this join (missing or another version), on its own line so the bar stays readable
 		const FString Notice = UE2NetDownload::GetJoinNotice();
 		const FString NoticeLine = Notice.IsEmpty() ? FString() : TEXT("\n") + Notice;
-		if (GConnection && GConnection->GetState() == FUE2NetConnection::EState::Joined && GNetPlay && GNetPlay->IsPlaying())
+		if (GConnection && GConnection->GetState() == FUE2NetConnection::EState::Joined && GNetPlay && GNetPlay->IsPlaying() && !GNetPlay->HasChosenToWatch())
 		{
 			// playing: the HUD's own lines ("You died. Press Fire to respawn!"); before the first spawn, how to join. Round
 			// games (3SPN, Freon) spawn players who join mid-round only when the next round starts.

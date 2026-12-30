@@ -1,4 +1,5 @@
 #include "ArenaCharacter.h"
+#include "Net/UE2ServerWorld.h"
 #include "ArenaSounds.h"
 #include "ArenaUserSettings.h"
 #include "ArenaMatchStats.h"
@@ -879,7 +880,10 @@ bool AArenaCharacter::RemoveWeapon(AArenaWeapon* Weapon)
 	{
 		Weapon->Unequip();
 		CurrentWeapon = nullptr;
-		SwitchToBestWeapon();
+		if (!bDead)
+		{
+			SwitchToBestWeapon();
+		}
 		UpdateThirdPersonWeapon();
 	}
 	return true;
@@ -887,14 +891,24 @@ bool AArenaCharacter::RemoveWeapon(AArenaWeapon* Weapon)
 
 bool AArenaCharacter::ThrowWeapon()
 {
-	AArenaWeapon* const Weapon = CurrentWeapon;
 	const AArenaGameMode* const GM = GetWorld()->GetAuthGameMode<AArenaGameMode>();
-	if (bDead || bNetProxy || !GM || !Weapon || !Weapon->CanBeThrown() || ArenaMessages::GetGameValue(GetWorld(), TEXT("bAllowWeaponThrowing")).Equals(TEXT("False"), ESearchCase::IgnoreCase))
+	return !bDead && !bNetProxy && GM && CurrentWeapon && CurrentWeapon->CanBeThrown()
+		&& !ArenaMessages::GetGameValue(GetWorld(), TEXT("bAllowWeaponThrowing")).Equals(TEXT("False"), ESearchCase::IgnoreCase) && TossWeapon(250.0);
+}
+
+bool AArenaCharacter::TossWeapon(double Lift)
+{
+	AArenaWeapon* const Weapon = CurrentWeapon;
+	if (AWeap_GooLauncher* const Bio = Cast<AWeap_GooLauncher>(Weapon))
+	{
+		Bio->Ammo = FMath::Max(Bio->Ammo, 1); // (BioRifle.DropFrom)
+	}
+	if (!Weapon || !Weapon->CanBeDropped())
 	{
 		return false;
 	}
 	const FVector Look = GetViewRotation().Vector();
-	const FVector Toss = Look * ((GetVelocity() | Look) + 500.0 * ArenaUE2World::Scale) + FVector(0.0, 0.0, 250.0 * ArenaUE2World::Scale);
+	const FVector Toss = Look * ((GetVelocity() | Look) + 500.0 * ArenaUE2World::Scale) + FVector(0.0, 0.0, Lift * ArenaUE2World::Scale);
 	const FRotationMatrix Axes(FRotator(0.0, GetActorRotation().Yaw, 0.0));
 	const double Radius = GetCapsuleComponent()->GetScaledCapsuleRadius();
 	const FVector From = GetActorLocation() + Axes.GetUnitAxis(EAxis::X) * (0.8 * Radius) - Axes.GetUnitAxis(EAxis::Y) * (0.5 * Radius);
@@ -902,11 +916,22 @@ bool AArenaCharacter::ThrowWeapon()
 	{
 		return false;
 	}
+	UE2ServerHooks::WeaponThrown(*this, *Weapon);
 	StopFire(0);
 	StopFire(1);
 	RemoveWeapon(Weapon);
 	Weapon->Destroy();
 	return true;
+}
+
+void AArenaCharacter::PlayTaunt(FName Gesture)
+{
+	TauntShown = Gesture;
+	++NumTaunts;
+	if (UArenaScriptEffects* const Effects = BodyAnim ? UArenaScriptEffects::Get(this) : nullptr)
+	{
+		Effects->RunPawn(*this, TEXT("SetAnimAction"), [Gesture](FUSParms& Parms) { Parms.Name(Gesture); });
+	}
 }
 
 void AArenaCharacter::DropCarried()
@@ -2080,12 +2105,12 @@ void AArenaCharacter::DieGibbed(AController* Killer, const FString& WeaponName)
 	}
 }
 
-void AArenaCharacter::Suicide()
+void AArenaCharacter::Suicide(const TCHAR* DamageType)
 {
 	if (!bDead)
 	{
 		Health = 0.f;
-		LastDamageType = TEXT("Engine.Suicided");
+		LastDamageType = DamageType;
 		Die(GetController(), nullptr, TEXT("Suicide"));
 	}
 }
@@ -2157,6 +2182,13 @@ void AArenaCharacter::Die(AController* Killer, AActor* DamageCauser, const FStri
 	if ((!Killer || Killer == GetController()) && LastDamager.IsValid() && LastDamageType.Equals(TEXT("Engine.fell"), ESearchCase::IgnoreCase))
 	{
 		Killer = LastDamager.Get();
+	}
+
+	// Pawn.Died: the weapon in his hands falls down, not that of one who sat in a vehicle (Vehicle.bAllowWeaponToss)
+	if (CurrentWeapon && HasAuthority() && !KilledSeat.IsSet())
+	{
+		CurrentWeapon->HolderDied();
+		TossWeapon(200.0);
 	}
 
 	bDiedCarrying = CarriedFlag || CarriedObject;

@@ -84,6 +84,7 @@ namespace UE2NetPlayLocal
 	FUE2NetValue VInt(int32 I) { FUE2NetValue V; V.Kind = FUE2NetValue::EKind::Int; V.I = I; return V; }
 	FUE2NetValue VByte(int32 I) { FUE2NetValue V; V.Kind = FUE2NetValue::EKind::Byte; V.I = I & 255; return V; }
 	FUE2NetValue VBool(bool B) { FUE2NetValue V; V.Kind = FUE2NetValue::EKind::Bool; V.I = B ? 1 : 0; return V; }
+	FUE2NetValue VName(FName In) { FUE2NetValue V; V.Kind = FUE2NetValue::EKind::Name; V.N = In; return V; }
 	FUE2NetValue VVec(const FVector& In) { FUE2NetValue V; V.Kind = FUE2NetValue::EKind::Vector; V.V = FVector3f(In); return V; }
 	FUE2NetValue VStr(const FString& In) { FUE2NetValue V; V.Kind = FUE2NetValue::EKind::Str; V.S = In; return V; }
 	FUE2NetValue VActor(int32 Channel) { FUE2NetValue V; V.Kind = FUE2NetValue::EKind::Object; V.Obj.Channel = Channel; return V; }
@@ -597,7 +598,7 @@ bool FUE2NetPlay::Send(int32 Channel, const TCHAR* Function, const TArray<FUE2Ne
 
 bool FUE2NetPlay::IsPlaying() const
 {
-	return !Connection->GetSettings().bSpectator;
+	return !Connection->GetSettings().bSpectator || bAskedToPlay;
 }
 
 bool FUE2NetPlay::IsWaitingForRound() const
@@ -3849,8 +3850,42 @@ bool FUE2NetPlay::HandleInput(APlayerController* InPC, EInput Input, int32 Value
 		return true;
 	case EInput::Use: Use(); return true;
 	case EInput::Suicide: Suicide(); return true;
+	case EInput::ThrowWeapon:
+	case EInput::DropFlag:
+	case EInput::Horn:
+	{
+		// exec functions of the player's controller, which ask the server
+		const bool bThrow = Input == EInput::ThrowWeapon, bDrop = Input == EInput::DropFlag;
+		FUE2NetScriptHUD* const SH = FUE2NetScriptHUD::Get();
+		if (SH && SH->ConsoleExec(bThrow ? TEXT("ThrowWeapon") : bDrop ? TEXT("DropFlag") : TEXT("Taunt gesture_point")))
+		{
+			return true;
+		}
+		if (bThrow || bDrop)
+		{
+			Send(PCChannel(), bThrow ? TEXT("ServerThrowWeapon") : TEXT("ServerDropFlag"), {});
+		}
+		else if (DrivingChannel)
+		{
+			Send(PCChannel(), TEXT("ServerPlayVehicleHorn"), { VInt(0) });
+		}
+		else
+		{
+			Send(PCChannel(), TEXT("ServerTaunt"), { VName(TEXT("gesture_point")) });
+		}
+		return true;
+	}
 	default: return false;
 	}
+}
+
+void FUE2NetPlay::SwitchSpectating()
+{
+	const bool bPlays = !IsWatching();
+	bWantsToWatch = bPlays;
+	bAskedToPlay |= !bPlays;
+	Send(PCChannel(), bPlays ? TEXT("BecomeSpectator") : TEXT("BecomeActivePlayer"), {});
+	UE_LOG(LogUE2Net, Log, TEXT("UE2NetPlay: %s"), bPlays ? TEXT("BecomeSpectator") : TEXT("BecomeActivePlayer"));
 }
 
 void FUE2NetPlay::Mutate(const FString& Text)

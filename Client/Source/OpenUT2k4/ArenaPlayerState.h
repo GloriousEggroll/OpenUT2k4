@@ -51,6 +51,11 @@ public:
 	/** (ASPlayerReplicationInfo.DestroyedVehicles, DisabledFinalObjective) Important vehicles destroyed, rounds of Assault won by the last objective: the trophies of its scoreboard. */
 	int32 VehiclesDestroyed = 0;
 	int32 LastObjectives = 0;
+	/** UnrealPlayer.LastTauntAnimTime, Controller.OldMessageTime (the time of the world). */
+	float LastTauntTime = -100.f;
+	float LastVoiceTime = -100.f;
+	/** The voice they have chosen (UT2004's ?Voice= login option, "XGame.MercMaleVoice"); empty: that of the character. */
+	FString VoiceName;
 	/** The adrenaline of one who is dead: it is the player's, not the figure's (Controller.Adrenaline). */
 	float KeptAdrenaline = 0.f;
 

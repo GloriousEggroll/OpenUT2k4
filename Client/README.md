@@ -1635,6 +1635,10 @@ visible procedural stand-in shapes (cube / sphere / cylinder / cone, i.e. missin
 | Tab | Scoreboard |
 | Esc | Menu |
 | K | Suicide |
+| B | UT2004's speech menu: voice messages, orders, taunts and gestures (numbers choose, Esc goes back) |
+| \\ | Throw the weapon |
+| G | Drop the flag or ball |
+| ; | Point; in a vehicle: the horn, which calls a bot to a free gunner's seat |
 | E | Use (game mode objectives / vehicles) |
 | T | Chat (`say`): opens UT2004's typing line, Enter sends, Esc cancels |
 | R (or Y) | Team chat (`teamsay`) |

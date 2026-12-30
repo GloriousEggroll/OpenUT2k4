@@ -145,6 +145,8 @@ public:
 	const FString& GetMapName() const { return MapName; }
 	const FString& GetGameClass() const { return GameClass; }
 	int32 GetNumPlayers(bool bCountSpectators = false) const;
+	/** Whether there is room for that one among the players, or among those who watch. */
+	bool HasRoom(const FUE2ServerConnection& For, bool bSpectator) const;
 	const TArray<TUniquePtr<FUE2ServerConnection>>& GetConnections() const { return Connections; }
 	FUE2ServerConnection* FindConnection(int32 ConnId) const;
 	FUE2ServerWorld* GetServerWorld() const { return ServerWorld.Get(); }

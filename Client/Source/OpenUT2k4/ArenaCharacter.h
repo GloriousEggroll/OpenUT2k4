@@ -142,8 +142,15 @@ public:
 	bool RemoveWeapon(AArenaWeapon* Weapon);
 	/** PlayerController.ServerThrowWeapon: it throws the weapon in its hand where it looks, and takes the best one that it has left. False: it can't. */
 	bool ThrowWeapon();
+	/** Pawn.TossWeapon, up at that speed (UU/s): the weapon in their hands lies there for others. False: it is none that is left behind. */
+	bool TossWeapon(double Lift);
 	/** UnrealPlayer.ServerDropFlag: the flag or the ball that it carries falls behind it. */
 	void DropCarried();
+	/** xPawn.SetAnimAction for a gesture that their species has. */
+	void PlayTaunt(FName Gesture);
+	/** The last gesture, and how many there have been. */
+	FName TauntShown;
+	int32 NumTaunts = 0;
 	void StartFire(uint8 Mode);
 	void StopFire(uint8 Mode);
 	/**
@@ -274,7 +281,7 @@ public:
 	float ReceiveArenaDamage(float Damage, AController* InstigatorController, AActor* DamageCauser, const FArenaHitInfo& Info);
 	virtual float TakeDamage(float DamageAmount, struct FDamageEvent const& DamageEvent, AController* EventInstigator, AActor* DamageCauser) override;
 	/** Kill instantly (falling out of world, suicide command). */
-	void Suicide();
+	void Suicide(const TCHAR* DamageType = TEXT("Engine.Suicided"));
 	/** UE2 Pawn.gibbedBy: killed and gibbed (telefrags, translocating to a disrupted beacon); no armour or protection. */
 	void DieGibbed(AController* Killer, const FString& WeaponName);
 	/** World time of the last spawn (UE2 Pawn.SpawnTime). */

@@ -63,6 +63,9 @@ public:
 
 	// game events (UE2ServerHooks)
 	void OnDied(AArenaCharacter& Victim);
+	void OnHorn(const AActor& Vehicle, const FString& Sound, float Volume, float Radius);
+	/** Weapon.ClientWeaponThrown, for the one who had it. */
+	void OnWeaponThrown(const AArenaCharacter& Figure, const class AArenaWeapon& Weapon);
 	void ShowEnd(const FArenaEndView& View);
 	void OnChat(APlayerState* From, const FString& Text, bool bTeam);
 	void Call(const AController& Player, FName Function, const TArray<ArenaMessages::FValue>& Values);
@@ -138,11 +141,9 @@ private:
 		int32 Trusted = 0;
 		double ErrorSum = 0.0;
 		float MaxError = 0.f;
-		/** Controller.OldMessageTime, UnrealPlayer.LastTauntAnimTime. */
-		double LastVoice = -100.0;
-		double LastTaunt = -100.0;
-		/** The voice that they have chosen (PlayerReplicationInfo.VoiceTypeName). */
-		FString Voice;
+		/** PlayerController.SwitchTimeStamp, SwitchCount: from watching to playing. */
+		float SwitchTime = -100.f;
+		int32 NumSwitches = 0;
 		int32 FireCommands = 0;
 		int32 Restarts = 0;
 	};
@@ -183,12 +184,11 @@ private:
 	/** A class or a sound as the clients know it; of a class that they don't have, the nearest of its super classes. */
 	FUE2ObjectRef FindShared(const FString& Path);
 	void HandleViewChange(FRemotePlayer& P, bool bNext);
-	/** TeamVoicePack.PlayerSpeech: a voice message of that player, and what bots of their team make of an order. */
-	void Speak(FRemotePlayer& P, FName Type, int32 Index, const FString& CallSign);
-	/** Controller.SendVoiceMessage: to one player, or (null) to all of the team or of the game. */
-	void SendVoice(const APlayerState& Sender, const APlayerState* Recipient, FName Type, int32 Index, bool bToAll);
-	/** Vehicle.ServerPlayHorn */
-	void PlayHorn(FRemotePlayer& P, int32 Horn);
+	/** PlayerController.BecomeSpectator, BecomeActivePlayer: from playing to watching and back. */
+	void BecomeSpectator(FRemotePlayer& P, FUE2ServerConnection& Conn);
+	void BecomeActivePlayer(FRemotePlayer& P, FUE2ServerConnection& Conn);
+	/** GameInfo.PickTeam: the one they wish for (?Team=), else the smaller one. */
+	static int32 PickTeam(const class AArenaPlayerState& Player, const class AArenaGameState& GS, const FString& Wish);
 	/** The node that a call means: the map's own actor, or one with a channel. */
 	class AArenaONS_PowerNode* FindNode(const FUE2ObjectRef& Ref);
 	/** The stock fire sound of a weapon's fire mode (its WeaponFire class defaults), cached. */
@@ -249,8 +249,8 @@ private:
 	/** Pawn actor -> its link beam / shield effect actor. */
 	TMap<int32, int32> BeamActors;
 	TMap<int32, int32> ShieldActors;
-	/** Vehicle actor -> when its horn was last heard (Vehicle.LastHornTime). */
-	TMap<int32, double> HornTimes;
+	/** Pawn actor -> how many of its gestures the clients know of. */
+	TMap<int32, int32> TauntsShown;
 	/** Vehicle actor -> its gun actors; driver character -> its vehicle actor (this refresh). */
 	TMap<int32, TArray<int32>> VehicleGuns;
 	TMap<const AActor*, int32> DriverVehicles;
@@ -262,6 +262,11 @@ private:
 namespace UE2ServerHooks
 {
 	OPENUT2K4_API void Died(AArenaCharacter* Victim);
+	/** Others may join this game. */
+	OPENUT2K4_API bool IsHosting();
+	/** A vehicle's horn, for those who have joined and are near. */
+	OPENUT2K4_API void Horn(const AActor& Vehicle, const FString& Sound, float Volume, float Radius);
+	OPENUT2K4_API void WeaponThrown(const AArenaCharacter& Figure, const class AArenaWeapon& Weapon);
 	/** The match or a round is over: what those who have joined look at. */
 	OPENUT2K4_API void ShowEnd(const FArenaEndView& View);
 	/** A function of the PlayerController of one who has joined (ArenaMessages::Call). */

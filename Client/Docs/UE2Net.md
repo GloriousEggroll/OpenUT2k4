@@ -2601,9 +2601,20 @@ Other calls:
 | `ServerUse` in a vehicle | gets out |
 | `xPawn.ServerThrowWeapon` | throws the weapon in hand (`Weapon.CanThrow`): it flies, lies down on the floor and can be picked up, by the one who threw it once it has left them |
 | `PlayerController.ServerDropFlag` | the flag flies off, tumbles, lies on its side and goes home after 25 s |
-| `Vehicle.ServerPlayHorn(n)` | the vehicle's horn, for everybody |
+| `Vehicle.ServerPlayHorn(n)` | the vehicle's horn, for everybody, at most every 3 s. Horn 0 of a driver with a free gunner's seat calls the first bot of the team on foot who sees them within `TransientSoundRadius` (600 UU): the bot follows and gets in when near enough (`SquadAI.CheckVehicle`), and has its old orders back when it leaves the seat. Both fire buttons of the Hellbender's driver (`ONSPRV`) are horn 0 |
+| `UnrealPlayer.ServerTaunt(name)` | the gesture, seen by everybody, if the player's species has it (`xPawn.FindValidTaunt`) |
+| `PlayerController.BecomeSpectator` | during the match: the pawn dies (with it the vehicle that it drives), the player leaves the team and watches. Refused while watching already or without room (`MaxSpectators`) |
+| `PlayerController.BecomeActivePlayer` | from watching to playing: the smaller team, no score, state `PlayerWaiting`; Fire (`ServerRestartPlayer`) brings the pawn, as on UT2004's own servers (measured). Refused while playing, without room (`MaxPlayers`) or with limited lives |
 | `PlayerController.ServerSpeech(type, index, callsign)` | voice messages, taunts and orders. Bots take orders and answer |
 | `ONSPlayerReplicationInfo.SetStartCore`, `TeleportTo` | the node to start at in Onslaught's map window, and the teleport from node to node |
+
+Throwing, dropping the flag, horns, gestures and voice messages are one piece of code for joined players, the host and own games:
+`ArenaCommands.*`. Who dies on foot drops the weapon in hand (`Pawn.Died`: `HolderDied`, then `TossWeapon`), bots included.
+
+The voice messages are chosen in UT2004's own speech menu (`XInterface.ExtendedConsole`, state `SpeechMenuVisible`), which runs as script in
+`FArenaScriptPlayer`: `ToggleSpeechMenu`, `SpeechMenuKey` (`KeyEvent`), `DrawSpeechMenu` (`PostRender`). In own games what it asks of a server ends in
+`ArenaCommands` (`CallRemote` in `ArenaScriptHUD.cpp`), on UT2004 servers it goes to the server. The match menu's Spectate / Join button sends
+`BecomeSpectator` / `BecomeActivePlayer` (`FUE2NetPlay::SwitchSpectating`).
 
 ### Match end and map rotation
 
@@ -2761,7 +2772,6 @@ Gaps:
   physics, not the net code).
 - Sounds: ambient map sounds are the clients' own (as in UE2); projectile explosions are simulated by the clients
   (as in UE2).
-- What a joined client asks for in vain: `BecomeSpectator`, `BecomeActivePlayer`, `ServerTaunt`. A horn of kind 0 is heard, but doesn't call bots to the vehicle.
 - The ball of Bombing Run flies by numbers of our own.
 - The dedicated server's `say` uses `ArenaHost::UE2ServerSay`.
 - The master server query-back was not seen (likely NAT, see above).

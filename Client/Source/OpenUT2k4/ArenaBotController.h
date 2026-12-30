@@ -64,6 +64,9 @@ public:
 	/** Bot.SetOrders */
 	void SetOrders(EOrder Order, AController* Giver);
 	bool HasOrders() const { return Orders != EOrder::None; }
+	/** Bot.SetTemporaryOrders, ClearTemporaryOrders: until it leaves the seat that it was called to. */
+	void SetTemporaryOrders(EOrder Order, AController* Giver);
+	void ClearTemporaryOrders();
 	/** Current target (may be null / not visible right now). */
 	AArenaCharacter* GetEnemy() const { return Enemy; }
 	bool IsEnemyVisible() const { return bEnemyVisible; }
@@ -262,6 +265,17 @@ protected:
 	bool bDefender = false;
 	EOrder Orders = EOrder::None;
 	TWeakObjectPtr<AController> OrderGiver;
+	/** What it was told before (Bot.OldOrders), while it has temporary ones. */
+	struct FOldOrders
+	{
+		EOrder Orders = EOrder::None;
+		TWeakObjectPtr<AController> Giver;
+		FVector HoldPlace = FVector::ZeroVector;
+		bool bDefender = false;
+	};
+	TOptional<FOldOrders> OldOrders;
+	/** SquadAI.CheckVehicle: who follows a driver takes the free seat, once close enough. */
+	void BoardLeader();
 	/** EOrder::Hold: where its giver was. */
 	FVector HoldPlace = FVector::ZeroVector;
 	bool bRngSeeded = false;

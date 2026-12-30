@@ -229,6 +229,10 @@ public:
 	bool IsChargeMode(uint8 Mode) const;
 	/** Weapon.CanThrow: neither while it fires nor while it is loaded, and not those that UT2004 lets nobody throw away. */
 	bool CanBeThrown() const;
+	/** Weapon.DropFrom: it is left behind (bCanThrow, and something in it). */
+	bool CanBeDropped() const;
+	/** Weapon.HolderDied: what was charged up goes off. */
+	void HolderDied();
 
 	AArenaCharacter* GetArenaOwner() const { return ArenaOwner; }
 

@@ -390,8 +390,27 @@ bool AArenaWeapon::CanBeThrown() const
 			return false;
 		}
 	}
-	const FString Can = ArenaSP::GetStockValue(ArenaWeaponHand::UE2WeaponClass(GetClass()), TEXT("bCanThrow"));
-	return HasAmmo() && Can.ToBool();
+	return CanBeDropped();
+}
+
+bool AArenaWeapon::CanBeDropped() const
+{
+	return HasAmmo() && ArenaSP::GetStockValue(ArenaWeaponHand::UE2WeaponClass(GetClass()), TEXT("bCanThrow")).ToBool();
+}
+
+void AArenaWeapon::HolderDied()
+{
+	for (uint8 Mode = 0; Mode < 2; ++Mode)
+	{
+		const FArenaFireMode& FM = FireModes[Mode];
+		const bool bShoots = bFireHeld[Mode] && IsChargeMode(Mode) && bEquipped && ArenaOwner && HasAmmoFor(Mode) && GetWorldTime() >= NextFireTime;
+		const float Alpha = !bShoots || FM.MaxChargeTime <= 0.f ? 1.f : FMath::Clamp((GetWorldTime() - ChargeStart[Mode]) / GetFullCharge(Mode), 0.f, 1.f);
+		if (bShoots)
+		{
+			FireShot(Mode, Alpha);
+		}
+		StopFire(Mode); // (which shoots nothing for a dead one)
+	}
 }
 
 bool AArenaWeapon::IsChargeMode(uint8 Mode) const
