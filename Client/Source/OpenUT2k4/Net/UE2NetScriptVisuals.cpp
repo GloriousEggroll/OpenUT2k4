@@ -1266,6 +1266,13 @@ bool FUE2NetScriptVisuals::Show(FUSObject* O, TFunctionRef<USceneComponent*(FUSO
 	// (what hangs on the gun in the hand is drawn with it only: neither while it zooms nor with the hidden hand)
 	const UPrimitiveComponent* On = Cast<UPrimitiveComponent>(A->Root->GetAttachParent());
 	bool bUnseen = P.bHidden.Get<uint32>(O) != 0 || (On && On->IsFirstPersonRelevant() && !On->IsVisible());
+	// (and what hangs on a bone, with what has that bone: nobody sees the flash on the gun of the body that they look out of)
+	if (On && !bUnseen && !On->IsFirstPersonRelevant() && !A->Root->GetAttachSocketName().IsNone())
+	{
+		const APlayerController* const Viewer = On->GetWorld()->GetFirstPlayerController();
+		const AActor* const Eyes = Viewer ? Viewer->GetViewTarget() : nullptr;
+		bUnseen = !On->IsVisible() || (On->GetOwner() && On->GetOwner()->IsHidden()) || (On->bOwnerNoSee && Eyes && On->GetOwner() && On->GetOwner()->IsOwnedBy(Eyes));
+	}
 	if (SeenFrom && Get<uint32>(O, TEXT("bOwnerNoSee")) != 0)
 	{
 		for (FUSObject* Of = O; Of && Of->Data && !bUnseen; Of = P.Owner.Get<FUSObject*>(Of))

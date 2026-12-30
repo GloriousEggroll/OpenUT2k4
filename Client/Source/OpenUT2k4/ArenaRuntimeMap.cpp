@@ -215,24 +215,16 @@ namespace ArenaRuntimeMapLocal
 	/**
 	 * UE2 bUseCylinderCollision (the pillars of CTF-Face3, the trunks of DOM-SepukkuGorge): neither players nor shots meet the mesh, but an upright cylinder of
 	 * CollisionRadius and CollisionHeight around its place ("Placed meshes with a cylinder" in Docs/UE2Net.md, measured). A player's own cylinder goes around it, 25 units off.
-	 * On a server ours is a box (AUE2BoxPawn): for that one it is thinner by as much as the corners stick out, so that it goes the same way, to 2 units.
 	 */
-	UStaticMesh* BuildCylinder(double Radius, double HalfHeight, bool bForBox)
+	UStaticMesh* BuildCylinder(double Radius, double HalfHeight)
 	{
 		constexpr int32 Sides = 48;
-		constexpr double Half = 25.0 * ArenaUE2World::Scale;
 		TArray<FVector> Bottom, Top;
 		for (int32 i = 0; i < Sides; ++i)
 		{
 			const double Angle = 2.0 * UE_DOUBLE_PI * i / Sides, X = FMath::Cos(Angle), Y = FMath::Sin(Angle);
-			double Out = Radius;
-			if (bForBox)
-			{
-				const double Reach = Radius + Half + ArenaUE2World::Scale, Corner = Half * (FMath::Abs(X) + FMath::Abs(Y));
-				Out = FMath::Max(0.5 * Radius, FMath::Sqrt(FMath::Max(0.0, Corner * Corner + Reach * Reach - 2.0 * Half * Half)) - Corner);
-			}
-			Bottom.Emplace(X * Out, Y * Out, -HalfHeight);
-			Top.Emplace(X * Out, Y * Out, HalfHeight);
+			Bottom.Emplace(X * Radius, Y * Radius, -HalfHeight);
+			Top.Emplace(X * Radius, Y * Radius, HalfHeight);
 		}
 		FArenaBrushShape Shape;
 		for (int32 i = 0; i < Sides; ++i)
@@ -246,7 +238,7 @@ namespace ArenaRuntimeMapLocal
 		Algo::Reverse(Bottom);
 		Shape.Faces.Add(Bottom);
 		Shape.Planes.Emplace(Bottom[0], FVector::DownVector);
-		return Shape.BuildMesh(FString::Printf(TEXT("UE2_Cylinder_%.0f_%.0f_%d"), Radius, HalfHeight, bForBox));
+		return Shape.BuildMesh(FString::Printf(TEXT("UE2_Cylinder_%.0f_%.0f"), Radius, HalfHeight));
 	}
 
 	/** True for a real static mesh reference ("None" / null / empty are none). */
@@ -280,11 +272,8 @@ namespace ArenaRuntimeMapLocal
 		bool bFakeBackdrop = false;
 		/** BSP that may be see-through: a node of the BSP tree and the first index of the triangles there, again and again. */
 		TArray<int32> Nodes;
-		/** Terrain only: how far the pawn collision copy lowers each vertex, for a capsule (X) and a box (Y) (PawnTerrain). */
-		TArray<FVector2f> PawnDrop;
-		/** Terrain only: the box pawns' collision copy (PawnTerrain), built at a finer grid (TerrainPrimitive). */
-		TArray<FVector3f> BoxPos;
-		TArray<uint32> BoxIdx;
+		/** Terrain only: how far the pawn collision copy lowers each vertex, for a capsule (PawnTerrain). */
+		TArray<float> PawnDrop;
 		bool bInverted = false;
 		/** Terrain only: vertices along both sides, and its layers' material (ArenaTerrain). */
 		FIntPoint Grid = FIntPoint::ZeroValue;
@@ -718,19 +707,11 @@ namespace ArenaRuntimeMapLocal
 			const double WalkTan = FMath::Tan(FMath::DegreesToRadians(45.6)); // UE2 walkable: floor normal Z >= 0.7
 			auto ShapeDrop = [&](double GX, double GY)
 			{
-				GX = FMath::Abs(GX);
-				GY = FMath::Abs(GY);
-				const double Tan = FMath::Sqrt(GX * GX + GY * GY);
-				if (Tan > MaxTan)
-				{
-					GX *= MaxTan / Tan;
-					GY *= MaxTan / Tan;
-				}
-				const double T = FMath::Min(Tan, MaxTan);
-				return FVector2f(float(R * (FMath::Sqrt(1.0 + T * T) - 1.0)), float(R * (GX + GY)));
+				const double T = FMath::Min(FMath::Sqrt(GX * GX + GY * GY), MaxTan);
+				return float(R * (FMath::Sqrt(1.0 + T * T) - 1.0));
 			};
-			TArray<FVector2f> Limit;
-			Limit.Init(FVector2f(TNumericLimits<float>::Max()), W * H);
+			TArray<float> Limit;
+			Limit.Init(TNumericLimits<float>::Max(), W * H);
 			TArray<bool> bLimited;
 			bLimited.Init(false, W * H);
 			for (int32 Y = 0; Y < H - 1; ++Y)
@@ -743,10 +724,10 @@ namespace ArenaRuntimeMapLocal
 					{
 						continue;
 					}
-					const FVector2f Q = ShapeDrop(GX, GY);
+					const float Q = ShapeDrop(GX, GY);
 					for (const int32 V : { Y * W + X, Y * W + X + 1, (Y + 1) * W + X, (Y + 1) * W + X + 1 })
 					{
-						Limit[V] = bLimited[V] ? FVector2f(FMath::Max(Limit[V].X, Q.X), FMath::Max(Limit[V].Y, Q.Y)) : Q;
+						Limit[V] = bLimited[V] ? FMath::Max(Limit[V], Q) : Q;
 						bLimited[V] = true;
 					}
 				}
@@ -759,117 +740,7 @@ namespace ArenaRuntimeMapLocal
 					const double DX = Height(FMath::Min(X + 1, W - 1), Y) - Height(FMath::Max(X - 1, 0), Y);
 					const double DY = Height(X, FMath::Min(Y + 1, H - 1)) - Height(X, FMath::Max(Y - 1, 0));
 					const int32 V = Y * W + X;
-					const FVector2f Drop = ShapeDrop(DX / (2.0 * Scale.X), DY / (2.0 * Scale.Y));
-					Out.PawnDrop[V] = FVector2f(FMath::Min(Drop.X, Limit[V].X), FMath::Min(Drop.Y, Limit[V].Y));
-				}
-			}
-		}
-		// the box pawns' copy: UE2 puts a pawn on terrain at the height under its centre (+2.5 UU) wherever it is, on
-		// rough terrain too (a UT2004 server's pawns 44-48 UU above it on DM-ShudderCreek's banks, ours 52-84 with the
-		// slope-based drop). An axis-aligned box of half-width R rests on the highest point under it, so the copy is
-		// the terrain eroded by the box: each vertex at the lowest height of the surface within +-R of it. Built at a
-		// third of the grid (closer than the box is wide, so a box always covers a vertex no higher than its centre)
-		if (!bInverted)
-		{
-			constexpr double BoxR = 50.0; // the UE2 net pawn's box: 25 UU half-width
-			auto SurfaceAt = [&](double GX, double GY) -> double
-			{
-				GX = FMath::Clamp(GX, 0.0, double(W - 1));
-				GY = FMath::Clamp(GY, 0.0, double(H - 1));
-				const int32 X = FMath::Min(int32(GX), W - 2), Y = FMath::Min(int32(GY), H - 2);
-				const double FX = GX - X, FY = GY - Y;
-				const double A = Height(X, Y), B = Height(X + 1, Y), C = Height(X, Y + 1), D = Height(X + 1, Y + 1);
-				if (!Bit(Turn, Y * W + X))
-				{
-					// split (x, y) - (x + 1, y + 1)
-					return FX >= FY ? A + (B - A) * FX + (D - B) * FY : A + (C - A) * FY + (D - C) * FX;
-				}
-				// split (x + 1, y) - (x, y + 1)
-				return FX + FY <= 1.0 ? A + (B - A) * FX + (C - A) * FY : D + (C - D) * (1.0 - FX) + (B - D) * (1.0 - FY);
-			};
-			const double RX = BoxR / Scale.X, RY = BoxR / Scale.Y;
-			// the lowest point of the piecewise-linear surface over the box: at its corners, where its edges cross the
-			// grid lines and the quads' diagonals, or at a grid vertex inside it
-			auto BoxMin = [&](double GX, double GY) -> double
-			{
-				const double X0 = GX - RX, X1 = GX + RX, Y0 = GY - RY, Y1 = GY + RY;
-				double M = TNumericLimits<double>::Max();
-				auto Try = [&](double PX, double PY) { M = FMath::Min(M, SurfaceAt(PX, PY)); };
-				Try(X0, Y0); Try(X1, Y0); Try(X0, Y1); Try(X1, Y1);
-				for (const double EX : { X0, X1 })
-				{
-					for (int32 K = FMath::CeilToInt(Y0); K <= FMath::FloorToInt(Y1); ++K)
-					{
-						Try(EX, K);
-					}
-					const double F = EX - FMath::FloorToDouble(EX);
-					for (int32 K = FMath::FloorToInt(Y0); K <= FMath::FloorToInt(Y1); ++K)
-					{
-						const int32 QX = FMath::Clamp(FMath::FloorToInt(EX), 0, W - 2), QY = FMath::Clamp(K, 0, H - 2);
-						const double DY = K + (Bit(Turn, QY * W + QX) ? 1.0 - F : F);
-						if (DY >= Y0 && DY <= Y1)
-						{
-							Try(EX, DY);
-						}
-					}
-				}
-				for (const double EY : { Y0, Y1 })
-				{
-					for (int32 K = FMath::CeilToInt(X0); K <= FMath::FloorToInt(X1); ++K)
-					{
-						Try(K, EY);
-					}
-					const double F = EY - FMath::FloorToDouble(EY);
-					for (int32 K = FMath::FloorToInt(X0); K <= FMath::FloorToInt(X1); ++K)
-					{
-						const int32 QX = FMath::Clamp(K, 0, W - 2), QY = FMath::Clamp(FMath::FloorToInt(EY), 0, H - 2);
-						const double DX = K + (Bit(Turn, QY * W + QX) ? 1.0 - F : F);
-						if (DX >= X0 && DX <= X1)
-						{
-							Try(DX, EY);
-						}
-					}
-				}
-				for (int32 VY = FMath::CeilToInt(Y0); VY <= FMath::FloorToInt(Y1); ++VY)
-				{
-					for (int32 VX = FMath::CeilToInt(X0); VX <= FMath::FloorToInt(X1); ++VX)
-					{
-						Try(VX, VY);
-					}
-				}
-				return M;
-			};
-			const int32 N = FMath::Max(1, FMath::CeilToInt(FMath::Max(Scale.X, Scale.Y) / (1.7 * BoxR)));
-			const int32 BW = (W - 1) * N + 1, BH = (H - 1) * N + 1;
-			Out.BoxPos.SetNumUninitialized(BW * BH);
-			ParallelFor(BH, [&](int32 SY)
-			{
-				for (int32 SX = 0; SX < BW; ++SX)
-				{
-					const double GX = double(SX) / N, GY = double(SY) / N;
-					Out.BoxPos[SY * BW + SX] = FVector3f(float(Loc.X + (GX - W / 2.0) * Scale.X), float(Loc.Y + (GY - H / 2.0) * Scale.Y), float(BoxMin(GX, GY)));
-				}
-			});
-			for (int32 Y = 0; Y < H - 1; ++Y)
-			{
-				for (int32 X = 0; X < W - 1; ++X)
-				{
-					if (!QuadVisible(Y * W + X))
-					{
-						continue;
-					}
-					const bool bTurn = Bit(Turn, Y * W + X);
-					for (int32 J = 0; J < N; ++J)
-					{
-						for (int32 I = 0; I < N; ++I)
-						{
-							const uint32 A = (Y * N + J) * BW + X * N + I, B = A + 1, C = A + BW, D = A + BW + 1;
-							// the quad's own diagonal direction in its sub-quads; Unreal winding (see below)
-							const uint32 T[6] = { A, D, B, A, C, D };
-							const uint32 TT[6] = { A, C, B, B, C, D };
-							Out.BoxIdx.Append(bTurn ? TT : T, 6);
-						}
-					}
+					Out.PawnDrop[V] = FMath::Min(ShapeDrop(DX / (2.0 * Scale.X), DY / (2.0 * Scale.Y)), Limit[V]);
 				}
 			}
 		}
@@ -909,12 +780,11 @@ namespace ArenaRuntimeMapLocal
 	}
 
 	/**
-	 * UE2 pawns stand on terrain at the height under their centre (a UT2004 server's pawn floats 2.5 UU above it on
-	 * any slope), while a capsule or box rests on the slope higher up. Pawns therefore collide with a copy of the
-	 * terrain lowered by what their shape adds on the local slope (TerrainPrimitive's PawnDrop): R (sec - 1) for a
-	 * capsule (R the pawn radius), R (|dZ/dX| + |dZ/dY|) for an axis-aligned box (the UE2 net pawn).
+	 * UT2004's pawns stand on terrain by the point under their middle, while a capsule rests on a slope higher up. Capsules therefore collide with a copy of
+	 * the terrain lowered by what their shape adds on the local slope: R (sec - 1), R the pawn's radius. (A server's box needs no copy:
+	 * UArenaCharacterMovement::MeetsExactly.)
 	 */
-	FWorldPrim PawnTerrain(const FWorldPrim& T, bool bBox)
+	FWorldPrim PawnTerrain(const FWorldPrim& T)
 	{
 		FWorldPrim P;
 		P.Material = T.Material;
@@ -927,17 +797,9 @@ namespace ArenaRuntimeMapLocal
 		{
 			return P; // a ceiling: pawns do not stand on it
 		}
-		if (bBox && T.BoxPos.Num() > 0)
-		{
-			P.Pos = T.BoxPos;
-			P.Idx = T.BoxIdx;
-			P.Nrm.Init(FVector3f(0.f, 0.f, 1.f), P.Pos.Num());
-			P.UV.Init(FVector2f(0.f), P.Pos.Num());
-			return P;
-		}
 		for (int32 i = 0; i < P.Pos.Num() && i < T.PawnDrop.Num(); ++i)
 		{
-			P.Pos[i].Z -= bBox ? T.PawnDrop[i].Y : T.PawnDrop[i].X;
+			P.Pos[i].Z -= T.PawnDrop[i];
 		}
 		return P;
 	}
@@ -1651,8 +1513,8 @@ namespace ArenaRuntimeMapLocal
 namespace ArenaRuntimeMapLocal
 {
 	/**
-	 * -TerrainPawnTest: drops a UE2-size capsule and box (radius 50, half height 88) onto random points of the
-	 * terrain (ECC_Pawn sweeps, i.e. onto the pawn copies) and logs, per slope, how far above the true surface under
+	 * -TerrainPawnTest: drops a UE2-size capsule (radius 50, half height 88) onto random points of the
+	 * terrain (ECC_Pawn sweeps, i.e. onto the pawns' copy) and logs, per slope, how far above the true surface under
 	 * the centre the shape's bottom rests. UE2 pawns rest with their centre point on the surface (0).
 	 */
 	void TerrainPawnTest(UWorld* World)
@@ -1673,22 +1535,18 @@ namespace ArenaRuntimeMapLocal
 			UE_LOG(LogOpenUT2k4, Log, TEXT("TerrainPawnTest: no terrain"));
 			return;
 		}
-		const FCollisionShape Shapes[2] = { FCollisionShape::MakeCapsule(50.f, 88.f), FCollisionShape::MakeBox(FVector(50.f, 50.f, 88.f)) };
-		TArray<AActor*> Other[2];
+		const FCollisionShape Capsule = FCollisionShape::MakeCapsule(50.f, 88.f);
+		TArray<AActor*> Other;
 		for (TActorIterator<AStaticMeshActor> It(World); It; ++It)
 		{
 			if (It->ActorHasTag(TEXT("ArenaTerrainBox")))
 			{
-				Other[0].Add(*It);
-			}
-			else if (It->ActorHasTag(TEXT("ArenaTerrainCapsule")))
-			{
-				Other[1].Add(*It);
+				Other.Add(*It);
 			}
 		}
 		constexpr int32 Buckets = 5;
 		const float Edges[Buckets + 1] = { 0.f, 5.f, 15.f, 25.f, 35.f, 46.f };
-		TArray<float> Res[2][Buckets];
+		TArray<float> Res[Buckets];
 		FRandomStream Rng(7);
 		for (int32 i = 0; i < 4000; ++i)
 		{
@@ -1715,32 +1573,24 @@ namespace ArenaRuntimeMapLocal
 			{
 				++B;
 			}
-			for (int32 S = 0; S < 2; ++S)
+			// start just above the surface so nothing else (overhangs) is in the way
+			const FVector From(P.X, P.Y, Surf.ImpactPoint.Z + 88.f + 120.f), To(P.X, P.Y, Surf.ImpactPoint.Z - 200.f);
+			FHitResult Hit;
+			FCollisionQueryParams Q(SCENE_QUERY_STAT(ArenaTerrainPawnTest));
+			Q.AddIgnoredActors(Other); // as UArenaCharacterMovement
+			if (World->SweepSingleByChannel(Hit, From, To, FQuat::Identity, ECC_Pawn, Capsule, Q) && Hit.GetActor() && Hit.GetActor()->ActorHasTag(TEXT("ArenaUE2Terrain")))
 			{
-				// start just above the surface so nothing else (overhangs) is in the way
-				const FVector From(P.X, P.Y, Surf.ImpactPoint.Z + 88.f + 120.f), To(P.X, P.Y, Surf.ImpactPoint.Z - 200.f);
-				FHitResult Hit;
-				FCollisionQueryParams Q(SCENE_QUERY_STAT(ArenaTerrainPawnTest));
-				Q.AddIgnoredActors(Other[S]); // as UArenaCharacterMovement: each shape uses its own copy
-				if (World->SweepSingleByChannel(Hit, From, To, FQuat::Identity, ECC_Pawn, Shapes[S], Q) && Hit.GetActor()
-					&& Hit.GetActor()->ActorHasTag(TEXT("ArenaUE2Terrain")))
-				{
-					Res[S][B].Add(float(Hit.Location.Z - 88.f - Surf.ImpactPoint.Z) / 2.f);
-				}
+				Res[B].Add(float(Hit.Location.Z - 88.f - Surf.ImpactPoint.Z) / 2.f);
 			}
 		}
-		for (int32 S = 0; S < 2; ++S)
+		FString Line;
+		for (int32 B = 0; B < Buckets; ++B)
 		{
-			FString Line;
-			for (int32 B = 0; B < Buckets; ++B)
-			{
-				TArray<float>& R = Res[S][B];
-				R.Sort();
-				Line += FString::Printf(TEXT(" | %.0f-%.0f deg: n %d median %.1f p90 %.1f"), Edges[B], Edges[B + 1], R.Num(),
-					R.Num() ? R[R.Num() / 2] : 0.f, R.Num() ? R[R.Num() * 9 / 10] : 0.f);
-			}
-			UE_LOG(LogOpenUT2k4, Log, TEXT("TerrainPawnTest: %s rests above the surface under its centre (UU)%s"), S ? TEXT("box") : TEXT("capsule"), *Line);
+			TArray<float>& R = Res[B];
+			R.Sort();
+			Line += FString::Printf(TEXT(" | %.0f-%.0f deg: n %d median %.1f p90 %.1f"), Edges[B], Edges[B + 1], R.Num(), R.Num() ? R[R.Num() / 2] : 0.f, R.Num() ? R[R.Num() * 9 / 10] : 0.f);
 		}
+		UE_LOG(LogOpenUT2k4, Log, TEXT("TerrainPawnTest: capsule rests above the surface under its centre (UU)%s"), *Line);
 	}
 
 	/**
@@ -2124,8 +1974,11 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 		TArray<FWorldPrim> CapsulePrims, BoxPrims;
 		for (const FWorldPrim& P : Prims)
 		{
-			CapsulePrims.Add(PawnTerrain(P, false));
-			BoxPrims.Add(PawnTerrain(P, true));
+			CapsulePrims.Add(PawnTerrain(P));
+			if (P.bInverted) // (the box stands on any other by the point under its middle: UArenaCharacterMovement::MeetsExactly)
+			{
+				BoxPrims.Add(PawnTerrain(P));
+			}
 		}
 		TerrainPawnMeshes = BuildWorldGeometry(MapName, TEXT("TerrainPawn"), CapsulePrims);
 		TerrainBoxMeshes = BuildWorldGeometry(MapName, TEXT("TerrainPawnBox"), BoxPrims);
@@ -2260,6 +2113,10 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 			// pawns collide with the lowered copies below (PawnTerrain); everything else with the true surface
 			Terrain->GetStaticMeshComponent()->SetCollisionResponseToChannel(ECC_Pawn, ECR_Ignore);
 			Terrain->GetStaticMeshComponent()->ComponentTags.Add(ARENA_SHOT_BLOCKER_TAG);
+			if (TerrainPrims[TerrainOf[i]].bInverted)
+			{
+				Terrain->GetStaticMeshComponent()->ComponentTags.Add(TEXT("ArenaCeiling"));
+			}
 			if (UArenaWorldZoneSubsystem* Zones = UArenaWorldZoneSubsystem::Get(World))
 			{
 				Zones->AddTerrain(*Terrain->GetStaticMeshComponent());
@@ -2308,7 +2165,7 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 		}
 	}
 	int32 Placed = 0, Skipped = 0;
-	TMap<FVector, UStaticMesh*> Cylinders;
+	TMap<FVector2D, UStaticMesh*> Cylinders;
 	for (const TSharedPtr<FJsonObject>& A : MeshActors)
 	{
 		FString MeshPath;
@@ -2355,32 +2212,31 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 			ArenaRuntimeMap::ApplyUE2MeshCollision(Actor->GetStaticMeshComponent(), ColComp, Model && Model->bBox, Model && Model->bLine, bExtent && !bRound, bLine && !bRound);
 			const int32 SurfaceType = int32(NumberField(ObjectField(A, TEXT("properties")), TEXT("SurfaceType"), 0.0));
 			const double Radius = NumberField(A, TEXT("collision_radius"), 0.0), HalfHeight = NumberField(A, TEXT("collision_height"), 0.0);
-			for (int32 Shape = 0; Shape < 2 && bRound && Radius > 0.0 && HalfHeight > 0.0; ++Shape)
+			if (bRound && Radius > 0.0 && HalfHeight > 0.0)
 			{
-				UStaticMesh*& Cylinder = Cylinders.FindOrAdd(FVector(Radius, HalfHeight, Shape));
+				UStaticMesh*& Cylinder = Cylinders.FindOrAdd(FVector2D(Radius, HalfHeight));
 				if (!Cylinder)
 				{
-					Cylinder = BuildCylinder(Radius, HalfHeight, Shape == 1);
+					Cylinder = BuildCylinder(Radius, HalfHeight);
 				}
 				if (AStaticMeshActor* Col = Cylinder ? SpawnMeshActor(World, Cylinder, FTransform(Loc), true) : nullptr)
 				{
 					MakeCollisionOnly(Col);
 					UStaticMeshComponent* Comp = Col->GetStaticMeshComponent();
-					ArenaRuntimeMap::ApplyUE2MeshCollision(Comp, nullptr, false, false, bExtent, bLine && Shape == 0);
+					ArenaRuntimeMap::ApplyUE2MeshCollision(Comp, nullptr, false, false, bExtent, bLine);
 					for (const ECollisionChannel C : { ECC_Vehicle, ECC_PhysicsBody, ECC_Destructible })
 					{
 						// (those are Karma's, and go by the mesh)
 						Comp->SetCollisionResponseToChannel(C, ECR_Ignore);
 					}
-					if (Shape == 1)
-					{
-						Comp->SetCollisionResponseToChannel(ECC_WorldStatic, ECR_Ignore);
-						Comp->SetCollisionResponseToChannel(ECC_WorldDynamic, ECR_Ignore);
-					}
-					// UArenaCharacterMovement: a pawn uses the copy for its shape
+					// UArenaCharacterMovement::MeetsExactly: the box that our pawn is on a server meets it by its measures instead
 					Col->Tags.Add(TEXT("ArenaCylinder"));
-					Col->Tags.Add(Shape == 0 ? TEXT("ArenaTerrainCapsule") : TEXT("ArenaTerrainBox"));
+					Col->Tags.Add(TEXT("ArenaTerrainCapsule"));
 					ArenaHits::SetSurface(*Col, SurfaceType);
+					if (UArenaWorldZoneSubsystem* const Zones = bExtent ? UArenaWorldZoneSubsystem::Get(World) : nullptr)
+					{
+						Zones->AddCylinder({ Loc, Radius, HalfHeight, Comp });
+					}
 				}
 			}
 			ArenaHits::SetSurface(*Actor, SurfaceType);

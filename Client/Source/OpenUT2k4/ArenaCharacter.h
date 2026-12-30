@@ -140,6 +140,10 @@ public:
 	 * the best remaining weapon is selected. Returns false if the weapon was not in the inventory.
 	 */
 	bool RemoveWeapon(AArenaWeapon* Weapon);
+	/** PlayerController.ServerThrowWeapon: it throws the weapon in its hand where it looks, and takes the best one that it has left. False: it can't. */
+	bool ThrowWeapon();
+	/** UnrealPlayer.ServerDropFlag: the flag or the ball that it carries falls behind it. */
+	void DropCarried();
 	void StartFire(uint8 Mode);
 	void StopFire(uint8 Mode);
 	/**

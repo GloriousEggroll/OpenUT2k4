@@ -528,7 +528,13 @@ Tuning properties: `DisplayName`, `AutoReturnTime`, `CarryOffset`, `CarryRotatio
 `Cast<UArenaRules_BR>(GetWorld()->GetAuthGameMode<AArenaGameMode>()->GetRules())`.
 
 The CTF flag (`AArenaFlag`) predates this class and keeps its own implementation. CTF scoring lives in
-`UArenaRules_CTF`.
+`UArenaRules_CTF`. A dropped flag follows `CTFFlag.Drop`: it starts behind who had it with half their speed and a push of
+its own, tumbles at UT2004's full gravity (`ArenaFalling.h`), lies on its side, and goes home after 25 s. A thrown weapon
+(`AArenaCharacter::ThrowWeapon`, `AArenaDroppedWeapon`) falls by the same rules.
+
+**Orders**: `AArenaBotController::SetOrders(EOrder, Giver)` is `Bot.SetOrders` (Defend, Hold, Attack, Follow, Freelance).
+Joined players give them with their voice menu. **Start node** in Onslaught: `UArenaRules_ONS::SetStartNode` (once or
+always), `GetStartNode`, and `Teleport` from a node of one's own to another.
 
 ---
 

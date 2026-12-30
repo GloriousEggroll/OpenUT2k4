@@ -138,6 +138,11 @@ private:
 		int32 Trusted = 0;
 		double ErrorSum = 0.0;
 		float MaxError = 0.f;
+		/** Controller.OldMessageTime, UnrealPlayer.LastTauntAnimTime. */
+		double LastVoice = -100.0;
+		double LastTaunt = -100.0;
+		/** The voice that they have chosen (PlayerReplicationInfo.VoiceTypeName). */
+		FString Voice;
 		int32 FireCommands = 0;
 		int32 Restarts = 0;
 	};
@@ -178,6 +183,14 @@ private:
 	/** A class or a sound as the clients know it; of a class that they don't have, the nearest of its super classes. */
 	FUE2ObjectRef FindShared(const FString& Path);
 	void HandleViewChange(FRemotePlayer& P, bool bNext);
+	/** TeamVoicePack.PlayerSpeech: a voice message of that player, and what bots of their team make of an order. */
+	void Speak(FRemotePlayer& P, FName Type, int32 Index, const FString& CallSign);
+	/** Controller.SendVoiceMessage: to one player, or (null) to all of the team or of the game. */
+	void SendVoice(const APlayerState& Sender, const APlayerState* Recipient, FName Type, int32 Index, bool bToAll);
+	/** Vehicle.ServerPlayHorn */
+	void PlayHorn(FRemotePlayer& P, int32 Horn);
+	/** The node that a call means: the map's own actor, or one with a channel. */
+	class AArenaONS_PowerNode* FindNode(const FUE2ObjectRef& Ref);
 	/** The stock fire sound of a weapon's fire mode (its WeaponFire class defaults), cached. */
 	bool GetFireSound(const FString& WeaponClass, int32 Mode, FUE2ObjectRef& OutSound, float& OutVolume, float& OutRadius);
 	void PlayFireSound(const FUE2SvActor& Pawn, const FString& WeaponClass, int32 Mode);
@@ -236,6 +249,8 @@ private:
 	/** Pawn actor -> its link beam / shield effect actor. */
 	TMap<int32, int32> BeamActors;
 	TMap<int32, int32> ShieldActors;
+	/** Vehicle actor -> when its horn was last heard (Vehicle.LastHornTime). */
+	TMap<int32, double> HornTimes;
 	/** Vehicle actor -> its gun actors; driver character -> its vehicle actor (this refresh). */
 	TMap<int32, TArray<int32>> VehicleGuns;
 	TMap<const AActor*, int32> DriverVehicles;

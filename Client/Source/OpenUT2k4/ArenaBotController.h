@@ -59,6 +59,11 @@ public:
 	/** Roughly one bot in three is a defender (stable per bot); modes may change it. */
 	bool IsDefender() const { return bDefender; }
 	void SetDefender(bool bInDefender) { bDefender = bInDefender; }
+	/** What a player of its team has told it to do (Bot.OrderNames). It keeps to that. */
+	enum class EOrder : uint8 { None, Defend, Hold, Attack, Follow, Freelance };
+	/** Bot.SetOrders */
+	void SetOrders(EOrder Order, AController* Giver);
+	bool HasOrders() const { return Orders != EOrder::None; }
 	/** Current target (may be null / not visible right now). */
 	AArenaCharacter* GetEnemy() const { return Enemy; }
 	bool IsEnemyVisible() const { return bEnemyVisible; }
@@ -255,6 +260,10 @@ protected:
 	bool bAimHead = false;
 	int32 StuckCount = 0;
 	bool bDefender = false;
+	EOrder Orders = EOrder::None;
+	TWeakObjectPtr<AController> OrderGiver;
+	/** EOrder::Hold: where its giver was. */
+	FVector HoldPlace = FVector::ZeroVector;
 	bool bRngSeeded = false;
 	TWeakObjectPtr<AActor> IgnoredGoalActor;
 	float IgnoreGoalUntil = 0.f;

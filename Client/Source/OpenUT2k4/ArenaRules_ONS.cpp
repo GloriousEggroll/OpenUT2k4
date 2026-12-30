@@ -8,6 +8,7 @@
 #include "ArenaPlayerState.h"
 #include "ArenaPlayerController.h"
 #include "ArenaSPData.h"
+#include "Components/CapsuleComponent.h"
 #include "ArenaCharacter.h"
 #include "ArenaBotController.h"
 #include "ArenaLevelBuilder.h"
@@ -1052,6 +1053,7 @@ void UArenaRules_ONS::OnRoundEnd(int32 Round, int32 WinningTeam)
 void UArenaRules_ONS::OnRoundReset(int32 Round)
 {
 	ResetNetwork();
+	StartChoices.Reset();
 }
 
 void UArenaRules_ONS::ResetNetwork()
@@ -1716,6 +1718,88 @@ void UArenaRules_ONS::TickDebugView()
 // Spawning / use
 // =============================================================================================
 
+namespace ArenaRulesONSStarts
+{
+	/** ONSOnslaughtGame.ValidSpawnPoint */
+	bool CanBegin(const AArenaONS_PowerNode* Node, int32 Team)
+	{
+		return Node && Node->IsOwnedBy(Team) && Node->SpawnSpots.Num() > 0 && (!Node->IsUnderAttack() || Node->IsCore());
+	}
+}
+
+void UArenaRules_ONS::SetStartNode(AController* Player, AArenaONS_PowerNode* Node, bool bTemporary)
+{
+	if (Player && (!Node || ArenaRulesONSStarts::CanBegin(Node, GetTeamOf(Player))))
+	{
+		FStartChoice& Its = StartChoices.FindOrAdd(Player);
+		(bTemporary ? Its.Once : Its.Always) = Node;
+	}
+}
+
+AArenaONS_PowerNode* UArenaRules_ONS::GetStartNode(const AController* Player) const
+{
+	const FStartChoice* const Its = StartChoices.Find(Player);
+	return Its ? Its->Always.Get() : nullptr;
+}
+
+bool UArenaRules_ONS::Teleport(AController* Player, AArenaONS_PowerNode* To)
+{
+	AArenaCharacter* const Its = Player ? Cast<AArenaCharacter>(Player->GetPawn()) : nullptr;
+	const int32 Team = GetTeamOf(Player);
+	if (!Its || Its->IsDead() || !ArenaRulesONSStarts::CanBegin(To, Team))
+	{
+		return false;
+	}
+	// ONSPlayerReplicationInfo.GetCurrentNode: on the node, or within its ONSPCTeleportTrigger
+	constexpr double TriggerRadius = 230.0 * ArenaUE2World::Scale, TriggerHalfHeight = 200.0 * ArenaUE2World::Scale;
+	const UPrimitiveComponent* const Ground = Its->GetMovementBase();
+	const bool bAtNode = Nodes.ContainsByPredicate([&](const AArenaONS_PowerNode* Node)
+	{
+		if (!Node || !Node->IsOwnedBy(Team))
+		{
+			return false;
+		}
+		const FVector Off = Its->GetActorLocation() - (Node->HasMapPlace() ? Node->GetMapPlace() : Node->GetActorLocation());
+		return (Ground && Ground->GetOwner() == Node) || (Off.Size2D() < TriggerRadius + Its->GetCapsuleComponent()->GetScaledCapsuleRadius()
+			&& FMath::Abs(Off.Z) < TriggerHalfHeight + Its->GetCapsuleComponent()->GetScaledCapsuleHalfHeight());
+	});
+	if (!bAtNode)
+	{
+		UE_LOG(LogOpenUT2k4, Verbose, TEXT("ONS: %s is at no node of theirs to go to %s from (%s)"), *Its->GetName(), *To->UE2SourceName, *Its->GetActorLocation().ToCompactString());
+		return false;
+	}
+	FStartChoice& Choice = StartChoices.FindOrAdd(Player);
+	const TWeakObjectPtr<AArenaONS_PowerNode> Before = Choice.Always;
+	Choice.Always = To;
+	const FVector From = Its->GetActorLocation();
+	bool bGone = false;
+	for (int32 Try = 0; Try < 2 && !bGone; ++Try)
+	{
+		if (const AActor* const Start = ChoosePlayerStart(Player, {}))
+		{
+			const FRotator Look(0.0, Start->GetActorRotation().Yaw, 0.0);
+			// (like SetLocation of UT2004 it finds the room there is: the ground may slope)
+			for (double Up = 0.0; Up <= 40.0 && !bGone; Up += 8.0)
+			{
+				bGone = Its->TeleportTo(Start->GetActorLocation() + FVector(0.0, 0.0, Up * ArenaUE2World::Scale), Look);
+			}
+			if (bGone)
+			{
+				Player->SetControlRotation(Look);
+			}
+		}
+	}
+	StartChoices.FindOrAdd(Player).Always = Before;
+	UE_LOG(LogOpenUT2k4, Verbose, TEXT("ONS: %s %s %s"), *Its->GetName(), bGone ? TEXT("went to") : TEXT("finds no room at"), *To->UE2SourceName);
+	if (bGone)
+	{
+		Its->ShowDeparture(From);
+		Its->SetOverlay(ArenaSP::GetStockValue(TEXT("Onslaught.ONSPlayerReplicationInfo"), TEXT("TransMaterials"), Team), 1.f, false);
+		Its->ShowArrival(false);
+	}
+	return bGone;
+}
+
 AActor* UArenaRules_ONS::ChoosePlayerStart(AController* Player, const TArray<APlayerStart*>& Candidates)
 {
 	const int32 Team = GetTeamOf(Player);
@@ -1746,6 +1830,12 @@ AActor* UArenaRules_ONS::ChoosePlayerStart(AController* Player, const TArray<APl
 	Owned.Sort([&](const AArenaONS_PowerNode& A, const AArenaONS_PowerNode& B) { return FrontKey(&A) < FrontKey(&B); });
 
 	AArenaONS_PowerNode* Chosen = Owned[0]; // humans: owned node nearest the front
+	if (FStartChoice* const Its = StartChoices.Find(Player))
+	{
+		AArenaONS_PowerNode* const Once = Its->Once.Get();
+		Its->Once = nullptr;
+		Chosen = ArenaRulesONSStarts::CanBegin(Once, Team) ? Once : ArenaRulesONSStarts::CanBegin(Its->Always.Get(), Team) ? Its->Always.Get() : Chosen;
+	}
 	if (AArenaBotController* Bot = Cast<AArenaBotController>(Player))
 	{
 		const float R = Bot->GetRandomStream().FRand();

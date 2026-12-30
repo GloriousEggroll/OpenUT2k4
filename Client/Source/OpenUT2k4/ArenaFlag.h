@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
+#include "ArenaFalling.h"
 #include "ArenaFlag.generated.h"
 
 class USphereComponent;
@@ -23,7 +24,7 @@ enum class EArenaFlagState : uint8
 /**
  * CTF flag. Placed by AArenaLevelBuilder at its team's base (base visual is part of the flag actor).
  * Enemy touch = take; own team touch while dropped = return; carrier touching own flag at home = capture.
- * Dropped flags return automatically after 20 s. Reports to AArenaGameMode::Flag* hooks.
+ * A flag that is dropped flies a little and falls (CTFFlag.Drop, ArenaFalling.h), and returns by itself after 25 s. Reports to AArenaGameMode::Flag* hooks.
  */
 UCLASS()
 class OPENUT2K4_API AArenaFlag : public AActor
@@ -54,6 +55,9 @@ public:
 	/** Where the flag currently is in the world (holder location if carried). */
 	FVector GetFlagLocation() const;
 	bool IsHome() const { return State == EArenaFlagState::Home; }
+	/** State Dropped: how it is turned, and how fast it flies (cm/s). */
+	const FRotator& GetDropTurn() const { return DropTurn; }
+	FVector GetDropVelocity() const { return Falling ? Falling->Velocity : FVector::ZeroVector; }
 
 	/** Called by AArenaCharacter when its holder dies or is destroyed. */
 	void Drop(AController* By, const AController* Killer = nullptr);
@@ -83,6 +87,14 @@ protected:
 	UPROPERTY() TObjectPtr<USceneComponent> BaseModel;
 	FVector HomeLocation = FVector::ZeroVector;
 	float DroppedTime = 0.f;
+	/** On its way from who has dropped it to the floor. */
+	TOptional<FArenaFalling> Falling;
+	/** How a flag that is dropped lies there or flies. */
+	FRotator DropTurn = FRotator::ZeroRotator;
+	void TickFall(float DeltaSeconds);
+	void ShowFall();
+	/** The cylinders of that player and of a flag that isn't at home touch. */
+	bool Touches(const AArenaCharacter& Character) const;
 
 	/** Put the flag back at its base without notifying the game mode (used after a capture). */
 	void SendHome();

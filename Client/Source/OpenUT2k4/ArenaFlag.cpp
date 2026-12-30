@@ -16,6 +16,8 @@
 #include "ArenaTypes.h"
 #include "ArenaUE2Looks.h"
 #include "ArenaUE2World.h"
+#include "ArenaWorldZones.h"
+#include "Components/CapsuleComponent.h"
 #include "Components/SceneComponent.h"
 #include "Components/SphereComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -23,11 +25,15 @@
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "GameFramework/Controller.h"
+#include "GameFramework/WorldSettings.h"
 #include "Materials/MaterialInstanceDynamic.h"
 
 namespace
 {
-	constexpr float FlagAutoReturnTime = 20.f;
+	/** GameObject.MaxDropTime */
+	constexpr float FlagAutoReturnTime = 25.f;
+	/** CTFFlag, state Dropped: half its CollisionRadius (UE2 units). */
+	constexpr double DroppedFlagRadius = 24.0;
 	/** Flag model placement relative to the holder's BodyRoot (which sits at the feet). */
 	const FVector FlagCarryOffset(-32.f, 0.f, 70.f);
 	const FRotator FlagCarryRotation(0.f, 90.f, 8.f);
@@ -369,7 +375,7 @@ void AArenaFlag::PlaceMapModel()
 		else if (State == EArenaFlagState::Dropped)
 		{
 			// CTFFlag.Landed: it lies on its side
-			FlagSkel->SetWorldTransform(Place(GetLightLocation(), FRotator(90.0, FlagModel->GetComponentRotation().Yaw, 0.0)));
+			FlagSkel->SetWorldTransform(Place(GetLightLocation(), DropTurn));
 		}
 		else
 		{
@@ -511,6 +517,7 @@ void AArenaFlag::SendHome()
 		Holder = nullptr;
 	}
 	State = EArenaFlagState::Home;
+	Falling.Reset();
 	PlaceFlagModel(HomeLocation, GetActorRotation().Yaw);
 }
 
@@ -528,23 +535,51 @@ void AArenaFlag::Drop(AController* By, const AController* Killer)
 	AController* HolderController = IsValid(Holder) ? Holder->GetController() : nullptr;
 	const FVector From = IsValid(Holder) ? Holder->GetActorLocation() : FlagModel->GetComponentLocation();
 	const float Yaw = IsValid(Holder) ? Holder->GetActorRotation().Yaw : 0.f;
+	const FVector Moving = IsValid(Holder) ? Holder->GetVelocity() : FVector::ZeroVector;
 
 	if (IsValid(Holder) && Holder->CarriedFlag == this)
 	{
 		Holder->CarriedFlag = nullptr;
 	}
-	AActor* OldHolder = Holder;
+	const AArenaCharacter* const OldHolder = Holder;
 	Holder = nullptr;
 
-	// Find the floor below the drop point (level geometry only).
-	FHitResult Hit;
+	// CTFFlag.Drop: with half its speed and a push anywhere, turning
+	constexpr double Scale = ArenaUE2World::Scale;
+	const auto Degrees = [](double Units) { return Units * 360.0 / 65536.0; };
+	const UArenaWorldZoneSubsystem* const Zones = UArenaWorldZoneSubsystem::Get(this);
+	const AArenaPhysicsVolume* const Volume = Zones && Zones->HasVolumes() ? Zones->GetPhysicsVolumeAt(From) : nullptr;
+	FArenaFalling Fall;
+	Fall.Velocity = (0.2 + FMath::FRand()) * (Moving * 0.5 + FMath::VRand() * (400.0 * Scale * FMath::FRand())) * (Volume && Volume->bWaterVolume ? 0.5 : 1.0);
+	const double YawRate = FMath::FRandRange(-100000.0, 100000.0), PitchRate = 100000.0 - 0.5 * FMath::Abs(YawRate);
+	Fall.Spin = FRotator(Degrees(FMath::FRandRange(-PitchRate, PitchRate)), Degrees(YawRate), Degrees(30000.0));
+	Fall.Turn = FRotator(0.0, Yaw + 180.0, 0.0);
+	Fall.Radius = DroppedFlagRadius * Scale;
+	Fall.HalfHeight = MapFlagHeight * Scale;
+
+	// (its CheckFit: behind who had it, or where they are)
+	const double Radius = OldHolder ? OldHolder->GetCapsuleComponent()->GetScaledCapsuleRadius() : 0.0;
+	const double HalfHeight = OldHolder ? OldHolder->GetCapsuleComponent()->GetScaledCapsuleHalfHeight() : 0.0;
 	FCollisionQueryParams Query(SCENE_QUERY_STAT(ArenaFlagDrop), false, this);
-	if (OldHolder)
+	Query.AddIgnoredActor(OldHolder);
+	const auto Sees = [&](const FVector& Place)
 	{
-		Query.AddIgnoredActor(OldHolder);
+		return !GetWorld()->LineTraceTestByObjectType(From, Place, FCollisionObjectQueryParams(ECC_WorldStatic), Query);
+	};
+	Fall.Place = From - FRotator(0.0, Yaw, 0.0).Vector() * (2.0 * Radius) + FVector(0.0, 0.0, 0.5 * HalfHeight);
+	bool bFits = Fall.Fits(*GetWorld(), Fall.Place);
+	if (!bFits)
+	{
+		Fall.Place = From;
+		bFits = Fall.Fits(*GetWorld(), From);
+		if (!bFits && Radius > 0.0)
+		{
+			Fall.Radius = 0.8 * Radius;
+			Fall.HalfHeight = FMath::Min(Fall.HalfHeight, 0.8 * HalfHeight);
+			bFits = Fall.Fits(*GetWorld(), From);
+		}
 	}
-	const FCollisionObjectQueryParams Objects(ECC_WorldStatic);
-	const bool bFloor = GetWorld()->LineTraceSingleByObjectType(Hit, From, From - FVector(0.f, 0.f, 20000.f), Objects, Query);
+	bFits = bFits && Sees(Fall.Place);
 
 	AArenaGameMode* GM = GetArenaGameMode();
 	State = EArenaFlagState::Dropped;
@@ -554,9 +589,9 @@ void AArenaFlag::Drop(AController* By, const AController* Killer)
 		GM->FlagDropped(this, By ? By : HolderController, Killer);
 	}
 
-	if (!bFloor)
+	if (!bFits)
 	{
-		// Fell into a bottomless area: return immediately (counts as an automatic return).
+		// there is no room for it, or a wall in between: it returns at once
 		SendHome();
 		if (GM)
 		{
@@ -564,7 +599,51 @@ void AArenaFlag::Drop(AController* By, const AController* Killer)
 		}
 		return;
 	}
-	PlaceFlagModel(Hit.ImpactPoint, Yaw);
+	Falling = Fall;
+	DropTurn = Fall.Turn;
+	PlaceFlagModel(Fall.Place - FVector(0.0, 0.0, MapFlagHeight * Scale), Fall.Turn.Yaw);
+}
+
+void AArenaFlag::ShowFall()
+{
+	FlagModel->SetWorldLocationAndRotation(Falling->Place - FVector(0.0, 0.0, MapFlagHeight * ArenaUE2World::Scale), FRotator(0.0, Falling->Turn.Yaw, 0.0));
+	if (MapBase && FlagSkel)
+	{
+		FlagSkel->SetWorldTransform(AArenaMapPart::MeshPlace(Falling->Place, DropTurn, FVector::ZeroVector, FVector(MapFlagScale), MapFlagPivot));
+	}
+}
+
+void AArenaFlag::TickFall(float DeltaSeconds)
+{
+	const TOptional<FArenaFalling::FFloor> Floor = Falling->Fall(*GetWorld(), DeltaSeconds);
+	const FVector Place = Falling->Place;
+	// (CTFFlag.Landed: it lies on its side)
+	DropTurn = Floor ? FRotator(90.0, Falling->Turn.Yaw, 0.0) : Falling->Turn;
+	ShowFall();
+	if (Floor)
+	{
+		Falling.Reset();
+		if (UPrimitiveComponent* const On = Floor->On.Get(); On && On->Mobility == EComponentMobility::Movable)
+		{
+			FlagModel->AttachToComponent(On, FAttachmentTransformRules::KeepWorldTransform); // (a lift takes it along)
+		}
+	}
+	// (CheckPain, FellOutOfWorld)
+	const UArenaWorldZoneSubsystem* const Zones = UArenaWorldZoneSubsystem::Get(this);
+	const AArenaPhysicsVolume* const Volume = Zones && Zones->HasVolumes() ? Zones->GetPhysicsVolumeAt(Place) : nullptr;
+	const AWorldSettings* const Settings = GetWorld()->GetWorldSettings();
+	const double KillZ = Zones && Zones->HasBspTree() ? Zones->GetKillZAt(Place) : Settings ? Settings->KillZ : -100000.0;
+	if ((Volume && Volume->bPainCausing) || Place.Z < KillZ)
+	{
+		ReturnHome(nullptr);
+	}
+}
+
+bool AArenaFlag::Touches(const AArenaCharacter& Character) const
+{
+	const FVector Off = (GetFlagLocation() + FVector(0.0, 0.0, MapFlagHeight * ArenaUE2World::Scale) - Character.GetActorLocation()).GetAbs();
+	const UCapsuleComponent& Its = *Character.GetCapsuleComponent();
+	return Off.Size2D() < DroppedFlagRadius * ArenaUE2World::Scale + Its.GetScaledCapsuleRadius() && Off.Z < MapFlagHeight * ArenaUE2World::Scale + Its.GetScaledCapsuleHalfHeight();
 }
 
 void AArenaFlag::ReturnHome(AController* By)
@@ -591,7 +670,7 @@ void AArenaFlag::TryTouch(AArenaCharacter* Character)
 	{
 		return;
 	}
-	if (State == EArenaFlagState::Carried)
+	if (State == EArenaFlagState::Carried || (State == EArenaFlagState::Dropped && !Touches(*Character)))
 	{
 		return;
 	}
@@ -635,6 +714,7 @@ void AArenaFlag::TryTouch(AArenaCharacter* Character)
 	Holder = Character;
 	Character->CarriedFlag = this;
 	State = EArenaFlagState::Carried;
+	Falling.Reset();
 	bCheckOverlaps = false;
 	Trigger->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 
@@ -680,6 +760,7 @@ void AArenaFlag::SetNetState(EArenaFlagState NewState, AArenaCharacter* NewHolde
 	{
 		State = EArenaFlagState::Dropped;
 		DroppedTime = GetWorld()->GetTimeSeconds();
+		DropTurn = FRotator(90.0, FlagModel->GetComponentRotation().Yaw, 0.0);
 		PlaceFlagModel(Location - FVector(0.0, 0.0, MapFlagHeight * ArenaUE2World::Scale), FlagModel->GetComponentRotation().Yaw);
 	}
 	else
@@ -722,6 +803,11 @@ void AArenaFlag::Tick(float DeltaSeconds)
 		{
 			ReturnHome(nullptr);
 		}
+		else if (Falling)
+		{
+			TickFall(DeltaSeconds);
+		}
+		bCheckOverlaps |= State == EArenaFlagState::Dropped;
 	}
 
 	if (bCheckOverlaps && State != EArenaFlagState::Carried)

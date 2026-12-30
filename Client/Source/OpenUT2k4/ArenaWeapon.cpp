@@ -2,6 +2,7 @@
 #include "ArenaSounds.h"
 #include "ArenaWeaponAnimInstance.h"
 #include "ArenaWeaponEffects.h"
+#include "ArenaSPData.h"
 #include "ArenaWeaponHand.h"
 #include "ArenaWeaponPrefs.h"
 #include "ArenaWeapons.h"
@@ -378,6 +379,19 @@ float AArenaWeapon::GetProjectileSpeed(uint8 Mode) const
 		return 0.f;
 	}
 	return FireModes[Mode].Projectile.Speed;
+}
+
+bool AArenaWeapon::CanBeThrown() const
+{
+	for (uint8 Mode = 0; Mode < 2; ++Mode)
+	{
+		if ((IsChargeMode(Mode) && IsFiring(Mode)) || !IsReadyToFire(Mode))
+		{
+			return false;
+		}
+	}
+	const FString Can = ArenaSP::GetStockValue(ArenaWeaponHand::UE2WeaponClass(GetClass()), TEXT("bCanThrow"));
+	return HasAmmo() && Can.ToBool();
 }
 
 bool AArenaWeapon::IsChargeMode(uint8 Mode) const

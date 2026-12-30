@@ -168,7 +168,8 @@ Wherever something is seen through something else, the order decides. UT2004 doe
    middle of the box around their particles first, and the parts of an `Emitter` in the order of its list, sprites and
    meshes alike. Of two at the very same place the one made later comes later. A solid mesh particle covers the sprites
    drawn before it, even those in front of it. What hangs on a bone, such as the flash on a gun, is drawn together with
-   the actor that carries it, in step 2.
+   the actor that carries it, in step 2. If that actor isn't seen, neither is what hangs on it: a mod's rocket launcher puts a
+   second flash on the gun that others see, and its owner doesn't see that gun.
 
 Most see-through surfaces write their depth: textures with alpha and FinalBlends, but not Shaders that blend. They
 hide what is drawn later and lies behind them. Of a static mesh the solid sections come first; a skeletal mesh shows

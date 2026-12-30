@@ -123,6 +123,8 @@ void AUE2BoxPawn::ApplyNetCollision()
 	}
 	const bool bWalking = CM->IsMovingOnGround();
 	const float Extra = bWalking ? WalkExtraHeight : 0.f;
+	// (a server's pawn walks 5.85 units above a floor, but 2.0 to 2.15 above a terrain)
+	CastChecked<UArenaCharacterMovement>(CM)->NearerToTerrain = bWalking ? 3.78 * S : 0.0;
 	const float Old = Cap->GetUnscaledCapsuleHalfHeight();
 	const float Base = bIsCrouched ? 29.f : 44.f;
 	const float New = (Base + Extra) * S;

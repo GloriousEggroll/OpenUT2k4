@@ -109,6 +109,12 @@ protected:
 	virtual void Tick(float DeltaSeconds) override;
 	UFUNCTION() void OnOverlap(UPrimitiveComponent* OverlappedComp, AActor* OtherActor, UPrimitiveComponent* OtherComp, int32 OtherBodyIndex, bool bFromSweep, const FHitResult& SweepResult);
 
+	/** Whether that one may take it where it is now (Pickup.ValidTouch). */
+	virtual bool CanBeTouchedBy(const AArenaCharacter& Character) const { return true; }
+	/** A weapon goes to that character, or to the one it has already. False: it can't use it. */
+	virtual bool GiveWeaponTo(AArenaCharacter& Character, bool bWeaponStay);
+	/** Pickup.StartSleeping: what was dropped doesn't come again. */
+	virtual bool IsGoneOnceTaken() const { return false; }
 	/** Apply to character. Returns true if consumed. */
 	bool GiveTo(AArenaCharacter* Character);
 	void SetAvailable(bool bNewAvailable);

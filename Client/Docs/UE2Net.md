@@ -1713,7 +1713,7 @@ that showed, and what our pawn now does to match:
 | Falling while pressing into a wall (jumps, dodges and falls along walls): the server's pawn gets no air control at all. Its horizontal velocity stays exactly as it was (0 into the wall, unchanged along it, also above the maximum speed during a dodge), so it never drifts closer than where it took off. physFalling's `TestWalk` check (the next step's horizontal move with air control) cuts air control when it would hit something: to 0.05 on a walkable slope, to 0 on a wall | `UArenaCharacterMovement::GetAirControl`: 0 when the test move (with the pawn's own collision shape, the box in net play) hits a wall. Ours drifted up to 2 UU into the wall's 2 UU gap during every jump and slid along it with air control: one correction after another while jumping along walls |
 | Air control at the maximum speed: the server's horizontal speed is bound only while it is already above the maximum (`BoundSpeed`); from at or below it, one step may go past it (440 → 444.7 UU/s at 7 ms steps, 448.4 at 11 ms) | `CalcVelocity` (falling) binds to the current speed only when that is above the maximum |
 | Floors under the box: UE2 finds the floor with the pawn's box (physWalking's drop to the floor, physFalling's landing), so a contact anywhere under the bottom face counts, also at a corner (up to √2 R from the centre). The engine's capsule rules (a contact within the radius; its flat-base floor check is an octagon inside the capsule) rejected those: our pawn hung in the falling state at the floor after landing on a corner contact (often next to a wall, 3.9 UU below the server's walking pawn, until the next correction or jump), and walked off ledges the server's pawn still stood on (on DM-Rankin the server's pawn walked 32 UU higher along a ledge for 40 s while ours dropped back after every correction: 964 corrections) | for a box pawn `UArenaCharacterMovement::FloorSweepTest` sweeps the box (a walkable contact is the floor; where the box only catches a step's edge with a contact normal that is not walkable, the engine's own floor sweep decides, or the pawn slid down stairs it pressed against) and `IsWithinEdgeTolerance` accepts the whole bottom face (less the engine's 0.15 cm margin) |
-| Terrain: a UT2004 server puts a pawn on terrain at the height under its centre plus 2.5 UU everywhere, also on rough banks and in pits (DM-ShudderCreek: 44-48 UU above the centre's terrain while ours stood 52-84 UU above with the slope-based lowering) | the box's terrain copy (`TerrainPawnBox`) is the terrain eroded by the box: each vertex at the lowest point of the surface within ±25 UU (exact on the triangulated surface: box corners, its crossings of grid lines and quad diagonals, grid vertices), built on a grid three to four times finer than the heightmap so a box always covers a vertex no higher than its centre. DM-ShudderCreek, 3369 server, route over the map: corrections away from one pit where the server's pawn was falling 692 → 70 in 90 s (the pit itself: the server's pawn slides, ours walks) |
+| Terrain does not meet a pawn's box at all, only the point under the middle of its foot | "Terrain" below |
 | `PHYS_None` in an adjustment (Assault's `RoundEnded`, the end of a match): the server's pawn stands still | our pawn stops too (`DisableMovement`); before, it kept falling or walking and drew a correction every move until the next round |
 
 ### How things fall
@@ -1783,6 +1783,33 @@ refuses goes by the rule above: up, on, along what it meets, and down, also alon
 barrier would, or caught beside something upright, it was no step. Before, ours hopped a whole step up into the air wherever it met no level floor on the way
 down.
 
+### Terrain
+
+Measured on the stock server with 31,000 traces down and 8,000 sideways on DOM-SepukkuGorge, CTF-Grassyknoll and DM-DesertIsle, and with a pawn that walks:
+
+- A box that is traced against a terrain meets it where a line does that starts 44 UU under the box's middle: one point, whichever way it goes, with the
+  same normal. 99 of 100 agree within 0.001 UU downwards and 0.004 UU sideways.
+- A pawn walks 2.00 to 2.15 UU above that point, on every slope up to 45 degrees (5.85 UU above every other floor).
+- Where it has walked onto a part that is too steep, it doesn't fall. In the same step it goes down along that part, 2.1 UU over it, to 0.36 UU above the
+  floor beside it. With the next step it is at its usual height again. So along the foot of a steep bank it goes to and fro by 2 to 3 UU.
+
+In the code: `UArenaCharacterMovement::MeetsExactly` and `MoveExactly`, `MoveAlongFloor` for the steep part, for our pawn on a server and for the pawns of
+those who join our games. An inverted terrain (a ceiling) still meets the box. Bots and players of our own games are capsules and use a lowered copy
+(`PawnTerrain`).
+
+**Flat walls**: a box that slides along a flat wall can catch on the edge between two of the wall's triangles in our engine, and stood still for one step.
+`UArenaCharacterMovement::IsSeam` looks at the wall ahead of that place and behind it. If both are one plane, the move goes along it and nothing sticks out of
+it there, the move goes on.
+
+Corrections by the server with the same places and keys, before and now:
+
+| Map | Before | Now |
+|---|---|---|
+| DOM-SepukkuGorge, six places | 254 | 17 and 25 in two runs (2.5 UU) |
+| CTF-Grassyknoll, three places | 42 | 4 and 5 (0.9 UU) |
+| CTF-Face3, around the pillars | 27 | 2 (1.1 UU) |
+| DM-Rankin, along the long wall | a stop at the seam at x 1460 | none there |
+
 ### Placed meshes with a cylinder
 
 Some placed meshes have `bUseCylinderCollision`: 146 in 8 of the 155 stock maps, among them the pillars of CTF-Face3 and the trunks of DOM-SepukkuGorge.
@@ -1790,8 +1817,8 @@ Measured with `TraceThisActor`: neither players nor shots meet such a mesh or it
 `CollisionHeight` (half of its height) around its place. A player's own cylinder goes around it, `CollisionRadius` + 25 from its middle at every angle.
 Blocking volumes with the same flag still block with their brush.
 
-In the code: `BuildCylinder` in `ArenaRuntimeMap.cpp`, one for shots and for bodies that are capsules, and one for the box that our pawn is on a server, thinner
-where that has its corners. `UArenaCharacterMovement::UpdateTerrainCollision` chooses. Vehicles still go by the mesh (not measured).
+In the code: `BuildCylinder` in `ArenaRuntimeMap.cpp` for shots and for bodies that are capsules. What our box pawn meets is worked out, not swept:
+`UArenaCharacterMovement::MeetsExactly`. Vehicles still go by the mesh (not measured).
 
 Corrections by the server with the same places and keys, without and with both rules (and their average):
 
@@ -1808,14 +1835,12 @@ Corrections by the server with the same places and keys, without and with both r
   loses it at once.
 - The boards that lean on DM-Rankin's walls (`testsheet1`): the server's pawn climbs their side and slips off, ours mostly slides past. One correction each time.
   Under the planks there the server's pawn is pushed down by 4.6 UU, ours stays on its floor.
-- Seams: sliding along a flat wall, our box now and then catches on the edge between two of its triangles and stands still for one step (5 UU, once or twice on
-  the 2800 UU of DM-Rankin's long wall).
 - The curved, leaning walls of ONS-Torlan's platforms: about 2.5 UU at every second or third update.
 
 Remaining differences are mostly geometry. Static meshes with a UE2 collision model collide with that model since map
 schema 7 (the pillar `PF_Ancient_Pillar2` on DM-1on1-Spirit: a correction every move while pushing into it before,
 one now). Some still differ: AS-BP2-Outback's `painting1` (the server's pawn stops 5 - 8 UU before ours).
-Terrain heights differ by up to 20 UU (DM-DesertIsle, DM-CBP2-KillbillyBarn). Test runs log each correction's
+Test runs log each correction's
 blocker (`wall probe`) and a `details` line: our and the server's velocity, the move's length, walking or falling,
 and our floor component.
 
@@ -2520,6 +2545,8 @@ A client that joins becomes `AUE2RemoteController` (an `AController` with a play
 (unique like `GameInfo.ChangeName`), its `?Character=`, a team (`?Team=` or the smaller team), and spawns through the
 game mode's `RestartPlayer`, so scoring, kills, respawns, team games and bots treat it like any player. It leaves
 with `Logout` when the connection closes.
+Unreal Engine marks the player state of every controller that isn't an `APlayerController` as a bot's, so `SpawnRemotePlayer` takes that back. Joined
+players otherwise get no announcements, voice messages or kill messages of their own.
 
 Moves (`PlayerController.ServerMove`, `DualServerMove`, `ShortServerMove`, read in the formats of
 `Net/UE2NetPlay.cpp` and the stock script):
@@ -2572,6 +2599,11 @@ Other calls:
 | `Vehicle.ServerChangeDriverPosition(n)` (number keys while driving) | seat change: 1 the driver's seat, 2 the gunner seat (`LeaveSeat` + `EnterSeat`, when the seat is free) |
 | `Vehicle.VehicleFire(alt)` / `VehicleCeaseFire(alt)` | the vehicle's (or gunner seat's) guns |
 | `ServerUse` in a vehicle | gets out |
+| `xPawn.ServerThrowWeapon` | throws the weapon in hand (`Weapon.CanThrow`): it flies, lies down on the floor and can be picked up, by the one who threw it once it has left them |
+| `PlayerController.ServerDropFlag` | the flag flies off, tumbles, lies on its side and goes home after 25 s |
+| `Vehicle.ServerPlayHorn(n)` | the vehicle's horn, for everybody |
+| `PlayerController.ServerSpeech(type, index, callsign)` | voice messages, taunts and orders. Bots take orders and answer |
+| `ONSPlayerReplicationInfo.SetStartCore`, `TeleportTo` | the node to start at in Onslaught's map window, and the teleport from node to node |
 
 ### Match end and map rotation
 
@@ -2729,10 +2761,8 @@ Gaps:
   physics, not the net code).
 - Sounds: ambient map sounds are the clients' own (as in UE2); projectile explosions are simulated by the clients
   (as in UE2).
-- What a joined client asks for in vain: throwing its weapon (`ServerThrowWeapon`), dropping the flag (`ServerDropFlag`), a vehicle's horn
-  (`ServerPlayHorn`), voice messages (`ServerSpeech`), another start node in Onslaught's map window, `BecomeSpectator` and `BecomeActivePlayer`.
-- A dropped flag falls at half the gravity and bounces in our own games; UT2004's falls at the full one and lies where it lands. The ball flies by numbers of
-  our own.
+- What a joined client asks for in vain: `BecomeSpectator`, `BecomeActivePlayer`, `ServerTaunt`. A horn of kind 0 is heard, but doesn't call bots to the vehicle.
+- The ball of Bombing Run flies by numbers of our own.
 - The dedicated server's `say` uses `ArenaHost::UE2ServerSay`.
 - The master server query-back was not seen (likely NAT, see above).
 

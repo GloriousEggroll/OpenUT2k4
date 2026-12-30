@@ -50,6 +50,15 @@ public:
 
 	// ---- spawning / combat ----
 	virtual AActor* ChoosePlayerStart(AController* Player, const TArray<APlayerStart*>& Candidates) override;
+	/**
+	 * ONSPlayerReplicationInfo.SetStartCore: the player wants to begin at that node, once or (bTemporary false) whenever it can be. Null: the game chooses.
+	 * Nothing happens if nobody of their team can begin there now.
+	 */
+	void SetStartNode(AController* Player, AArenaONS_PowerNode* Node, bool bTemporary);
+	/** Where they always want to begin; null: anywhere. */
+	AArenaONS_PowerNode* GetStartNode(const AController* Player) const;
+	/** ONSPlayerReplicationInfo.TeleportTo: who stands at a node of their team goes to another one. */
+	bool Teleport(AController* Player, AArenaONS_PowerNode* To);
 	virtual void ModifyDefaultInventory(AController* Controller, TArray<TSubclassOf<AArenaWeapon>>& Weapons) const override;
 	virtual void CheckEndConditions() override;
 	virtual void OnTimeLimitReached() override;
@@ -178,6 +187,12 @@ protected:
 	/** Side (0 / 1) of each core node index. */
 	TMap<int32, int32> CoreSide;
 	TMap<TObjectKey<APlayerStart>, int32> StartNode;
+	/** StartCore and TemporaryStartCore of a player. */
+	struct FStartChoice
+	{
+		TWeakObjectPtr<AArenaONS_PowerNode> Always, Once;
+	};
+	TMap<TWeakObjectPtr<const AController>, FStartChoice> StartChoices;
 	mutable bool bPointsComputed = false;
 	FString LinkSource;
 

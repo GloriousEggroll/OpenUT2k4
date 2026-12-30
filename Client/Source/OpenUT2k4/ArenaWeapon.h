@@ -227,6 +227,8 @@ public:
 	bool GetAimedPlace(float Range, FVector& OutPlace, FHitResult& OutHit) const;
 	/** Fire on release for charge modes. */
 	bool IsChargeMode(uint8 Mode) const;
+	/** Weapon.CanThrow: neither while it fires nor while it is loaded, and not those that UT2004 lets nobody throw away. */
+	bool CanBeThrown() const;
 
 	AArenaCharacter* GetArenaOwner() const { return ArenaOwner; }
 

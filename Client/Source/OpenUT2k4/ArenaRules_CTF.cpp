@@ -194,7 +194,7 @@ void UArenaRules_CTF::GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBo
 	AArenaFlag* EnemyFlag = Flags[1 - MyTeam];
 	const FVector MyLoc = P->GetActorLocation();
 	// UT2004 TeamAI.OrderList (Defend, Attack, Attack, Freelance, ...): one bot in four of a team defends the base
-	if (GameMode)
+	if (GameMode && !Bot->HasOrders())
 	{
 		int32 Index = 0, Count = 0;
 		for (AController* C : GameMode->GetBots())

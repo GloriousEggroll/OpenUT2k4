@@ -139,6 +139,7 @@ public:
 	/** Actor.SoundVolume and SoundRadius that the map gives it; below zero: those of its class. */
 	void SetHum(float Volume, float Radius) { HumVolume = Volume; HumRadius = Radius; }
 	bool HasMapPlace() const { return bMapPlace; }
+	const FVector& GetMapPlace() const { return MapPlace; }
 
 	virtual float TakeDamage(float DamageAmount, struct FDamageEvent const& DamageEvent, AController* EventInstigator, AActor* DamageCauser) override;
 	virtual void Tick(float DeltaSeconds) override;

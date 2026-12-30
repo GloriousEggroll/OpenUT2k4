@@ -13,6 +13,7 @@
 #include "ArenaWeaponPrefs.h"
 #include "ArenaFlag.h"
 #include "ArenaCarryable.h"
+#include "ArenaDroppedWeapon.h"
 #include "ArenaGameMode.h"
 #include "ArenaGameRules.h"
 #include "ArenaGameState.h"
@@ -882,6 +883,42 @@ bool AArenaCharacter::RemoveWeapon(AArenaWeapon* Weapon)
 		UpdateThirdPersonWeapon();
 	}
 	return true;
+}
+
+bool AArenaCharacter::ThrowWeapon()
+{
+	AArenaWeapon* const Weapon = CurrentWeapon;
+	const AArenaGameMode* const GM = GetWorld()->GetAuthGameMode<AArenaGameMode>();
+	if (bDead || bNetProxy || !GM || !Weapon || !Weapon->CanBeThrown() || ArenaMessages::GetGameValue(GetWorld(), TEXT("bAllowWeaponThrowing")).Equals(TEXT("False"), ESearchCase::IgnoreCase))
+	{
+		return false;
+	}
+	const FVector Look = GetViewRotation().Vector();
+	const FVector Toss = Look * ((GetVelocity() | Look) + 500.0 * ArenaUE2World::Scale) + FVector(0.0, 0.0, 250.0 * ArenaUE2World::Scale);
+	const FRotationMatrix Axes(FRotator(0.0, GetActorRotation().Yaw, 0.0));
+	const double Radius = GetCapsuleComponent()->GetScaledCapsuleRadius();
+	const FVector From = GetActorLocation() + Axes.GetUnitAxis(EAxis::X) * (0.8 * Radius) - Axes.GetUnitAxis(EAxis::Y) * (0.5 * Radius);
+	if (!AArenaDroppedWeapon::Drop(*Weapon, From, Toss))
+	{
+		return false;
+	}
+	StopFire(0);
+	StopFire(1);
+	RemoveWeapon(Weapon);
+	Weapon->Destroy();
+	return true;
+}
+
+void AArenaCharacter::DropCarried()
+{
+	if (CarriedFlag)
+	{
+		CarriedFlag->Drop(GetController());
+	}
+	else if (CarriedObject)
+	{
+		CarriedObject->Throw(GetActorLocation(), GetVelocity() * 0.5, GetController());
+	}
 }
 
 void AArenaCharacter::StartFire(uint8 Mode)

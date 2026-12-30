@@ -184,7 +184,8 @@ bool UArenaMoveTestSubsystem::TickTranslocTest(float DeltaTime)
 			DropDist = FVector::Dist2D(It->GetFlagLocation(), StartLoc);
 		}
 		Result(TEXT("flag_dropped_on_translocate"), 1.0, bDropped && !C->CarriedFlag ? 1.0 : 0.0, TEXT("flag"), 0.1);
-		Result(TEXT("flag_left_at_the_start"), 0.0, DropDist, TEXT("cm"), 60.0);
+		// (CTFFlag puts it two of its carrier's radii behind them, and it flies from there)
+		Result(TEXT("flag_left_at_the_start"), 2.0 * C->GetCapsuleComponent()->GetScaledCapsuleRadius(), DropDist, TEXT("cm"), 60.0);
 		Counter = 10;
 		MarkF2 = T->GetCharge();
 		MarkF = Now;

@@ -97,14 +97,14 @@ bool UArenaCharacterMovement::MoveUpdatedComponentImpl(const FVector& Delta, con
 	// (UE2 lands on a floor within 2 UU along the move, one step sooner than a plain sweep)
 	if (!bUE2MoveBackoff || !bSweep || !UpdatedComponent || Size < UE_KINDA_SMALL_NUMBER || (MovementMode != MOVE_Falling && FMath::Abs(Delta.Z) > Delta.Size2D()))
 	{
-		return Super::MoveUpdatedComponentImpl(Delta, NewRotation, bSweep, OutHit, Teleport);
+		return MoveExactly(Delta, NewRotation, bSweep, OutHit, Teleport);
 	}
 	// UE2 ULevel::MoveActor: TestAdjust = 2; trace Delta + 2 along it; a hit: Time = ((Size + 2) * Time - 2) / Size, or 0
 	const double Adjust = 2.0 * ArenaUE2World::Scale;
 	const FVector Dir = Delta / Size;
 	const FVector Start = UpdatedComponent->GetComponentLocation();
 	FHitResult Hit(1.f);
-	const bool bMoved = Super::MoveUpdatedComponentImpl(Delta + Dir * Adjust, NewRotation, true, &Hit, Teleport);
+	const bool bMoved = MoveExactly(Delta + Dir * Adjust, NewRotation, true, &Hit, Teleport);
 	if (Hit.bStartPenetrating)
 	{
 		if (OutHit)
@@ -134,6 +134,192 @@ bool UArenaCharacterMovement::MoveUpdatedComponentImpl(const FVector& Delta, con
 	if (OutHit)
 	{
 		*OutHit = Hit;
+	}
+	return bMoved;
+}
+
+bool UArenaCharacterMovement::MeetsExactly(FHitResult& OutHit, const FVector& Start, const FVector& End, double Radius, double HalfHeight) const
+{
+	const UArenaWorldZoneSubsystem* const Zones = UArenaWorldZoneSubsystem::Get(this);
+	if (!Zones || !HasBoxCollision())
+	{
+		return false;
+	}
+	const FVector Down(0.0, 0.0, HalfHeight - NearerToTerrain), From = Start - Down, To = End - Down;
+	const FBox Way = FBox(From.ComponentMin(To), From.ComponentMax(To)).ExpandBy(1.0);
+	bool bMet = false;
+	for (const TWeakObjectPtr<UPrimitiveComponent>& Part : Zones->GetTerrain())
+	{
+		UPrimitiveComponent* const Its = Part.Get();
+		FHitResult Hit(1.f);
+		FCollisionQueryParams Query(SCENE_QUERY_STAT(ArenaMeetsTerrain), true);
+		Query.bReturnPhysicalMaterial = true;
+		static const FName Ceiling(TEXT("ArenaCeiling")); // (Inverted: that one keeps meeting the box itself)
+		if (Its && !Its->ComponentHasTag(Ceiling) && Its->Bounds.GetBox().Intersect(Way) && Its->LineTraceComponent(Hit, From, To, Query) && Hit.ImpactNormal.Z > 0.0 && FVector::DotProduct(Hit.ImpactNormal, To - From) < 0.0
+			&& (!bMet || Hit.Time < OutHit.Time))
+		{
+			OutHit = Hit;
+			OutHit.Normal = Hit.ImpactNormal;
+			OutHit.Location = Hit.ImpactPoint + Down;
+			OutHit.TraceStart = Start;
+			OutHit.TraceEnd = End;
+			OutHit.bBlockingHit = true;
+			OutHit.bStartPenetrating = false;
+			bMet = true;
+		}
+	}
+	const FVector Delta = End - Start;
+	const double Along = Delta.SizeSquared2D();
+	for (const UArenaWorldZoneSubsystem::FCylinder& Its : Zones->GetCylinders())
+	{
+		// (the pawn's middle against a cylinder that is larger by the pawn's own)
+		const FVector Off = Start - Its.Middle;
+		const double Reach = Its.Radius + Radius, High = Its.HalfHeight + HalfHeight, Out = Off.SizeSquared2D() - Reach * Reach, Toward = Off.X * Delta.X + Off.Y * Delta.Y;
+		double Time = -1.0;
+		FVector Normal = FVector::ZeroVector;
+		if (Toward < 0.0 && FMath::Square(Toward) >= Along * Out)
+		{
+			// (from a little inside of it on: at once)
+			Time = Out > 0.0 ? (-Toward - FMath::Sqrt(FMath::Square(Toward) - Along * Out)) / Along : FMath::Abs(Off.Z) < High - 4.0 * ArenaUE2World::Scale ? 0.0 : -1.0;
+			Normal = (Off + Time * Delta).GetSafeNormal2D();
+			Time = Time <= 1.0 && FMath::Abs(Off.Z + Time * Delta.Z) < High ? Time : -1.0;
+		}
+		if (Time < 0.0 && Off.Z * Delta.Z < 0.0 && FMath::Abs(Off.Z) >= High)
+		{
+			// onto its top, or against its underside
+			const double There = (FMath::Abs(Off.Z) - High) / FMath::Abs(Delta.Z);
+			if (There <= 1.0 && (Off + There * Delta).SizeSquared2D() < Reach * Reach)
+			{
+				Time = There;
+				Normal = FVector(0.0, 0.0, FMath::Sign(Off.Z));
+			}
+		}
+		if (Time >= 0.0 && (!bMet || Time < OutHit.Time))
+		{
+			UPrimitiveComponent* const Body = Its.Its.Get();
+			OutHit = FHitResult(Body ? Body->GetOwner() : nullptr, Body, Start + Time * Delta - Normal * (Normal.Z != 0.0 ? HalfHeight : Radius), Normal);
+			OutHit.Time = float(Time);
+			OutHit.Distance = float(Time * Delta.Size());
+			OutHit.Location = Start + Time * Delta;
+			OutHit.TraceStart = Start;
+			OutHit.TraceEnd = End;
+			OutHit.bBlockingHit = true;
+			bMet = true;
+		}
+	}
+	return bMet;
+}
+
+bool UArenaCharacterMovement::IsSeam(const FHitResult& Hit, const FVector& Dir, FVector& OutWall) const
+{
+	const FVector Ahead = Dir.GetSafeNormal2D();
+	if (!Hit.bBlockingHit || Hit.bStartPenetrating || Ahead.IsZero())
+	{
+		return false;
+	}
+	// (the parts of the wall may lie in two of the map's pieces)
+	FCollisionQueryParams Query(SCENE_QUERY_STAT(ArenaSeam), true, CharacterOwner);
+	FCollisionResponseParams Response;
+	InitCollisionParams(Query, Response);
+	Query.bTraceComplex = true;
+	const auto Meets = [&](const FVector& From, const FVector& To, FHitResult& Out) { return GetWorld()->LineTraceSingleByChannel(Out, From, To, UpdatedComponent->GetCollisionObjectType(), Query, Response); };
+	for (const double Side : { 1.0, -1.0 })
+	{
+		const FVector Out = FVector(-Ahead.Y, Ahead.X, 0.0) * Side;
+		FHitResult Before, Behind, Between;
+		if (!Meets(Hit.ImpactPoint + Ahead + 3.0 * Out, Hit.ImpactPoint + Ahead - 3.0 * Out, Before) || !Meets(Hit.ImpactPoint - Ahead + 3.0 * Out, Hit.ImpactPoint - Ahead - 3.0 * Out, Behind))
+		{
+			continue;
+		}
+		const FVector Wall = Before.ImpactNormal;
+		if ((Wall | Behind.ImpactNormal) < 0.9999 || FMath::Abs((Before.ImpactPoint - Behind.ImpactPoint) | Wall) > 0.05 || (Wall | Dir) < -0.01 || (Wall | Out) < 0.5)
+		{
+			continue;
+		}
+		const FVector On = Hit.ImpactPoint - ((Hit.ImpactPoint - Before.ImpactPoint) | Wall) * Wall;
+		if (!Meets(On + 0.2 * Wall - 3.0 * Ahead, On + 0.2 * Wall + 3.0 * Ahead, Between) && !Meets(On + Wall - 3.0 * Ahead, On + Wall + 3.0 * Ahead, Between))
+		{
+			OutWall = Wall;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool UArenaCharacterMovement::MovePastSeams(const FVector& Delta, const FQuat& NewRotation, FHitResult& OutHit, ETeleportType Teleport)
+{
+	const FVector Start = UpdatedComponent->GetComponentLocation(), Dir = Delta.GetSafeNormal();
+	const double Size = Delta.Size();
+	bool bMoved = Super::MoveUpdatedComponentImpl(Delta, NewRotation, true, &OutHit, Teleport);
+	double Gone = OutHit.bBlockingHit ? OutHit.Time : 1.0;
+	FVector Wall;
+	for (int32 Seams = 0; Seams < 4 && Gone < 1.0 && IsSeam(OutHit, Dir, Wall); ++Seams)
+	{
+		Super::MoveUpdatedComponentImpl(0.1 * Wall, NewRotation, true, nullptr, Teleport);
+		const double Left = 1.0 - Gone;
+		OutHit = FHitResult(1.f);
+		bMoved |= Super::MoveUpdatedComponentImpl(Delta * Left, NewRotation, true, &OutHit, Teleport);
+		Gone += Left * (OutHit.bBlockingHit ? OutHit.Time : 1.0);
+	}
+	if (OutHit.bBlockingHit)
+	{
+		OutHit.Time = float(Gone);
+		OutHit.Distance = float(Gone * Size);
+		OutHit.TraceStart = Start;
+		OutHit.TraceEnd = Start + Delta;
+	}
+	return bMoved;
+}
+
+bool UArenaCharacterMovement::MoveExactly(const FVector& Delta, const FQuat& NewRotation, bool bSweep, FHitResult* OutHit, ETeleportType Teleport)
+{
+	const double Size = Delta.Size();
+	if (!bSweep || !UpdatedComponent || !CharacterOwner || Size < UE_KINDA_SMALL_NUMBER || !HasBoxCollision())
+	{
+		return Super::MoveUpdatedComponentImpl(Delta, NewRotation, bSweep, OutHit, Teleport);
+	}
+	const double Radius = CharacterOwner->GetSimpleCollisionRadius(), HalfHeight = CharacterOwner->GetSimpleCollisionHalfHeight();
+	FHitResult Ground(1.f);
+	if (!IsFalling() || Velocity.Z <= 0.0)
+	{
+		// (a place that a server has rounded, or a body that has just grown, may be a little under it)
+		constexpr double Under = 6.0 * ArenaUE2World::Scale;
+		const FVector At = UpdatedComponent->GetComponentLocation();
+		if (MeetsExactly(Ground, At + FVector(0.0, 0.0, Under), At, Radius, HalfHeight) && Ground.Normal.Z > 0.0)
+		{
+			Super::MoveUpdatedComponentImpl(FVector(0.0, 0.0, Under * (1.0 - Ground.Time) + 0.1), NewRotation, true, nullptr, Teleport);
+		}
+	}
+	const FVector Start = UpdatedComponent->GetComponentLocation();
+	if (!MeetsExactly(Ground, Start, Start + Delta, Radius, HalfHeight))
+	{
+		FHitResult Hit(1.f);
+		const bool bMoved = MovePastSeams(Delta, NewRotation, Hit, Teleport);
+		if (OutHit)
+		{
+			*OutHit = Hit;
+		}
+		return bMoved;
+	}
+	// as far as that (the engine's sweeps stop a millimetre before what they meet), if nothing else is before it
+	const double Until = FMath::Max(0.0, Ground.Time * Size - 0.1) / Size;
+	FHitResult Other(1.f);
+	const bool bMoved = MovePastSeams(Delta * Until, NewRotation, Other, Teleport);
+	if (Other.bBlockingHit)
+	{
+		Other.Time *= float(Until);
+		Other.TraceEnd = Start + Delta;
+	}
+	else
+	{
+		Other = Ground;
+		Other.Time = float(Until);
+		Other.Distance = float(Until * Size);
+		Other.Location = UpdatedComponent->GetComponentLocation();
+	}
+	if (OutHit)
+	{
+		*OutHit = Other;
 	}
 	return bMoved;
 }
@@ -550,6 +736,13 @@ bool UArenaCharacterMovement::FloorSweepTest(FHitResult& OutHit, const FVector& 
 	const FCollisionShape Box = FCollisionShape::MakeBox(FVector(CollisionShape.GetCapsuleRadius(), CollisionShape.GetCapsuleRadius(), CollisionShape.GetCapsuleHalfHeight()));
 	FHitResult BoxHit(1.f);
 	const bool bBoxHit = GetWorld()->SweepSingleByChannel(BoxHit, Start, End, FQuat::Identity, TraceChannel, Box, Params, ResponseParam);
+	FHitResult Ground(1.f);
+	const bool bGround = MeetsExactly(Ground, Start, End, CollisionShape.GetCapsuleRadius(), CollisionShape.GetCapsuleHalfHeight());
+	if (bGround && (!bBoxHit || Ground.Time <= BoxHit.Time))
+	{
+		OutHit = Ground;
+		return true;
+	}
 	if (bBoxHit && !BoxHit.bStartPenetrating && IsWalkable(BoxHit))
 	{
 		OutHit = BoxHit;
@@ -557,6 +750,15 @@ bool UArenaCharacterMovement::FloorSweepTest(FHitResult& OutHit, const FVector& 
 	}
 	if (Super::FloorSweepTest(OutHit, Start, End, TraceChannel, CollisionShape, Params, ResponseParam))
 	{
+		if (bGround && (Ground.Time < OutHit.Time || (OutHit.bStartPenetrating && IsWalkable(Ground))))
+		{
+			OutHit = Ground;
+		}
+		return true;
+	}
+	if (bGround && IsWalkable(Ground))
+	{
+		OutHit = Ground;
 		return true;
 	}
 	OutHit = BoxHit;
@@ -580,6 +782,47 @@ float UArenaCharacterMovement::GetMaxSpeed() const
 	default:
 		return Super::GetMaxSpeed();
 	}
+}
+
+void UArenaCharacterMovement::MoveAlongFloor(const FVector& InVelocity, float DeltaSeconds, FStepDownResult* OutStepDownResult)
+{
+	Super::MoveAlongFloor(InVelocity, DeltaSeconds, OutStepDownResult);
+	if (!HasBoxCollision() || !CharacterOwner || !UpdatedComponent || !IsMovingOnGround())
+	{
+		return;
+	}
+	const double Radius = CharacterOwner->GetSimpleCollisionRadius(), HalfHeight = CharacterOwner->GetSimpleCollisionHalfHeight();
+	const FVector Start = UpdatedComponent->GetComponentLocation();
+	FHitResult Ground(1.f);
+	if (!MeetsExactly(Ground, Start, Start - FVector(0.0, 0.0, 4.0 * ArenaUE2World::Scale), Radius, HalfHeight) || Ground.ImpactNormal.Z < 0.08 || IsWalkable(Ground))
+	{
+		return;
+	}
+	// (measured: its own foot, 44 below it, goes 2.1 over the steep part, and ends 0.36 over the floor there)
+	constexpr double Lift = 4.78 * ArenaUE2World::Scale, Over = 2.07 * ArenaUE2World::Scale, End = 0.36 * ArenaUE2World::Scale;
+	MoveUpdatedComponent(FVector(0.0, 0.0, Over - (Lift - NearerToTerrain) - Ground.Time * 4.0 * ArenaUE2World::Scale), UpdatedComponent->GetComponentQuat(), true);
+	FHitResult Below(1.f);
+	TGuardValue<double> Foot(NearerToTerrain, Lift - End);
+	MoveUpdatedComponent(FVector::VectorPlaneProject(FVector(0.0, 0.0, -MaxStepHeight), Ground.ImpactNormal), UpdatedComponent->GetComponentQuat(), true, &Below);
+	if (!Below.bBlockingHit || !IsWalkable(Below))
+	{
+		MoveUpdatedComponent(Start - UpdatedComponent->GetComponentLocation(), UpdatedComponent->GetComponentQuat(), false);
+		return;
+	}
+	bCameDown = true;
+	if (OutStepDownResult)
+	{
+		OutStepDownResult->bComputedFloor = false;
+	}
+}
+
+void UArenaCharacterMovement::AdjustFloorHeight()
+{
+	if (!bCameDown)
+	{
+		Super::AdjustFloorHeight();
+	}
+	bCameDown = false;
 }
 
 bool UArenaCharacterMovement::StepUp(const FVector& GravDir, const FVector& Delta, const FHitResult& InHit, FStepDownResult* OutStepDownResult)
@@ -887,8 +1130,14 @@ FVector UArenaCharacterMovement::GetAirControl(float DeltaTime, float TickAirCon
 			const FVector Start = UpdatedComponent->GetComponentLocation();
 			// the pawn's own collision shape (net play: the UE2 box, Net/UE2NetPlay.h UUE2NetBoxCollision)
 			const FCollisionShape Shape = UpdatedPrimitive ? UpdatedPrimitive->GetCollisionShape() : GetPawnCapsuleCollisionShape(SHRINK_None);
-			if (GetWorld()->SweepSingleByChannel(Hit, Start, Start + TestWalk, UpdatedComponent->GetComponentQuat(), UpdatedComponent->GetCollisionObjectType(),
-				Shape, Params, ResponseParam) && !Hit.bStartPenetrating)
+			bool bMeets = GetWorld()->SweepSingleByChannel(Hit, Start, Start + TestWalk, UpdatedComponent->GetComponentQuat(), UpdatedComponent->GetCollisionObjectType(),
+				Shape, Params, ResponseParam) && !Hit.bStartPenetrating;
+			if (FHitResult Ground(1.f); MeetsExactly(Ground, Start, Start + TestWalk, CharacterOwner->GetSimpleCollisionRadius(), CharacterOwner->GetSimpleCollisionHalfHeight()) && (!bMeets || Ground.Time < Hit.Time))
+			{
+				Hit = Ground;
+				bMeets = true;
+			}
+			if (bMeets)
 			{
 				TickAirControl = Hit.ImpactNormal.Z >= GetWalkableFloorZ() ? 0.05f : 0.f;
 			}

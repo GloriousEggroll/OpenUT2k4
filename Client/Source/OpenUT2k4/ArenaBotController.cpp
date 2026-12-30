@@ -719,6 +719,17 @@ void AArenaBotController::UpdateGoal(float DeltaSeconds)
 		}
 	}
 
+	// What a player has told it (TeamAI.SetOrders)
+	if (const APawn* const Leader = OrderGiver.IsValid() ? OrderGiver->GetPawn() : nullptr; Orders == EOrder::Hold || (Orders == EOrder::Follow && Leader))
+	{
+		const bool bHold = Orders == EOrder::Hold;
+		FArenaBotObjective Told(bHold ? HoldPlace : Leader->GetActorLocation(), bHold ? nullptr : const_cast<APawn*>(Leader), 3.f, bHold ? EArenaBotAction::Defend : EArenaBotAction::Escort);
+		Told.bTrackActor = !bHold;
+		Told.bCompleteOnReach = false;
+		const int32 Index = Objectives.Add(Told);
+		Consider(EArenaBotGoal::Objective, Told.Priority, Told.Location, Told.Actor.Get(), &Told, Index);
+	}
+
 	// Hunt a recently seen enemy
 	if (Enemy && !bEnemyVisible && Now - LastSeenEnemyTime < GetEnemyMemoryTime())
 	{
@@ -765,6 +776,21 @@ void AArenaBotController::UpdateGoal(float DeltaSeconds)
 		NextRepathTime = FMath::Min(NextRepathTime, Now);
 		StuckCount = 0;
 	}
+}
+
+void AArenaBotController::SetOrders(EOrder Order, AController* Giver)
+{
+	Orders = Order;
+	OrderGiver = Giver;
+	if (Giver && Giver->GetPawn())
+	{
+		HoldPlace = Giver->GetPawn()->GetActorLocation();
+	}
+	if (Order == EOrder::Defend || Order == EOrder::Attack)
+	{
+		bDefender = Order == EOrder::Defend;
+	}
+	NextGoalTime = 0.f;
 }
 
 void AArenaBotController::SetGoal(const FArenaBotObjective& Objective)

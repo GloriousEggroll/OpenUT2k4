@@ -548,11 +548,19 @@ void AArenaPickup::CheckOverlappingCharacters()
 	}
 }
 
+bool AArenaPickup::GiveWeaponTo(AArenaCharacter& Character, bool bWeaponStay)
+{
+	// UE2 HandlePickupQuery: with weapon stay an owned weapon can't be picked up again (the assault rifle
+	// becomes dual); without it, it adds the weapon's initial ammo
+	AArenaWeapon* const Owned = WeaponClass ? Character.FindWeapon(WeaponClass) : nullptr;
+	return Owned ? Owned->OnRepeatPickup(bWeaponStay) : WeaponClass && Character.GiveWeapon(WeaponClass);
+}
+
 bool AArenaPickup::GiveTo(AArenaCharacter* Character)
 {
 	// bNetProxy: a UT2004 server's pawn (ours included): the server gives the item, its inventory and the pickup
 	// message reach us from it
-	if (!Character || Character->bNetProxy || !Character->IsAlive() || !bAvailable)
+	if (!Character || Character->bNetProxy || !Character->IsAlive() || !bAvailable || !CanBeTouchedBy(*Character))
 	{
 		return false;
 	}
@@ -607,16 +615,7 @@ bool AArenaPickup::GiveTo(AArenaCharacter* Character)
 		Sound = TEXT("S_Pickup_Power");
 		break;
 	case EArenaPickupType::Weapon:
-		if (AArenaWeapon* Owned = WeaponClass ? Character->FindWeapon(WeaponClass) : nullptr)
-		{
-			// UE2 HandlePickupQuery: with weapon stay an owned weapon can't be picked up again (the assault rifle
-			// becomes dual); without it, it adds the weapon's initial ammo
-			bGiven = Owned->OnRepeatPickup(bWeaponStay);
-		}
-		else
-		{
-			bGiven = WeaponClass && Character->GiveWeapon(WeaponClass);
-		}
+		bGiven = GiveWeaponTo(*Character, bWeaponStay);
 		bStays = bWeaponStay;
 		Sound = TEXT("S_Pickup_Weapon");
 		break;
@@ -663,7 +662,12 @@ bool AArenaPickup::GiveTo(AArenaCharacter* Character)
 	}
 
 	// Weapons stay (UE2 bWeaponStay); everything else respawns after its RespawnTime.
-	if (!bStays)
+	if (IsGoneOnceTaken())
+	{
+		SetAvailable(false);
+		SetLifeSpan(0.1f); // (those who have joined hear that it is taken)
+	}
+	else if (!bStays)
 	{
 		SetAvailable(false);
 	}

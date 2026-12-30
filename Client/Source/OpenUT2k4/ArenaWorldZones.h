@@ -307,6 +307,15 @@ public:
 	/** The level's terrain, which is not in its BSP tree. */
 	void AddTerrain(UPrimitiveComponent& Part);
 	const TArray<TWeakObjectPtr<UPrimitiveComponent>>& GetTerrain() const { return Terrain; }
+	/** A placed mesh that is an upright cylinder to players (bUseCylinderCollision): its middle, radius and half height, and what stands for it. */
+	struct FCylinder
+	{
+		FVector Middle = FVector::ZeroVector;
+		double Radius = 0.0, HalfHeight = 0.0;
+		TWeakObjectPtr<UPrimitiveComponent> Its;
+	};
+	void AddCylinder(const FCylinder& Cylinder) { Cylinders.Add(Cylinder); }
+	const TArray<FCylinder>& GetCylinders() const { return Cylinders; }
 	/** What a line meets of the terrain alone. */
 	bool MeetsTerrain(const FVector& From, const FVector& To, FHitResult& OutHit) const;
 	/** Whether the level itself, its solid space or its terrain, lies between two places. */
@@ -405,6 +414,7 @@ private:
 	TArray<TWeakObjectPtr<AArenaPhysicsVolume>> Volumes;
 	TArray<FPlace> Places;
 	TArray<TWeakObjectPtr<UPrimitiveComponent>> Terrain;
+	TArray<FCylinder> Cylinders;
 
 	/** Per tracked actor: current volume, pain timer, breath. */
 	struct FTracked
