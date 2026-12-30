@@ -87,6 +87,8 @@ namespace ArenaArtItems
 	OPENUT2K4_API const TArray<FString>& GetTeamSymbolList();
 	/** URL value ("TeamSymbols_UT2003.sym05", "TeamSymbols_UT2004.Team.Phoenix", "Phoenix" or a texture path) -> list entry; empty if unknown. */
 	OPENUT2K4_API FString ResolveTeamSymbol(const FString& Value);
+	/** The texture of UT2004 that a list entry is converted from ("TeamSymbols_UT2004.Team.phoenix"); empty if it is none of the list. */
+	OPENUT2K4_API FString GetTeamSymbolObject(const FString& Entry);
 	/** Symbols of a match: the URL overrides, else random as UT2004 did; red and blue are never the same. */
 	OPENUT2K4_API void PickTeamSymbols(const FString& Options, FString OutSymbols[2]);
 

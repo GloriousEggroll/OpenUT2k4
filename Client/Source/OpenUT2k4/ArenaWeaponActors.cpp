@@ -1213,7 +1213,7 @@ void AArenaStickyGrenade::Tick(float DeltaSeconds)
 		return;
 	}
 	// ONSGrenadeProjectile PHYS_Falling: the volume's gravity, FluidFriction and TerminalVelocity (UE2 physFalling)
-	Velocity = ArenaWorldZones::NewFallVelocity(GetWorld(), GetActorLocation(), Velocity, ArenaTuning::BounceGravityScale, DeltaSeconds);
+	Velocity = ArenaWorldZones::NewFallVelocity(GetWorld(), GetActorLocation(), Velocity, ArenaTuning::BounceGravityScale, DeltaSeconds, EArenaFalls::Bouncing);
 	FHitResult Hit;
 	SetActorLocation(GetActorLocation() + Velocity * DeltaSeconds, true, &Hit);
 	if (Hit.bBlockingHit)
@@ -1551,7 +1551,7 @@ void AArenaCrawlerMine::Tick(float DeltaSeconds)
 	case EState::Flying:
 	{
 		// ONSMineProjectile PHYS_Falling: the volume's gravity, FluidFriction and TerminalVelocity (UE2 physFalling)
-		Velocity = ArenaWorldZones::NewFallVelocity(GetWorld(), GetActorLocation(), Velocity, ArenaTuning::BounceGravityScale, DeltaSeconds);
+		Velocity = ArenaWorldZones::NewFallVelocity(GetWorld(), GetActorLocation(), Velocity, ArenaTuning::BounceGravityScale, DeltaSeconds, EArenaFalls::Bouncing);
 		FHitResult Hit;
 		SetActorLocation(GetActorLocation() + Velocity * DeltaSeconds, true, &Hit);
 		if (Hit.bBlockingHit)

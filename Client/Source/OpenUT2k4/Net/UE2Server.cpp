@@ -838,7 +838,7 @@ bool FUE2Server::IsRelevant(const FUE2SvActor& Actor, FUE2ServerConnection& Conn
 	{
 		return false;
 	}
-	if (!Actor.bUseLineOfSight)
+	if (!Actor.bUseLineOfSight || bOver)
 	{
 		return true;
 	}
@@ -977,8 +977,8 @@ void FUE2Server::LogSummary()
 		ServerWorld ? *(TEXT(", ") + ServerWorld->DescribeSummary()) : TEXT(""));
 	for (const TUniquePtr<FUE2ServerConnection>& C : Connections)
 	{
-		UE_LOG(LogUE2Net, Log, TEXT("UE2Server summary: [%d] %s %s: packets in %d out %d, bytes in %lld out %lld (netspeed %d, saturated ticks %d), channels %d, actors opened %d, properties %d, calls sent %d received %d, errors %d"),
-			C->GetId(), *C->PlayerName, *C->GetAddrString(), C->PacketsIn, C->PacketsOut, C->BytesIn, C->BytesOut, C->NetSpeed, C->SaturatedTicks,
+		UE_LOG(LogUE2Net, Log, TEXT("UE2Server summary: [%d] %s %s: packets in %d out %d, bytes in %lld out %lld (netspeed %d, saturated ticks %d, ping %d ms), channels %d, actors opened %d, properties %d, calls sent %d received %d, errors %d"),
+			C->GetId(), *C->PlayerName, *C->GetAddrString(), C->PacketsIn, C->PacketsOut, C->BytesIn, C->BytesOut, C->NetSpeed, C->SaturatedTicks, C->PingMs,
 			C->GetActorChannels().Num(), C->ActorsOpened, C->PropertiesSent, C->CallsSent, C->CallsReceived, C->BunchErrors);
 	}
 }

@@ -36,7 +36,6 @@
 #include "Engine/StaticMesh.h"
 #include "Components/CapsuleComponent.h"
 #include "Camera/CameraTypes.h"
-#include "PhysicsEngine/BodySetup.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/SpectatorPawn.h"
@@ -74,8 +73,6 @@ namespace UE2NetPlayLocal
 {
 	FUE2NetPlay* GInstance = nullptr;
 	constexpr float S = ArenaUE2World::Scale;
-	/** See AUE2NetLocalPawn::OnMovementModeChanged. */
-	constexpr float NetWalkExtraHeight = 4.78f;
 
 	/** Test hook (A/B): moves are sent as before 3374. */
 	bool HasOldCadence()
@@ -229,52 +226,10 @@ namespace UE2NetPlayLocal
 // AUE2NetLocalPawn
 // =================================================================================================
 
-bool UUE2NetBoxCollision::UseBox()
-{
-	static const bool bCapsule = FParse::Param(FCommandLine::Get(), TEXT("UE2NetCapsuleCollision"));
-	return !bCapsule;
-}
-
-void UUE2NetBoxCollision::UpdateBodySetup()
-{
-	if (!UseBox())
-	{
-		Super::UpdateBodySetup();
-		return;
-	}
-	if (!ShapeBodySetup || ShapeBodySetup->AggGeom.BoxElems.Num() != 1 || ShapeBodySetup->AggGeom.SphylElems.Num() != 0)
-	{
-		ShapeBodySetup = NewObject<UBodySetup>(this, NAME_None, RF_Transient);
-		ShapeBodySetup->CollisionTraceFlag = CTF_UseSimpleAsComplex;
-		ShapeBodySetup->AggGeom.BoxElems.Add(FKBoxElem());
-		ShapeBodySetup->bNeverNeedsCookedCollisionData = true;
-		bUseArchetypeBodySetup = false;
-		BodyInstance.BodySetup = ShapeBodySetup;
-	}
-	FKBoxElem& Box = ShapeBodySetup->AggGeom.BoxElems[0];
-	Box.Center = FVector::ZeroVector;
-	Box.X = 2.f * GetUnscaledCapsuleRadius();
-	Box.Y = 2.f * GetUnscaledCapsuleRadius();
-	Box.Z = 2.f * GetUnscaledCapsuleHalfHeight();
-}
-
-FCollisionShape UUE2NetBoxCollision::GetCollisionShape(float Inflation) const
-{
-	if (!UseBox())
-	{
-		return Super::GetCollisionShape(Inflation);
-	}
-	return FCollisionShape::MakeBox(FVector(GetScaledCapsuleRadius(), GetScaledCapsuleRadius(), GetScaledCapsuleHalfHeight())).Inflate(Inflation);
-}
-
 AUE2NetLocalPawn::AUE2NetLocalPawn(const FObjectInitializer& ObjectInitializer)
-	: Super(ObjectInitializer.SetDefaultSubobjectClass<UUE2NetBoxCollision>(ACharacter::CapsuleComponentName))
+	: Super(ObjectInitializer)
 {
 	bNetProxy = true;
-	bStandsLow = false;
-	Rise = 0.0;
-	// the body (and its collision box) keeps facing +X; the view turns
-	bUseControllerRotationYaw = !UUE2NetBoxCollision::UseBox();
 }
 
 void AUE2NetSeatView::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
@@ -431,11 +386,6 @@ void AUE2NetLocalPawn::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
 	OutResult.Rotation = View;
 }
 
-float AUE2NetLocalPawn::GetMovementYaw() const
-{
-	return Controller ? float(Controller->GetControlRotation().Yaw) : Super::GetMovementYaw();
-}
-
 void AUE2NetLocalPawn::PossessedBy(AController* NewController)
 {
 	// ACharacter's possession only: the inventory comes from the server, not AArenaCharacter's default weapons
@@ -475,54 +425,6 @@ void AUE2NetLocalPawn::SetNetCombo(EArenaCombo Combo)
 	bSettingNetCombo = true;
 	Super::ActivateCombo(Combo);
 	bSettingNetCombo = false;
-}
-
-void AUE2NetLocalPawn::ApplyNetCollision()
-{
-	using namespace UE2NetPlayLocal;
-	UCapsuleComponent* Cap = GetCapsuleComponent();
-	UCharacterMovementComponent* CM = GetCharacterMovement();
-	if (!Cap || !CM)
-	{
-		return;
-	}
-	const bool bWalking = CM->IsMovingOnGround();
-	const float Extra = bWalking ? NetWalkExtraHeight : 0.f;
-	const float Old = Cap->GetUnscaledCapsuleHalfHeight();
-	const float Base = bIsCrouched ? 29.f : 44.f;
-	const float New = (Base + Extra) * S;
-	CM->SetCrouchedHalfHeight((29.f + Extra) * S);
-	if (FMath::IsNearlyEqual(Old, New, 0.01f))
-	{
-		return;
-	}
-	Cap->SetCapsuleSize(25.f * S, New);
-	if (New > Old && !bNoLandingLift)
-	{
-		// landed: the server's walking pawn rises above the point of contact
-		AddActorWorldOffset(FVector(0.f, 0.f, New - Old), false, nullptr, ETeleportType::TeleportPhysics);
-	}
-}
-
-void AUE2NetLocalPawn::OnEndCrouch(float HalfHeightAdjust, float ScaledHalfHeightAdjust)
-{
-	Super::OnEndCrouch(HalfHeightAdjust, ScaledHalfHeightAdjust);
-	ApplyNetCollision();
-}
-
-void AUE2NetLocalPawn::OnMovementModeChanged(EMovementMode PrevMovementMode, uint8 PreviousCustomMode)
-{
-	Super::OnMovementModeChanged(PrevMovementMode, PreviousCustomMode);
-	if (PrevMovementMode == MOVE_Walking && GetCharacterMovement()->IsFalling())
-	{
-		// (nothing stands higher or lower in the air)
-		if (!bNoLandingLift && Rise != 0.0)
-		{
-			AddActorWorldOffset(FVector(0.0, 0.0, Rise), false, nullptr, ETeleportType::TeleportPhysics);
-		}
-		StandAt(0.0);
-	}
-	ApplyNetCollision();
 }
 
 AArenaWeapon* AUE2NetLocalPawn::FindNetWeapon(const UClass* WeaponClass, const FString& UE2Class) const
@@ -1028,15 +930,9 @@ void FUE2NetPlay::TrySpawnLocalPawn()
 	}
 	LocalPawn = Pawn;
 	Pawn->ApplyNetCollision();
-	// UE2 physWalking computes the velocity once per move (calcVelocity over the whole DeltaTime) and only splits the
-	// movement; the engine's substeps (0.05 s) would accelerate and brake in smaller steps than the server
-	Pawn->GetCharacterMovement()->MaxSimulationTimeStep = 0.15f;
 	if (UArenaCharacterMovement* ACM = Cast<UArenaCharacterMovement>(Pawn->GetCharacterMovement()))
 	{
 		ACM->MaxMoveTime = GetMoveLimit();
-		ACM->bUE2ServerBraking = true;
-		// UE2 MoveActor's 2 UU back-off from what the pawn hits (test hook -UE2NetNoBackoff: without, for A/B runs)
-		ACM->bUE2MoveBackoff = !FParse::Param(FCommandLine::Get(), TEXT("UE2NetNoBackoff"));
 		ACM->LadderSpeed = 200.f * S; // Pawn.LadderSpeed
 	}
 	if (AArenaPlayerState* PS = PC->GetPlayerState<AArenaPlayerState>())

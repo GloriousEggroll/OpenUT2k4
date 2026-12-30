@@ -314,7 +314,7 @@ void UE2NetScriptMovement::Move(FUSObject* A, float DeltaSeconds, const UWorld* 
 		return;
 	}
 
-	// ---- how fast (units per second; what bounces falls with half the gravity) ----
+	// ---- how fast (units per second; "How things fall" in Docs/UE2Net.md) ----
 	const bool bBounces = Read<uint32>(A, TEXT("bBounce")) != 0;
 	const FVector Before = ToVector(P.Velocity.Get<FUSVector>(A));
 	const FVector Acceleration = ToVector(P.Acceleration.Get<FUSVector>(A));
@@ -322,15 +322,22 @@ void UE2NetScriptMovement::Move(FUSObject* A, float DeltaSeconds, const UWorld* 
 	double Limit = 0.0;
 	if (Physics == PHYS_Falling)
 	{
-		FUSObject* Volume = P.PhysicsVolume.Get<FUSObject*>(A);
-		Speed += ToVector(Volume ? P.Gravity.Get<FUSVector>(Volume) : FUSVector(0.f, 0.f, -950.f)) * (bBounces ? 0.5 * DeltaSeconds : DeltaSeconds);
-		Limit = Read<uint32>(A, TEXT("bIgnoreTerminalVelocity")) != 0 ? 0.0 : Read<float>(Volume, TEXT("TerminalVelocity"), 2500.f);
+		FUSObject* const Volume = P.PhysicsVolume.Get<FUSObject*>(A);
+		FUSObject* const Usual = Level ? P.PhysicsVolume.Get<FUSObject*>(Level) : nullptr;
+		const FVector Pull = ToVector(Volume ? P.Gravity.Get<FUSVector>(Volume) : FUSVector(0.f, 0.f, -950.f));
+		const bool bWater = Volume && Read<uint32>(Volume, TEXT("bWaterVolume")) != 0;
+		const bool bOwnGravity = Volume && Usual && Volume != Usual && Pull.Z != ToVector(P.Gravity.Get<FUSVector>(Usual)).Z;
+		const double Friction = (bWater ? 2.0 : bOwnGravity ? 1.0 : 0.0) * (bBounces ? 0.5 : 1.0) * Read<float>(Volume, TEXT("FluidFriction"), 0.f);
+		const bool bHalf = bBounces || (bOwnGravity && !bWater && A->IsA(FName(TEXT("Pawn"))));
+		Speed = Before * (1.0 - FMath::Min(Friction * DeltaSeconds, 1.0)) + (Pull + Acceleration) * (bHalf ? 0.5 * DeltaSeconds : DeltaSeconds);
+		Limit = bBounces || Read<uint32>(A, TEXT("bIgnoreTerminalVelocity")) != 0 ? 0.0 : Read<float>(Volume, TEXT("TerminalVelocity"), 2500.f);
 	}
 	else if (!Acceleration.IsZero())
 	{
 		// (measured in UT2004: what is no Projectile gets no faster than its acceleration is large)
 		Limit = A->IsA(FName(TEXT("Projectile"))) ? Read<float>(A, TEXT("MaxSpeed")) : Acceleration.Size();
 	}
+	const FVector Step = Physics == PHYS_Falling ? (Before + Speed) * 0.5 : FVector::ZeroVector; // (the limit is for what it ends with)
 	if (Limit > 0.0 && Speed.SizeSquared() > FMath::Square(Limit))
 	{
 		Speed = Speed.GetSafeNormal() * Limit;
@@ -344,7 +351,7 @@ void UE2NetScriptMovement::Move(FUSObject* A, float DeltaSeconds, const UWorld* 
 
 	// ---- how far ----
 	const FVector From = USUnits::FromUE2(P.Location.Get<FUSVector>(A));
-	const FVector To = From + (Physics == PHYS_Falling ? (Before + Speed) * 0.5 : Speed) * (DeltaSeconds * ArenaUE2World::Scale);
+	const FVector To = From + (Physics == PHYS_Falling ? Step : Speed) * (DeltaSeconds * ArenaUE2World::Scale);
 	FHitResult Hit;
 	if (bThrough || Read<uint32>(A, TEXT("bCollideWorld")) == 0 || From.Equals(To, UE_KINDA_SMALL_NUMBER) || !Trace(A, *World, From, To, P, Hit))
 	{

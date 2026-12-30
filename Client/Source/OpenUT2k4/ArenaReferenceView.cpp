@@ -776,7 +776,7 @@ namespace ArenaMonsterTest
 }
 
 static FAutoConsoleCommandWithWorldAndArgs GArenaUE2Game(TEXT("arena.UE2Game"),
-	TEXT("Something happens in an own game: cam now (the camera is written to the log) | heads now (so is where the heads are) | mon <class of UT2004> <x,y,z> <yaw> <skill> (a monster that hunts the player, and what it does is written to the log) | mon clear | place <x,y,z> <yaw> | look <pitch> <yaw> | adrenaline <n> | combo <1-4> | take <part of a UT2004 pickup class> | enter <part of a UT2004 vehicle or turret class> | leave now | time <seconds left> | round <team> | win <team or player number> | chat <player number> <Say|TeamSay> <text> (development)"),
+	TEXT("Something happens in an own game: cam now (the camera is written to the log) | heads now (so is where the heads are) | mon <class of UT2004> <x,y,z> <yaw> <skill> (a monster that hunts the player, and what it does is written to the log) | mon clear | place <x,y,z> <yaw> | look <pitch> <yaw> | adrenaline <n> | combo <1-4> | take <part of a UT2004 pickup class> | enter <part of a UT2004 vehicle or turret class> | leave now | time <seconds left> | push <x,y,z> (as a hit would, whoever is no bot) | round <team> | win <team or player number> | chat <player number> <Say|TeamSay> <text> (development)"),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
 	{
 		AArenaGameMode* const Mode = World ? World->GetAuthGameMode<AArenaGameMode>() : nullptr;
@@ -806,6 +806,19 @@ static FAutoConsoleCommandWithWorldAndArgs GArenaUE2Game(TEXT("arena.UE2Game"),
 			Eye /= ArenaUE2World::Scale;
 			UE_LOG(LogOpenUT2k4, Display, TEXT("UE2Game: cam %.2f,%.2f,%.2f %d,%d,%d of %s at %.2f,%.2f,%.2f"), Eye.X, Eye.Y, Eye.Z, Turns(Look.Pitch), Turns(Look.Yaw), Turns(Look.Roll),
 				*GetNameSafe(Seen), At.X, At.Y, At.Z);
+		}
+		else if (What == TEXT("push"))
+		{
+			TArray<FString> By;
+			Args[1].ParseIntoArray(By, TEXT(","));
+			for (TActorIterator<AArenaCharacter> It(World); It && By.Num() == 3; ++It)
+			{
+				if (It->GetController() && !It->GetController()->IsA<AAIController>())
+				{
+					It->AddVelocityUE2(FVector(FCString::Atod(*By[0]), FCString::Atod(*By[1]), FCString::Atod(*By[2])) * ArenaUE2World::Scale);
+					UE_LOG(LogOpenUT2k4, Display, TEXT("UE2Game: %s pushed by %s"), *It->GetName(), *Args[1]);
+				}
+			}
 		}
 		else if (What == TEXT("heads"))
 		{

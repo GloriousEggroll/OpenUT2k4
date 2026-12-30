@@ -184,11 +184,15 @@ public:
 	FVector GetGravityVector() const;
 	/** True when Gravity has a horizontal part (tubes, wind): GetGravityZ alone does not describe it. */
 	bool HasLateralGravity() const { return Gravity.X != 0.f || Gravity.Y != 0.f; }
+	/** Its gravity isn't the level's (its default volume's). */
+	bool HasOwnGravity() const;
 	/**
-	 * UE2 TerminalVelocity: falling may not go faster than this downwards (cm/s; the Z part only, so a sideways
-	 * tube with TerminalVelocity 200 still carries pawns at full speed, like BR-Colossus in UT2004).
+	 * How much of its velocity something loses in a second while it falls in here (UE2 PHYS_Falling, measured on UT2004's own server: "How things fall" in
+	 * Docs/UE2Net.md). Nothing as a rule; FluidFriction where the gravity isn't the level's; twice that in water. What bounces loses half as much.
 	 */
-	FVector ClampToTerminalVelocity(const FVector& Velocity) const;
+	double GetFallFriction(bool bBounces) const;
+	/** How much of what pulls a falling pawn does so, gravity and air control: half where the gravity isn't the level's. (What bounces: ArenaTuning::BounceGravityScale.) */
+	double GetPawnPullShare() const;
 	virtual void ActorEnteredVolume(AActor* Other) override;
 	virtual void ActorLeavingVolume(AActor* Other) override;
 	/** UE2 PhysicsVolume.CausePainTo (every second while inside, when bPainCausing). */
@@ -437,15 +441,22 @@ private:
 	void UpdateView(float DeltaTime);
 };
 
+/** What has UE2's PHYS_Falling: whether the volume's TerminalVelocity limits it (not with Actor.bIgnoreTerminalVelocity), or it bounces (Actor.bBounce: no limit either). */
+enum class EArenaFalls : uint8
+{
+	Limited,
+	Unlimited,
+	Bouncing
+};
+
 /** UE2 falling physics shared by actors that move themselves (projectiles without a movement component, thrown items). */
 namespace ArenaWorldZones
 {
 	/**
-	 * UE2 AActor.NewFallVelocity + physFalling's TerminalVelocity for an actor at Location: Velocity x (1 - FluidFriction x
-	 * dt) in a water volume, + the volume's full Gravity vector (else the world's) x GravityScale x dt, the downward speed
-	 * limited by the volume's TerminalVelocity (else the level's DefaultPhysicsVolume's). cm, cm/s.
+	 * What UE2's PHYS_Falling makes of an actor's velocity at Location: the volume's friction (GetFallFriction), its full Gravity vector (else the world's) x
+	 * GravityScale (what bounces: ArenaTuning::BounceGravityScale), and TerminalVelocity as the limit of the whole velocity. cm, cm/s.
 	 */
-	OPENUT2K4_API FVector NewFallVelocity(const UWorld* World, const FVector& Location, const FVector& Velocity, float GravityScale, float DeltaTime);
+	OPENUT2K4_API FVector NewFallVelocity(const UWorld* World, const FVector& Location, const FVector& Velocity, float GravityScale, float DeltaTime, EArenaFalls How);
 	/** TerminalVelocity of the physics volume at Location (else the level's DefaultPhysicsVolume), cm/s. */
 	OPENUT2K4_API float GetTerminalVelocityAt(const UWorld* World, const FVector& Location);
 }

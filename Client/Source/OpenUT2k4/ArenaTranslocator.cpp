@@ -1273,8 +1273,7 @@ void AArenaTransBeacon::Tick(float DeltaSeconds)
 			Remaining -= Dt;
 			// UE2 physFalling: the move uses the average of the old and new velocity
 			const FVector OldVelocity = Velocity;
-			Velocity.Z += ArenaTranslocator::BeaconGravityZAt(World, GetActorLocation()) * Dt;
-			Velocity.Z = FMath::Max(Velocity.Z, -ArenaWorldZones::GetTerminalVelocityAt(World, GetActorLocation())); // PhysicsVolume.TerminalVelocity
+			Velocity = ArenaWorldZones::NewFallVelocity(World, GetActorLocation(), Velocity, ArenaTuning::BounceGravityScale, Dt, EArenaFalls::Bouncing);
 			FHitResult Hit;
 			const FVector From = GetActorLocation();
 			SetActorLocation(From + 0.5f * (OldVelocity + Velocity) * Dt, true, &Hit);

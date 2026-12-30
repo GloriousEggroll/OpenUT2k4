@@ -49,6 +49,7 @@
 #include "Serialization/JsonSerializer.h"
 #include "ArenaWorldZones.h"
 #include "ArenaZoneFog.h"
+#include "Algo/Reverse.h"
 #include "Algo/Sort.h"
 #include "ArenaProjectile.h"
 #include "EngineUtils.h"
@@ -209,6 +210,43 @@ namespace ArenaRuntimeMapLocal
 		const TSharedPtr<FJsonObject> Props = ObjectField(Actor, TEXT("properties"));
 		bool bValue = true;
 		return !(Props.IsValid() && Props->TryGetBoolField(Flag, bValue) && !bValue);
+	}
+
+	/**
+	 * UE2 bUseCylinderCollision (the pillars of CTF-Face3, the trunks of DOM-SepukkuGorge): neither players nor shots meet the mesh, but an upright cylinder of
+	 * CollisionRadius and CollisionHeight around its place ("Placed meshes with a cylinder" in Docs/UE2Net.md, measured). A player's own cylinder goes around it, 25 units off.
+	 * On a server ours is a box (AUE2BoxPawn): for that one it is thinner by as much as the corners stick out, so that it goes the same way, to 2 units.
+	 */
+	UStaticMesh* BuildCylinder(double Radius, double HalfHeight, bool bForBox)
+	{
+		constexpr int32 Sides = 48;
+		constexpr double Half = 25.0 * ArenaUE2World::Scale;
+		TArray<FVector> Bottom, Top;
+		for (int32 i = 0; i < Sides; ++i)
+		{
+			const double Angle = 2.0 * UE_DOUBLE_PI * i / Sides, X = FMath::Cos(Angle), Y = FMath::Sin(Angle);
+			double Out = Radius;
+			if (bForBox)
+			{
+				const double Reach = Radius + Half + ArenaUE2World::Scale, Corner = Half * (FMath::Abs(X) + FMath::Abs(Y));
+				Out = FMath::Max(0.5 * Radius, FMath::Sqrt(FMath::Max(0.0, Corner * Corner + Reach * Reach - 2.0 * Half * Half)) - Corner);
+			}
+			Bottom.Emplace(X * Out, Y * Out, -HalfHeight);
+			Top.Emplace(X * Out, Y * Out, HalfHeight);
+		}
+		FArenaBrushShape Shape;
+		for (int32 i = 0; i < Sides; ++i)
+		{
+			const int32 Next = (i + 1) % Sides;
+			Shape.Faces.Add({ Bottom[i], Bottom[Next], Top[Next], Top[i] });
+			Shape.Planes.Emplace(Bottom[i], ((Bottom[Next] - Bottom[i]) ^ FVector::UpVector).GetSafeNormal());
+		}
+		Shape.Faces.Add(Top);
+		Shape.Planes.Emplace(Top[0], FVector::UpVector);
+		Algo::Reverse(Bottom);
+		Shape.Faces.Add(Bottom);
+		Shape.Planes.Emplace(Bottom[0], FVector::DownVector);
+		return Shape.BuildMesh(FString::Printf(TEXT("UE2_Cylinder_%.0f_%.0f_%d"), Radius, HalfHeight, bForBox));
 	}
 
 	/** True for a real static mesh reference ("None" / null / empty are none). */
@@ -2270,6 +2308,7 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 		}
 	}
 	int32 Placed = 0, Skipped = 0;
+	TMap<FVector, UStaticMesh*> Cylinders;
 	for (const TSharedPtr<FJsonObject>& A : MeshActors)
 	{
 		FString MeshPath;
@@ -2311,9 +2350,39 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 					ColComp = ColActor->GetStaticMeshComponent();
 				}
 			}
-			ArenaRuntimeMap::ApplyUE2MeshCollision(Actor->GetStaticMeshComponent(), ColComp, Model && Model->bBox, Model && Model->bLine,
-				BlocksTraces(A, TEXT("bBlockNonZeroExtentTraces")), BlocksTraces(A, TEXT("bBlockZeroExtentTraces")));
+			const bool bRound = !bMover && BoolField(ObjectField(A, TEXT("properties")), TEXT("bUseCylinderCollision"));
+			const bool bExtent = BlocksTraces(A, TEXT("bBlockNonZeroExtentTraces")), bLine = BlocksTraces(A, TEXT("bBlockZeroExtentTraces"));
+			ArenaRuntimeMap::ApplyUE2MeshCollision(Actor->GetStaticMeshComponent(), ColComp, Model && Model->bBox, Model && Model->bLine, bExtent && !bRound, bLine && !bRound);
 			const int32 SurfaceType = int32(NumberField(ObjectField(A, TEXT("properties")), TEXT("SurfaceType"), 0.0));
+			const double Radius = NumberField(A, TEXT("collision_radius"), 0.0), HalfHeight = NumberField(A, TEXT("collision_height"), 0.0);
+			for (int32 Shape = 0; Shape < 2 && bRound && Radius > 0.0 && HalfHeight > 0.0; ++Shape)
+			{
+				UStaticMesh*& Cylinder = Cylinders.FindOrAdd(FVector(Radius, HalfHeight, Shape));
+				if (!Cylinder)
+				{
+					Cylinder = BuildCylinder(Radius, HalfHeight, Shape == 1);
+				}
+				if (AStaticMeshActor* Col = Cylinder ? SpawnMeshActor(World, Cylinder, FTransform(Loc), true) : nullptr)
+				{
+					MakeCollisionOnly(Col);
+					UStaticMeshComponent* Comp = Col->GetStaticMeshComponent();
+					ArenaRuntimeMap::ApplyUE2MeshCollision(Comp, nullptr, false, false, bExtent, bLine && Shape == 0);
+					for (const ECollisionChannel C : { ECC_Vehicle, ECC_PhysicsBody, ECC_Destructible })
+					{
+						// (those are Karma's, and go by the mesh)
+						Comp->SetCollisionResponseToChannel(C, ECR_Ignore);
+					}
+					if (Shape == 1)
+					{
+						Comp->SetCollisionResponseToChannel(ECC_WorldStatic, ECR_Ignore);
+						Comp->SetCollisionResponseToChannel(ECC_WorldDynamic, ECR_Ignore);
+					}
+					// UArenaCharacterMovement: a pawn uses the copy for its shape
+					Col->Tags.Add(TEXT("ArenaCylinder"));
+					Col->Tags.Add(Shape == 0 ? TEXT("ArenaTerrainCapsule") : TEXT("ArenaTerrainBox"));
+					ArenaHits::SetSurface(*Col, SurfaceType);
+				}
+			}
 			ArenaHits::SetSurface(*Actor, SurfaceType);
 			if (ColComp)
 			{

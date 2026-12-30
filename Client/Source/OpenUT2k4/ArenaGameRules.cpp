@@ -389,9 +389,9 @@ const AActor* UArenaGameRules::GetEndFocus(int32 WinTeam, const APlayerState* Wi
 	return Seen ? Seen->GetPawn() : nullptr;
 }
 
-void UArenaGameRules::ShowEnd(AArenaPlayerController& Player, int32 WinTeam, const APlayerState* WinPlayer) const
+TOptional<FArenaEndView> UArenaGameRules::GetEndView(int32 WinTeam, const APlayerState* WinPlayer) const
 {
-	Player.SeeEnd(GetEndFocus(WinTeam, WinPlayer));
+	return FArenaEndView{ GetEndFocus(WinTeam, WinPlayer) };
 }
 
 bool UArenaGameRules::AllowPickup(EArenaPickupType Type, TSubclassOf<AArenaWeapon> WeaponClass) const

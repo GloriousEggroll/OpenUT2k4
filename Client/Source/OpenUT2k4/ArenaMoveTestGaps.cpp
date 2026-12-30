@@ -322,7 +322,7 @@ bool UArenaMoveTestSubsystem::TickGapsTest(const FString& T, float DeltaTime)
 			}
 			break;
 		case 5:
-			// an ONS grenade (moves itself, PHYS_Falling) thrown up and dropped from high up: the fall is limited too
+			// an ONS grenade (moves itself, PHYS_Falling) thrown up and dropped from high up: it bounces, and nothing limits the fall of what does
 			if (!TrackedActor.IsValid())
 			{
 				TActorIterator<AArenaStickyGrenade> It(World);
@@ -346,8 +346,8 @@ bool UArenaMoveTestSubsystem::TickGapsTest(const FString& T, float DeltaTime)
 				TrackedLoc = L;
 				if (SubTime > 9.f)
 				{
-					// thrown up at ~2400 cm/s: unlimited it would fall at 2400 - 950 x 9 = -6150 cm/s
-					Result(TEXT("ons_grenade_terminal_velocity"), -2500.f * UU, Vz, TEXT("cm/s"), 40.0);
+					// thrown up at ~2400 cm/s: 2400 - 950 x 9 (half the gravity, as it bounces)
+					Result(TEXT("ons_grenade_speed_after_9s"), -6150.0, Vz, TEXT("cm/s"), 150.0);
 					TrackedActor->Destroy();
 					TrackedActor.Reset();
 					NextSub();
@@ -560,17 +560,27 @@ bool UArenaMoveTestSubsystem::TickGapsTest(const FString& T, float DeltaTime)
 		}
 		return true;
 	}
-	// ---------------------------------------------------------------- UE2 stepUp against a steep, not vertical face
+	// ---------------------------------------------------------------- walls that lean back a little: nobody rises at one, or leaves the floor
 	if (T == TEXT("w_stepup"))
 	{
-		// a face leaning back 8.6 degrees (normal Z 0.15, like DM-Rankin's door frame legs): UE2 physWalking steps up
-		// MaxStepHeight (35 UU), cannot stand on the face and falls (a UT2004 server's pawn rises 36 UU and goes airborne)
+		// measured on UT2004's own server ("Steps" in Docs/UE2Net.md): at 3 degrees (normal Z 0.05) its pawn tries to step up and comes down again along the
+		// wall, at 8.6 (0.15) it doesn't try. Straight on it stands there then, and at an angle it runs on along the wall as along any other.
 		UCharacterMovementComponent* CM = C->GetCharacterMovement();
 		const FVector BoxCenter = Origin + FVector(-3600.f, 3000.f, 200.f);
+		static const TCHAR* const Names[] = { TEXT("3_degrees"), TEXT("3_degrees_along"), TEXT("9_degrees"), TEXT("9_degrees_along") };
+		const bool bAlong = SubIndex % 2 == 1;
 		if (SubPhase == 0)
 		{
-			TestActors.Add(SpawnBox(BoxCenter, FVector(200.f, 800.f, 400.f), FRotator(8.63f, 0.f, 0.f), false));
-			ResetPawn(Origin + FVector(-3300.f, 3000.f, 0.f), 180.f);
+			for (const TWeakObjectPtr<AActor>& Old : TestActors)
+			{
+				if (Old.IsValid())
+				{
+					Old->Destroy();
+				}
+			}
+			TestActors.Reset();
+			TestActors.Add(SpawnBox(BoxCenter, FVector(200.f, 1800.f, 400.f), FRotator(SubIndex < 2 ? 3.f : 8.63f, 0.f, 0.f), false));
+			ResetPawn(Origin + FVector(-3300.f, bAlong ? 2400.f : 3000.f, 0.f), 180.f);
 			MarkF = 0.f;
 			Counter = 0;
 			NextSub();
@@ -582,14 +592,23 @@ bool UArenaMoveTestSubsystem::TickGapsTest(const FString& T, float DeltaTime)
 		}
 		else if (SubPhase == 2)
 		{
-			C->AddMovementInput(FVector(-1.f, 0.f, 0.f), 1.f);
+			C->AddMovementInput(FVector(-1.f, bAlong ? 1.f : 0.f, 0.f).GetSafeNormal(), 1.f);
 			MarkF = FMath::Max(MarkF, float(C->GetActorLocation().Z - StartFeetZ));
 			Counter |= CM->IsFalling() ? 1 : 0;
-			if (SubTime > 1.5f)
+			if (SubTime > 1.2f)
 			{
-				Result(TEXT("rise_at_steep_face"), ArenaTuning::MaxStepHeight, MarkF, TEXT("cm"), 20.0);
-				Result(TEXT("goes_airborne_at_steep_face"), 1.0, Counter, TEXT(""));
-				FinishTest();
+				Result(*FString::Printf(TEXT("rise_at_wall_leaning_%s"), Names[SubIndex]), 0.0, MarkF, TEXT("cm"), 2.0);
+				Result(*FString::Printf(TEXT("airborne_at_wall_leaning_%s"), Names[SubIndex]), 0.0, Counter, TEXT(""));
+				Result(*FString::Printf(TEXT("speed_at_wall_leaning_%s"), Names[SubIndex]), bAlong ? 875.0 : 0.0, CM->Velocity.Size2D(), TEXT("cm/s"), 20.0);
+				if (++SubIndex == UE_ARRAY_COUNT(Names))
+				{
+					FinishTest();
+				}
+				else
+				{
+					SubPhase = 0;
+					SubTime = 0.f;
+				}
 			}
 		}
 		return true;

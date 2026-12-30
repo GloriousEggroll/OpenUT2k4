@@ -418,7 +418,7 @@ layer, the ion cannon's strike and the beams of vehicles and turrets are UT2004'
 direction has the pitch of the view and the yaw of the body. Looking down it sinks by up to DownwardBias. A hit shows its
 second skin for 0.2 s and throws 16 sparks (`ShieldSparks`).
 
-**Flight**: everything with `bBounce` falls at half the gravity (grenades, the translocator's disc). A projectile with an
+**Flight** (falling: "How things fall" in `UE2Net.md`): everything with `bBounce` falls at half the gravity (grenades, the translocator's disc). A projectile with an
 Acceleration gets no faster than its MaxSpeed, any other actor no faster than the size of its acceleration. `SetPhysics` with
 `PHYS_None` stops an actor at once. What still falls when a server says that it lies falls on to the floor: only there does its
 class hear that it came to rest.

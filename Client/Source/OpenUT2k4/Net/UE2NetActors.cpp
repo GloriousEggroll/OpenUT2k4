@@ -81,7 +81,6 @@ namespace UE2NetActorsLocal
 	/** UE2 units -> centimetres. */
 	constexpr float S = ArenaUE2World::Scale;
 	/** UE2 gravity (-950 UU/s^2) in cm/s^2. */
-	constexpr float Gravity = -950.f * S;
 	/** So far before a wall it meets UE2 leaves an actor, on its way (measured). */
 	constexpr double WallGap = 2.5 * S;
 	/** Riders are drawn lower than they sit, whichever way the vehicle leans, like everybody else (xPawn.PrePivot). */
@@ -1442,7 +1441,8 @@ FVector AUE2NetProjectile::Fly(float Seconds, FVector& OutVelocity) const
 	OutVelocity = Velocity;
 	if (Physics == 2)
 	{
-		OutVelocity.Z += UE2NetActorsLocal::Gravity * (bBounces ? 0.5f : 1.f) * Seconds;
+		OutVelocity = ArenaWorldZones::NewFallVelocity(GetWorld(), GetActorLocation(), Velocity, bBounces ? ArenaTuning::BounceGravityScale : ArenaTuning::GravityScale,
+			Seconds, bBounces ? EArenaFalls::Bouncing : bUnlimited ? EArenaFalls::Unlimited : EArenaFalls::Limited);
 		return GetActorLocation() + (Velocity + OutVelocity) * (0.5 * Seconds);
 	}
 	if (Thrust > 0.f)

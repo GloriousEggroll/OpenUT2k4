@@ -7,6 +7,7 @@
 #include "ArenaAS_Info.h"
 #include "ArenaAS_Objective.h"
 #include "ArenaAS_Turret.h"
+#include "ArenaArtItems.h"
 #include "ArenaBR_Ball.h"
 #include "ArenaBR_BallLauncher.h"
 #include "ArenaBotController.h"
@@ -764,17 +765,11 @@ private:
 		return GetObj(PC, TEXT("myHUD")) != nullptr;
 	}
 
-	/** GRI.TeamSymbols: ours are named after the pictures that they are converted from. */
 	void TakeSymbol(int32 Team)
 	{
-		FString Name = FPaths::GetBaseFilename(GS->GetTeamSymbol(Team));
-		for (const TCHAR* Package : { TEXT("TeamSymbols_UT2003"), TEXT("TeamSymbols_UT2004") })
+		if (const FString Symbol = ArenaArtItems::GetTeamSymbolObject(GS->GetTeamSymbol(Team)); !Symbol.IsEmpty())
 		{
-			FString Group, Texture;
-			if (GS->GetTeamSymbol(Team).Contains(Package) && Name.Split(TEXT("_"), &Group, &Texture))
-			{
-				PutAt<FUSObject*>(GRI, TEXT("TeamSymbols"), Team, FUSRuntime::Get().FindObject(FString::Printf(TEXT("%s.%s.%s"), Package, *Group, *Texture)));
-			}
+			PutAt<FUSObject*>(GRI, TEXT("TeamSymbols"), Team, FUSRuntime::Get().FindObject(Symbol));
 		}
 	}
 

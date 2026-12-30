@@ -2,8 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Engine/EngineBaseTypes.h"
-#include "Components/CapsuleComponent.h"
-#include "../ArenaCharacter.h"
+#include "UE2BoxPawn.h"
 #include "../ArenaUE2World.h"
 #include "../ArenaPlaceView.h"
 #include "UE2NetScriptHUD.h"
@@ -19,22 +18,6 @@ struct FUSFunction;
 struct FUSClass;
 namespace ArenaWeaponEffects { struct FRules; }
 enum class EArenaNavLinkType : uint8;
-
-/**
- * The collision of our own pawn on a UT2004 server: UE2 pawns collide with the level (BSP, static meshes, movers) as
- * an axis-aligned box of CollisionRadius x CollisionRadius x CollisionHeight; the cylinder is only for actor against
- * actor. The body is that box (the pawn's body is never rotated). -UE2NetCapsuleCollision keeps the capsule (A/B test).
- */
-UCLASS()
-class OPENUT2K4_API UUE2NetBoxCollision : public UCapsuleComponent
-{
-	GENERATED_BODY()
-
-public:
-	virtual void UpdateBodySetup() override;
-	virtual FCollisionShape GetCollisionShape(float Inflation = 0.0f) const override;
-	static bool UseBox();
-};
 
 /**
  * What a player sees who looks at a vehicle, a gunner's seat or a guided warhead without sitting in it: a spectator who follows who does, from behind or
@@ -64,17 +47,12 @@ private:
  * layer (FUE2NetPlay) applies what the server replicates to its owner (health, shield, adrenaline, weapons, ammo).
  */
 UCLASS(NotPlaceable, Transient)
-class OPENUT2K4_API AUE2NetLocalPawn : public AArenaCharacter
+class OPENUT2K4_API AUE2NetLocalPawn : public AUE2BoxPawn
 {
 	GENERATED_BODY()
 
 public:
 	AUE2NetLocalPawn(const FObjectInitializer& ObjectInitializer);
-	/** Dodges are relative to the view (the body stays unrotated: its box is axis-aligned). */
-	virtual float GetMovementYaw() const override;
-	/** (its body is higher while it walks, see OnMovementModeChanged) */
-	virtual float GetHalfHeight() const override { return bIsCrouched ? ArenaTuning::CrouchedHalfHeight : ArenaTuning::CapsuleHalfHeight; }
-
 	virtual float TakeDamage(float DamageAmount, struct FDamageEvent const& DamageEvent, AController* EventInstigator, AActor* DamageCauser) override { return 0.f; }
 	virtual void FellOutOfWorld(const class UDamageType& DmgType) override {}
 	/** Combo input: asks the server (xPlayer.ServerDoCombo) instead of starting the combo locally. */
@@ -92,21 +70,11 @@ public:
 	/** That weapon if we have it, else null. */
 	AArenaWeapon* FindNetWeapon(const UClass* WeaponClass, const FString& UE2Class) const;
 
-	/**
-	 * The server's walking xPawn rests NetWalkExtraHeight UU higher above a floor than a pawn of its own collision
-	 * height touching it (measured: 5.85 UU against our 1.07), but falls until it touches. Our pawn walks with that
-	 * much taller a capsule and falls with the plain one, the location kept in the air and lifted on landing.
-	 */
-	virtual void OnMovementModeChanged(EMovementMode PrevMovementMode, uint8 PreviousCustomMode = 0) override;
-	void ApplyNetCollision();
-	/** Set while a server correction sets the movement mode: no lift on "landing". */
-	bool bNoLandingLift = false;
 	/** The server's copy of us stands so much higher (UU) on this floor: so do our eyes, and from there we leave it. */
 	void StandAtServers(double HigherUU) { StandAt(HigherUU * ArenaUE2World::Scale); }
 
 protected:
 	virtual void PossessedBy(AController* NewController) override;
-	virtual void OnEndCrouch(float HalfHeightAdjust, float ScaledHalfHeightAdjust) override;
 	bool bSettingNetCombo = false;
 };
 

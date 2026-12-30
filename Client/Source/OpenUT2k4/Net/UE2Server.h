@@ -194,8 +194,10 @@ public:
 	FSocket* GetSocket() const { return Socket; }
 	double GetTime() const;
 
-	/** -UE2ServerTrace: log handshake lines, opened channels and function calls. */
+	/** -UE2ServerTrace: log handshake lines, opened channels, function calls and what became of each move. */
 	bool bTrace = false;
+	/** The match or a round is over: from where everyone looks now, walls hide nothing. */
+	bool bOver = false;
 
 private:
 	FUE2Server();

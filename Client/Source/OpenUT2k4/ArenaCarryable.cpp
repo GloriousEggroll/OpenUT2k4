@@ -399,19 +399,11 @@ void AArenaCarryable::TickFlight(float DeltaSeconds)
 	// ball / flag), TerminalVelocity, and ZoneVelocity when the volume moves projectiles and effects (bMoveProjectiles)
 	FVector ZoneMove = FVector::ZeroVector;
 	const UArenaWorldZoneSubsystem* Zones = UArenaWorldZoneSubsystem::Get(this);
-	if (const AArenaPhysicsVolume* Vol = Zones && Zones->HasVolumes() ? Zones->GetPhysicsVolumeAt(From) : nullptr)
+	if (const AArenaPhysicsVolume* Vol = Zones && Zones->HasVolumes() ? Zones->GetPhysicsVolumeAt(From) : nullptr; Vol && Vol->bMoveProjectiles)
 	{
-		FlightVelocity = Vol->ClampToTerminalVelocity(FlightVelocity + Vol->GetGravityVector() * FlightGravityScale * DeltaSeconds);
-		if (Vol->bMoveProjectiles)
-		{
-			ZoneMove = Vol->ZoneVelocity;
-		}
+		ZoneMove = Vol->ZoneVelocity;
 	}
-	else
-	{
-		// outside volumes: the level's gravity and its DefaultPhysicsVolume's TerminalVelocity
-		FlightVelocity = ArenaWorldZones::NewFallVelocity(World, From, FlightVelocity, FlightGravityScale, DeltaSeconds);
-	}
+	FlightVelocity = ArenaWorldZones::NewFallVelocity(World, From, FlightVelocity, FlightGravityScale, DeltaSeconds, bFallsAsWhatBounces ? EArenaFalls::Bouncing : EArenaFalls::Limited);
 
 	const FVector To = From + (FlightVelocity + ZoneMove) * DeltaSeconds;
 	FCollisionQueryParams Query(SCENE_QUERY_STAT(ArenaCarryableFlight), false, this);

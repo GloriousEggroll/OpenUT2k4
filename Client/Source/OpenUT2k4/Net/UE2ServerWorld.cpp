@@ -1,5 +1,6 @@
 #include "UE2ServerWorld.h"
 
+#include "UE2BoxPawn.h"
 #include "UE2Server.h"
 
 #if OPENUT2K4_UE2SERVER_BUILD
@@ -14,6 +15,7 @@
 #include "../ArenaCharacterMovement.h"
 #include "../ArenaAS_Info.h"
 #include "../ArenaAS_Objective.h"
+#include "../ArenaArtItems.h"
 #include "../ArenaBR_Ball.h"
 #include "../ArenaINV_Monster.h"
 #include "../ArenaINV_WaveState.h"
@@ -51,6 +53,7 @@
 #include "Misc/CommandLine.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 
@@ -62,6 +65,49 @@ namespace UE2ServerWorldLocal
 	constexpr float TrustDistance = 48.f;
 	/** UE2 MaxResponseTime. */
 	constexpr float MaxResponseTime = 0.125f;
+
+	/**
+	 * Of two who go the same way at nearly the same speed: how much faster (UU/s) the one goes whose lead over the other these rows hold (time, UU), by the
+	 * line through them. Places come as whole numbers, so each may be half a unit off that line, which can make up for OutDoubt (UU/s) of it. If one is
+	 * further off, their speeds have changed meanwhile.
+	 */
+	TOptional<FVector> GetFaster(TConstArrayView<TPair<float, FVector>> Rows, double& OutDoubt)
+	{
+		OutDoubt = 0.0;
+		constexpr int32 Enough = 5;
+		constexpr double Rounding = 0.8;
+		if (Rows.Num() < Enough)
+		{
+			return {};
+		}
+		double Middle = 0.0, Width = 0.0;
+		FVector Mean = FVector::ZeroVector, Slope = FVector::ZeroVector;
+		for (const TPair<float, FVector>& Row : Rows)
+		{
+			Middle += double(Row.Key) / Rows.Num();
+			Mean += Row.Value / double(Rows.Num());
+		}
+		for (const TPair<float, FVector>& Row : Rows)
+		{
+			Width += FMath::Square(Row.Key - Middle);
+			Slope += (Row.Value - Mean) * (Row.Key - Middle);
+			OutDoubt += 0.5 * FMath::Abs(Row.Key - Middle);
+		}
+		if (Width <= 0.0)
+		{
+			return {};
+		}
+		Slope /= Width;
+		OutDoubt /= Width;
+		for (const TPair<float, FVector>& Row : Rows)
+		{
+			if ((Row.Value - Mean - Slope * (Row.Key - Middle)).GetAbsMax() > Rounding)
+			{
+				return {};
+			}
+		}
+		return Slope;
+	}
 
 	FVector3f UU(const FVector& Cm) { return FVector3f(Cm / S); }
 	FVector Cm(const FVector& UUVec) { return UUVec * S; }
@@ -129,6 +175,12 @@ namespace UE2ServerWorldLocal
 	{
 		const FString Value = ArenaSP::GetStockValue(USGameClassOf(ModeId), Property);
 		return Value.IsEmpty() ? FString(Fallback) : Value;
+	}
+
+	/** UT2004's game has teams. Invasion's players are one there, the first. */
+	bool HasTeams(const AArenaGameState& GS, const FString& ModeId)
+	{
+		return GS.IsTeamGame() || ModeId.Equals(TEXT("INV"), ESearchCase::IgnoreCase);
 	}
 
 	FString GameNameOf(const FString& ModeId)
@@ -417,6 +469,7 @@ void FUE2ServerWorld::Refresh(float DeltaSeconds)
 		LI->SeenFrame = Server.Frame;
 		LI->bAlwaysRelevant = true;
 	}
+	Server.bOver = GS->Phase == EArenaMatchPhase::Ended || GS->Phase == EArenaMatchPhase::RoundOver;
 	RefreshGame(GM, GS);
 	RefreshPlayerStates(GS);
 #if !UE_BUILD_SHIPPING
@@ -660,7 +713,7 @@ void FUE2ServerWorld::RefreshGame(AArenaGameMode* GM, AArenaGameState* GS)
 	GRI->bAlwaysRelevant = true;
 	GRI->UpdateInterval = 0.25f;
 	GRI->NetPriority = 1.f;
-	const bool bTeams = GS->IsTeamGame();
+	const bool bTeams = HasTeams(*GS, ModeId);
 	const bool bPlaying = GS->Phase == EArenaMatchPhase::Playing;
 	GRI->Set(TEXT("bStopCountDown"), UE2Codec::Bool(!bPlaying || GS->TimeLimit <= 0 || GS->bOvertime));
 	GRI->Set(TEXT("bMatchHasBegun"), UE2Codec::Bool(GS->Phase != EArenaMatchPhase::Countdown));
@@ -744,6 +797,11 @@ void FUE2ServerWorld::RefreshGame(AArenaGameMode* GM, AArenaGameState* GS)
 				Team->Set(TEXT("HomeBase"), UE2Codec::Actor(FlagBaseActors[T]));
 			}
 			GRI->Set(FString::Printf(TEXT("Teams[%d]"), T), UE2Codec::Actor(Team->Id));
+			// the signs beside the scores and on the flags
+			if (const FUE2ObjectRef Symbol = Server.FindStatic(ArenaArtItems::GetTeamSymbolObject(GS->GetTeamSymbol(T))); Symbol.IsStatic())
+			{
+				GRI->Set(FString::Printf(TEXT("TeamSymbols[%d]"), T), UE2Codec::Static(Symbol), FUE2SvProp::InitialOnly);
+			}
 		}
 	}
 	// last man standing: the HUD shows MaxLives - Deaths
@@ -803,7 +861,6 @@ void FUE2ServerWorld::RefreshGame(AArenaGameMode* GM, AArenaGameState* GS)
 			GRI->Set(TEXT("BaseDifficulty"), UE2Codec::Byte(uint8(FMath::Clamp(GM ? GM->GetBotSkill() : 3, 0, 7))), FUE2SvProp::InitialOnly);
 		}
 	}
-	RefreshViewsAtEnd(GS);
 	if (GS->Phase == EArenaMatchPhase::Ended)
 	{
 		if (bTeams && (GS->WinningTeam == 0 || GS->WinningTeam == 1))
@@ -819,7 +876,7 @@ void FUE2ServerWorld::RefreshGame(AArenaGameMode* GM, AArenaGameState* GS)
 
 void FUE2ServerWorld::RefreshPlayerStates(AArenaGameState* GS)
 {
-	const bool bTeams = GS->IsTeamGame();
+	const bool bTeams = HasTeams(*GS, ModeId);
 	// (the default mutators of Onslaught and Assault, ONSDefaultMut and ASMutator)
 	const TCHAR* const Class = ModeId.Equals(TEXT("ONS"), ESearchCase::IgnoreCase) ? TEXT("Onslaught.ONSPlayerReplicationInfo")
 		: ModeId.Equals(TEXT("AS"), ESearchCase::IgnoreCase) ? TEXT("UT2k4Assault.ASPlayerReplicationInfo") : TEXT("XGame.xPlayerReplicationInfo");
@@ -838,6 +895,8 @@ void FUE2ServerWorld::RefreshPlayerStates(AArenaGameState* GS)
 		A->bAlwaysRelevant = true;
 		A->UpdateInterval = 0.5f;
 		A->NetPriority = 1.f;
+		const FRemotePlayer* const Whose = FindPlayerByController(PS->GetOwningController());
+		A->OwnerConn = Whose ? Whose->ConnId : 0;
 		A->Set(TEXT("PlayerName"), UE2Codec::Str(PS->GetPlayerName()));
 		A->Set(TEXT("Score"), UE2Codec::Float(PS->GetScore()));
 		A->Set(TEXT("Deaths"), UE2Codec::Float(float(PS->Deaths)));
@@ -856,7 +915,7 @@ void FUE2ServerWorld::RefreshPlayerStates(AArenaGameState* GS)
 		A->Set(TEXT("Ping"), UE2Codec::Byte(PS->IsABot() ? 0 : FMath::Clamp(int32(PS->GetPingInMilliseconds()) / 4, 0, 255)), FUE2SvProp::NotOwner);
 		if (bTeams)
 		{
-			A->Set(TEXT("Team"), UE2Codec::Actor(TeamActor(PS->Team)));
+			A->Set(TEXT("Team"), UE2Codec::Actor(TeamActor(GS->IsTeamGame() || PS->IsOnlyASpectator() ? int32(PS->Team) : 0)));
 			A->Set(TEXT("TeamID"), UE2Codec::Int(PS->TeamSlot));
 		}
 		// the CTF flag the player carries (HUD flag icons)
@@ -988,7 +1047,7 @@ void FUE2ServerWorld::RefreshPawns(float DeltaSeconds)
 		A->Location = UU(Loc);
 		A->Rotation = FIntVector(RotUU(Turned.Pitch), RotUU(Turned.Yaw), 0);
 		A->UpdateInterval = 1.f / 30.f;
-		// DeathMatch.CheckEndGame: EndGameFocus.bAlwaysRelevant (every view follows the winner's pawn)
+		// CheckEndGame: EndGameFocus.bAlwaysRelevant
 		A->bAlwaysRelevant = A->Id == EndGameFocusActor;
 		A->CullDistance = 0.f;
 		A->bUseLineOfSight = true;
@@ -2095,31 +2154,6 @@ void FUE2ServerWorld::RefreshWeaponEffects(FUE2SvActor& Pawn, int32 AttachmentId
 	}
 }
 
-void FUE2ServerWorld::RefreshViewsAtEnd(AArenaGameState* GS)
-{
-	const uint8 Phase = uint8(GS->Phase);
-	if (Phase != LastPhase && LastPhase != 255)
-	{
-		if (GS->Phase == EArenaMatchPhase::Ended)
-		{
-			// DeathMatch.CheckEndGame: every view goes behind the winner's pawn (EndGameFocus)
-			const APlayerState* WinPS = GS->WinningPlayer;
-			const APawn* WinPawn = WinPS ? WinPS->GetPawn() : nullptr;
-			const int32 FocusActor = WinPawn ? PawnActorOf(WinPawn) : 0;
-			EndGameFocusActor = FocusActor;
-			for (const TPair<int32, FRemotePlayer>& P : Players)
-			{
-				if (FocusActor)
-				{
-					CallPC(P.Key, TEXT("ClientSetViewTarget"), { UE2Codec::Actor(FocusActor) });
-					CallPC(P.Key, TEXT("ClientSetBehindView"), { UE2Codec::Bool(true) });
-				}
-			}
-		}
-	}
-	LastPhase = Phase;
-}
-
 // =================================================================================================
 // Players
 // =================================================================================================
@@ -2287,8 +2321,8 @@ void FUE2ServerWorld::PlayerLeft(FUE2ServerConnection& Conn)
 	AUE2RemoteController* C = P.Controller.Get();
 	const APlayerState* PS = C ? C->PlayerState : nullptr;
 	ArenaMessages::Send(World.Get(), TEXT("Engine.GameMessage"), 4, PS);
-	UE_LOG(LogUE2Net, Log, TEXT("UE2Server: %s left (moves %d, steps %d, adjustments %d, corrections %d, client positions taken %d, average error %.1f UU, max %.1f UU, fire %d, restarts %d)"),
-		*Conn.PlayerName, P.Moves, P.Steps, P.Adjustments, P.Corrections, P.Trusted, P.Moves ? P.ErrorSum / P.Moves : 0.0, P.MaxError, P.FireCommands, P.Restarts);
+	UE_LOG(LogUE2Net, Log, TEXT("UE2Server: %s left (moves %d, steps %d, adjustments %d, corrections %d, confirmations %d, pushes %d, client positions taken %d, average error %.1f UU, max %.1f UU, fire %d, restarts %d)"),
+		*Conn.PlayerName, P.Moves, P.Steps, P.Adjustments, P.Corrections, P.Confirmations, P.Pushes, P.Trusted, P.Moves ? P.ErrorSum / P.Moves : 0.0, P.MaxError, P.FireCommands, P.Restarts);
 	if (C)
 	{
 		if (AArenaGameMode* GM = C->GetWorld() ? C->GetWorld()->GetAuthGameMode<AArenaGameMode>() : nullptr)
@@ -2319,6 +2353,15 @@ void FUE2ServerWorld::UpdatePossession(FRemotePlayer& P)
 	const AArenaGameState* GS = C->GetWorld() ? C->GetWorld()->GetGameState<AArenaGameState>() : nullptr;
 	// (Vehicle.LandMovementState, ONSWeaponPawn's)
 	const FName SeatState = Cast<AArenaONS_VehicleSeat>(Vehicle) ? TEXT("PlayerTurreting") : TEXT("PlayerDriving");
+	const EArenaMatchPhase Phase = GS ? GS->Phase : EArenaMatchPhase::Playing;
+	const bool bOver = Phase == EArenaMatchPhase::Ended || (Phase == EArenaMatchPhase::RoundOver && P.bEndShown);
+	if (P.bEndShown && !bOver)
+	{
+		// the next round (the ResetLevel of the games with rounds): they wait for their new pawns
+		P.bEndShown = P.bWatching = false;
+		P.ViewTargetActor = 0;
+		CallPC(P.ConnId, TEXT("ClientReset"), {});
+	}
 	// driving: the client's controller drives the vehicle pawn (Vehicle.KDriverEnter / KDriverLeave)
 	if (Vehicle != P.DrivenPawn.Get())
 	{
@@ -2347,20 +2390,21 @@ void FUE2ServerWorld::UpdatePossession(FRemotePlayer& P)
 		}
 		P.RestartedPawn.Reset();
 	}
-	if (Vehicle)
+	if (Vehicle && !bOver)
 	{
 		P.State = SeatState;
 		return;
 	}
-	if (GS && GS->Phase == EArenaMatchPhase::Ended)
+	if (bOver)
 	{
-		P.State = TEXT("GameEnded");
+		// (a match that ends with a round, Assault's, leaves everyone in the state that the round's end has put them in)
+		P.State = Phase == EArenaMatchPhase::Ended && P.LastSentState != TEXT("RoundEnded") ? FName(TEXT("GameEnded")) : FName(TEXT("RoundEnded"));
 	}
 	else if (bAlive)
 	{
 		P.State = (Ch->GetCharacterMovement() && Ch->GetCharacterMovement()->IsSwimming()) ? FName(TEXT("PlayerSwimming")) : FName(TEXT("PlayerWalking"));
 	}
-	else if (P.bSpectator)
+	else if (P.bSpectator || P.bWatching)
 	{
 		P.State = TEXT("Spectating");
 	}
@@ -2374,6 +2418,8 @@ void FUE2ServerWorld::UpdatePossession(FRemotePlayer& P)
 		P.RestartedPawn = Ch;
 		P.AcknowledgedPawn = 0;
 		P.CurrentTimeStamp = 0.f;
+		P.bWatching = false;
+		P.ViewTargetActor = 0;
 		P.WeaponsSet.Reset();
 		++P.Restarts;
 		const int32 PawnActor = PawnActorOf(Ch);
@@ -2398,14 +2444,16 @@ void FUE2ServerWorld::UpdatePossession(FRemotePlayer& P)
 			P.SpectatorLocation = Ch->GetActorLocation();
 		}
 	}
-	// PlayerController.GameHasEnded at the end of the match: GameEnded with or without a pawn
-	if (P.State != P.LastSentState && (!bAlive || P.State == TEXT("GameEnded")))
+	if (P.State != P.LastSentState && (!bAlive || bOver))
 	{
-		// the client's controller state (UE2 also tells it through ClientAdjustPosition's newState)
-		CallPC(P.ConnId, TEXT("ClientGotoState"), { UE2Codec::Name(P.State), UE2Codec::Name(NAME_None) });
-		if (P.State == TEXT("GameEnded"))
+		if (bOver)
 		{
-			CallPC(P.ConnId, TEXT("ClientGameEnded"), {});
+			CallPC(P.ConnId, P.State == TEXT("GameEnded") ? TEXT("ClientGameEnded") : TEXT("ClientRoundEnded"), {}); // (with or without a pawn)
+		}
+		else
+		{
+			// the client's controller state (UE2 also tells it through ClientAdjustPosition's newState)
+			CallPC(P.ConnId, TEXT("ClientGotoState"), { UE2Codec::Name(P.State), UE2Codec::Name(NAME_None) });
 		}
 		P.LastSentState = P.State;
 	}
@@ -2435,9 +2483,16 @@ void FUE2ServerWorld::UpdatePossession(FRemotePlayer& P)
 
 void FUE2ServerWorld::CallPC(int32 ConnId, FName Function, const TArray<FUE2NetValue>& Params, bool bForceUnreliable)
 {
-	const FRemotePlayer* P = Players.Find(ConnId);
+	if (const FRemotePlayer* const P = Players.Find(ConnId))
+	{
+		CallActor(ConnId, P->PCActor, Function, Params, bForceUnreliable);
+	}
+}
+
+void FUE2ServerWorld::CallActor(int32 ConnId, int32 ActorId, FName Function, const TArray<FUE2NetValue>& Params, bool bForceUnreliable)
+{
 	FUE2ServerConnection* Conn = Server.FindConnection(ConnId);
-	if (!P || !Conn)
+	if (!Conn)
 	{
 		return;
 	}
@@ -2455,7 +2510,7 @@ void FUE2ServerWorld::CallPC(int32 ConnId, FName Function, const TArray<FUE2NetV
 			}
 		}
 	}
-	Server.CallClient(ConnId, P->PCActor, Function, Params, bForceUnreliable);
+	Server.CallClient(ConnId, ActorId, Function, Params, bForceUnreliable);
 }
 
 void FUE2ServerWorld::Call(const AController& Player, FName Function, const TArray<ArenaMessages::FValue>& Values)
@@ -2682,9 +2737,44 @@ void FUE2ServerWorld::ClientFunction(FUE2ServerConnection& Conn, int32 ActorId, 
 			Ch->ActivateCombo(Which);
 		}
 	}
-	else if (Name == TEXT("ServerViewNextPlayer") || Name == TEXT("ServerViewSelf") || Name == TEXT("ServerVerifyViewTarget"))
+	else if (Name == TEXT("ServerSpectate"))
 	{
-		HandleViewChange(*P, Name != TEXT("ServerViewSelf"));
+		// (Fire after the last death)
+		const AArenaPlayerState* const Its = C ? C->GetPlayerState<AArenaPlayerState>() : nullptr;
+		const bool bPlaying = Ch && !Ch->IsDead();
+		if (Its && Its->bEliminated && !bPlaying && !Server.bOver)
+		{
+			P->bWatching = true;
+			HandleViewChange(*P, true);
+		}
+	}
+	else if (Name == TEXT("ServerViewNextPlayer") || Name == TEXT("ServerViewSelf"))
+	{
+		HandleViewChange(*P, Name == TEXT("ServerViewNextPlayer"));
+	}
+	else if (Name == TEXT("ServerVerifyViewTarget"))
+	{
+		// (what they were to look at wasn't there yet)
+		if (const int32 Seen = P->ViewTargetActor ? P->ViewTargetActor : PawnActorOf(C ? C->GetPawn() : nullptr))
+		{
+			CallPC(P->ConnId, TEXT("ClientSetViewTarget"), { UE2Codec::Actor(Seen) });
+		}
+	}
+	else if (Name == TEXT("ServerSendPowerLinks"))
+	{
+		// ONSPlayerReplicationInfo: what is linked to what. The radar shows no node without a link.
+		for (TActorIterator<AArenaONS_PowerNode> It(World.Get()); It; ++It)
+		{
+			const int32 From = NativeActors.FindRef(*It);
+			for (const TObjectPtr<AArenaONS_PowerNode>& Other : It->GetLinks())
+			{
+				const int32 To = Other ? NativeActors.FindRef(Other.Get()) : 0;
+				if (From && To && (From < To || !Other->GetLinks().Contains(*It)))
+				{
+					CallActor(Conn.GetId(), ActorId, TEXT("ClientReceivePowerLink"), { UE2Codec::Actor(From), UE2Codec::Actor(To) });
+				}
+			}
+		}
 	}
 	else if (Name == TEXT("ServerUpdatePing"))
 	{
@@ -2766,37 +2856,50 @@ void FUE2ServerWorld::ClientFunction(FUE2ServerConnection& Conn, int32 ActorId, 
 
 void FUE2ServerWorld::HandleViewChange(FRemotePlayer& P, bool bNext)
 {
-	if (!P.bSpectator)
+	const AUE2RemoteController* const C = P.Controller.Get();
+	const AArenaPlayerState* const Own = C ? C->GetPlayerState<AArenaPlayerState>() : nullptr;
+	const AArenaGameState* const GS = World.IsValid() ? World->GetGameState<AArenaGameState>() : nullptr;
+	if ((!P.bSpectator && !P.bWatching) || !Own || !GS || Server.bOver)
 	{
 		return;
 	}
-	TArray<int32> Pawns;
-	for (const TPair<TWeakObjectPtr<UObject>, int32>& N : NativeActors)
+	if (!bNext)
 	{
-		const AArenaCharacter* Ch = Cast<AArenaCharacter>(N.Key.Get());
-		if (Ch && !Ch->IsDead())
+		// PlayerController.ServerViewSelf: on from where the one was whom they have watched
+		if (const FUE2SvActor* const Seen = P.ViewTargetActor ? Server.FindActor(P.ViewTargetActor) : nullptr)
 		{
-			Pawns.Add(N.Value);
+			P.SpectatorLocation = Cm(FVector(Seen->Location));
+			CallPC(P.ConnId, TEXT("ClientSetLocation"), { UE2Codec::Vec(Seen->Location), UE2Codec::Rot(FIntVector(RotUU(P.View.Pitch), RotUU(P.View.Yaw), 0)) });
 		}
-	}
-	Pawns.Sort();
-	if (!bNext || Pawns.Num() == 0)
-	{
 		P.ViewTargetActor = 0;
 		CallPC(P.ConnId, TEXT("ClientSetViewTarget"), { UE2Codec::Actor(P.PCActor) });
 		CallPC(P.ConnId, TEXT("ClientSetBehindView"), { UE2Codec::Bool(false) });
 		return;
 	}
-	int32 Index = Pawns.IndexOfByKey(P.ViewTargetActor);
-	Index = (Index + 1) % Pawns.Num();
-	P.ViewTargetActor = Pawns[Index];
-	if (FUE2SvActor* A = Server.FindActor(P.ViewTargetActor))
+	// CanSpectate: whoever plays; one who is out of lives sees only the living, and those of their own team
+	const bool bTeams = HasTeams(*GS, ModeId);
+	TArray<int32> Pawns;
+	for (const APlayerState* const Base : GS->PlayerArray)
+	{
+		const AArenaPlayerState* const Other = Cast<AArenaPlayerState>(Base);
+		const APawn* const Pawn = Other && Other != Own && !Other->IsOnlyASpectator() ? Other->GetPawn() : nullptr;
+		const AArenaCharacter* const Ch = Cast<AArenaCharacter>(Pawn);
+		if (Pawn && !(Ch && Ch->IsDead()) && (P.bSpectator || (!Other->bEliminated && (!bTeams || Other->Team == Own->Team))))
+		{
+			if (const int32 Id = PawnActorOf(Pawn))
+			{
+				Pawns.Add(Id);
+			}
+		}
+	}
+	if (Pawns.Num() == 0)
+	{
+		return;
+	}
+	P.ViewTargetActor = Pawns[(Pawns.IndexOfByKey(P.ViewTargetActor) + 1) % Pawns.Num()];
+	if (const FUE2SvActor* const A = Server.FindActor(P.ViewTargetActor))
 	{
 		P.SpectatorLocation = Cm(FVector(A->Location));
-		if (FUE2ServerConnection* Conn = Server.FindConnection(P.ConnId))
-		{
-			Conn->ReplicateActor(*A, Server.GetTime(), false);
-		}
 	}
 	CallPC(P.ConnId, TEXT("ClientSetViewTarget"), { UE2Codec::Actor(P.ViewTargetActor) });
 	CallPC(P.ConnId, TEXT("ClientSetBehindView"), { UE2Codec::Bool(true) });
@@ -2830,6 +2933,25 @@ void FUE2ServerWorld::ServerMove(FRemotePlayer& P, float TimeStamp, const FVecto
 			CallPC(P.ConnId, TEXT("GivePawn"), { UE2Codec::Actor(PawnActor) });
 		}
 	}
+	UCharacterMovementComponent* const Move = bAlive ? Ch->GetCharacterMovement() : nullptr;
+	if (!Move || P.MovedPawn != PawnActor)
+	{
+		P.MovedPawn = PawnActor;
+		P.PushedAt = 0.0;
+		P.Lead.Reset();
+		P.Apart = FVector::ZeroVector;
+	}
+	else if (!Move->Velocity.Equals(P.EndVelocity, 1.0) || !Move->PendingLaunchVelocity.Equals(P.EndLaunch, 1.0))
+	{
+		P.PushedAt = Now;
+		P.FollowsSince = TimeStamp;
+		++P.Pushes;
+	}
+	ON_SCOPE_EXIT
+	{
+		P.EndVelocity = Move ? Move->Velocity : FVector::ZeroVector;
+		P.EndLaunch = Move ? Move->PendingLaunchVelocity : FVector::ZeroVector;
+	};
 	// a lost move the client resent in compressed form
 	if (OldTimeDelta != 0 && bAlive)
 	{
@@ -2868,10 +2990,10 @@ void FUE2ServerWorld::ServerMove(FRemotePlayer& P, float TimeStamp, const FVecto
 	{
 		C->SetControlRotation(P.View);
 	}
-	if (!bAlive)
+	if (!Move)
 	{
 		// spectating / dead: the controller is where the client says
-		if (P.bSpectator && !ClientLoc.IsZero())
+		if ((P.bSpectator || P.bWatching) && !ClientLoc.IsZero())
 		{
 			P.SpectatorLocation = Cm(ClientLoc);
 		}
@@ -2897,32 +3019,120 @@ void FUE2ServerWorld::ServerMove(FRemotePlayer& P, float TimeStamp, const FVecto
 		return; // first part of a DualServerMove
 	}
 	// the client's position against ours
-	UCharacterMovementComponent* Move = Ch->GetCharacterMovement();
-	const bool bWalking = Move && Move->IsMovingOnGround();
+	const bool bWalking = Move->IsMovingOnGround();
 	const FVector Ours = FVector(UU(Ch->GetPlace()));
 	const FVector Diff = Ours - ClientLoc;
 	const float Error = float(Diff.Size());
 	P.ErrorSum += Error;
 	P.MaxError = FMath::Max(P.MaxError, Error);
-	if (Error <= TrustDistance)
+	// (sent at the end of our tick: more moves may come before that)
+	const auto Adjust = [&](const FVector& Place, const TCHAR* What)
 	{
-		// close enough: take the client's position (UE2 itself corrects anything above sqrt(3) UU). Walking with only a
-		// small height difference (floors that our collision puts a little lower or higher): ours stays on its floor.
-		const bool bFloorOnly = bWalking && FVector(Diff.X, Diff.Y, 0.0).Size() < 1.0 && FMath::Abs(Diff.Z) < 12.0;
-		if (Error > 0.5f && !bFloorOnly)
+		P.bPendingAdjustment = true;
+		P.AdjustTimeStamp = TimeStamp;
+		P.AdjustPlace = Place;
+		P.AdjustVelocity = FVector(UU(Move->Velocity));
+		P.AdjustPhysics = PhysicsOf(Ch);
+		P.LastUpdateTime = Now;
+		UE_CLOG(Server.bTrace, LogUE2Net, Log, TEXT("UE2ServerTrace: [%d] move %d %s at %.1f %.1f %.1f, velocity %.1f %.1f %.1f"), P.ConnId, FMath::RoundToInt(TimeStamp * 1000.f), What,
+			Place.X, Place.Y, Place.Z, P.AdjustVelocity.X, P.AdjustVelocity.Y, P.AdjustVelocity.Z);
+	};
+	if (P.PushedAt > 0.0)
+	{
+		// They don't know yet that something has pushed them. We tell them with UE2's own rule (PlayerController.ServerMove), until they go where our pawn does.
+		constexpr double LetBe = 3.0; // (UU^2)
+		constexpr float Follows = 0.15f;
+		if (Diff.SizeSquared() > LetBe)
 		{
-			Ch->SetActorLocation(Cm(ClientLoc) - FVector(0.0, 0.0, Ch->GetRise()), false, nullptr, ETeleportType::None);
-			++P.Trusted;
+			P.FollowsSince = TimeStamp;
+			const FUE2ServerConnection* const Conn = Server.FindConnection(P.ConnId);
+			if (Now - P.LastUpdateTime > 180.0 / FMath::Max(1, Conn ? Conn->NetSpeed : 1))
+			{
+				Adjust(Ours, TEXT("pushed"));
+			}
 		}
-		// UE2 confirms the position at least every 0.3 s; a confirmation with our velocity would correct the client
-		// whenever our velocity differs by more than 3 UU/s (UE2's own tolerance), so a trusted move is not confirmed.
-		// The client keeps at most 100 saved moves (PlayerController.GetFreeMove) and drops older ones itself.
+		if (TimeStamp - P.FollowsSince >= Follows || Now - P.PushedAt > 2.0)
+		{
+			P.PushedAt = 0.0;
+			P.Lead.Reset();
+			P.Apart = Diff;
+		}
 		return;
 	}
-	++P.Corrections;
-	P.bPendingAdjustment = true;
-	P.AdjustTimeStamp = TimeStamp;
-	P.LastUpdateTime = Now;
+	if (Error > TrustDistance)
+	{
+		++P.Corrections;
+		P.Lead.Reset();
+		P.Apart = Diff;
+		Adjust(Ours, TEXT("corrected"));
+		return;
+	}
+	// Do they go as fast as our pawn? Our places tell it: it gets ahead of theirs or falls behind.
+	constexpr float Short = 0.1f, Long = 0.4f;
+	P.Lead.Emplace(TimeStamp, (P.Lead.Num() ? P.Lead.Last().Value : FVector::ZeroVector) + Diff - P.Apart);
+	P.Apart = Diff;
+	const auto Since = [&P, TimeStamp](float Span) { return P.Lead.IndexOfByPredicate([=](const TPair<float, FVector>& Row) { return TimeStamp - Row.Key <= Span; }); };
+	P.Lead.RemoveAt(0, Since(Long), EAllowShrinking::No);
+	const TConstArrayView<TPair<float, FVector>> All = P.Lead;
+	const bool bLong = TimeStamp - All[0].Key > 0.8f * Long;
+	double Doubt = 0.0, DoubtNow = 0.0;
+	const TOptional<FVector> Faster = bLong ? GetFaster(All, Doubt) : TOptional<FVector>(), FasterNow = GetFaster(All.RightChop(Since(Short)), DoubtNow);
+	const FVector TooFast = FasterNow && FasterNow->GetAbsMax() > DoubtNow ? *FasterNow : Faster && Faster->GetAbsMax() > Doubt ? *Faster : FVector::ZeroVector;
+	if (!TooFast.IsZero())
+	{
+		// (not on a lift: theirs starts and stops at another time than ours)
+		const UPrimitiveComponent* const Floor = Cast<UPrimitiveComponent>(Ch->GetMovementBaseObject());
+		if (!(Floor && Floor->Mobility == EComponentMobility::Movable))
+		{
+			Move->Velocity -= Cm(FVector(TooFast.X, TooFast.Y, bWalking ? 0.0 : TooFast.Z));
+		}
+		P.Lead.Reset();
+	}
+	// Close enough: their place counts (UE2 itself corrects anything above sqrt(3) UU), as well as we know it: ours may be right within the
+	// rounding. Walking with only a small height difference (floors that our collision puts a little lower or higher): ours stays on its floor.
+	constexpr double Rounding = 0.5;
+	AUE2ServerPawn* const Its = Cast<AUE2ServerPawn>(Ch);
+	const bool bFloorOnly = bWalking && FVector(Diff.X, Diff.Y, 0.0).Size() < 1.0 && FMath::Abs(Diff.Z) < 12.0;
+	if (Diff.GetAbsMax() > Rounding && !bFloorOnly)
+	{
+		const FVector Theirs = Cm(ClientLoc + Diff.BoundToCube(Rounding)) - FVector(0.0, 0.0, Ch->GetRise());
+		if (Its)
+		{
+			Its->GoTo(Theirs);
+		}
+		else
+		{
+			Ch->SetActorLocation(Theirs, false, nullptr, ETeleportType::None);
+		}
+		P.Apart = FVector(UU(Ch->GetPlace())) - ClientLoc;
+		++P.Trusted;
+	}
+	// They may have landed a move earlier than ours. Then it never would: they walk 5 units above where one lands (AUE2BoxPawn), a bit more
+	// or less on some floors, and up there we put it again after every move.
+	constexpr int32 Sure = 3;
+	const TOptional<double> Height = Its && !bWalking && Move->IsFalling() ? Its->GetHeight() : TOptional<double>();
+	const bool bStanding = Height && *Height > 2.0 && *Height < 10.0;
+	P.Standing = !bStanding ? 0 : P.Standing > 0 && FMath::Abs(*Height - P.StandingAt) < 1.0 ? P.Standing + 1 : 1;
+	P.StandingAt = P.Standing == 1 ? *Height : P.StandingAt;
+	if (P.Standing >= Sure)
+	{
+		Its->LandHere();
+		P.Standing = 0;
+	}
+	// UE2 confirms the place at least every 0.3 s. From that the client learns its ping (without it, it goes by an estimate of its own,
+	// negative on a fast connection: "999"), and it corrects itself if our velocity differs by 3 UU/s or more. So we confirm a move when
+	// both have gone alike for a while.
+	if (Now - P.LastUpdateTime > 0.3 && Faster && Faster->Size() < 2.0)
+	{
+		++P.Confirmations;
+		Adjust(ClientLoc, TEXT("confirmed"));
+	}
+	else if (Server.bTrace)
+	{
+		const FVector Speed = FVector(UU(Move->Velocity));
+		UE_LOG(LogUE2Net, Log, TEXT("UE2ServerTrace: [%d] move %d kept at %.1f %.1f %.1f, velocity %.1f %.1f %.1f %s"), P.ConnId, FMath::RoundToInt(TimeStamp * 1000.f),
+			ClientLoc.X, ClientLoc.Y, ClientLoc.Z, Speed.X, Speed.Y, Speed.Z, bWalking ? TEXT("walking") : TEXT("falling"));
+	}
 }
 
 void FUE2ServerWorld::MoveAutonomous(FRemotePlayer& P, float DeltaTime, bool bRun, bool bDuck, bool bPressedJump, bool bDoubleJump, uint8 DoubleClickMove, const FVector& AccelUU)
@@ -2943,7 +3153,14 @@ void FUE2ServerWorld::MoveAutonomous(FRemotePlayer& P, float DeltaTime, bool bRu
 	const float MaxAccel = FMath::Max(1.f, Move->GetMaxAcceleration());
 	const FVector Input = (AccelUU * S / MaxAccel).GetClampedToMaxSize(1.5f);
 	Ch->StepInputOverride = &In;
-	Move->SimulateNetStep(DeltaTime, Input);
+	if (AUE2ServerPawn* const Its = Cast<AUE2ServerPawn>(Ch))
+	{
+		Its->Step(DeltaTime, Input);
+	}
+	else
+	{
+		Move->SimulateNetStep(DeltaTime, Input);
+	}
 	Ch->StepInputOverride = nullptr;
 	++P.Steps;
 }
@@ -2968,13 +3185,13 @@ void FUE2ServerWorld::SendAdjustment(FRemotePlayer& P)
 	if (!Ch || Ch->IsDead())
 	{
 		const FVector3f Loc = UU(P.SpectatorLocation);
-		CallPC(P.ConnId, TEXT("ShortClientAdjustPosition"), { UE2Codec::Float(P.AdjustTimeStamp), UE2Codec::Name(P.State), UE2Codec::Byte(P.bSpectator ? 4 : 0),
+		CallPC(P.ConnId, TEXT("ShortClientAdjustPosition"), { UE2Codec::Float(P.AdjustTimeStamp), UE2Codec::Name(P.State), UE2Codec::Byte(P.bSpectator || P.bWatching ? 4 : 0),
 			UE2Codec::Float(Loc.X), UE2Codec::Float(Loc.Y), UE2Codec::Float(Loc.Z), UE2Codec::None() }, true);
 		return;
 	}
-	const FVector3f Loc = UU(Ch->GetPlace());
-	const FVector3f Vel = UU(Ch->GetVelocity());
-	const uint8 Physics = PhysicsOf(Ch);
+	const FVector3f Loc = FVector3f(P.AdjustPlace);
+	const FVector3f Vel = FVector3f(P.AdjustVelocity);
+	const uint8 Physics = P.AdjustPhysics;
 	if (Vel.IsNearlyZero(0.01f))
 	{
 		CallPC(P.ConnId, TEXT("ShortClientAdjustPosition"), { UE2Codec::Float(P.AdjustTimeStamp), UE2Codec::Name(P.State), UE2Codec::Byte(Physics),
@@ -3002,6 +3219,29 @@ void FUE2ServerWorld::OnDied(AArenaCharacter& Victim)
 		PlayPawnSound(*A, &Victim, TEXT("DeathSounds"), -1, 1.f, 500.f, 0);
 	}
 	++KillMessages;
+}
+
+void FUE2ServerWorld::ShowEnd(const FArenaEndView& View)
+{
+	// the CheckEndGame of each game, ONSOnslaughtGame.MainCoreDestroyed, ASGameInfo.EndRound, ASCinematic_Camera.SetView
+	const AArenaFlag* const Flag = Cast<AArenaFlag>(View.Focus);
+	const FUE2ObjectRef Camera = View.Camera.IsEmpty() ? FUE2ObjectRef() : Server.FindStatic(MapName + TEXT(".") + View.Camera);
+	EndGameFocusActor = Camera.IsStatic() ? 0 : Flag ? FlagBaseActors[FMath::Clamp(Flag->GetTeam(), 0, 1)] : PawnActorOf(View.Focus);
+	for (TPair<int32, FRemotePlayer>& KV : Players)
+	{
+		FRemotePlayer& P = KV.Value;
+		if (P.bSpectator && !View.bForSpectators)
+		{
+			continue;
+		}
+		P.bEndShown = true;
+		CallPC(P.ConnId, Camera.IsStatic() ? TEXT("ClientSetFixedCamera") : TEXT("ClientSetBehindView"), { UE2Codec::Bool(true) });
+		if (Camera.IsStatic() || EndGameFocusActor)
+		{
+			P.ViewTargetActor = EndGameFocusActor;
+			CallPC(P.ConnId, TEXT("ClientSetViewTarget"), { Camera.IsStatic() ? UE2Codec::Static(Camera) : UE2Codec::Actor(EndGameFocusActor) });
+		}
+	}
 }
 
 bool FUE2ServerWorld::TravelToNextMap(AArenaGameMode* GM)
@@ -3154,6 +3394,19 @@ void UE2ServerHooks::Died(AArenaCharacter* Victim)
 			{
 				W->OnDied(*Victim);
 			}
+		}
+	}
+#endif
+}
+
+void UE2ServerHooks::ShowEnd(const FArenaEndView& View)
+{
+#if OPENUT2K4_UE2SERVER_BUILD
+	if (FUE2Server* Srv = FUE2Server::Get())
+	{
+		if (FUE2ServerWorld* W = Srv->GetServerWorld())
+		{
+			W->ShowEnd(View);
 		}
 	}
 #endif

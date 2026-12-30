@@ -105,6 +105,8 @@ namespace ArenaNavBuild
 		float BaseRatio = 1.f;
 		/** Lowest gravity of the map relative to the stock one (1 = none lower). */
 		float MinGravityRatio = 1.f;
+		/** One of the volumes has another gravity than the level. */
+		bool bOwnGravity = false;
 
 		explicit FContext(UWorld* InWorld)
 			: World(InWorld)
@@ -122,6 +124,7 @@ namespace ArenaNavBuild
 				{
 					Volumes.Add(*It);
 					MinGravityRatio = FMath::Min(MinGravityRatio, RatioOf(*It));
+					bOwnGravity |= It->HasOwnGravity();
 				}
 			}
 		}
@@ -129,7 +132,7 @@ namespace ArenaNavBuild
 		float RatioOf(const AArenaPhysicsVolume* V) const
 		{
 			// only downward gravity is modelled; volumes that blow sideways or up count as normal gravity
-			const float R = StockGravityZ < 0.f ? V->GetGravityZ() / StockGravityZ : 1.f;
+			const float R = StockGravityZ < 0.f ? V->GetGravityZ() * float(V->GetPawnPullShare()) / StockGravityZ : 1.f;
 			return R > 0.f ? FMath::Clamp(R, 0.25f, 4.f) : BaseRatio;
 		}
 
@@ -653,6 +656,7 @@ void AArenaNavGraph::Build(const FBox& InBounds, AArenaLevelBuilder* Builder, co
 				Key += FString::Printf(TEXT("|%.0f,%.0f,%.0f"), P.X, P.Y, P.Z);
 			}
 			Key += FString::Join(DoorNames, TEXT(","));
+			Key += Ctx.bOwnGravity ? TEXT("|half") : TEXT(""); // (GetPawnPullShare)
 			CacheFile = ArenaContent::GetCacheDir() / TEXT("navcache") / FString::Printf(TEXT("%s_%s_%08x.bin"), *MapName,
 				KeyGM ? *KeyGM->GetModeId() : TEXT("-"), GetTypeHash(Key));
 			if (LoadCache(CacheFile, DoorNames))

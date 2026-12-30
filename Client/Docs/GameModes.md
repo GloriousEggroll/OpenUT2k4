@@ -104,7 +104,7 @@ Countdown (3 s) -> Playing: OnMatchStart() once, then OnRoundStart(Round) for ev
 Every tick: Tick(DeltaSeconds), all phases (check GS->Phase)
 Time limit reached: OnTimeLimitReached()
 Kills: ScoreKill -> OnKilled -> CanRespawn / GetRespawnDelay -> CheckEndConditions()
-EndMatch(...) -> OnMatchEnd(...); everybody stands still, GetEndFocus / ShowEnd say what they see, AnnounceEnd who has won;
+EndMatch(...) -> OnMatchEnd(...); everybody stands still, GetEndFocus / GetEndView say what they see, AnnounceEnd who has won;
                  back to the menu after 34 s, or with Fire after 5
 ```
 
@@ -143,7 +143,7 @@ Lifecycle (server):
 | `bool ShouldSwapSides(int32 Round) const` | Return true to toggle `GS->bSidesSwapped` before round `Round` (>= 2). |
 | `void OnMatchEnd(const FString& WinnerText, int32 WinningTeam, APlayerState* WinningPlayer)` | |
 | `const AActor* GetEndFocus(int32 WinTeam, const APlayerState* WinPlayer) const` | What everybody looks at once the match or a round is over (`EndGameFocus`): the winner, a flag's base, a core. nullptr: each at what they see already. |
-| `void ShowEnd(AArenaPlayerController& Player, int32 WinTeam, const APlayerState* WinPlayer) const` | Shows it to a player at this computer. Override it for a closing scene (Assault). |
+| `TOptional<FArenaEndView> GetEndView(int32 WinTeam, const APlayerState* WinPlayer) const` | The same with the map's cameras (Assault), and whether spectators see it too. Not set: nobody's view changes. `AArenaGameMode::ShowEnd` shows it to the players at this computer and to those who have joined. |
 | `void AnnounceEnd() const`, `void AnnounceNextRound(int32 Seconds) const` | The announcer's words at the end, and before the next round (once a second). |
 | `bool TellsWinners() const`, `bool HasWon(const AArenaPlayerState&) const` | Whether "You have won the match!" is written at the end, and for whom. |
 | `void Tick(float DeltaSeconds)` | Every game mode tick, all phases. |

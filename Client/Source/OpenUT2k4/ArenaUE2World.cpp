@@ -799,6 +799,11 @@ TSet<int32> ArenaUE2World::SpawnWorldActors(UWorld* World, const TSharedPtr<FJso
 		ArenaUE2Looks::ReadDustColors(Doc, Zones->DustColor, Zones->WaterDustColor);
 	}
 
+	// what is outside all volumes: DefaultPhysicsVolume's class has this limit, and not every map has one of its own
+	if (APhysicsVolume* const Outside = World->GetDefaultPhysicsVolume())
+	{
+		Outside->TerminalVelocity = 2500.f * Scale;
+	}
 	// level gravity (LevelInfo.DefaultGravity relative to the stock -950)
 	double DefaultGravity = UE2DefaultGravity;
 	if (Doc->TryGetObjectField(TEXT("level_info"), Level) && (*Level)->TryGetNumberField(TEXT("default_gravity"), DefaultGravity)

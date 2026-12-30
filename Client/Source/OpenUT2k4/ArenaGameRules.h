@@ -22,6 +22,17 @@ class UCanvas;
 struct FArenaLayoutInfo;
 enum class EArenaPickupType : uint8;
 
+/** What everyone looks at once the match or a round is over. */
+struct FArenaEndView
+{
+	/** Null, and no camera: everyone goes on looking at what they see already. */
+	const AActor* Focus = nullptr;
+	/** One of the map's cameras (UArenaViews) instead. */
+	FString Camera;
+	/** Those who only watch see it too. */
+	bool bForSpectators = true;
+};
+
 // =============================================================================================
 // Bot objectives
 // =============================================================================================
@@ -151,8 +162,8 @@ public:
 	virtual void AnnounceNextRound(int32 Seconds) const {}
 	/** GameInfo.EndGameFocus: what everyone looks at once the match or a round is over. Null: each at what he sees already. */
 	virtual const AActor* GetEndFocus(int32 WinTeam, const APlayerState* WinPlayer) const;
-	/** Shows it to a player at this computer. */
-	virtual void ShowEnd(class AArenaPlayerController& Player, int32 WinTeam, const APlayerState* WinPlayer) const;
+	/** The same with the map's cameras. Not set: nobody's view changes. */
+	virtual TOptional<FArenaEndView> GetEndView(int32 WinTeam, const APlayerState* WinPlayer) const;
 	/** "You have won the match!" stands on the screen at the end (Assault doesn't say it). */
 	virtual bool TellsWinners() const { return true; }
 	virtual bool HasWon(const AArenaPlayerState& Player) const;

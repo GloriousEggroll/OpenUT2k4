@@ -1898,6 +1898,7 @@ void FUE2NetWorld::ApplyProjectile(FEntity& E, const FUE2NetActor& A, const TArr
 		Proj->SetLocalSimulation(GetBool(A, TEXT("bNetTemporary")), bBounceChunk ? GetInt(A, TEXT("Bounces"), 1) : (bGrenade ? 8 : 0), bBounceChunk ? 0.65f : 0.5f,
 			GetFloat(A, TEXT("LifeSpan"), 0.f));
 		Proj->SetBounces(GetBool(A, TEXT("bBounce")));
+		Proj->SetUnlimited(GetBool(A, TEXT("bIgnoreTerminalVelocity")));
 		Proj->SetShrinks(GetBool(A, TEXT("bSwitchToZeroCollision")));
 		if (Has(E, TEXT("transbeacon")))
 		{

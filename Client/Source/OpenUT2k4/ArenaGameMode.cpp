@@ -31,7 +31,9 @@
 #include "ArenaRules_CTF.h"
 #include "ArenaWeapons.h"
 #include "UScript/ArenaUScript.h"
+#include "Net/UE2BoxPawn.h"
 #include "Net/UE2Server.h"
+#include "Net/UE2ServerPlayer.h"
 #include "Net/UE2ServerWorld.h"
 #include "GameFramework/PlayerStart.h"
 #include "Camera/CameraActor.h"
@@ -567,7 +569,7 @@ UClass* AArenaGameMode::GetDefaultPawnClassForController_Implementation(AControl
 			return Class;
 		}
 	}
-	return Super::GetDefaultPawnClassForController_Implementation(InController);
+	return InController && InController->IsA<AUE2RemoteController>() ? AUE2ServerPawn::StaticClass() : Super::GetDefaultPawnClassForController_Implementation(InController);
 }
 
 AActor* AArenaGameMode::ChoosePlayerStart_Implementation(AController* Player)
@@ -1078,14 +1080,31 @@ void AArenaGameMode::FreezeAll()
 
 void AArenaGameMode::ShowEnd(int32 WinTeam, const APlayerState* WinPlayer) const
 {
+	if (const TOptional<FArenaEndView> View = Rules ? Rules->GetEndView(WinTeam, WinPlayer) : TOptional<FArenaEndView>())
+	{
+		ShowEnd(*View);
+	}
+}
+
+void AArenaGameMode::ShowEnd(const FArenaEndView& View) const
+{
 	for (FConstPlayerControllerIterator It = GetWorld()->GetPlayerControllerIterator(); It; ++It)
 	{
 		AArenaPlayerController* const Player = Cast<AArenaPlayerController>(It->Get());
-		if (Player && Rules && Player->IsLocalController())
+		if (!Player || !Player->IsLocalController() || (!View.bForSpectators && Player->PlayerState && Player->PlayerState->IsOnlyASpectator()))
 		{
-			Rules->ShowEnd(*Player, WinTeam, WinPlayer);
+			continue;
+		}
+		if (View.Camera.IsEmpty())
+		{
+			Player->SeeEnd(View.Focus);
+		}
+		else
+		{
+			Player->SeeEnd(View.Camera);
 		}
 	}
+	UE2ServerHooks::ShowEnd(View);
 }
 
 float AArenaGameMode::GetEndWait(bool bByItself) const

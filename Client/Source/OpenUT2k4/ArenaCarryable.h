@@ -108,6 +108,8 @@ public:
 	UPROPERTY(EditAnywhere) float HomeHeight = -1.f;
 	float GetHomeHeight() const { return HomeHeight < 0.f ? RestHeight : HomeHeight; }
 	UPROPERTY(EditAnywhere) float FlightGravityScale = 1.f;
+	/** What the volume it flies in does to it (EArenaFalls: the ball bounces, a flag doesn't). */
+	bool bFallsAsWhatBounces = false;
 	UPROPERTY(EditAnywhere) float Bounciness = 0.45f;
 	UPROPERTY(EditAnywhere) float FlightRadius = 20.f;
 	/** Thrower can't catch it for this long. */

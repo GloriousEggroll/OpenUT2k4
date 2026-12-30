@@ -239,8 +239,8 @@ void UArenaMoveTestSubsystem::BuildRig(const FVector& InOrigin)
 	// Wall facing +X at Origin.X + WallX
 	SpawnBox(Origin + FVector(WallX - 100.f, 0.f, 1000.f), FVector(200.f, 3000.f, 2000.f), FRotator::ZeroRotator, false);
 	// Steps: 70 cm (UE2 MAXSTEPHEIGHT 35 UU) and 76 cm, front faces at X = -200
-	SpawnBox(Origin + StepPos + FVector(0.f, 0.f, 35.f), FVector(400.f, 400.f, 70.f), FRotator::ZeroRotator, false);
-	SpawnBox(Origin + HighStepPos + FVector(0.f, 0.f, 38.f), FVector(400.f, 400.f, 76.f), FRotator::ZeroRotator, false);
+	SpawnBox(Origin + StepPos + FVector(0.f, 0.f, 42.f), FVector(400.f, 400.f, 84.f), FRotator::ZeroRotator, false);
+	SpawnBox(Origin + HighStepPos + FVector(0.f, 0.f, 43.5f), FVector(400.f, 400.f, 87.f), FRotator::ZeroRotator, false);
 	// Ramps of 44 and 47 degrees, 10 m long, low end at X = 0
 	for (const TPair<FVector, float>& R : { TPair<FVector, float>(Ramp44Pos, 44.f), TPair<FVector, float>(Ramp47Pos, 47.f) })
 	{
@@ -1202,7 +1202,7 @@ void UArenaMoveTestSubsystem::TickTest(float DeltaTime)
 		{
 			if (T == TEXT("step"))
 			{
-				Result(TEXT("climbed_70cm_step"), 70.f, MaxZ - StartFeetZ);
+				Result(TEXT("climbed_84cm_step"), 84.f, MaxZ - StartFeetZ);
 				ResetPawn(Origin + HighStepPos + FVector(-500.f, 0.f, 0.f), 0.f);
 			}
 			else
@@ -1222,8 +1222,8 @@ void UArenaMoveTestSubsystem::TickTest(float DeltaTime)
 		{
 			if (T == TEXT("step"))
 			{
-				Result(TEXT("climbed_76cm_step"), 0.f, MaxZ - StartFeetZ);
-				Note(TEXT("UE2 MAXSTEPHEIGHT 35 UU = 70 cm"));
+				Result(TEXT("climbed_87cm_step"), 0.f, MaxZ - StartFeetZ);
+				Note(TEXT("measured on UT2004's own server: a step of 42 UU yes, of 43 UU no"));
 			}
 			else
 			{

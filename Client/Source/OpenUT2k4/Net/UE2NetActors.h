@@ -260,6 +260,8 @@ public:
 	void SetShrinks(bool bInShrinks) { bShrinks = bInShrinks; }
 	/** Actor.bBounce: it falls with half the gravity. */
 	void SetBounces(bool bInBounces) { bBounces = bInBounces; }
+	/** Actor.bIgnoreTerminalVelocity: it may fall faster than the volume allows. */
+	void SetUnlimited(bool bInUnlimited) { bUnlimited = bInUnlimited; }
 	/** One of its properties has another value now (as in Values), its class's code goes by that. */
 	void SetNetValue(FName Property, const FString& Value);
 	/** In that time its class's timer goes off (s). */
@@ -304,6 +306,7 @@ protected:
 	bool bByScript = false;
 	float Thrust = 0.f, TopSpeed = 0.f;
 	bool bBounces = false;
+	bool bUnlimited = false;
 	bool bShrinks = false;
 	bool bStopped = false;
 	bool bExploded = false;

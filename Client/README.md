@@ -1683,12 +1683,10 @@ and weapon boosts.
 - **Partial input** (gamepad stick): UE2 `calcVelocity` has no analog speed cap, so a half-pushed stick accelerates more
   slowly but still reaches GroundSpeed / WaterSpeed / AirSpeed (UE5's `AnalogInputModifier` cap is not applied, offline
   or in net play). Flying uses AirSpeed (440 UU/s). Rig check `w_analog`.
-- **Stepping into barriers** (UE2 `APawn::stepUp` / `physWalking`): a walking pawn that runs into anything it cannot walk
-  on steps up MaxStepHeight (35 UU) and moves on, sliding along the barrier as if it were vertical, then drops back up to
-  a step to the floor. If that lands on a steep face (slanted door frames, 47 degree ramps) or on nothing, the drop is
-  undone and it falls. Against DM-Rankin's slanted `houredoorframe` legs it hops (rises ~36 UU and falls back, like a
-  UT2004 server's pawn) instead of sticking; 47 degree ramps still cannot be climbed. UE5's own step up is used
-  first. Rig check `w_stepup` (a face leaning back 8.6 degrees: rises 70 cm, goes airborne). Test hook (non-shipping):
+- **Steps** (measured on UT2004's own server, "Steps" in `Docs/UE2Net.md`): a walking pawn goes up what is no higher than
+  42 UU, and down what is no deeper than 34; from 35 it falls. It only tries at upright sides (up to 4.5 degrees off). Along
+  a wall that leans back it runs on its floor as along any other, and 47 degree ramps cannot be climbed. Rig checks `step`
+  (84 cm yes, 87 cm no) and `w_stepup` (walls that lean by 3 and 8.6 degrees). Test hook (non-shipping):
   `-UE2FXTest=walkinto "-UE2FXWalk=x,y,z" [-UE2FXWalkDir=<yaw>] [-UE2FXTestTime=<s>]` walks the player from a UE2
   location for 4 s and logs its path and floor.
 - **Steps and slopes**: steps up to 70 cm, slopes up to 45.6 degrees (UE2 MAXSTEPHEIGHT 35, MINFLOORZ 0.7).
@@ -1707,7 +1705,7 @@ and weapon boosts.
 - **Speed combo**: ground, air and water speed and air control x1.4, jump x1.5 (dodges follow the ground speed).
 
 Test hook (non-shipping builds): `-MoveTest=all` (or a list such as `-MoveTest=jump,dodge,walldodge,rocketjump`)
-builds a flat test rig (floor, wall, 70 / 76 cm steps, 44 / 47 degree ramps, a lift) far outside the map once the
+builds a flat test rig (floor, wall, 84 / 87 cm steps, 44 / 47 degree ramps, a lift) far outside the map once the
 match runs and puts the player's pawn through scripted moves, fed through the same entry points as the input.
 Each test logs samples (`MoveTest: <test> t=... z=... vz=... hspeed=...`) and `MoveTest: RESULT <test> <metric>
 expected=<UT2004 value> measured=<value> OK|MISMATCH` lines, then `MoveTest: done, N checks passed, M failed`.

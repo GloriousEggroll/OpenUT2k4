@@ -325,6 +325,20 @@ FString ArenaArtItems::ResolveTeamSymbol(const FString& InValue)
 	return FString();
 }
 
+FString ArenaArtItems::GetTeamSymbolObject(const FString& Entry)
+{
+	const FString Name = FPaths::GetBaseFilename(Entry);
+	for (const TCHAR* const Package : { TEXT("TeamSymbols_UT2003"), TEXT("TeamSymbols_UT2004") })
+	{
+		FString Group, Texture;
+		if (Entry.Contains(Package) && Name.Split(TEXT("_"), &Group, &Texture))
+		{
+			return FString::Printf(TEXT("%s.%s.%s"), Package, *Group, *Texture);
+		}
+	}
+	return FString();
+}
+
 void ArenaArtItems::PickTeamSymbols(const FString& Options, FString OutSymbols[2])
 {
 	const TArray<FString>& List = GetTeamSymbolList();

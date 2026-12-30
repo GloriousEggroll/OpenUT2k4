@@ -1445,24 +1445,18 @@ const AArenaAS_Objective* UArenaRules_AS::GetObjectiveInFocus() const
 	return Current ? Current : LastDone.Get();
 }
 
-void UArenaRules_AS::ShowEnd(AArenaPlayerController& Player, int32 WinTeam, const APlayerState* WinPlayer) const
+TOptional<FArenaEndView> UArenaRules_AS::GetEndView(int32 WinTeam, const APlayerState* WinPlayer) const
 {
 	const AArenaGameState* const GS = GetGameState();
 	if (Scene.IsSet() || !GS || GS->Phase == EArenaMatchPhase::Ended)
 	{
-		return; // (the match ends with what its last round has shown)
+		return {}; // (the match ends with what its last round has shown)
 	}
 	const AArenaAS_Objective* const Focus = GetObjectiveInFocus();
 	const FName* const Tag = Focus ? EndCameraTags.Find(Focus->UE2SourceName) : nullptr;
 	const UArenaViews* const Views = UArenaViews::Get(GetWorld());
-	if (const FArenaMapCamera* const Camera = Views && Tag ? Views->FindTagged(*Tag) : nullptr)
-	{
-		Player.SeeEnd(Camera->Name);
-	}
-	else
-	{
-		Player.SeeEnd(Focus);
-	}
+	const FArenaMapCamera* const Camera = Views && Tag ? Views->FindTagged(*Tag) : nullptr;
+	return FArenaEndView{ Focus, Camera ? Camera->Name : FString(), false };
 }
 
 void UArenaRules_AS::ShowShot(const FArenaMapCamera& Camera)
@@ -1470,14 +1464,7 @@ void UArenaRules_AS::ShowShot(const FArenaMapCamera& Camera)
 	UWorld* const World = GetWorld();
 	Scene->Camera = Camera.Name;
 	Scene->Until = World->GetTimeSeconds() + Camera.Length;
-	for (FConstPlayerControllerIterator It = World->GetPlayerControllerIterator(); It; ++It)
-	{
-		AArenaPlayerController* const Player = Cast<AArenaPlayerController>(It->Get());
-		if (Player && Player->IsLocalController())
-		{
-			Player->SeeEnd(Camera.Name);
-		}
-	}
+	GameMode->ShowEnd(FArenaEndView{ nullptr, Camera.Name, false });
 	if (UArenaEventSubsystem* const Events = UArenaEventSubsystem::Get(World))
 	{
 		Events->TriggerEvent(Camera.Viewing, nullptr, nullptr);

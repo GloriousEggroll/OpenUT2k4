@@ -35,7 +35,8 @@ Package downloads (custom maps and mod packages: HTTP redirect, file channel, ne
 | `Net/UE2NetModContent.h/.cpp` | On-demand conversion of single resources (sounds, textures, materials, fonts) from mod packages into the content cache |
 | `Net/UE2NetScriptHUD.h/.cpp` | The server's HUD and scoreboard classes, UT2004's own or a mod's, run by the script VM: the client-side script mirror of the replicated actors, `ClientSetHUD` (see "HUDs and scoreboards"; `ArenaScriptCanvas.h/.cpp` puts on the screen what they draw) |
 | `Net/UE2NetModMenus.h/.cpp` | Mods' in-game menus on our side: drawing over the HUD, the input pre-processor (mouse, keys, typed characters as UE2 `EInputKey` / `KeyType`), mod key binds (`set input F5 MyMenu`, `ModBind`), test hooks (see "Mod menus") |
-| `Net/UE2NetPlay.h/.cpp` | Step 4, `FUE2NetPlay`: playing. Our pawn (`AUE2NetLocalPawn`, an `AArenaCharacter` with the UE2 movement), saved moves, `ServerMove` / `DualServerMove` / `ShortServerMove`, corrections and replay, firing, weapons, respawn, owner-only HUD values, chat / team / ready / combo commands, the spectator's `ServerMove`; the `-UE2NetPlayScript` test hook |
+| `Net/UE2NetPlay.h/.cpp` | Step 4, `FUE2NetPlay`: playing. Our pawn (`AUE2NetLocalPawn`, an `AUE2BoxPawn`), saved moves, `ServerMove` / `DualServerMove` / `ShortServerMove`, corrections and replay, firing, weapons, respawn, owner-only HUD values, chat / team / ready / combo commands, the spectator's `ServerMove`; the `-UE2NetPlayScript` test hook |
+| `Net/UE2BoxPawn.h/.cpp` | `AUE2BoxPawn`: an `AArenaCharacter` that goes through the level step by step as UT2004's pawns do (their box, their landing, their height while walking), so that a move ends at the same place on both sides of a connection. Our own pawn on a server, and on our server the pawns of the players who have joined (`AUE2ServerPawn`) |
 | `Net/UE2NetBits.h/.cpp` | Bit reader / writer in the UE2 layout |
 | `Net/UE2NetCDKey.h/.cpp` | login identity: AUTH hash, GM, stats password, CD key challenge response |
 | `Net/UE2NetValidator.h/.cpp` | honest identification (`?OpenUT2k4=<version>` in every login URL), the player key, answering the OpenUT2k4 Validator's challenge (see "OpenUT2k4 identification and the validator") |
@@ -1030,7 +1031,7 @@ script reads the right `Location` / `Rotation` and `GetBoneCoords`.
   `AttachToBone`, `DetachFromBone`, `GetBoneCoords`, `GetBoneRotation`) keep the actor's own UE2 properties;
   `PlaySound`, traces and `FastTrace` (world geometry) work in the mirror (the map's world).
 - **How they move** (`Net/UE2NetScriptMovement`): `PHYS_Projectile`, `PHYS_Falling` and `PHYS_Rotating` as measured in
-  UT2004: what has `bBounce` falls at half the gravity; with an `Acceleration` a Projectile gets no faster than its
+  UT2004 ("How things fall" below): what has `bBounce` falls at half the gravity; with an `Acceleration` a Projectile gets no faster than its
   `MaxSpeed` and any other actor no faster than the size of its acceleration. The level stops what has `bCollideWorld`, and
   script is told (`HitWall`, `Landed`). Players do not stop it: whom a shot hits is for the server to say.
 - **Script budget**. Three script errors or a call exceeding its token budget stop the actor's client code.
@@ -1699,10 +1700,11 @@ that showed, and what our pawn now does to match:
 
 | Finding | Our pawn |
 |---|---|
-| A walking xPawn (height 44) rests 5.85 UU above our floor; our capsule rests 1.07 UU above it. Falling, it lands when it touches (lower) and rises over the next moves | walks with a 4.78 UU taller capsule, falls with the plain one, and is lifted when it lands (`AUE2NetLocalPawn::ApplyNetCollision`) |
+| A walking xPawn (height 44) rests 5.85 UU above our floor; our capsule rests 1.07 UU above it. Falling, it lands when it touches (lower) and rises over the next moves | walks with a 4.78 UU taller capsule, falls with the plain one, and is lifted when it lands (`AUE2BoxPawn::ApplyNetCollision`). Only its foot gets longer, the head stays where a UT2004 pawn has it: with a higher one ours stopped under DM-Rankin's leaning planks, where the server's pawn walked on |
 | Walking velocity is computed once per move, for the whole DeltaTime; only the movement is split | no movement substeps (`MaxSimulationTimeStep` 0.15) |
 | Braking without input (`APawn::calcVelocity`, read from the server binary): while more than 0.03 s remain, `V -= V * 0.06 * Friction` per 0.03 s step, the result being the average velocity of the steps whose velocity still points the old way; the last step `V -= 2 * V * Friction * rest`; zero when it reverses or falls below 10 UU/s | `UArenaCharacterMovement::bUE2ServerBraking` (this loop, no fit) |
-| Falling (jumps, dodges, double jumps, gravity) matches our midpoint integration to 0.01 UU | as before |
+| Falling (jumps, dodges, double jumps, gravity) matches our midpoint integration to 0.01 UU | as before; volumes with a gravity of their own, water and the speed limit: "How things fall" below |
+| Landing on a slope: the edge of the box meets it first, and that is enough | `UArenaCharacterMovement::IsValidLandingSpot`: a box lands on whatever it meets that is level enough, if there is a floor under it. The engine doesn't count what only the very edge touches, so our pawn went on falling down the slope |
 | UE2 collides a pawn with the world (BSP, static meshes, terrain) as an axis-aligned box of half size (R, R, H); the cylinder is only for actor against actor | `UUE2NetBoxCollision`: our pawn's collision is that box (it does not turn with the view). `-UE2NetCapsuleCollision` brings the capsule back (A/B) |
 | `ULevel::MoveActor` extends each move's trace by 2 UU and pulls a hit back by 2 UU along the move (`TestAdjust`: the constant 2.0 next to the hit time in the binary); a hit within 2 UU does not move the actor. Pawns stop up to 2 UU off walls and land one step early | `UArenaCharacterMovement::bUE2MoveBackoff`: the same for falling moves and mostly horizontal walking moves. `-UE2NetNoBackoff` turns it off (A/B) |
 | The floor height differs by surface (BSP, each static mesh, terrain) and steepness | a height offset learned per floor component and steepness class from height-only corrections; the class average for a surface not seen yet. The eye stands on it, and a jump starts from it (`StandAtServers`), otherwise each jump from terrain cost a correction |
@@ -1714,10 +1716,105 @@ that showed, and what our pawn now does to match:
 | Terrain: a UT2004 server puts a pawn on terrain at the height under its centre plus 2.5 UU everywhere, also on rough banks and in pits (DM-ShudderCreek: 44-48 UU above the centre's terrain while ours stood 52-84 UU above with the slope-based lowering) | the box's terrain copy (`TerrainPawnBox`) is the terrain eroded by the box: each vertex at the lowest point of the surface within ±25 UU (exact on the triangulated surface: box corners, its crossings of grid lines and quad diagonals, grid vertices), built on a grid three to four times finer than the heightmap so a box always covers a vertex no higher than its centre. DM-ShudderCreek, 3369 server, route over the map: corrections away from one pit where the server's pawn was falling 692 → 70 in 90 s (the pit itself: the server's pawn slides, ours walks) |
 | `PHYS_None` in an adjustment (Assault's `RoundEnded`, the end of a match): the server's pawn stands still | our pawn stops too (`DisableMovement`); before, it kept falling or walking and drew a correction every move until the next round |
 
+### How things fall
+
+Measured on the stock 3369.3 server with a test mutator that throws pawns, weapons, health packs, flags, the ball, grenades and shells through a map's
+volumes and logs place and velocity of every tick. One step of `PHYS_Falling` (UU, s):
+
+```
+V' = V x (1 - f x dt) + s x (Gravity + Acceleration) x dt
+Location += (V + V') / 2 x dt
+V' is made no longer than TerminalVelocity
+```
+
+`Gravity`, `FluidFriction` and `TerminalVelocity` are those of the volume it is in, `Acceleration` is a pawn's air control.
+
+| In | f, what it loses | s, its share of the pull |
+|---|---|---|
+| the level's default volume, and any whose `Gravity.Z` is what the default volume has at that moment | 0 | 1; with `bBounce` 1/2 |
+| a volume with another `Gravity.Z` | `FluidFriction`; with `bBounce` half of it | pawns 1/2 (of the gravity and of the air control), other things 1, with `bBounce` 1/2 |
+| water | 2 x `FluidFriction`; with `bBounce` 1 x | 1; with `bBounce` 1/2 (a pawn swims at once) |
+
+- `TerminalVelocity` limits the whole velocity, whichever way it goes, but only what a step ends with, not the step. BR-Colossus' tubes have a limit of 200
+  and a gravity of 30000 sideways: they carry at 200 + 1/2 x s x 30000 x dt. Nothing limits what has `bBounce` or `bIgnoreTerminalVelocity`
+  (the tank's shell). The default is 2500; 35 of the 155 stock maps have no default volume of their own that could say so.
+- A pawn that is faster sideways than it could run (440) gets no faster sideways, whatever pulls it. One that isn't may get past that within a step.
+- A pawn doesn't bounce, whatever its `bBounce` says. Flags that somebody drops, weapons and health packs fall as things, the ball of Bombing Run bounces.
+- A step of more than 0.05 s is done in equal parts.
+- `MutLowGrav` gives every volume the same gravity, the default one included: nobody falls at half of it.
+
+This is what makes a jump on DM-Morpheus3 (-375) so much longer than its number says. DM-HyperBlast2, DM-Phobos2, DM-Plunge, DM-Sulphur, DM-Gael,
+DM-TokaraForest and the tubes of BR- and CTF-Colossus have such volumes too. Ours fell at the full gravity there, twice as fast as a UT2004 server's pawn.
+
+In the code: `AArenaPhysicsVolume::GetFallFriction` and `GetPawnPullShare`, `ArenaWorldZones::NewFallVelocity` (things), `UArenaCharacterMovement::NewFallVelocity`,
+`GetGravityZ` and `PhysFalling` (pawns), `ArenaNavGraph.cpp` (`RatioOf`: how far bots can jump there).
+
+Our own pawn on local 3369.3 servers, put at the same places with the same keys, corrections by the server before and with this law
+(and the head and the landing on slopes above):
+
+| Map, what it does there | Before | Now |
+|---|---|---|
+| DM-Morpheus3, running and jumping | 223 | 26 (2.0 UU on average) |
+| DM-Plunge, jump pads that throw at 2605 | 205 | 24 (1.5 UU) |
+| BR-Colossus, through the tubes | 209 (14.6 UU) | 88 (4.3 UU) |
+| ONS-Torlan, jumping on slopes | 38 | 8 (1.2 UU) |
+| DM-Rankin, under the leaning planks | 82 | 22 (1.9 UU) |
+
+What is left: in the tubes the places where one volume ends and the next begins (a step more or less in there is 200 UU/s), on DM-Morpheus3 landings a
+step earlier or later, and after a second in the air a drift of 1 to 2 UU (the server corrects from 1.7 on).
+
+### Steps
+
+Measured on the same server with the same mutator. It moves a player's pawn step by step (`AutonomousPhysics(0.0122)`, 440 UU/s) against boxes of any height
+and lean, and at places of DM-Rankin, ONS-Torlan and CTF-Face3 (UU):
+
+| What it walks into | What it does |
+|---|---|
+| a step with upright sides | Up to 42 high it goes up, 43 is too high: it raises itself by 37 (`MaxStepHeight` 35, and 2) from the 5.85 at which it walks above its floor. If the step is higher than 37, it comes up the rest at 2.15 per move |
+| the far end of it | 34 down it steps, from 35 it falls |
+| a wall that leans back by up to 4.5 degrees (normal Z below 0.08) | It tries a step and comes down again along the wall. So it stays on its floor, up to 1.7 nearer to the wall |
+| a wall that leans back by 5 degrees or more | It doesn't try. Straight on it stops about 2 before it, at an angle it goes along it at full speed |
+| something steep (normal Z 0.08 to 0.7) on top of what it steps up on: the boards that lean on DM-Rankin's walls | It falls from where it has met that, 20 or 37 higher than before |
+| a wall beside it on the way downhill (DM-Rankin's plank ramps) | It walks on, on the ramp |
+| something overhead (DM-Rankin's leaning planks) | It raises itself as far as that lets it, and comes down the whole 37: 4.6 lower than it walks |
+
+In the code: `UArenaCharacterMovement::StepUp`, for everybody, in our own games too. The engine's own step up comes first, with a reach of 42.85. What it
+refuses goes by the rule above: up, on, along what it meets, and down, also along the wall. If that ends no higher and no further on than sliding along the
+barrier would, or caught beside something upright, it was no step. Before, ours hopped a whole step up into the air wherever it met no level floor on the way
+down.
+
+### Placed meshes with a cylinder
+
+Some placed meshes have `bUseCylinderCollision`: 146 in 8 of the 155 stock maps, among them the pillars of CTF-Face3 and the trunks of DOM-SepukkuGorge.
+Measured with `TraceThisActor`: neither players nor shots meet such a mesh or its collision model, but an upright cylinder of `CollisionRadius` and
+`CollisionHeight` (half of its height) around its place. A player's own cylinder goes around it, `CollisionRadius` + 25 from its middle at every angle.
+Blocking volumes with the same flag still block with their brush.
+
+In the code: `BuildCylinder` in `ArenaRuntimeMap.cpp`, one for shots and for bodies that are capsules, and one for the box that our pawn is on a server, thinner
+where that has its corners. `UArenaCharacterMovement::UpdateTerrainCollision` chooses. Vehicles still go by the mesh (not measured).
+
+Corrections by the server with the same places and keys, without and with both rules (and their average):
+
+| Map, what it does there | Before | Now |
+|---|---|---|
+| DM-Rankin, down the plank ramps beside a wall | 59 (37.9 UU) | 4 (3.5 UU) |
+| DM-Rankin, a door, a leaning board, another ramp | 24 (34.9 UU) | 5 (10.9 UU) |
+| CTF-Face3, around the pillars | 226 (34.5 UU) | 27 (1.5 UU) |
+| CTF-Face3, steps, a jump pad's foot, asteroids, a pillar | 118 (17.8 UU) | 54 (3.0 UU) |
+
+### What still differs from the server's pawn
+
+- Walls: a server's pawn that meets one in the middle of a falling step still has some of its speed after it (385 of 440 UU/s in one that was measured), ours
+  loses it at once.
+- The boards that lean on DM-Rankin's walls (`testsheet1`): the server's pawn climbs their side and slips off, ours mostly slides past. One correction each time.
+  Under the planks there the server's pawn is pushed down by 4.6 UU, ours stays on its floor.
+- Seams: sliding along a flat wall, our box now and then catches on the edge between two of its triangles and stands still for one step (5 UU, once or twice on
+  the 2800 UU of DM-Rankin's long wall).
+- The curved, leaning walls of ONS-Torlan's platforms: about 2.5 UU at every second or third update.
+
 Remaining differences are mostly geometry. Static meshes with a UE2 collision model collide with that model since map
 schema 7 (the pillar `PF_Ancient_Pillar2` on DM-1on1-Spirit: a correction every move while pushing into it before,
-one now). Some still differ: DM-Rankin's `houredoorframe` (its collision model blocks our pawn on the floor where the
-server's pawn steps up, 24 - 37 UU) and AS-BP2-Outback's `painting1` (the server's pawn stops 5 - 8 UU before ours).
+one now). Some still differ: AS-BP2-Outback's `painting1` (the server's pawn stops 5 - 8 UU before ours).
 Terrain heights differ by up to 20 UU (DM-DesertIsle, DM-CBP2-KillbillyBarn). Test runs log each correction's
 blocker (`wall probe`) and a `details` line: our and the server's velocity, the move's length, walking or falling,
 and our floor component.
@@ -2098,15 +2195,14 @@ moves) differed with the load other work put on the machine (60 - 145 fps). The 
 falls along walls, landings) dropped on four of the five maps (CTF-Face3: 14 and 14); most of what is left is geometry (collision models, BSP edges and
 terrain under static meshes), checked per spot with the correction log's `details` line (our and the server's
 velocity, the move's length, our floor component).
-The offline movement rig (`DM-1on1-Spirit -MoveTest=all,weapons -benchmark -fps=60`) passes 286 of 286 checks with
-these changes.
+The offline movement rig (`DM-1on1-Spirit -MoveTest=all,weapons -benchmark -fps=60`) passes all its checks with
+these changes (297 on 2026-12-30).
 
 ### Step 4 open problems
 
 - Static meshes with a UE2 collision model, and terrain, differ from our runtime collision (see above). A wall the
   server's pawn stops at a few UU away from ours gives a correction every checked move while we push into it.
 - Swimming at the surface (in and out of the water) is a few UU apart from the server.
-- Steps near the step height: on DM-1on1-Spirit the server's pawn steps up a 37 UU ledge that ours stops at.
 - Jump pads launch our pawn one move later than the server's (the pad's actor tick, not the move), and replayed
   moves do not touch pads.
 - UE2 merges a held-back walking move into the next one (`ReplicateMove`); we send each physics step as its own move.
@@ -2363,9 +2459,9 @@ refreshes the bag from our native game every tick; each connection then sends wh
 | Our actor | Stock UT2004 actor | Values |
 |---|---|---|
 | the map | `<Map>.LevelInfo0` (map actor) | none (as the stock server) |
-| `AArenaGameState` | `Engine.GameReplicationInfo` | `GameName`, `GameClass`, `bTeamGame`, `ServerName`, `ShortName`, `GoalScore`, `TimeLimit` (min), `RemainingTime`, `ElapsedTime`, `RemainingMinute` (once a minute), `bMatchHasBegun`, `bStopCountDown`, `Teams[]`, `Winner`, `FlagState[]` |
+| `AArenaGameState` | `Engine.GameReplicationInfo` | `GameName`, `GameClass`, `bTeamGame`, `ServerName`, `ShortName`, `GoalScore`, `TimeLimit` (min), `RemainingTime`, `ElapsedTime`, `RemainingMinute` (once a minute), `bMatchHasBegun`, `bStopCountDown`, `Teams[]`, `TeamSymbols[]` (initial: the signs beside the scores), `Winner`, `FlagState[]`. Invasion is a team game there, its players are all red |
 | team scores | `XGame.xTeamRoster` | `TeamIndex`, `Score`, `HomeBase` (the flag base) |
-| `AArenaPlayerState` | `XGame.xPlayerReplicationInfo` | `PlayerName`, `Score`, `Deaths`, `CharacterName`, `bIsFemale` (the .upl record's `Sex`), `PlayerID`, `bBot`, `bNoTeam`, `Team`, `TeamID`, `bIsSpectator`, `bOnlySpectator`, `bOutOfLives`, `Ping`, `HasFlag`, `PlayerZone` / `PlayerVolume` (the pawn's zone and named volume as static map references: `GetLocationName` for team chat and the scoreboard) |
+| `AArenaPlayerState` | `XGame.xPlayerReplicationInfo` (`Owner` is the player's own controller: only an owner's calls come through) | `PlayerName`, `Score`, `Deaths`, `CharacterName`, `bIsFemale` (the .upl record's `Sex`), `PlayerID`, `bBot`, `bNoTeam`, `Team`, `TeamID`, `bIsSpectator`, `bOnlySpectator`, `bOutOfLives`, `Ping`, `HasFlag`, `PlayerZone` / `PlayerVolume` (the pawn's zone and named volume as static map references: `GetLocationName` for team chat and the scoreboard) |
 | a remote player | `XGame.xPlayer` (owner only) | `Role`, `bNetOwner`, `PlayerReplicationInfo`, `GameReplicationInfo`, `Pawn`, `Adrenaline` |
 | `AArenaCharacter` | `XGame.xPawn` | `PawnPosition` (not owner; `GetPlace`, where a UE2 pawn would be), `ViewPitch`, `AmbientSound`, `SoundVolume`, `SoundRadius` (what its weapon hums: `GetHum`), `Physics` (initial), `PlayerReplicationInfo`, `Health`, `ShieldStrength`, `bIsCrouched`, `bInvis`, `AnimAction` (weapon switch), owner: `Owner`, `Controller`, `Inventory`; death: `bTearOff`, `TearOffMomentum`, `TakeHitLocation`, `HitDamageType` |
 | current weapon | its attachment (`XWeapons.RocketAttachment` ...) | `Instigator`, `Base`, `FlashCount` and `FiringMode` (each shot, from `AArenaWeapon::NetShotCount`), `mHitLocation` / `SpawnHitCount` (assault rifle, minigun) |
@@ -2420,7 +2516,7 @@ Calls to the clients:
 
 ### Remote players and their input
 
-A client that joins becomes `AUE2RemoteController` (an `AController` with a player state) in our game: it gets a name
+A client that joins becomes `AUE2RemoteController` (an `AController` with a player state) in our game, its pawn an `AUE2ServerPawn`: it gets a name
 (unique like `GameInfo.ChangeName`), its `?Character=`, a team (`?Team=` or the smaller team), and spawns through the
 game mode's `RestartPlayer`, so scoring, kills, respawns, team games and bots treat it like any player. It leaves
 with `Logout` when the connection closes.
@@ -2435,16 +2531,27 @@ Moves (`PlayerController.ServerMove`, `DualServerMove`, `ShortServerMove`, read 
 - Each move is one physics step of the pawn (UE2 `MoveAutonomous`): `UArenaCharacterMovement::SimulateNetStep` with the
   step's inputs (`AArenaCharacter::StepInputOverride`: run, duck, jump pressed when `bJumpStatus` toggles, double jump,
   dodge direction) and `InAccel / 10` as the acceleration. The remote pawn's movement component does not tick by itself.
-- Then the client's `ClientLoc` is compared with our pawn (with the place UT2004's would have: `AArenaCharacter::GetPlace`). Within 48 UU the client's position is taken as it is (UE2 itself corrects anything above
-  sqrt(3) UU, and our movement, though following UE2's rules, is not bit-identical), except when walking with only a
-  small height difference (our pawn stays on its floor). Further away, `ClientAdjustPosition` (or
-  `ShortClientAdjustPosition` when our velocity is zero) is sent at the end of the tick, at most one per player and
-  tick, unreliable, as UE2's `SendClientAdjustment`.
+- `AUE2ServerPawn` goes through the level with UE2's box, landing and height while walking, as our own pawn does on a UT2004 server ("What the server's
+  physics turned out to be"). What others shoot at and run into is its cylinder.
+- Then the client's `ClientLoc` is compared with our pawn (with the place UT2004's would have: `AArenaCharacter::GetPlace`). UE2 itself corrects anything
+  above sqrt(3) UU. Our movement follows UE2's rules but is not bit-identical, so we do it like this:
+  - **Something has pushed our pawn since their last move** (a hit, a blast: its velocity is not what that move left): ours is right. They are told with
+    UE2's own rule (more than sqrt(3) UU off, and 180 / net speed seconds since the last time) until their moves have ended where ours do for 0.15 s,
+    for 2 s at most.
+  - **More than 48 UU off**: corrected.
+  - **Else their place is right.** Ours goes there (up to a wall, if whole units have put them a bit into it), except when it walks and only the height
+    differs by less than 12 UU: it stays on its floor.
+  - **Their speed**: their places tell it. If our pawn gets ahead of theirs or falls behind, over 0.1 or 0.4 s and by more than rounding can explain, it gets
+    their speed (not on a lift, whose two copies start at different times).
+  - **Landing**: they may have landed a move earlier. If their places are equally high, 2 to 10 UU, above a floor for three moves while our pawn falls, it
+    has landed too.
+- `ClientAdjustPosition` (or `ShortClientAdjustPosition` when our velocity is zero) is sent at the end of the tick, at most one per player and
+  tick, unreliable, as UE2's `SendClientAdjustment`, with place, velocity and physics as they were after the move it answers.
 - `TurretServerMove`, `DualTurretServerMove` (a gunner of an original client) turn the view.
-- UE2 also confirms the position every 0.3 s. Our server does not confirm a move it took from the client: a
-  confirmation carries our velocity, and the client corrects itself whenever velocities differ by more than 3 UU/s.
-  The client keeps at most 100 saved moves (`PlayerController.GetFreeMove`) without confirmations. Dead and
-  spectating players get a `ShortClientAdjustPosition` every 0.3 s (their state and view point).
+- UE2 also confirms the position at least every 0.3 s. That is where a client learns its ping from (`LongClientAdjustPosition` sets `PRI.Ping`; without
+  it a client on a fast connection shows "999"). A confirmation carries our velocity, and the client corrects itself if that differs by 3 UU/s or more. So
+  ours confirms a move once both have gone alike (less than 2 UU/s apart) for 0.4 s. Dead and spectating players get a `ShortClientAdjustPosition`
+  every 0.3 s (their state and view point).
 
 Other calls:
 
@@ -2456,7 +2563,10 @@ Other calls:
 | `ServerUse`, `Suicide`, `ServerChangeTeam(n)` (team games: switches and dies, like UT2004) | as in our game |
 | `ServerSay` / `ServerTeamSay` | chat |
 | `xPlayer.ServerDoCombo(class)` | speed / berserk / booster / invisibility combo |
-| `ServerViewNextPlayer`, `ServerViewSelf`, `ServerVerifyViewTarget` | spectators: follow the next player, free camera |
+| `ServerViewNextPlayer`, `ServerViewSelf` | spectators and who is out of lives: follow the next player (`CanSpectate`: who is out of lives sees the living only, in team games those of their team), free camera from where that one was |
+| `ServerSpectate` | (Fire after the last death) watching the others from now on |
+| `ServerVerifyViewTarget` | the client is told its view target again |
+| `ONSPlayerReplicationInfo.ServerSendPowerLinks` | `ClientReceivePowerLink` for every link: without it the radar map of Onslaught stays empty |
 | `ServerUpdatePing`, `ChangeName`, `AskForPawn`, `ServerAcknowledgePossession` | as UE2 |
 | `PlayerController.ServerDrive(forward, strafe, up, jump, view)` | the driven vehicle's controls (UE2 `ProcessDrive`: / 5000) and aim (`GArenaONSExternalInput` in `ArenaONS_Vehicle.h`) |
 | `Vehicle.ServerChangeDriverPosition(n)` (number keys while driving) | seat change: 1 the driver's seat, 2 the gunner seat (`LeaveSeat` + `EnterSeat`, when the seat is free) |
@@ -2465,9 +2575,10 @@ Other calls:
 
 ### Match end and map rotation
 
-When the match ends every remote player goes to `GameEnded` (`ClientGotoState` + `ClientGameEnded`, with or without a
-pawn, as `PlayerController.GameHasEnded`), gets `ClientSetViewTarget(winner's pawn)` + `ClientSetBehindView(true)`
-(`DeathMatch.CheckEndGame`; that pawn is then always relevant) and the game class's end announcement. Every pawn
+When the match ends every remote player goes to `GameEnded` (`ClientGameEnded`, with or without a pawn, as `PlayerController.GameHasEnded`), when a round
+does to `RoundEnded` (`ClientRoundEnded`). They see what the player at this computer sees (`AArenaGameMode::ShowEnd`): the winner, the winners' flag base,
+the core that blew up, or one of the map's cameras (Assault) (`ClientSetBehindView` / `ClientSetFixedCamera`, `ClientSetViewTarget`; that actor is then
+always relevant), and hear the game class's end announcement. `ClientReset` begins the next round. Every pawn
 stops where it is (`AArenaGameMode::EndMatch`: velocity 0 and no movement, as `Pawn.TurnOff`), bots included. The
 stock client does not open the scoreboard by itself in `GameEnded` (only its `Dead` state does, once the view target
 stops): F1 (ShowScores) shows it, with the final scores. Monster deaths
@@ -2605,6 +2716,10 @@ forced to X11 (SDL3 otherwise picks the desktop's Wayland session even under `xv
 | sprees (round 3) | 3374 client: "Killing Spree!" (its own), "Player is on a rampage!", "Player's killing spree ended by Player2" |
 | end of match (round 3) | 3374 client: behind view of the winner (Korrin), who stands still over 8 s of frames; F1 shows the stock scoreboard (DeathMatch in Rankin, final scores). Ours offline (DM, `Time=1`): our UT2004 scoreboard with "Dace wins the match!" / "You've lost the match." comes up by itself |
 | chat (round 3) | the 3374 client's own T / R lines go through (`ServerSay` / `ServerTeamSay`), the host's typed lines reach it ("Player: host public"); our client's `say` / `teamsay` reach the host, the host's line reaches our client; the host shows Player2's line in the blue team colour |
+| the ten game types once more, with the joined players' pawn that moves by UE2's rules (2026-12-30) | 3374 client with keys and mouse on a nested display of its own, bots, 40 to 60 s each, twelve games: it joined every one and played on, no crash; script warnings in two only, both UT2004's own (`ScoreBoardLMS`, AS-Convoy's `HoldObjective`) |
+| pushes | `arena.UE2Game push x,y,z` pushes the joined player's pawn: 300,0,400 / 0,-500,200 / 60,0,0 / 0,0,700 UU/s arrive as they are (0,0,700 as 675 after one step). Before, no hit, blast or shield jump ever moved a joined player |
+| their speed | standing, running and falling on CTF-FaceClassic and ONS-Torlan, one move every 0.3 s compared: our pawn's speed was 3 UU/s or more off theirs in 73 of 825 (four runs), before in 119 of 244 |
+| end of a match and of a round | Deathmatch, Capture the Flag, Onslaught, Assault (both rounds), Last Man Standing: the winner, the flag base, the core, the map's camera; the next round begins for everyone |
 | Host Game DEDICATED (server mode) | `-OpenUT2k4Server` started from the menu (`HostStart=2`): "Dedicated Host" DM-Rankin, MinPlayers 7; the 3374 client joined, 0 script warnings |
 
 Gaps:
@@ -2614,6 +2729,10 @@ Gaps:
   physics, not the net code).
 - Sounds: ambient map sounds are the clients' own (as in UE2); projectile explosions are simulated by the clients
   (as in UE2).
+- What a joined client asks for in vain: throwing its weapon (`ServerThrowWeapon`), dropping the flag (`ServerDropFlag`), a vehicle's horn
+  (`ServerPlayHorn`), voice messages (`ServerSpeech`), another start node in Onslaught's map window, `BecomeSpectator` and `BecomeActivePlayer`.
+- A dropped flag falls at half the gravity and bounces in our own games; UT2004's falls at the full one and lies where it lands. The ball flies by numbers of
+  our own.
 - The dedicated server's `say` uses `ArenaHost::UE2ServerSay`.
 - The master server query-back was not seen (likely NAT, see above).
 

@@ -91,7 +91,7 @@ public:
 	virtual bool GetVehicleSiegeTarget(int32 Team, const FVector& Eye, float Range, AActor*& OutTarget, FVector& OutPoint) override;
 	virtual void OnPawnSpawned(AArenaCharacter* Character) override;
 
-	virtual void ShowEnd(AArenaPlayerController& Player, int32 WinTeam, const APlayerState* WinPlayer) const override;
+	virtual TOptional<FArenaEndView> GetEndView(int32 WinTeam, const APlayerState* WinPlayer) const override;
 
 	// Team attacking this round (UT2004 Trigger_ASTeam asks it too).
 	int32 GetAttackingTeam() const;

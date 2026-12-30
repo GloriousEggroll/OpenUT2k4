@@ -19,6 +19,7 @@ class FUE2Server;
 class FUE2ServerConnection;
 class UObject;
 class UWorld;
+struct FArenaEndView;
 struct FUE2NetValue;
 struct FUE2SvActor;
 struct FUSFunction;
@@ -62,6 +63,7 @@ public:
 
 	// game events (UE2ServerHooks)
 	void OnDied(AArenaCharacter& Victim);
+	void ShowEnd(const FArenaEndView& View);
 	void OnChat(APlayerState* From, const FString& Text, bool bTeam);
 	void Call(const AController& Player, FName Function, const TArray<ArenaMessages::FValue>& Values);
 	/** Next map of the rotation (?MapList=, else every map of this game type), clients sent there. */
@@ -77,6 +79,10 @@ private:
 		TWeakObjectPtr<AUE2RemoteController> Controller;
 		int32 PCActor = 0;
 		bool bSpectator = false;
+		/** Out of lives, and watching the others until a new round (PlayerController.ServerSpectate). */
+		bool bWatching = false;
+		/** They were shown the end of the match or of a round. */
+		bool bEndShown = false;
 		/** UE2 controller state the client is told about (PlayerWalking, Dead, Spectating ...). */
 		FName State;
 		FName LastSentState;
@@ -87,6 +93,23 @@ private:
 		int32 AcknowledgedPawn = 0;
 		bool bPendingAdjustment = false;
 		float AdjustTimeStamp = 0.f;
+		// (UE2 units)
+		FVector AdjustPlace = FVector::ZeroVector;
+		FVector AdjustVelocity = FVector::ZeroVector;
+		uint8 AdjustPhysics = 0;
+		/** The pawn that they last moved, and how fast it was then (a launch may still be to come): it only gets another speed in between from us. */
+		int32 MovedPawn = 0;
+		FVector EndVelocity = FVector::ZeroVector;
+		FVector EndLaunch = FVector::ZeroVector;
+		/** When something pushed it (a hit, a blast), until their places are ours again; 0: nothing did. Since which move they have been. */
+		double PushedAt = 0.0;
+		float FollowsSince = 0.f;
+		/** How much further than theirs our pawn has gone, move by move (time stamp, UE2 units), and how far apart the two were left after the last one. */
+		TArray<TPair<float, FVector>> Lead;
+		FVector Apart = FVector::ZeroVector;
+		/** For how many moves their places have been equally high above a floor while our pawn was in the air, and how high (UE2 units). */
+		int32 Standing = 0;
+		double StandingAt = 0.0;
 		double LastGivePawn = 0.0;
 		FVector SpectatorLocation = FVector::ZeroVector;
 		FRotator View = FRotator::ZeroRotator;
@@ -110,6 +133,8 @@ private:
 		int32 Steps = 0;
 		int32 Adjustments = 0;
 		int32 Corrections = 0;
+		int32 Confirmations = 0;
+		int32 Pushes = 0;
 		int32 Trusted = 0;
 		double ErrorSum = 0.0;
 		float MaxError = 0.f;
@@ -148,6 +173,8 @@ private:
 	void MoveAutonomous(FRemotePlayer& P, float DeltaTime, bool bRun, bool bDuck, bool bPressedJump, bool bDoubleJump, uint8 DoubleClickMove, const FVector& AccelUU);
 	void SendAdjustment(FRemotePlayer& P);
 	void CallPC(int32 ConnId, FName Function, const TArray<FUE2NetValue>& Params, bool bForceUnreliable = false);
+	/** Calls a function of an actor on a client (the client's own controller: CallPC). */
+	void CallActor(int32 ConnId, int32 ActorId, FName Function, const TArray<FUE2NetValue>& Params, bool bForceUnreliable = false);
 	/** A class or a sound as the clients know it; of a class that they don't have, the nearest of its super classes. */
 	FUE2ObjectRef FindShared(const FString& Path);
 	void HandleViewChange(FRemotePlayer& P, bool bNext);
@@ -166,14 +193,12 @@ private:
 	FString SoundGroupOf(const AArenaCharacter* Ch);
 	/** Character name -> sound group class. */
 	TMap<FString, FString> SoundGroups;
-	/** The winner's pawn at the end of the match (always relevant: every view follows it). */
+	/** What everyone looks at once the match or a round is over (always relevant). */
 	int32 EndGameFocusActor = 0;
 	/** Pawn events seen between refreshes: pain, landing, jumping. */
 	void PawnEventSounds(FUE2SvActor& A, AArenaCharacter* Ch);
 	/** The link gun's beam (XWeapons.LinkBeamEffect) and the shield gun's shield (ShieldEffect3rd*) of a pawn. */
 	void RefreshWeaponEffects(FUE2SvActor& Pawn, int32 AttachmentId, AArenaWeapon* Weapon, int32 Team);
-	/** Countdown and match end messages / announcements. */
-	void RefreshViewsAtEnd(AArenaGameState* GS);
 	/** Instant hit shots: bullet impacts (attachment mHitLocation / SpawnHitCount) or a beam effect actor. */
 	void SpawnShotEffect(const FUE2SvActor& Pawn, FUE2SvActor& Attachment, const AArenaWeapon* Weapon);
 
@@ -214,7 +239,6 @@ private:
 	/** Vehicle actor -> its gun actors; driver character -> its vehicle actor (this refresh). */
 	TMap<int32, TArray<int32>> VehicleGuns;
 	TMap<const AActor*, int32> DriverVehicles;
-	uint8 LastPhase = 255;
 	struct FFireSound { FUE2ObjectRef Sound; float Volume = 1.f; float Radius = 300.f; };
 	TMap<FString, FFireSound> FireSounds;
 };
@@ -223,6 +247,8 @@ private:
 namespace UE2ServerHooks
 {
 	OPENUT2K4_API void Died(AArenaCharacter* Victim);
+	/** The match or a round is over: what those who have joined look at. */
+	OPENUT2K4_API void ShowEnd(const FArenaEndView& View);
 	/** A function of the PlayerController of one who has joined (ArenaMessages::Call). */
 	OPENUT2K4_API void Call(const AController& Player, const TCHAR* Function, const TArray<ArenaMessages::FValue>& Values);
 	/** End of the match on a UE2 server: the next map of the rotation, clients told to follow (ClientTravel). False when not hosting. */

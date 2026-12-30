@@ -136,6 +136,8 @@ public:
 	 * UArenaGameRules::ShouldSwapSides / OnRoundReset run, everyone respawns and a 3 s countdown starts the next round.
 	 */
 	void EndRound(int32 WinTeam, const FString& Message, float IntermissionSeconds = 6.f);
+	/** Shows everyone the end of the game or of a round. */
+	void ShowEnd(const struct FArenaEndView& View) const;
 	/** The intermission lasts so much longer from now on. */
 	void SetIntermission(float Seconds);
 	/** Start the next round now (normally called automatically after EndRound's intermission). */

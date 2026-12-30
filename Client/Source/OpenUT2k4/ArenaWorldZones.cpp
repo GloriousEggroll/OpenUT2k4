@@ -471,15 +471,20 @@ FVector AArenaPhysicsVolume::GetGravityVector() const
 	return Gravity * (UPhysicsSettings::Get()->DefaultGravityZ / ArenaUE2World::UE2DefaultGravity);
 }
 
-FVector AArenaPhysicsVolume::ClampToTerminalVelocity(const FVector& Velocity) const
+bool AArenaPhysicsVolume::HasOwnGravity() const
 {
-	const float Limit = FMath::Abs(TerminalVelocity);
-	FVector Out = Velocity;
-	if (Out.Z < -Limit)
-	{
-		Out.Z = -Limit;
-	}
-	return Out;
+	const UWorld* const World = GetWorld();
+	return World && !FMath::IsNearlyEqual(GetGravityZ(), World->GetGravityZ(), 0.05f);
+}
+
+double AArenaPhysicsVolume::GetFallFriction(bool bBounces) const
+{
+	return FluidFriction * (bWaterVolume ? 2.0 : HasOwnGravity() ? 1.0 : 0.0) * (bBounces ? 0.5 : 1.0);
+}
+
+double AArenaPhysicsVolume::GetPawnPullShare() const
+{
+	return !bWaterVolume && HasOwnGravity() ? 0.5 : 1.0;
 }
 
 void AArenaPhysicsVolume::ActorEnteredVolume(AActor* Other)
@@ -1382,21 +1387,19 @@ void UArenaWorldZoneSubsystem::UpdateActor(AActor* A, FTracked& T, float DeltaTi
 			}
 		}
 	}
-	// falling projectiles (UE2 PHYS_Falling: grenades, bio globs, flak shells and chunks): physFalling's NewFallVelocity
-	// slows them in water (FluidFriction) and limits the fall to the volume's TerminalVelocity (else the level's
-	// DefaultPhysicsVolume's); UE2 PHYS_Projectile (rockets, gravity scale 0) has neither
+	// falling projectiles (UE2 PHYS_Falling: grenades, bio globs, flak shells and chunks): the volume's friction, and its TerminalVelocity (else the level's
+	// DefaultPhysicsVolume's) limits their whole velocity, but not if they bounce; UE2 PHYS_Projectile (rockets, gravity scale 0) has neither
 	if (UProjectileMovementComponent* PM = Cast<UProjectileMovementComponent>(Move))
 	{
 		if (PM->ProjectileGravityScale != 0.f && PM->UpdatedComponent && !PM->Velocity.IsZero())
 		{
-			if (Vol && Vol->bWaterVolume)
+			if (Vol)
 			{
-				PM->Velocity *= 1.f - FMath::Min(Vol->FluidFriction * DeltaTime, 1.f);
+				PM->Velocity *= 1.0 - FMath::Min(Vol->GetFallFriction(PM->bShouldBounce) * DeltaTime, 1.0);
 			}
-			const float Limit = ArenaWorldZones::GetTerminalVelocityAt(A->GetWorld(), Loc);
-			if (PM->Velocity.Z < -Limit)
+			if (!PM->bShouldBounce)
 			{
-				PM->Velocity.Z = -Limit;
+				PM->Velocity = PM->Velocity.GetClampedToMaxSize(ArenaWorldZones::GetTerminalVelocityAt(A->GetWorld(), Loc));
 			}
 		}
 	}
@@ -1706,21 +1709,12 @@ float ArenaWorldZones::GetTerminalVelocityAt(const UWorld* World, const FVector&
 	return D ? FMath::Abs(D->TerminalVelocity) : 2500.f * ArenaUE2World::Scale;
 }
 
-FVector ArenaWorldZones::NewFallVelocity(const UWorld* World, const FVector& Location, const FVector& Velocity, float GravityScale, float DeltaTime)
+FVector ArenaWorldZones::NewFallVelocity(const UWorld* World, const FVector& Location, const FVector& Velocity, float GravityScale, float DeltaTime, EArenaFalls How)
 {
 	const UArenaWorldZoneSubsystem* Zones = World ? World->GetSubsystem<UArenaWorldZoneSubsystem>() : nullptr;
 	const AArenaPhysicsVolume* V = Zones && Zones->HasVolumes() ? Zones->GetPhysicsVolumeAt(Location) : nullptr;
-	FVector Out = Velocity;
-	if (V && V->bWaterVolume)
-	{
-		Out *= 1.f - FMath::Min(V->FluidFriction * DeltaTime, 1.f);
-	}
-	const FVector G = V ? V->GetGravityVector() : FVector(0.f, 0.f, World ? World->GetGravityZ() : -1900.f);
-	Out += G * GravityScale * DeltaTime;
-	const float Limit = GetTerminalVelocityAt(World, Location);
-	if (Out.Z < -Limit)
-	{
-		Out.Z = -Limit;
-	}
-	return Out;
+	const FVector Pull = V ? V->GetGravityVector() : FVector(0.0, 0.0, World ? World->GetGravityZ() : UPhysicsSettings::Get()->DefaultGravityZ);
+	const double Loss = V ? FMath::Min(V->GetFallFriction(How == EArenaFalls::Bouncing) * DeltaTime, 1.0) : 0.0;
+	const FVector Out = Velocity * (1.0 - Loss) + Pull * (GravityScale * DeltaTime);
+	return How == EArenaFalls::Limited ? Out.GetClampedToMaxSize(GetTerminalVelocityAt(World, Location)) : Out;
 }

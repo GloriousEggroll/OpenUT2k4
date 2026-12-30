@@ -6,8 +6,8 @@
 
 /**
  * A player on our UE2 server (Net/UE2Server.h): the native controller of a UT2004 or OpenUT2k4 client that joined
- * the hosted match. It has a player state like any human player (scores, team, kills) and possesses an
- * AArenaCharacter like the local player and the bots; its input comes over the network (ServerMove, fire, use ...),
+ * the hosted match. It has a player state like any human player (scores, team, kills) and possesses an AUE2ServerPawn,
+ * an AArenaCharacter like those of the local player and the bots; its input comes over the network (ServerMove, fire, use ...),
  * applied by FUE2ServerWorld. The pawn's movement component does not tick by itself: every client move is one
  * physics step (UE2 MoveAutonomous).
  */

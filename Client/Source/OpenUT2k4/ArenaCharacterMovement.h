@@ -18,7 +18,7 @@
  *  - moving bases (lifts) do not impart velocity on their own: AArenaCharacter's jump adds the lift's vertical
  *    speed like UE2 Pawn.DoJump;
  *  - UE2 PhysicsVolume (AArenaPhysicsVolume): the full Gravity vector while falling (sideways / upward tubes),
- *    TerminalVelocity (falling speed limit), FluidFriction (swimming, and falling in water), GroundFriction
+ *    TerminalVelocity (falling speed limit), FluidFriction (swimming, and falling where the gravity isn't the level's), GroundFriction
  *    (walking), ZoneVelocity added to the move (not to Velocity; walking: its horizontal part; swimming: UE2's
  *    ZoneVelocity * 25 * dt, to Velocity) and bBounceVelocity (landing inside bounces off with ZoneVelocity). A pawn
  *    can not stand in a volume whose Gravity.Z points up.
@@ -72,10 +72,9 @@ public:
 	float MaxMoveTime = 0.f;
 	virtual float GetMaxSpeed() const override;
 	/**
-	 * UE2 APawn::stepUp: a walking pawn that runs into any barrier it cannot walk on (walls, slanted door frames, 47
-	 * degree ramps, corners) steps up MaxStepHeight ("treat as vertical wall") even where UE5's own step up refuses, moves on (sliding along the barrier as if it were vertical) and drops back MaxStepHeight to the floor;
-	 * when that lands on the steep face, or on nothing, it falls (UE2 physWalking). UE5 refuses such steps, so pawns
-	 * stuck against them. Used when the engine's own step up fails.
+	 * A step as UT2004's own server takes it, measured there ("Steps" in Docs/UE2Net.md): a walking pawn that runs into something upright goes up 37 units,
+	 * on (and along it), and down again. It stays where that ends: on a floor, or, higher than before on something too steep, it falls. The engine's own step
+	 * up comes first. It refuses some of these.
 	 */
 	virtual bool StepUp(const FVector& GravDir, const FVector& Delta, const FHitResult& Hit, FStepDownResult* OutStepDownResult = nullptr) override;
 	/** Steps taken by the UE2 rule above (tests). */
@@ -86,8 +85,17 @@ public:
 	virtual void PhysicsVolumeChanged(class APhysicsVolume* NewVolume) override;
 	/** UE2 physFalling: air control drops to 0.05 while it would push the pawn into a walkable slope. */
 	virtual FVector GetAirControl(float DeltaTime, float TickAirControl, const FVector& FallAcceleration) override;
-	/** UE2 physFalling gravity: the volume's full Gravity vector, fluid friction in water, TerminalVelocity. */
+	/**
+	 * UE2 PHYS_Falling, measured on UT2004's own server ("How things fall" in Docs/UE2Net.md): the volume's friction and its full Gravity vector, half of it
+	 * (and of the air control, CalcVelocity) where it isn't the level's. Nothing makes somebody faster sideways who is already faster than they could run.
+	 */
 	virtual FVector NewFallVelocity(const FVector& InitialVelocity, const FVector& Gravity, float DeltaTime) const override;
+	virtual float GetGravityZ() const override;
+	/**
+	 * TerminalVelocity limits the whole velocity, whichever way it goes: thrown up at 4000 UU/s or sideways at 6000, a pawn flies on at 2500. But it limits
+	 * what a step ends with, not the step: a tube with a limit of 200 and a gravity of 30000 sideways carries a good deal faster than that (BR-Colossus).
+	 */
+	virtual void PhysFalling(float DeltaTime, int32 Iterations) override;
 	/** UE2 processLanded: in a bBounceVelocity volume the pawn bounces off with ZoneVelocity instead of landing. */
 	virtual void ProcessLanded(const FHitResult& Hit, float remainingTime, int32 Iterations) override;
 	/** Pawn.BaseChange, JumpOffPawn: who comes down on somebody's head hurts them by their weight and speed, and hops off. */
@@ -101,6 +109,7 @@ public:
 	 */
 	bool HasBoxCollision() const;
 	virtual bool IsWithinEdgeTolerance(const FVector& CapsuleLocation, const FVector& TestImpactPoint, const float CapsuleRadius) const override;
+	virtual bool IsValidLandingSpot(const FVector& CapsuleLocation, const FHitResult& Hit) const override;
 	virtual bool FloorSweepTest(FHitResult& OutHit, const FVector& Start, const FVector& End, ECollisionChannel TraceChannel, const struct FCollisionShape& CollisionShape,
 		const struct FCollisionQueryParams& Params, const struct FCollisionResponseParams& ResponseParam) const override;
 	/** Test hook (non-shipping): -UE2LogImpacts logs what a fast falling pawn (> 1500 cm/s) runs into. */
@@ -117,6 +126,8 @@ public:
 	float LastTickAirControl = 0.f;
 
 private:
+	/** What air control adds in this step of the fall (CalcVelocity to NewFallVelocity). */
+	mutable FVector FallPush = FVector::ZeroVector;
 	/** UE2 ground friction of the current physics volume. */
 	float GetUE2GroundFriction() const;
 	void UpdateBaseVelocity(float DeltaTime);

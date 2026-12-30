@@ -39,6 +39,7 @@ AArenaBR_Ball::AArenaBR_Ball()
 	AutoReturnTime = 25.f;
 	Bounciness = 0.68f;
 	FlightGravityScale = 0.8f;
+	bFallsAsWhatBounces = true;
 	FlightRadius = 22.f;
 	RepickDelay = 0.5f;
 	RestHeight = 55.f;

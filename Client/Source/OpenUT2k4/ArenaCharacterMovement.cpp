@@ -224,7 +224,7 @@ namespace ArenaTerrainLocal
 			T.CheckedAt = Now;
 			for (TActorIterator<AActor> It(World); It; ++It)
 			{
-				if (It->ActorHasTag(TEXT("ArenaUE2Terrain")))
+				if (It->ActorHasTag(TEXT("ArenaUE2Terrain")) || It->ActorHasTag(TEXT("ArenaCylinder")))
 				{
 					TInlineComponentArray<UPrimitiveComponent*> Prims(*It);
 					for (UPrimitiveComponent* C : Prims)
@@ -255,8 +255,8 @@ void UArenaCharacterMovement::UpdateTerrainCollision()
 	const FVector Loc = UpdatedComponent->GetComponentLocation();
 	const float R = CharacterOwner->GetSimpleCollisionRadius();
 	const float H = CharacterOwner->GetSimpleCollisionHalfHeight();
-	// the runtime map's pawn terrain comes in a copy per pawn shape (ArenaRuntimeMap PawnTerrain): skip the other one
-	static const FName CapsuleTag(TEXT("ArenaTerrainCapsule")), BoxTag(TEXT("ArenaTerrainBox"));
+	// the runtime map's pawn terrain comes in a copy per pawn shape (ArenaRuntimeMap PawnTerrain), and so do its cylinders: skip the other one
+	static const FName CapsuleTag(TEXT("ArenaTerrainCapsule")), BoxTag(TEXT("ArenaTerrainBox")), CylinderTag(TEXT("ArenaCylinder"));
 	const FName OtherShape = Me->GetCollisionShape().IsBox() ? CapsuleTag : BoxTag;
 	TArray<TWeakObjectPtr<UPrimitiveComponent>> Below;
 	for (const TWeakObjectPtr<UPrimitiveComponent>& Ptr : Terrain)
@@ -271,7 +271,7 @@ void UArenaCharacterMovement::UpdateTerrainCollision()
 			Below.Add(T);
 			continue;
 		}
-		if (!bOneSided)
+		if (!bOneSided || (T->GetOwner() && T->GetOwner()->ActorHasTag(CylinderTag)))
 		{
 			continue;
 		}
@@ -415,27 +415,54 @@ void UArenaCharacterMovement::ApplyZoneVelocity(float DeltaTime)
 
 FVector UArenaCharacterMovement::NewFallVelocity(const FVector& InitialVelocity, const FVector& Gravity, float DeltaTime) const
 {
-	const AArenaPhysicsVolume* V = Cast<AArenaPhysicsVolume>(GetPhysicsVolume());
-	if (!V || DeltaTime <= 0.f)
-	{
-		return Super::NewFallVelocity(InitialVelocity, Gravity, DeltaTime);
-	}
-	// UE2 NewFallVelocity: Velocity * (1 - FluidFriction * dt) in water + (Acceleration + PhysicsVolume.Gravity) * dt.
-	// Gravity's Z comes from GetGravityZ (volume, GravityScale, test overrides); the volume adds its X / Y.
-	FVector G = Gravity;
-	if (V->HasLateralGravity())
-	{
-		const FVector Lateral = V->GetGravityVector() * GravityScale;
-		G.X += Lateral.X;
-		G.Y += Lateral.Y;
-	}
+	const APhysicsVolume* const Here = GetPhysicsVolume();
+	const AArenaPhysicsVolume* const V = Cast<AArenaPhysicsVolume>(Here);
 	FVector Result = InitialVelocity;
-	if (V->bWaterVolume)
+	if (DeltaTime > 0.f)
 	{
-		Result *= 1.f - FMath::Min(V->FluidFriction * DeltaTime, 1.f);
+		// (GetGravityZ: the volume's Z, GravityScale, test overrides)
+		FVector Pull = Gravity;
+		if (V)
+		{
+			Result *= 1.0 - FMath::Min(V->GetFallFriction(false) * DeltaTime, 1.0);
+			const double Share = V->GetPawnPullShare();
+			const FVector Whole = V->GetGravityVector() * GravityScale;
+			Pull.X += (Whole.X + FallPush.X) * Share;
+			Pull.Y += (Whole.Y + FallPush.Y) * Share;
+		}
+		else
+		{
+			Pull += FVector(FallPush.X, FallPush.Y, 0.0);
+		}
+		Result += Pull * DeltaTime;
+		// A horizontal speed above the maximum is bound to itself. One at or below it isn't: one step may take it past the maximum (a 3369 server's pawn jumping
+		// forward at 440 UU/s goes on at 440 + AccelRate * AirControl * dt).
+		const double Speed = InitialVelocity.Size2D(), Faster = Result.Size2D();
+		if (Speed > GetMaxSpeed() && Faster > Speed)
+		{
+			Result.X *= Speed / Faster;
+			Result.Y *= Speed / Faster;
+		}
 	}
-	Result += G * DeltaTime;
-	return V->ClampToTerminalVelocity(Result);
+	FallPush = FVector::ZeroVector;
+	// (PhysFalling limits it. Whom another machine moves doesn't come by there)
+	const bool bElsewhere = Here && CharacterOwner && CharacterOwner->GetLocalRole() == ROLE_SimulatedProxy;
+	return bElsewhere ? Result.GetClampedToMaxSize(FMath::Abs(Here->TerminalVelocity)) : Result;
+}
+
+float UArenaCharacterMovement::GetGravityZ() const
+{
+	const AArenaPhysicsVolume* const V = Cast<AArenaPhysicsVolume>(GetPhysicsVolume());
+	return Super::GetGravityZ() * (V ? float(V->GetPawnPullShare()) : 1.f);
+}
+
+void UArenaCharacterMovement::PhysFalling(float DeltaTime, int32 Iterations)
+{
+	Super::PhysFalling(DeltaTime, Iterations);
+	if (const APhysicsVolume* const Here = HasValidData() && IsFalling() ? GetPhysicsVolume() : nullptr)
+	{
+		Velocity = Velocity.GetClampedToMaxSize(FMath::Abs(Here->TerminalVelocity));
+	}
 }
 
 void UArenaCharacterMovement::ProcessLanded(const FHitResult& Hit, float remainingTime, int32 Iterations)
@@ -496,6 +523,19 @@ bool UArenaCharacterMovement::IsWithinEdgeTolerance(const FVector& CapsuleLocati
 	return FMath::Abs(D.X) < Reduced && FMath::Abs(D.Y) < Reduced;
 }
 
+bool UArenaCharacterMovement::IsValidLandingSpot(const FVector& CapsuleLocation, const FHitResult& Hit) const
+{
+	// UE2 physFalling: it lands on whatever its box meets that is level enough. On a slope that is the box's very edge, which the
+	// engine leaves out: our pawn went on falling down the slope.
+	if (HasBoxCollision() && Hit.IsValidBlockingHit() && IsWalkable(Hit))
+	{
+		FFindFloorResult Floor;
+		FindFloor(CapsuleLocation, Floor, false);
+		return Floor.IsWalkableFloor();
+	}
+	return Super::IsValidLandingSpot(CapsuleLocation, Hit);
+}
+
 bool UArenaCharacterMovement::FloorSweepTest(FHitResult& OutHit, const FVector& Start, const FVector& End, ECollisionChannel TraceChannel, const FCollisionShape& CollisionShape,
 	const FCollisionQueryParams& Params, const FCollisionResponseParams& ResponseParam) const
 {
@@ -544,17 +584,27 @@ float UArenaCharacterMovement::GetMaxSpeed() const
 
 bool UArenaCharacterMovement::StepUp(const FVector& GravDir, const FVector& Delta, const FHitResult& InHit, FStepDownResult* OutStepDownResult)
 {
-	// UE2 APawn::stepUp steps only against a vertical barrier (|Hit.Normal.Z| < 0.08); a steep face that is not a floor
-	// is slid along as a wall. The surface's own normal: a capsule against a step's edge gets a slanted Normal where
-	// UE2's cylinder got a level one. Stepping up such a face here put us a full step above a 3369 server's pawn.
+	// ("Steps" in Docs/UE2Net.md.) Upright is what leans back by less than 4.6 degrees. Along anything that leans more, and is no floor, a walking pawn slides.
+	// The surface's own normal: a capsule against a step's edge gets a slanted Normal where UE2's cylinder got a level one.
+	constexpr float Upright = 0.08f;
 	const float SurfaceZ = FVector::DotProduct(InHit.ImpactNormal, -GravDir);
-	if (IsMovingOnGround() && SurfaceZ >= 0.08f && !IsWalkable(InHit))
+	if (IsMovingOnGround() && SurfaceZ >= Upright && !IsWalkable(InHit))
 	{
 		return false;
 	}
-	if (Super::StepUp(GravDir, Delta, InHit, OutStepDownResult))
+	// It raises itself by 2 units more than MaxStepHeight, from the 5.85 at which it walks above its floor: a step may be 42 units high, and not 43.
+	const float Raise = MaxStepHeight + 2.f * ArenaUE2World::Scale;
 	{
-		return true;
+		TGuardValue<float> Reach(MaxStepHeight, Raise + 5.85f * ArenaUE2World::Scale);
+		if (Super::StepUp(GravDir, Delta, InHit, OutStepDownResult))
+		{
+			if (OutStepDownResult)
+			{
+				// (down it goes no further than ever)
+				OutStepDownResult->bComputedFloor = false;
+			}
+			return true;
+		}
 	}
 	if (!IsMovingOnGround() || MaxStepHeight <= 0.f || GravDir.IsZero() || !UpdatedComponent || !CharacterOwner)
 	{
@@ -573,7 +623,7 @@ bool UArenaCharacterMovement::StepUp(const FVector& GravDir, const FVector& Delt
 
 	// step up - treat as vertical wall
 	FHitResult UpHit(1.f);
-	MoveUpdatedComponent(-GravDir * MaxStepHeight, Rot, true, &UpHit);
+	MoveUpdatedComponent(-GravDir * Raise, Rot, true, &UpHit);
 	if (UpHit.bStartPenetrating || FVector::DotProduct(UpdatedComponent->GetComponentLocation() - OldLocation, -GravDir) < 1.f)
 	{
 		ScopedStep.RevertMove();
@@ -603,27 +653,42 @@ bool UArenaCharacterMovement::StepUp(const FVector& GravDir, const FVector& Delt
 			}
 		}
 	}
-	// physWalking: drop to the floor (MaxStepHeight + a little); on a steep face the pawn falls (FindFloor / CheckFall)
-	const FVector DropStart = UpdatedComponent->GetComponentLocation();
+	// and down again, along the wall if that leans back a little. If there is no floor by then, it goes on down to one in PhysWalking (downhill beside a
+	// wall), or falls from here
 	FHitResult DownHit(1.f);
-	MoveUpdatedComponent(GravDir * (MaxStepHeight + 2.f * MAX_FLOOR_DIST), Rot, true, &DownHit);
-	if (DownHit.IsValidBlockingHit() && !IsWalkable(DownHit)
-		&& FVector::DotProduct(UpdatedComponent->GetComponentLocation() - OldLocation, -GravDir) < MAX_FLOOR_DIST)
+	const FVector Down = GravDir * (Raise + 2.f * MAX_FLOOR_DIST);
+	MoveUpdatedComponent(Down, Rot, true, &DownHit);
+	if (DownHit.IsValidBlockingHit() && FVector::DotProduct(DownHit.Normal, -GravDir) < Upright)
 	{
-		// a wall beside a steep face (a corner): the drop lands on the face back at the start's height, where a 3369
-		// server's pawn stays on its floor; undoing the drop here put us a full step above it
+		const FVector Rest = FVector::VectorPlaneProject(Down * (1.f - DownHit.Time), DownHit.Normal);
+		MoveUpdatedComponent(Rest, Rot, true, &DownHit);
+	}
+	if (DownHit.bStartPenetrating || (DownHit.bBlockingHit && FVector::DotProduct(DownHit.Normal, -GravDir) < Upright))
+	{
+		// it is still caught beside something upright (a round trunk that it leans on with a corner)
 		ScopedStep.RevertMove();
 		return false;
 	}
-	++NumUE2StepUps;
-	if (!DownHit.IsValidBlockingHit() || !IsWalkable(DownHit))
+	const bool bTooSteep = DownHit.IsValidBlockingHit() && !IsWalkable(DownHit);
+	const FVector Went = UpdatedComponent->GetComponentLocation() - OldLocation;
+	if (FVector::DotProduct(Went, -GravDir) < MAX_FLOOR_DIST)
 	{
-		// UE2 physWalking: no floor, or one too steep (Hit.Normal.Z < MINFLOORZ), within the step: the drop is undone
-		// and the pawn falls from the stepped-up height (a UT2004 server's pawn rises a full step and goes airborne)
-		FHitResult BackHit(1.f);
-		MoveUpdatedComponent(DropStart - UpdatedComponent->GetComponentLocation(), Rot, true, &BackHit);
+		// No higher than before, so it was no step: it slides along the barrier on its floor, unless it has got as far like this (over a ledge that is lower
+		// than that, or along a wall). It hasn't where something else is in the way up there (under DM-Rankin's leaning planks).
+		const FVector Side = ProjectToGravityFloor(InHit.Normal).GetSafeNormal();
+		const FVector Slide = ProjectToGravityFloor(Delta - Side * FVector::DotProduct(Delta, Side));
+		if (bTooSteep || ProjectToGravityFloor(Went).SizeSquared() < 0.96 * Slide.SizeSquared())
+		{
+			ScopedStep.RevertMove();
+			return false;
+		}
+	}
+	else if (bTooSteep)
+	{
+		// (the boards that lean on DM-Rankin's walls) A 3369 server's pawn slips off from where it has met the face, some 20 or 37 UU higher than before.
 		SetMovementMode(MOVE_Falling);
 	}
+	++NumUE2StepUps;
 	return true;
 }
 
@@ -668,19 +733,8 @@ void UArenaCharacterMovement::CalcVelocity(float DeltaTime, float Friction, bool
 
 	if (IsFalling())
 	{
-		// UE2 physFalling: Acceleration is AccelRate * AirControl (GetFallingLateralAcceleration) and Velocity.Z was
-		// zeroed by the caller. Air control steers; a horizontal speed above the maximum is bound to itself (BoundSpeed),
-		// one at or below it is not bound: one step of air control may take it past the maximum (a 3369 server's
-		// pawn jumping forward at 440 UU/s goes on at 440 + AccelRate * AirControl * dt).
-		if (!bZeroAcceleration)
-		{
-			const float Speed = Velocity.Size();
-			Velocity += Acceleration * DeltaTime;
-			if (Speed > MaxSpeed)
-			{
-				Velocity = Velocity.GetClampedToMaxSize(Speed);
-			}
-		}
+		// (Acceleration is AccelRate * AirControl here, GetFallingLateralAcceleration. It goes with the gravity: NewFallVelocity follows right after this)
+		FallPush = Acceleration;
 		return;
 	}
 
