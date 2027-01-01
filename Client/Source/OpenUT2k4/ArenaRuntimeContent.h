@@ -213,6 +213,8 @@ namespace ArenaRuntimeContent
 
 	/** How a material of LoadMaterial looks on a movable actor: nearly always the same one. */
 	OPENUT2K4_API UMaterialInterface* GetMovableMaterial(UMaterialInterface* Material);
+	/** The same for all slots of a mesh: if one of its materials asks for the second UV set, all of them get it. */
+	OPENUT2K4_API void SetMovableMaterials(class UMeshComponent& Mesh);
 
 	/** Parameters of LoadMaterialByObjectPath(ObjectPath, EMaterialVariant::Particle) that are the colour of a mesh particle. Mostly none. */
 	OPENUT2K4_API TArray<FName> GetParticleColors(const FString& ObjectPath);

@@ -1074,25 +1074,9 @@ namespace USCanvasNatives
 		}
 	}
 
-	/** The records of UT2004's cache of a kind (the .ucl files), in the fields that the list's structure has. */
-	void ListRecords(FUSScriptArray* Out, const FUSProperty* OutProp, const TCHAR* Kind)
+	/** One record of UT2004's cache (the .ucl files), in the fields that the structure for it has. */
+	void PutRecord(FUSStruct& S, uint8* E, const ArenaCacheRecords::FRecord& Record, int32 Number)
 	{
-		FUSProperty* Inner = OutProp && OutProp->Type == EUSType::Array ? OutProp->Inner : nullptr;
-		FUSStruct* S = Inner ? Inner->Struct : nullptr;
-		if (!Out || !S)
-		{
-			return;
-		}
-		const TArray<ArenaCacheRecords::FRecord> Records = ArenaCacheRecords::Read(Kind);
-		const int32 ES = Inner->ElementSize;
-		for (int32 i = 0; i < Out->Num; ++i)
-		{
-			Inner->DestroySingle(Out->Data + int64(i) * ES);
-		}
-		Out->Max = FMath::Max(1, Records.Num());
-		Out->Data = static_cast<uint8*>(FMemory::Realloc(Out->Data, int64(Out->Max) * ES, 16));
-		Out->Num = Records.Num();
-		FMemory::Memzero(Out->Data, int64(Out->Max) * ES);
 		// a field, what the files call it, and what they have for it if the text it refers to is not there
 		static const TCHAR* Fields[][3] = {
 			{ TEXT("ClassName"), TEXT("ClassName"), nullptr }, { TEXT("FriendlyName"), TEXT("FriendlyName"), TEXT("FallbackName") },
@@ -1100,38 +1084,95 @@ namespace USCanvasNatives
 			{ TEXT("ConfigMenuClassName"), TEXT("ConfigMenuClassName"), nullptr }, { TEXT("GroupName"), TEXT("GroupName"), nullptr },
 			{ TEXT("PickupClassName"), TEXT("PickupClassName"), nullptr }, { TEXT("AttachmentClassName"), TEXT("AttachmentClassName"), nullptr },
 			{ TEXT("PackageName"), TEXT("PackageName"), nullptr }, { TEXT("FallbackPackage"), TEXT("FallbackPackage"), nullptr },
-			{ TEXT("bEnglishOnly"), TEXT("EnglishOnly"), nullptr }, { TEXT("CrosshairTexture"), TEXT("CrosshairTexture"), nullptr } };
-		FUSClass* TexClass = FUSRuntime::Get().FindClass(TEXT("Engine.Texture"));
-		FUSProperty* Index = S->FindPropertyByName(TEXT("RecordIndex"));
+			{ TEXT("bEnglishOnly"), TEXT("EnglishOnly"), nullptr }, { TEXT("CrosshairTexture"), TEXT("CrosshairTexture"), nullptr },
+			{ TEXT("GameName"), TEXT("GameName"), TEXT("FallbackName") }, { TEXT("GameAcronym"), TEXT("GameAcronym"), nullptr }, { TEXT("TextName"), TEXT("TextName"), nullptr },
+			{ TEXT("MapListClassName"), TEXT("MapListClassName"), nullptr }, { TEXT("MapPrefix"), TEXT("MapPrefix"), nullptr }, { TEXT("ScreenshotRef"), TEXT("Screenshot"), nullptr },
+			{ TEXT("HUDMenu"), TEXT("HUDMenu"), nullptr }, { TEXT("RulesMenu"), TEXT("RulesMenu"), nullptr }, { TEXT("bTeamGame"), TEXT("TeamGame"), nullptr },
+			{ TEXT("Acronym"), TEXT("Acronym"), nullptr }, { TEXT("MapName"), TEXT("MapName"), nullptr }, { TEXT("Author"), TEXT("Author"), nullptr },
+			{ TEXT("PlayerCountMin"), TEXT("PlayerCountMin"), nullptr }, { TEXT("PlayerCountMax"), TEXT("PlayerCountMax"), nullptr }, { TEXT("ExtraInfo"), TEXT("ExtraInfo"), nullptr } };
+		const auto Text = [&Record](const TCHAR* Key) { const FString* V = Key ? Record.Find(Key) : nullptr; return V ? ArenaCacheRecords::Unquote(*V) : FString(); };
+		for (const TCHAR* const (&F)[3] : Fields)
+		{
+			const FUSProperty* const P = S.FindPropertyByName(F[0]);
+			if (!P)
+			{
+				continue;
+			}
+			const FString Value = F[2] ? ArenaCacheRecords::LocRef(Text(F[1]), Text(F[2])) : Text(F[1]);
+			if (P->Type == EUSType::Str)
+			{
+				*reinterpret_cast<FString*>(E + P->Offset) = Value;
+			}
+			else if (P->Type == EUSType::Bool)
+			{
+				*reinterpret_cast<uint32*>(E + P->Offset) = Value == TEXT("1") || Value.Equals(TEXT("True"), ESearchCase::IgnoreCase) ? 1u : 0u;
+			}
+			else if (P->Type == EUSType::Int)
+			{
+				*reinterpret_cast<int32*>(E + P->Offset) = FCString::Atoi(*Value);
+			}
+			else if (P->Type == EUSType::Object && !Value.IsEmpty())
+			{
+				*reinterpret_cast<FUSObject**>(E + P->Offset) = FUSRuntime::Get().GetPlaceholder(Value, FUSRuntime::Get().FindClass(TEXT("Engine.Texture")));
+			}
+		}
+		if (const FUSProperty* const Group = S.FindPropertyByName(TEXT("GameTypeGroup")))
+		{
+			// (0: of UT2003, 1: of its Bonus Pack, 2: of UT2004, 3: of a mod)
+			FString Class = Text(TEXT("ClassName")), Package;
+			Class.Split(TEXT("."), &Package, nullptr);
+			const bool bBonus = Package.Equals(TEXT("BonusPack"), ESearchCase::IgnoreCase) || Package.Equals(TEXT("SkaarjPack"), ESearchCase::IgnoreCase);
+			const bool bNew = Package.Equals(TEXT("Onslaught"), ESearchCase::IgnoreCase) || Package.Equals(TEXT("UT2k4Assault"), ESearchCase::IgnoreCase)
+				|| Class.Equals(TEXT("XGame.xVehicleCTFGame"), ESearchCase::IgnoreCase) || Class.Equals(TEXT("XGame.InstagibCTF"), ESearchCase::IgnoreCase);
+			E[Group->Offset] = bBonus ? 1 : bNew ? 2 : Package.Equals(TEXT("XGame"), ESearchCase::IgnoreCase) ? 0 : 3;
+		}
+		if (const FUSProperty* const Index = S.FindPropertyByName(TEXT("RecordIndex")))
+		{
+			*reinterpret_cast<int32*>(E + Index->Offset) = Number;
+		}
+	}
+
+	/** Makes room for so many. False: that is no array of structures. */
+	bool SizeArray(FUSScriptArray* Out, const FUSProperty* OutProp, int32 Num)
+	{
+		FUSProperty* const Inner = OutProp && OutProp->Type == EUSType::Array ? OutProp->Inner : nullptr;
+		if (!Out || !Inner)
+		{
+			return false;
+		}
+		const int32 ES = Inner->ElementSize;
+		for (int32 i = 0; i < Out->Num; ++i)
+		{
+			Inner->DestroySingle(Out->Data + int64(i) * ES);
+		}
+		Out->Max = FMath::Max(1, Num);
+		Out->Data = static_cast<uint8*>(FMemory::Realloc(Out->Data, int64(Out->Max) * ES, 16));
+		Out->Num = Num;
+		FMemory::Memzero(Out->Data, int64(Out->Max) * ES);
+		return true;
+	}
+
+	/** The records of a kind; with Key those alone that have Wanted there. */
+	void ListRecords(FUSScriptArray* Out, const FUSProperty* OutProp, const TCHAR* Kind, const TCHAR* Key = nullptr, const FString& Wanted = FString())
+	{
+		const TArray<ArenaCacheRecords::FRecord> Records = ArenaCacheRecords::Read(Kind);
+		TArray<int32> Chosen;
 		for (int32 i = 0; i < Records.Num(); ++i)
 		{
-			uint8* E = Out->Data + int64(i) * ES;
-			auto Text = [&Record = Records[i]](const TCHAR* Key) { const FString* V = Key ? Record.Find(Key) : nullptr; return V ? ArenaCacheRecords::Unquote(*V) : FString(); };
-			for (const TCHAR* const (&F)[3] : Fields)
+			const FString* const Its = Key && !Wanted.IsEmpty() ? Records[i].Find(Key) : nullptr;
+			if (!Key || Wanted.IsEmpty() || (Its && ArenaCacheRecords::Unquote(*Its).Equals(Wanted, ESearchCase::IgnoreCase)))
 			{
-				FUSProperty* P = S->FindPropertyByName(F[0]);
-				if (!P)
-				{
-					continue;
-				}
-				const FString Value = F[2] ? ArenaCacheRecords::LocRef(Text(F[1]), Text(F[2])) : Text(F[1]);
-				if (P->Type == EUSType::Str)
-				{
-					*reinterpret_cast<FString*>(E + P->Offset) = Value;
-				}
-				else if (P->Type == EUSType::Bool)
-				{
-					*reinterpret_cast<uint32*>(E + P->Offset) = Value == TEXT("1") || Value.Equals(TEXT("True"), ESearchCase::IgnoreCase) ? 1u : 0u;
-				}
-				else if (P->Type == EUSType::Object && !Value.IsEmpty())
-				{
-					*reinterpret_cast<FUSObject**>(E + P->Offset) = FUSRuntime::Get().GetPlaceholder(Value, TexClass);
-				}
+				Chosen.Add(i);
 			}
-			if (Index)
-			{
-				*reinterpret_cast<int32*>(E + Index->Offset) = i;
-			}
+		}
+		FUSStruct* const S = OutProp && OutProp->Type == EUSType::Array && OutProp->Inner ? OutProp->Inner->Struct : nullptr;
+		if (!S || !SizeArray(Out, OutProp, Chosen.Num()))
+		{
+			return;
+		}
+		for (int32 i = 0; i < Chosen.Num(); ++i)
+		{
+			PutRecord(*S, Out->Data + int64(i) * OutProp->Inner->ElementSize, Records[Chosen[i]], Chosen[i]);
 		}
 	}
 
@@ -1140,8 +1181,104 @@ namespace USCanvasNatives
 	{
 		USP_GET_ARRAY_REF(Out, OutProp);
 		USSkipNativeParms(Stack);
-		static const TCHAR* Kinds[] = { TEXT("Crosshair"), TEXT("Weapon"), TEXT("Vehicle"), TEXT("Mutator"), TEXT("Announcer") };
+		static const TCHAR* Kinds[] = { TEXT("Crosshair"), TEXT("Weapon"), TEXT("Vehicle"), TEXT("Mutator"), TEXT("Announcer"), TEXT("Game") };
 		ListRecords(Out, OutProp, Kinds[Kind]);
+	}
+	US_NATIVE(GetMapList)
+	{
+		USP_GET_ARRAY_REF(Out, OutProp);
+		USP_GET_STR_OPTX(Acronym, FString());
+		USP_FINISH;
+		ListRecords(Out, OutProp, TEXT("Map"), TEXT("Acronym"), Acronym);
+	}
+	/** The one record of that name. */
+	template <int32 Kind>
+	US_NATIVE(GetRecord)
+	{
+		USP_GET_STR(Name);
+		USP_FINISH;
+		static const TCHAR* Kinds[][3] = { { TEXT("Weapon"), TEXT("ClassName"), TEXT("WeaponRecord") }, { TEXT("Vehicle"), TEXT("ClassName"), TEXT("VehicleRecord") },
+			{ TEXT("Mutator"), TEXT("ClassName"), TEXT("MutatorRecord") }, { TEXT("Announcer"), TEXT("ClassName"), TEXT("AnnouncerRecord") },
+			{ TEXT("Game"), TEXT("ClassName"), TEXT("GameRecord") }, { TEXT("Map"), TEXT("MapName"), TEXT("MapRecord") } };
+		FUSClass* const Manager = FUSRuntime::Get().FindClass(TEXT("Engine.CacheManager"));
+		const FUSFunction* const Mine = Manager ? Manager->FindFunction(FName(*(FString(TEXT("Get")) + Kinds[Kind][2]))) : nullptr;
+		FUSStruct* const S = Mine && Mine->ReturnProperty ? Mine->ReturnProperty->Struct : nullptr;
+		if (!Result || !S)
+		{
+			return;
+		}
+		const TArray<ArenaCacheRecords::FRecord> Records = ArenaCacheRecords::Read(Kinds[Kind][0]);
+		for (int32 i = 0; i < Records.Num(); ++i)
+		{
+			const FString* const Its = Records[i].Find(Kinds[Kind][1]);
+			if (Its && ArenaCacheRecords::Unquote(*Its).Equals(Name, ESearchCase::IgnoreCase))
+			{
+				PutRecord(*S, static_cast<uint8*>(Result), Records[i], i);
+				return;
+			}
+		}
+	}
+
+	/** Names, as an array of strings. */
+	void PutNames(FUSScriptArray* Out, const FUSProperty* OutProp, const TArray<FString>& Names)
+	{
+		if (OutProp && OutProp->Inner && OutProp->Inner->Type == EUSType::Str && SizeArray(Out, OutProp, Names.Num()))
+		{
+			for (int32 i = 0; i < Names.Num(); ++i)
+			{
+				*reinterpret_cast<FString*>(Out->Data + int64(i) * OutProp->Inner->ElementSize) = Names[i];
+			}
+		}
+	}
+	US_NATIVE(GetTeamSymbolList)
+	{
+		USP_GET_ARRAY_REF(Out, OutProp);
+		USP_GET_UBOOL_OPTX(bNoSinglePlayer, false);
+		USP_FINISH;
+		TArray<FString> Names;
+		for (const ArenaCacheRecords::FPublic* const Its : ArenaCacheRecords::FindPublic(TEXT("Texture")))
+		{
+			// (those of the ladder's teams are described as "SP")
+			if (Its->Name.StartsWith(TEXT("TeamSymbols"), ESearchCase::IgnoreCase) && !(bNoSinglePlayer && Its->Description.Equals(TEXT("SP"), ESearchCase::IgnoreCase)))
+			{
+				Names.Add(Its->Name);
+			}
+		}
+		PutNames(Out, OutProp, Names);
+	}
+	US_NATIVE(GetNextInt)
+	{
+		USP_GET_STR(Class);
+		USP_GET_INT(Number);
+		USP_FINISH;
+		const TArray<const ArenaCacheRecords::FPublic*> Its = ArenaCacheRecords::FindPublic(Class);
+		US_RESULT(FString) = Its.IsValidIndex(Number) ? Its[Number]->Name : FString();
+	}
+	US_NATIVE(GetNextIntDesc)
+	{
+		USP_GET_STR(Class);
+		USP_GET_INT(Number);
+		USP_GET_STR_REF(Entry);
+		USP_GET_STR_REF(Description);
+		USP_FINISH;
+		const TArray<const ArenaCacheRecords::FPublic*> Its = ArenaCacheRecords::FindPublic(Class);
+		*Entry = Its.IsValidIndex(Number) ? Its[Number]->Name : FString();
+		*Description = Its.IsValidIndex(Number) ? Its[Number]->Description : FString();
+	}
+	US_NATIVE(GetAllIntDesc)
+	{
+		USP_GET_STR(Class);
+		USP_GET_ARRAY_REF(Entries, EntriesProp);
+		USP_GET_ARRAY_REF(Descriptions, DescriptionsProp);
+		USP_FINISH;
+		TArray<FString> Names, Texts;
+		for (const ArenaCacheRecords::FPublic* const Its : ArenaCacheRecords::FindPublic(Class))
+		{
+			Names.Add(Its->Name);
+			Texts.Add(Its->Description);
+		}
+		PutNames(Entries, EntriesProp, Names);
+		PutNames(Descriptions, DescriptionsProp, Texts);
 	}
 
 	/** GUIFont.GetFont(XRes): FontArrayNames[index for XRes] (GUIFont.LoadFont / FontArrayFonts are not kept). */
@@ -1207,6 +1344,12 @@ namespace USNatives
 			{ TEXT("GUIFont"), TEXT("GetFont"), &GUIFontGetFont }, { TEXT("CacheManager"), TEXT("GetCrosshairList"), &GetRecordList<0> },
 			{ TEXT("CacheManager"), TEXT("GetWeaponList"), &GetRecordList<1> }, { TEXT("CacheManager"), TEXT("GetVehicleList"), &GetRecordList<2> },
 			{ TEXT("CacheManager"), TEXT("GetMutatorList"), &GetRecordList<3> }, { TEXT("CacheManager"), TEXT("GetAnnouncerList"), &GetRecordList<4> },
+			{ TEXT("CacheManager"), TEXT("GetGameTypeList"), &GetRecordList<5> }, { TEXT("CacheManager"), TEXT("GetMapList"), &GetMapList },
+			{ TEXT("CacheManager"), TEXT("GetTeamSymbolList"), &GetTeamSymbolList }, { TEXT("CacheManager"), TEXT("GetWeaponRecord"), &GetRecord<0> },
+			{ TEXT("CacheManager"), TEXT("GetVehicleRecord"), &GetRecord<1> }, { TEXT("CacheManager"), TEXT("GetMutatorRecord"), &GetRecord<2> },
+			{ TEXT("CacheManager"), TEXT("GetAnnouncerRecord"), &GetRecord<3> }, { TEXT("CacheManager"), TEXT("GetGameRecord"), &GetRecord<4> },
+			{ TEXT("CacheManager"), TEXT("GetMapRecord"), &GetRecord<5> }, { TEXT("Actor"), TEXT("GetNextInt"), &GetNextInt },
+			{ TEXT("Actor"), TEXT("GetNextIntDesc"), &GetNextIntDesc }, { TEXT("Actor"), TEXT("GetAllIntDesc"), &GetAllIntDesc },
 		};
 		Register(Entries, UE_ARRAY_COUNT(Entries));
 	}

@@ -10,6 +10,7 @@
 #include "UScript/UScriptCore.h"
 #include "UScript/UScriptRuntime.h"
 #include "UScript/UScriptWorld.h"
+#include "Algo/Find.h"
 
 namespace ArenaVehicleDriveLocal
 {
@@ -80,6 +81,176 @@ float ArenaVehicleDrive::GetMaxSteering(const FUSObject& ClassDefaults, float Sp
 {
 	OutTurnRate = Read<float>(&ClassDefaults, TEXT("SteerSpeed"), 0.f);
 	return Eval(ReadCurve(ClassDefaults, TEXT("MaxSteerAngleCurve")), Speed);
+}
+
+bool ArenaVehicleDrive::ReadRules(const FUSObject& Vehicle, FArenaVehicleRules& Out)
+{
+	using ArenaKarma::EKind;
+	static const TPair<FName, EKind> Kinds[] = { { TEXT("ONSWheeledCraft"), EKind::Wheels }, { TEXT("ONSHoverCraft"), EKind::Hover },
+		{ TEXT("ONSTreadCraft"), EKind::Treads }, { TEXT("ONSChopperCraft"), EKind::Flying } };
+	const TPair<FName, EKind>* const Kind = Algo::FindByPredicate(Kinds, [&Vehicle](const TPair<FName, EKind>& It) { return Vehicle.IsA(It.Key); });
+	const auto Open = [](FUSObject* Part) { return Part && FUSRuntime::Get().MaterializePlaceholder(Part) ? Part : nullptr; };
+	const FUSObject* const Params = Open(Read<FUSObject*>(&Vehicle, TEXT("KParams"), nullptr));
+	if (!Kind || !Params)
+	{
+		return false;
+	}
+	ArenaKarma::FParams& P = Out.Karma;
+	P = ArenaKarma::FParams();
+	P.Kind = Kind->Value;
+	const auto Number = [](const FUSObject* From, const TCHAR* Name, auto& Value) { Value = Read<float>(From, Name, float(Value)); };
+	const auto Own = [&Vehicle, &Number](const TCHAR* Name, auto& Value) { Number(&Vehicle, Name, Value); };
+	const auto ToKarma = [](const FVector& V) { return ArenaKarma::V3{ V.X, V.Y, V.Z }; };
+
+	// ---- the body
+	Own(TEXT("VehicleMass"), P.Mass);
+	P.Mass = FMath::Max(P.Mass, 0.1);
+	if (const FUSProperty* const Tensor = Params->Data ? Params->FindProperty(TEXT("KInertiaTensor")) : nullptr; Tensor && Tensor->ArrayDim == 6)
+	{
+		const float* const T = reinterpret_cast<const float*>(Params->Data + Tensor->Offset); // xx, xy, xz, yy, yz, zz
+		// (KarmaParams.bKNonSphericalInertia. Measured on tanks and bikes, which don't set it: all their axes turn as heavily as the upright one)
+		P.Inertia = ToKarma((Read<uint32>(Params, TEXT("bKNonSphericalInertia"), 0u) ? FVector(T[0], T[3], T[5]) : FVector(T[5])).ComponentMax(FVector(0.01)));
+	}
+	P.MassCentre = ToKarma(ReadVector(Params, TEXT("KCOMOffset")));
+	Number(Params, TEXT("KLinearDamping"), P.LinearDamping);
+	Number(Params, TEXT("KAngularDamping"), P.AngularDamping);
+	Number(Params, TEXT("KMaxSpeed"), P.MaxSpeed);
+	Number(Params, TEXT("KMaxAngularSpeed"), Out.MaxSpin);
+	Number(Params, TEXT("KActorGravScale"), Out.GravityScale);
+	Number(Params, TEXT("KFriction"), Out.Friction);
+	Number(Params, TEXT("KImpactThreshold"), Out.ImpactSpeed);
+	P.bStayUpright = Read<uint32>(Params, TEXT("bKStayUpright"), 0u) != 0;
+	Own(TEXT("UprightStiffness"), P.UprightStiffness);
+	Own(TEXT("UprightDamping"), P.UprightDamping);
+	Own(TEXT("DrawScale"), P.DrawScale);
+	Own(TEXT("ImpactDamageThreshold"), Out.ImpactSlowing);
+	Own(TEXT("ImpactDamageMult"), Out.ImpactDamage);
+	Out.ImpactTicks = int32(Read<float>(&Vehicle, TEXT("ImpactDamageTicks"), float(Out.ImpactTicks)));
+	Own(TEXT("MomentumMult"), Out.Pushed);
+	Own(TEXT("FlipTorque"), Out.FlipTorque);
+	Own(TEXT("FlipTime"), Out.FlipTime);
+	Out.bCanFlip = Read<uint32>(&Vehicle, TEXT("bCanFlip"), 0u) != 0;
+	Out.bOnWater = Read<uint32>(&Vehicle, TEXT("bTraceWater"), 0u) != 0;
+	Out.TimeScale = Read<float>(Read<FUSObject*>(&Vehicle, TEXT("Level"), nullptr), TEXT("KarmaTimeScale"), Out.TimeScale);
+
+	// ---- wheels
+	if (P.Kind == EKind::Wheels)
+	{
+		const auto Curve = [&Vehicle](const TCHAR* Name, ArenaKarma::FCurve& To)
+		{
+			for (const FVector2f& Point : ReadCurve(Vehicle, Name))
+			{
+				To.In.push_back(Point.X);
+				To.Out.push_back(Point.Y);
+			}
+		};
+		for (FUSObject* const Object : USValues::ReadObjects(&Vehicle, TEXT("Wheels")))
+		{
+			const FUSObject* const It = Open(Object);
+			if (!It)
+			{
+				continue;
+			}
+			ArenaKarma::FParams::FWheel Wheel;
+			Number(It, TEXT("WheelRadius"), Wheel.Radius);
+			Wheel.bPowered = Read<uint32>(It, TEXT("bPoweredWheel"), 0u) != 0;
+			Wheel.bHandbrake = Read<uint32>(It, TEXT("bHandbrakeWheel"), 0u) != 0;
+			const uint8 Steers = Read<uint8>(It, TEXT("SteerType"), 0);
+			Wheel.Steers = Steers == 1 ? 1 : Steers == 2 ? -1 : 0;
+			Wheel.Place = ToKarma(ReadVector(It, TEXT("WheelPosition")));
+			P.Wheels.push_back(Wheel);
+			Out.WheelBones.Add(Read<FName>(It, TEXT("BoneName"), NAME_None));
+			Out.WheelOffsets.Add(ReadVector(It, TEXT("BoneOffset")));
+			const uint8 Axis = Read<uint8>(It, TEXT("SupportBoneAxis"), 1); // (AXIS_X, AXIS_Y, AXIS_Z)
+			Out.Struts.Emplace(Read<FName>(It, TEXT("SupportBoneName"), NAME_None), Axis == 0 ? FVector::XAxisVector : Axis == 2 ? FVector::ZAxisVector : FVector::YAxisVector);
+		}
+		Own(TEXT("WheelSoftness"), P.Softness);
+		Own(TEXT("WheelPenScale"), P.PenScale);
+		Own(TEXT("WheelPenOffset"), P.PenOffset);
+		Own(TEXT("WheelSuspensionOffset"), P.SuspensionOffset);
+		Own(TEXT("WheelInertia"), P.WheelInertia);
+		Own(TEXT("WheelLongFrictionScale"), P.LongFrictionScale);
+		Own(TEXT("WheelLatFrictionScale"), P.LatFrictionScale);
+		Own(TEXT("WheelLongSlip"), P.LongSlip);
+		Own(TEXT("WheelHandbrakeSlip"), P.HandbrakeSlip);
+		Own(TEXT("WheelHandbrakeFriction"), P.HandbrakeFriction);
+		Own(TEXT("WheelSuspensionMaxRenderTravel"), Out.RenderTravel);
+		Own(TEXT("FTScale"), P.FTScale);
+		Own(TEXT("ChassisTorqueScale"), P.ChassisTorqueScale);
+		Own(TEXT("MinBrakeFriction"), P.MinBrakeFriction);
+		Curve(TEXT("WheelLongFrictionFunc"), P.LongFriction);
+		Curve(TEXT("WheelLatSlipFunc"), P.LatSlip);
+		Curve(TEXT("MaxSteerAngleCurve"), P.MaxSteer);
+		Curve(TEXT("TorqueCurve"), P.Torque);
+		for (int32 i = 0; i <= Read<int32>(&Vehicle, TEXT("NumForwardGears"), 4); ++i)
+		{
+			P.Gears.push_back(USValues::ReadAt<float>(&Vehicle, TEXT("GearRatios"), i, i == 0 ? -0.5f : 0.f));
+		}
+		Own(TEXT("TransRatio"), P.TransRatio);
+		Own(TEXT("ChangeUpPoint"), P.ChangeUp);
+		Own(TEXT("ChangeDownPoint"), P.ChangeDown);
+		Own(TEXT("LSDFactor"), P.LSDFactor);
+		Own(TEXT("EngineBrakeFactor"), P.EngineBrakeFactor);
+		Own(TEXT("EngineBrakeRPMScale"), P.EngineBrakeRpmScale);
+		Own(TEXT("EngineInertia"), P.EngineInertia);
+		Own(TEXT("MaxBrakeTorque"), P.MaxBrakeTorque);
+		Own(TEXT("SteerSpeed"), P.SteerSpeed);
+		Own(TEXT("TurnDamping"), P.TurnDamping);
+		Own(TEXT("StopThreshold"), P.StopThreshold);
+		P.bAirControl = Read<uint32>(&Vehicle, TEXT("bAllowAirControl"), 0u) != 0;
+		Own(TEXT("AirTurnTorque"), P.AirTurnTorque);
+		Own(TEXT("AirPitchTorque"), P.AirPitchTorque);
+		Own(TEXT("AirPitchDamping"), P.AirPitchDamping);
+		Own(TEXT("AirRollTorque"), P.AirRollTorque);
+		Own(TEXT("AirRollDamping"), P.AirRollDamping);
+		Own(TEXT("MinAirControlDamping"), P.MinAirDamping);
+		return !P.Wheels.empty();
+	}
+
+	// ---- thrusters and rotors
+	const FUSScriptArray Places = Read<FUSScriptArray>(&Vehicle, TEXT("ThrusterOffsets"), FUSScriptArray());
+	for (int32 i = 0; Places.Data && i < Places.Num; ++i)
+	{
+		P.Thrusters.push_back(ToKarma(reinterpret_cast<const FUSVector*>(Places.Data)[i].ToFVector()));
+	}
+	Own(TEXT("HoverSoftness"), P.HoverSoftness);
+	Own(TEXT("HoverPenScale"), P.HoverPenScale);
+	Own(TEXT("HoverCheckDist"), P.HoverCheck);
+	if (P.Kind == EKind::Treads)
+	{
+		Own(TEXT("MaxGroundSpeed"), P.MaxSpeed);
+		Own(TEXT("MaxAirSpeed"), P.MaxAirSpeed);
+		Own(TEXT("MaxThrust"), P.MaxThrust);
+		Own(TEXT("MaxSteerTorque"), P.MaxSteerTorque);
+		Own(TEXT("ForwardDampFactor"), P.ForwardDamp);
+		Own(TEXT("LateralDampFactor"), P.LateralDamp);
+		Own(TEXT("ParkingDampFactor"), P.ParkingDamp);
+		Own(TEXT("SteerDampFactor"), P.SteerDamp);
+		Own(TEXT("InvertSteeringThrottleThreshold"), P.InvertSteering);
+		return true;
+	}
+	Own(TEXT("MaxThrustForce"), P.ThrustForce);
+	Own(TEXT("LongDamping"), P.LongDamping);
+	Own(TEXT("MaxStrafeForce"), P.StrafeForce);
+	Own(TEXT("LatDamping"), P.LatDamping);
+	Own(TEXT("MaxRiseForce"), P.RiseForce);
+	Own(TEXT("UpDamping"), P.UpDamping);
+	Own(TEXT("TurnTorqueFactor"), P.TurnTorqueFactor);
+	Own(TEXT("TurnTorqueMax"), P.TurnTorqueMax);
+	Own(TEXT("TurnDamping"), P.TurnTorqueDamping);
+	Own(TEXT("MaxYawRate"), P.MaxYawRate);
+	Own(TEXT("PitchTorqueFactor"), P.PitchTorqueFactor);
+	Own(TEXT("PitchTorqueMax"), P.PitchTorqueMax);
+	Own(TEXT("PitchDamping"), P.PitchDamping);
+	Own(TEXT("RollTorqueTurnFactor"), P.RollTorqueTurn);
+	Own(TEXT("RollTorqueStrafeFactor"), P.RollTorqueStrafe);
+	Own(TEXT("RollTorqueMax"), P.RollTorqueMax);
+	Own(TEXT("RollDamping"), P.RollDamping);
+	Own(TEXT("JumpForceMag"), Out.JumpForce);
+	Own(TEXT("JumpDuration"), Out.JumpTime);
+	Own(TEXT("JumpDelay"), Out.JumpDelay);
+	Own(TEXT("DuckForceMag"), Out.DuckForce);
+	return true;
 }
 
 void FArenaVehicleDriver::Start(FUSObject& Vehicle)
@@ -193,13 +364,38 @@ void FArenaVehicleDriver::Step(FUSObject& Vehicle, const FArenaDrive& Now, const
 	Put<float>(&Vehicle, TEXT("Rise"), Now.Rise);
 	PutPedal(Vehicle, TEXT("CopState"), TEXT("ServerThrust"), Now.Thrust);
 	Put<uint32>(&Vehicle, TEXT("DoBikeJump"), Now.bJumpFlag ? 1u : 0u);
-	if (!Wheels.IsEmpty())
+	if (!Wheels.IsEmpty() && Now.Solved && int32(Now.Solved->Wheels.size()) == Wheels.Num())
+	{
+		TellWheels(Vehicle, *Now.Solved);
+	}
+	else if (!Wheels.IsEmpty())
 	{
 		TurnWheels(Vehicle, Now, Native, DeltaSeconds);
 	}
 	if (!Thrusters.IsEmpty())
 	{
 		FeelGround(Vehicle, Now, Native);
+	}
+}
+
+void FArenaVehicleDriver::TellWheels(FUSObject& Vehicle, const ArenaKarma::FVehicle& Its)
+{
+	Gear = Its.Gear;
+	Put<int32>(&Vehicle, TEXT("Gear"), Gear);
+	Put<float>(&Vehicle, TEXT("OutputGas"), float(Its.Gas));
+	Put<float>(&Vehicle, TEXT("OutputBrake"), float(Its.Brake));
+	Put<float>(&Vehicle, TEXT("EngineRPM"), float(Its.Rpm));
+	Put<uint32>(&Vehicle, TEXT("bOutputHandbrake"), Its.bHandbrake ? 1u : 0u);
+	Put<uint32>(&Vehicle, TEXT("bVehicleOnGround"), Its.bOnGround ? 1u : 0u);
+	for (int32 i = 0; i < Wheels.Num(); ++i)
+	{
+		const ArenaKarma::FVehicle::FWheelState& Wheel = Its.Wheels[i];
+		Wheels[i].Spin = float(Wheel.Spin);
+		Put<uint32>(Wheels[i].Object, TEXT("bWheelOnGround"), Wheel.bGround ? 1u : 0u);
+		Put<float>(Wheels[i].Object, TEXT("SpinVel"), float(Wheel.Spin));
+		Put<float>(Wheels[i].Object, TEXT("TireLoad"), float(Wheel.Load));
+		Put<float>(Wheels[i].Object, TEXT("SlipVel"), float(Wheel.Slip));
+		Put<float>(Wheels[i].Object, TEXT("SlipAngle"), float(Wheel.SlipAngle));
 	}
 }
 
@@ -376,7 +572,15 @@ void FArenaVehicleDriver::FeelGround(FUSObject& Vehicle, const FArenaDrive& Now,
 	const UWorld* World = Native.GetWorld();
 	const UArenaWorldZoneSubsystem* Zones = UArenaWorldZoneSubsystem::Get(World);
 	const FCollisionQueryParams Params = Ignoring(Native);
-	for (int32 i = 0; World && i < Thrusters.Num(); ++i)
+	for (int32 i = 0; Now.Solved && i < Thrusters.Num(); ++i)
+	{
+		const bool bTouches = i < int32(Now.Solved->Touching.size()) && Now.Solved->Touching[i];
+		const FVector From = Hull.TransformPosition(Thrusters[i] * ArenaUE2World::Scale);
+		FVector Place, Normal;
+		Put<uint32>(Repulsors[i], TEXT("bRepulsorInContact"), bTouches || Now.bJumps ? 1u : 0u);
+		Put<uint32>(Repulsors[i], TEXT("bRepulsorOnWater"), bTouches && Zones && Zones->TraceWater(From, From + Down, Place, Normal) ? 1u : 0u);
+	}
+	for (int32 i = 0; World && !Now.Solved && i < Thrusters.Num(); ++i)
 	{
 		const FVector From = Hull.TransformPosition(Thrusters[i] * ArenaUE2World::Scale), To = From + Down;
 		FHitResult Hit;

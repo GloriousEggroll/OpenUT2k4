@@ -1,9 +1,11 @@
 #include "UE2NetPlay.h"
+#include "UE2Voice.h"
 #include "UE2NetJoin.h"
 #include "UE2NetModWeapons.h"
 #include "UE2NetModContent.h"
 #include "UE2NetScriptWeapon.h"
 #include "UE2NetScriptHUD.h"
+#include "../ArenaMidGameMenu.h"
 #include "../ArenaUE2Effects.h"
 #include "../ArenaWeaponEffects.h"
 #include "../ArenaHitchLog.h"
@@ -13,6 +15,8 @@
 #include "../ArenaFlag.h"
 #include "../ArenaGameMode.h"
 #include "../ArenaMover.h"
+#include "../ArenaVehicleGuns.h"
+#include "../ArenaVehicleShots.h"
 #include "../ArenaWorldZones.h"
 #include "../ArenaNavGraph.h"
 #include "../ArenaPickup.h"
@@ -28,6 +32,7 @@
 #include "../ArenaWeapon.h"
 #include "../ArenaWeaponActors.h"
 #include "../ArenaChat.h"
+#include "../ArenaChatBans.h"
 #include "../ArenaWeaponPrefs.h"
 #include "../UScript/UScriptCore.h"
 #include "../UScript/UScriptRuntime.h"
@@ -320,6 +325,23 @@ void AUE2NetLocalPawn::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
 	}
 	FRotator View = Controller ? Controller->GetControlRotation() : GetActorRotation();
 	OutResult.bUseFirstPersonParameters = false;
+	if (const AActor* const Eye = FUE2NetPlay::Get() ? FUE2NetPlay::Get()->GetMortarCamera() : nullptr)
+	{
+		// (its driver looks through what his SPMA has shot up)
+		View = ArenaMortar::LimitLook(View);
+		if (Controller)
+		{
+			Controller->SetControlRotation(View);
+		}
+		if (AUE2NetVehicle* const Own = Cast<AUE2NetVehicle>(Vehicle))
+		{
+			Own->SetSeenFromInside(0, false, false);
+			Own->SetWatched(false);
+		}
+		OutResult.Location = ArenaMortar::GetView(*Eye, View);
+		OutResult.Rotation = View;
+		return;
+	}
 	// what the vehicle's (or the gunner's seat's) own code makes of it: Vehicle.SpecialCalcView, LimitPitch
 	const FUE2NetPlay* Play = FUE2NetPlay::Get();
 	FUE2NetScriptHUD* Scripts = FUE2NetScriptHUD::Get();
@@ -379,7 +401,7 @@ void AUE2NetLocalPawn::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
 	TArray<AActor*> Riders;
 	Vehicle->GetAttachedActors(Riders, true, true);
 	Q.AddIgnoredActors(Riders);
-	if (ArenaDamage::TraceBox(GetWorld(), Pivot, Desired, FVector(40.0 * ArenaUE2World::Scale), Q, Hit, false, true))
+	if (ArenaDamage::TraceBox(GetWorld(), Pivot, Desired, FVector(40.0 * ArenaUE2World::Scale), Q, Hit, false, UArenaScriptEffects::GetClassOf(*Vehicle)))
 	{
 		Desired = Hit.Location;
 	}
@@ -509,6 +531,7 @@ FUE2NetPlay::FUE2NetPlay(FUE2NetConnection& InConnection, UWorld* InWorld)
 {
 	UE2NetPlayLocal::GInstance = this;
 	NewNet = MakeUnique<FUE2NetNewNet>(InConnection);
+	Voice = MakeUnique<FUE2VoiceClient>(InConnection, World.Get());
 	ModClient = MakeUnique<FUE2NetModClient>(InConnection, InWorld);
 	StartTime = FPlatformTime::Seconds();
 	NextSummary = StartTime + 30.0;
@@ -861,9 +884,25 @@ void FUE2NetPlay::ApplyOwnName(const FUE2NetActor& PRI)
 	}
 }
 
+void FUE2NetPlay::GetOwn(FUE2DemoRecorder::FOwn& Out) const
+{
+	const auto Turn = [](double Degrees) { return int32(FMath::RoundToInt64(Degrees * 65536.0 / 360.0)) & 65535; };
+	const AArenaPlayerController* const PC = GetPC();
+	const FRotator View = PC ? PC->GetControlRotation() : FRotator::ZeroRotator;
+	Out.Controller = PCChannel();
+	Out.View = FIntVector(Turn(View.Pitch), Turn(View.Yaw), 0);
+	if (const AUE2NetLocalPawn* const Body = LocalPawn.Get(); Body && OwnPawnChannel && !DrivingChannel)
+	{
+		Out.Pawn = OwnPawnChannel;
+		Out.Location = FVector3f(Body->GetActorLocation() / UE2NetPlayLocal::S) + FVector3f(0.f, 0.f, ZOffset);
+		Out.Velocity = FVector3f(Body->GetVelocity() / UE2NetPlayLocal::S);
+		Out.Rotation = FIntVector(0, Turn(Body->GetActorRotation().Yaw), 0);
+	}
+}
+
 void FUE2NetPlay::SetOwnPawnChannel(int32 Channel, const TCHAR* Why)
 {
-	if (Channel == OwnPawnChannel || Channel == DeadPawnChannel || bMatchOver)
+	if (Channel == OwnPawnChannel || Channel == DeadPawnChannel || bMatchOver || Connection->GetDemo())
 	{
 		return;
 	}
@@ -1923,6 +1962,16 @@ bool FUE2NetPlay::FunctionCall(const FUE2NetActor& A, FUSFunction* Function, con
 			}
 			return true;
 		}
+		if (Name == TEXT("ClientReceiveBan"))
+		{
+			int32 Whose = 0;
+			uint8 Type = 0;
+			if (const FUE2NetValue* const Info = Param(Params, TEXT("BanInfo")); Info && ArenaChatBans::Receive(Info->S, Whose, Type))
+			{
+				RestrictChat(Whose, Type);
+			}
+			return true;
+		}
 		if (Name == TEXT("TeamMessage"))
 		{
 			// chat as the server relays it (the world layer shows it): logged as evidence that Say / TeamSay went through
@@ -2397,6 +2446,7 @@ void FUE2NetPlay::PostActorTick(UWorld* InWorld, ELevelTick TickType, float Delt
 		return;
 	}
 	NewNet->Tick(InWorld->GetTimeSeconds(), DeltaSeconds, OwnPRIChannel);
+	Voice->Tick();
 	FollowScriptWeapons();
 	TickWaitingWeapons();
 	if (PutDown.bOn && !PutDown.bByScript && LocalPawn.IsValid() && InWorld->GetTimeSeconds() >= PutDown.Until)
@@ -2474,6 +2524,10 @@ bool FUE2NetPlay::IsVehicleChannel(int32 Channel) const
 
 void FUE2NetPlay::EnterVehicle(int32 Channel)
 {
+	if (Connection->GetDemo())
+	{
+		return; // (we only watch: FUE2NetWorld::TickDemo)
+	}
 	if (Channel == DrivingChannel)
 	{
 		return;
@@ -2571,6 +2625,7 @@ void FUE2NetPlay::ExitVehicle(bool bToFoot)
 	{
 		Scripts->LeaveSeat();
 	}
+	EndMortar();
 	DrivingChannel = 0;
 	SeatMoves.Reset();
 	DropButtons();
@@ -2617,6 +2672,12 @@ void FUE2NetPlay::AimOwnGun() const
 	const AArenaPlayerController* PC = GetPC();
 	if (!Vehicle || !PC)
 	{
+		return;
+	}
+	if (Mortar.Eye.IsValid())
+	{
+		constexpr double Pitch = 12000.0 * 360.0 / 65536.0; // (ONSArtillery.CustomAim)
+		Vehicle->SetWeaponAim(Gun, Vehicle->GetActorLocation() / UE2NetPlayLocal::S + FRotator(Pitch, Mortar.Yaw, 0.0).Vector() * 100000.0);
 		return;
 	}
 	FVector Eye;
@@ -2673,6 +2734,7 @@ void FUE2NetPlay::SendDrive()
 	const bool bJump = Pawn->LastStepInput.bPressedJump;
 	Pawn->LastStepInput = AArenaCharacter::FUE2StepInput();
 	const float Now = float(World->GetTimeSeconds());
+	AimMortar(float(World->GetDeltaSeconds()), Forward, Strafe);
 	const FVector4f Input(Forward, Strafe, Up, bJump ? 1.f : 0.f);
 	// One with every frame, also while nothing changes: what gets lost on the way isn't sent again, the next one makes up for it. (UT2004's client has
 	// 90 frames a second at most in a net game: LevelInfo.MaxClientFrameRate.) With a net speed below 10000 every second one may be left out.
@@ -2691,6 +2753,117 @@ void FUE2NetPlay::SendDrive()
 	LastDriveSend = Now;
 	Send(PCChannel(), TEXT("ServerDrive"), { VFloat(Forward), VFloat(Strafe), VFloat(Up), VBool(bJump), VInt(ViewInt(View)) });
 	++DriveUpdates;
+}
+
+void FUE2NetPlay::EndMortar()
+{
+	if (UArenaScriptEffects* const Effects = Mortar.Shown ? UArenaScriptEffects::Get(World.Get()) : nullptr)
+	{
+		Effects->Drop(Mortar.Shown);
+	}
+	Mortar = FMortar();
+}
+
+bool FUE2NetPlay::ChangeMortar(int32 Way)
+{
+	if (!Mortar.Eye.IsValid())
+	{
+		return false;
+	}
+	Mortar.Power = FMath::Clamp(Mortar.Power - 0.025f * Way, 0.f, 0.999f);
+	return true;
+}
+
+void FUE2NetPlay::AimMortar(float DeltaSeconds, float Forward, float Strafe)
+{
+	using namespace UE2NetPlayLocal;
+	FUE2NetWorld* const NW = FUE2NetWorld::Get();
+	FUE2NetScriptHUD* const Scripts = FUE2NetScriptHUD::Get();
+	const FUE2NetActor* const Seat = Connection->GetActors().Find(DrivingChannel);
+	const int32 Channel = Seat && NW ? GetRef(*Seat, TEXT("MortarCamera")) : 0;
+	const FUE2NetActor* const Its = Channel ? Connection->GetActors().Find(Channel) : nullptr;
+	AActor* const Eye = Its && !GetInt(*Its, TEXT("bShotDown"), 0) ? NW->GetNativeActor(Channel) : nullptr;
+	const int32 GunChannel = Scripts ? Scripts->GetVehicleGun(DrivingChannel) : 0;
+	const USceneComponent* const Body = GunChannel && NW ? NW->GetChannelComponent(GunChannel) : nullptr;
+	const AUE2NetVehicle* const Vehicle = Body ? Cast<AUE2NetVehicle>(Body->GetOwner()) : nullptr;
+	FVector Muzzle, Way;
+	if (!Eye || !Vehicle || !Vehicle->GetMuzzle(GunChannel, Muzzle, Way))
+	{
+		if (Mortar.Eye.IsValid() || Mortar.Shown)
+		{
+			UE_LOG(LogUE2Net, Verbose, TEXT("UE2NetPlay: mortar camera over (channel %d, known %d, shot down %d, native %d, gun %d, vehicle %d)"), Channel, Its != nullptr,
+				Its ? GetInt(*Its, TEXT("bShotDown"), 0) : 0, Eye != nullptr, GunChannel, Vehicle != nullptr);
+			EndMortar();
+		}
+		return;
+	}
+	const FArenaVehicleArms& Arms = ArenaVehicleGuns::Get(Seat->Class ? Seat->Class->GetPathName() : FString());
+	const FArenaVehicleGun* const Gun = Arms.Guns.Num() ? &Arms.Guns[0] : nullptr;
+	if (!Gun || !World.IsValid())
+	{
+		return;
+	}
+	const double Now = World->GetTimeSeconds();
+	if (Mortar.Eye.Get() != Eye)
+	{
+		EndMortar();
+		Mortar.Eye = Eye;
+		Mortar.Yaw = Way.Rotation().Yaw;
+		UE_LOG(LogUE2Net, Verbose, TEXT("UE2NetPlay: mortar camera out (channel %d)"), Channel);
+	}
+	const bool bDeployed = GetInt(*Its, TEXT("bDeployed"), 0) != 0;
+	const bool bJust = bDeployed && !Mortar.bDeployed;
+	if (bJust)
+	{
+		Mortar.bDeployed = true;
+		Mortar.Power = ArenaMortar::FirstPower(*Vehicle, Eye->GetActorLocation());
+		UE_LOG(LogUE2Net, Verbose, TEXT("UE2NetPlay: mortar camera deployed, power %.3f"), Mortar.Power);
+		if (UArenaScriptEffects* const Effects = UArenaScriptEffects::Get(World.Get()))
+		{
+			UArenaScriptEffects::FActor Beam;
+			Beam.Class = TEXT("OnslaughtBP.ONSMortarTargetBeam");
+			Beam.Location = Eye->GetActorLocation();
+			Beam.bAsGame = true;
+			Effects->Keep(Beam, Mortar.Shown, [this, Home = Vehicle->GetActorLocation(), Of = Mortar.Eye](FArenaKeptEffect& Out)
+			{
+				if (Get() != this || !Of.IsValid() || Mortar.Eye != Of)
+				{
+					return false;
+				}
+				Out.Places.Emplace(TEXT("TargetLocation"), Mortar.Mark);
+				Out.Places.Emplace(TEXT("ArtilleryLocation"), Home);
+				Out.Calls.Emplace(TEXT("SetStatus"), Mortar.bCanHit);
+				return true;
+			});
+		}
+	}
+	const auto Sign = [](float Value) { return Value > 0.f ? 1.0 : Value < 0.f ? -1.0 : 0.0; };
+	Mortar.Yaw = FRotator::NormalizeAxis(Mortar.Yaw + Sign(Strafe) * 8192.0 * 360.0 / 65536.0 * DeltaSeconds);
+	Mortar.Power = FMath::Clamp(Mortar.Power + float(Sign(Forward)) * DeltaSeconds, 0.f, 0.999f);
+	if (Mortar.Power != Mortar.SentPower)
+	{
+		// (ONSArtilleryCannon.SetWeaponCharge)
+		Mortar.SentPower = Mortar.Power;
+		Send(GunChannel, TEXT("ServerSetWeaponCharge"), { VFloat(Mortar.Power) });
+	}
+	if (bJust || (Now - Mortar.SentAt > 0.0222 && Mortar.Yaw != Mortar.SentYaw))
+	{
+		Mortar.SentAt = Now;
+		Mortar.SentYaw = Mortar.Yaw;
+		Send(DrivingChannel, TEXT("ServerAim"), { VInt(ToUU(Mortar.Yaw)) });
+	}
+	if (bDeployed && Now >= Mortar.NextMark)
+	{
+		Mortar.NextMark = Now + 0.1;
+		const ArenaMortar::FMark Mark = ArenaMortar::Predict(*Vehicle, *Gun, Mortar.Power, Muzzle + Way * Gun->FireOffset, Way, Eye->GetActorLocation());
+		Mortar.Mark = Mark.At;
+		Mortar.bCanHit = Mark.bCanHit;
+	}
+	if (Now >= Mortar.NextWords)
+	{
+		Mortar.NextWords = Now + 2.0;
+		Scripts->ShowMessage(TEXT("Onslaught.ONSOnslaughtMessage"), bDeployed ? 33 : 34); // (ONSMortarCamera.Tick)
+	}
 }
 
 void FUE2NetPlay::SendTurretMove()
@@ -2810,7 +2983,7 @@ void FUE2NetPlay::PutUs(const FVector* Place, const FIntVector& Rotation)
 {
 	using namespace UE2NetPlayLocal;
 	AArenaPlayerController* const PC = GetPC();
-	if (!PC)
+	if (!PC || Connection->GetDemo())
 	{
 		return;
 	}
@@ -3145,6 +3318,7 @@ void FUE2NetPlay::UpdateBerserk(AUE2NetLocalPawn& Pawn, bool bByScript, float No
 	using namespace UE2NetPlayLocal;
 	const FUE2NetActor* Own = Connection ? Connection->GetActors().Find(OwnPawnChannel) : nullptr;
 	Pawn.bNetBerserk = !bByScript && Own && GetInt(*Own, TEXT("bBerserk"), 0) != 0; // (a mod's own code knows: GetScriptFireRate)
+	Pawn.bNetInvisible = Own && GetInt(*Own, TEXT("bInvis"), 0) != 0;
 	Pawn.SuperBerserk = 1.f;
 	for (const TPair<int32, FUE2NetActor>& A : Connection->GetActors())
 	{
@@ -3756,7 +3930,7 @@ bool FUE2NetPlay::HandleInput(APlayerController* InPC, EInput Input, int32 Value
 			// dead or waiting: fire restarts (UE2 Dead.Fire / PlayerWaiting.Fire -> ServerReStartPlayer). The server can
 			// leave us a pawn without weapons while its controller waits (a player agreement answered after the match
 			// began): PlayerWaiting.Fire restarts then too, and RestartPlayer gives the inventory
-			if ((Button == 0 || ServerState == TEXT("Dead")) && !IsViewHeld())
+			if ((Button == 0 || ServerState == TEXT("Dead")) && !IsViewHeld() && !ArenaMidGameMenu::ShowMapFirst(*PC))
 			{
 				RequestRestart();
 			}
@@ -3831,6 +4005,10 @@ bool FUE2NetPlay::HandleInput(APlayerController* InPC, EInput Input, int32 Value
 			using ESeatKey = FUE2NetScriptHUD::ESeatKey;
 			const int32 Slot = Value == 0 ? 10 : Value;
 			FUE2NetScriptHUD* SH = FUE2NetScriptHUD::Get();
+			if (Input != EInput::Slot && ChangeMortar(Input == EInput::NextWeapon ? 1 : -1))
+			{
+				return true;
+			}
 			const ESeatKey Key = Input == EInput::Slot ? ESeatKey::Slot : (Input == EInput::NextWeapon ? ESeatKey::Next : ESeatKey::Prev);
 			if (!(SH && SH->PressSeatKey(DrivingChannel, Key, Slot)) && Input == EInput::Slot)
 			{
@@ -3850,6 +4028,12 @@ bool FUE2NetPlay::HandleInput(APlayerController* InPC, EInput Input, int32 Value
 		return true;
 	case EInput::Use: Use(); return true;
 	case EInput::Suicide: Suicide(); return true;
+	case EInput::BasePath:
+		if (FUE2NetScriptHUD* const SH = FUE2NetScriptHUD::Get(); !SH || !SH->ConsoleExec(FString::Printf(TEXT("BasePath %d"), Value)))
+		{
+			Send(PCChannel(), TEXT("ServerShowPathToBase"), { VInt(Value) });
+		}
+		return true;
 	case EInput::ThrowWeapon:
 	case EInput::DropFlag:
 	case EInput::Horn:
@@ -3964,6 +4148,23 @@ void FUE2NetPlay::Say(const FString& Text, bool bTeam)
 	Send(PCChannel(), bTeam ? TEXT("ServerTeamSay") : TEXT("ServerSay"), { UE2NetPlayLocal::VStr(Msg) });
 }
 
+void FUE2NetPlay::Admin(const TCHAR* Function, const FString& Line)
+{
+	if (FCString::Stricmp(Function, TEXT("AdminLogout")) == 0)
+	{
+		Send(PCChannel(), TEXT("AdminLogout"), {});
+	}
+	else
+	{
+		Send(PCChannel(), Function, { UE2NetPlayLocal::VStr(Line.Left(400)) });
+	}
+}
+
+void FUE2NetPlay::RestrictChat(int32 PlayerId, uint8 Type)
+{
+	Send(PCChannel(), TEXT("ServerChatRestriction"), { UE2NetPlayLocal::VInt(PlayerId), UE2NetPlayLocal::VByte(Type) });
+}
+
 void FUE2NetPlay::SetTyping(bool bTyping)
 {
 	Send(PCChannel(), TEXT("Typing"), { UE2NetPlayLocal::VBool(bTyping) });
@@ -4011,11 +4212,22 @@ void FUE2NetPlay::RequestShortTimeout()
 {
 	if (bShortTimeoutSent || Connection->GetState() != FUE2NetConnection::EState::Joined || !PCChannel()) return;
 	bShortTimeoutSent = Send(PCChannel(), TEXT("ServerShortTimeout"), {});
+	// xPlayer.InitializeVoiceChat: who is there, for the choice whom not to hear
+	ArenaChatBans::Reset();
+	Send(PCChannel(), TEXT("ServerRequestBanInfo"), { UE2NetPlayLocal::VInt(-1) });
 	UE_LOG(LogUE2Net, Log, TEXT("UE2NetPlay: ServerShortTimeout %s"), bShortTimeoutSent ? TEXT("sent") : TEXT("could not be sent"));
 }
 
 void FUE2NetPlay::Tick(float DeltaSeconds)
 {
+	if (!bAutoDemoSeen && OwnPRIChannel && Connection->GetActors().Contains(OwnPRIChannel))
+	{
+		bAutoDemoSeen = true;
+		if (FString Told; UArenaUserSettings::Get()->bAutoDemoRec && World.IsValid() && !ArenaNet::IsPlayingDemo() && !ArenaNet::IsRecordingDemo())
+		{
+			ArenaNet::RecordDemo(World.Get(), FString(), Told);
+		}
+	}
 	const double Now = FPlatformTime::Seconds();
 	// Keep our reported ping current: the connection times the real round trip to the server from its packet acks,
 	// and UpdatePing sends it on (ServerUpdatePing) so the other players' scoreboards show it.

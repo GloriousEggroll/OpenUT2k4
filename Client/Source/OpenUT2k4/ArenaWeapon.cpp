@@ -8,6 +8,7 @@
 #include "ArenaWeapons.h"
 #include "ArenaViewShake.h"
 #include "OpenUT2k4.h"
+#include "ArenaONS_Vehicle.h"
 #include "ArenaRuntimeContent.h"
 #include "ArenaScriptEffects.h"
 #include "ArenaUE2Effects.h"
@@ -719,7 +720,7 @@ void AArenaWeapon::Tick(float DeltaSeconds)
 		if (IsChargeMode(M))
 		{
 			// Bots can't hold a charge forever: auto-release shortly after full charge.
-			if (!ArenaOwner->IsPlayerControlled() && Now - ChargeStart[M] > GetFullCharge(M) + 0.6f)
+			if (Cast<AArenaBotController>(ArenaOwner->GetController()) && Now - ChargeStart[M] > GetFullCharge(M) + 0.6f)
 			{
 				StopFire(M);
 				if (!bEquipped)
@@ -1226,6 +1227,14 @@ void AArenaWeapon::ProcessHitscanHit(uint8 Mode, const FHitResult& Hit, const FV
 				Info.bHeadshot = true;
 				Info.DamageType = GetDamageType(Mode, true);
 			}
+		}
+		else if (AArenaONS_Vehicle* const Vehicle = Cast<AArenaONS_Vehicle>(Victim); Vehicle && Vehicle->IsHeadShot(Hit.ImpactPoint, ShotDir))
+		{
+			// (SniperFire.DoTrace: it goes to him instead)
+			Info.bHeadshot = true;
+			Info.DamageType = GetDamageType(Mode, true);
+			Vehicle->HurtRider(0, Damage * FM.HeadshotMultiplier, GetOwnerController(), this, Info);
+			return;
 		}
 	}
 	ArenaDamage::ApplyDamage(Victim, Damage, GetOwnerController(), this, Info);

@@ -23,6 +23,9 @@
 #include "ArenaScriptActor.h"
 #include "../ArenaRuntimeContent.h"
 #include "../ArenaRuntimeSkeletal.h"
+#include "../ArenaMapPart.h"
+#include "../Net/UE2NetScriptVisuals.h"
+#include "Components/SkeletalMeshComponent.h"
 #include "../ArenaSounds.h"
 #include "EngineUtils.h"
 #include "Engine/World.h"
@@ -378,15 +381,17 @@ bool USActors::FRound::Run(const TArray<FUSObject*>& Of, TFunctionRef<void(FUSOb
 	return true;
 }
 
-void USActors::AnimEnd(FUSObject* Actor)
+void USActors::AnimEnd(FUSObject* Actor, int32 Channel)
 {
-	// (only a pawn has one)
-	FUSObject* Controller = USValues::Read<FUSObject*>(Actor, TEXT("Controller"));
-	FUSObject* Told = Controller && !Controller->IsPendingKill() && USValues::Read<uint32>(Controller, TEXT("bControlAnimations")) != 0 ? Controller : Actor;
+	// (measured: who leads a pawn is told instead of it, if there is anything about that in its class or in the state it is in, and it doesn't
+	// ignore it. Controller.bControlAnimations has no say in that)
+	FUSObject* const Controller = USValues::Read<FUSObject*>(Actor, TEXT("Controller"));
+	const FUSFunction* const Its = Controller && !Controller->IsPendingKill() ? USVM::FindFunction(Controller, TEXT("AnimEnd")) : nullptr;
+	FUSObject* const Told = Its && (Its->FunctionFlags & USFlags::FUNC_Defined) != 0 && USVM::IsProbing(Controller, Its->Name) ? Controller : Actor;
 	if (FUSFunction* F = USVM::FindFunction(Told, TEXT("AnimEnd")))
 	{
 		FUSParms Parms(F);
-		Parms.Int(0); // (the channel)
+		Parms.Int(Channel);
 		Parms.Call(Told);
 	}
 }
@@ -516,7 +521,18 @@ namespace
 	}
 }
 
-void USActors::InstanceSubobjects(FUSObject* Actor, FName Name)
+void USActors::InstanceSubobjects(FUSObject* Actor)
+{
+	for (const FUSProperty* const P : Actor && Actor->Class ? Actor->Class->AllProps : TArray<FUSProperty*>())
+	{
+		if (P->PropertyFlags & USFlags::CPF_ExportObject)
+		{
+			InstanceSubobjects(Actor, P->Name, Actor->Outer);
+		}
+	}
+}
+
+void USActors::InstanceSubobjects(FUSObject* Actor, FName Name, FUSObject* Outer)
 {
 	const FUSProperty* P = Actor && Actor->Data && Actor->World ? Actor->FindProperty(Name) : nullptr;
 	int32 Stride = 0, Num = 1;
@@ -530,7 +546,7 @@ void USActors::InstanceSubobjects(FUSObject* Actor, FName Name)
 	{
 		FUSObject*& Item = *reinterpret_cast<FUSObject**>(First + i * Stride);
 		const FUSObject* Saved = Item && Item->World != Actor->World ? ReadSaved(Item) : nullptr;
-		FUSObject* Copy = Saved ? Actor->World->ConstructObject(Saved->Class, Actor, NAME_None) : nullptr;
+		FUSObject* Copy = Saved ? Actor->World->ConstructObject(Saved->Class, Outer ? Outer : Actor, NAME_None) : nullptr;
 		if (!Copy)
 		{
 			continue;
@@ -574,6 +590,12 @@ void USValues::PutText(FUSObject* O, FName Name, const FString& Text)
 	}
 }
 
+FString USValues::ReadText(const FUSObject* O, const TCHAR* Name)
+{
+	const FUSProperty* const P = O && O->Data ? O->FindProperty(FName(Name)) : nullptr;
+	return P && P->Type == EUSType::Str ? *reinterpret_cast<const FString*>(O->Data + P->Offset) : FString();
+}
+
 TArray<FUSObject*> USValues::ReadObjects(const FUSObject* O, FName Name)
 {
 	int32 Stride = 0;
@@ -601,6 +623,27 @@ void USValues::PutObjects(FUSObject* O, FName Name, TConstArrayView<FUSObject*> 
 	}
 	Items->Num = Objects.Num();
 	FMemory::Memcpy(Items->Data, Objects.GetData(), int64(Objects.Num()) * Stride);
+}
+
+void USValues::PutLine(FUSObject* O, FName Name, const FString& Line)
+{
+	const FUSProperty* P = O && O->Data ? O->FindProperty(Name) : nullptr;
+	if (!P || P->Type != EUSType::Array || !P->Inner || P->Inner->Type != EUSType::Str || P->Inner->ElementSize != int32(sizeof(FString)))
+	{
+		return;
+	}
+	FUSScriptArray* const Items = reinterpret_cast<FUSScriptArray*>(O->Data + P->Offset);
+	if (Items->Num < 1)
+	{
+		if (Items->Max < 1)
+		{
+			Items->Data = static_cast<uint8*>(FMemory::Realloc(Items->Data, sizeof(FString), 16));
+			Items->Max = 1;
+		}
+		new (Items->Data) FString();
+		Items->Num = 1;
+	}
+	*reinterpret_cast<FString*>(Items->Data) = Line;
 }
 
 FUSEngineProps& USProps()
@@ -1794,7 +1837,7 @@ void ArenaUScriptHooks::InitGame(AArenaGameMode* GM, const FString& Options)
 		return;
 	}
 	FString Mutators = UGameplayStatics::ParseOption(Options, TEXT("Mutator"));
-	if (Mutators.IsEmpty())
+	if (Mutators.IsEmpty() || UGameplayStatics::HasOption(Options, TEXT("UE2Script"))) // (the script game server has them: FUSServerGame)
 	{
 		return;
 	}
@@ -2179,40 +2222,6 @@ namespace
 		return DT ? DT : FUSRuntime::Get().FindClass(TEXT("Engine.DamageType"));
 	}
 
-	/** DT_StaticMesh script actors show their mesh from the content cache. */
-	void ApplyBodyMesh(AArenaScriptActor* Body, FUSObject* A)
-	{
-		FUSProperty* DT = A->FindProperty(TEXT("DrawType"));
-		FUSProperty* SM = A->FindProperty(TEXT("StaticMesh"));
-		if (!DT || !SM || A->Data[DT->Offset] != 8)
-		{
-			return;
-		}
-		FUSObject* Mesh = *reinterpret_cast<FUSObject**>(A->Data + SM->Offset);
-		if (!Mesh)
-		{
-			return;
-		}
-		UStaticMesh* UM = ArenaRuntimeContent::LoadStaticMeshByObjectPath(Mesh->GetPathName());
-		UE_LOG(LogUScript, Verbose, TEXT("UScript: %s mesh %s %s"), *A->GetName(), *Mesh->GetPathName(), UM ? TEXT("loaded") : TEXT("missing"));
-		if (!UM)
-		{
-			static int32 Missing = 0;
-			if (Missing++ < 5)
-			{
-				UE_LOG(LogUScript, Warning, TEXT("UScript: %s: static mesh %s is not in the content cache"), *A->GetName(), *Mesh->GetPathName());
-			}
-		}
-		float Scale = USProps().DrawScale.Get<float>(A, 1.f);
-		FVector Scale3D(Scale);
-		if (FUSProperty* S3 = A->FindProperty(TEXT("DrawScale3D")))
-		{
-			Scale3D *= reinterpret_cast<FUSVector*>(A->Data + S3->Offset)->ToFVector();
-		}
-		Body->SetMesh(UM, Scale3D, USUnits::FromUE2(USProps().Rotation.Get<FUSRotator>(A)));
-		Body->SetScriptHidden(USProps().bHidden.Get<uint32>(A) != 0);
-	}
-
 	AActor* GameActorOf(FUSGameWorld* W, FUSObject* O)
 	{
 		return O ? W->GetLinkedActor(O) : nullptr;
@@ -2311,7 +2320,6 @@ int32 FUSGameWorld::SpawnMapScriptActors(const FString& InMapName)
 			const float R = P.CollisionRadius.Get<float>(A) * ArenaUE2World::Scale;
 			const float H = P.CollisionHeight.Get<float>(A) * ArenaUE2World::Scale;
 			Body->SetupScript(P.Tag.Get<FName>(A), P.Event.Get<FName>(A), R, H, bCollide, true);
-			ApplyBodyMesh(Body, A);
 			// a script pickup replaces the stock-equivalent pickup the level builder placed for it
 			if (A->IsA(FName(TEXT("Pickup"))))
 			{
@@ -2333,6 +2341,7 @@ int32 FUSGameWorld::SpawnMapScriptActors(const FString& InMapName)
 			Links.Add(A, Link);
 			A->Link = Link;
 			Proxies.Add(Body, A);
+			ArenaUScriptHooks::ShowScriptActor(*Body);
 		}
 	}
 	// UE2 level start: PreBeginPlay / BeginPlay / PostBeginPlay / SetInitialState for every placed actor
@@ -2390,6 +2399,59 @@ void ArenaUScriptHooks::ScriptActorEvent(AActor* Body, AActor* Other, APawn* Eve
 		P.Call(Self);
 	}
 	W->PushAll();
+}
+
+void ArenaUScriptHooks::ShowScriptActor(AArenaScriptActor& Body)
+{
+	FUSGameWorld* W = FUSGameWorld::Find(Body.GetWorld());
+	FUSObject* Self = W ? W->ObjectForActor(&Body) : nullptr;
+	if (!Self || Self->IsPendingKill())
+	{
+		return;
+	}
+	const FUSEngineProps& P = USProps();
+	constexpr uint8 Animated = 2, Static = 8; // (EDrawType)
+	const uint8 DrawType = USValues::Read<uint8>(Self, TEXT("DrawType"));
+	AArenaScriptActor::FShown Now;
+	Now.bAnimated = DrawType == Animated;
+	if (DrawType == Animated || DrawType == Static)
+	{
+		const FUSObject* Mesh = USValues::Read<FUSObject*>(Self, DrawType == Animated ? TEXT("Mesh") : TEXT("StaticMesh"));
+		Now.Mesh = Mesh ? Mesh->GetPathName() : FString();
+	}
+	if (!Now.Mesh.IsEmpty())
+	{
+		Now.Skins = FUE2NetScriptVisuals::GetSkins(Self);
+		const FVector Scale = USValues::Read<FUSVector>(Self, TEXT("DrawScale3D"), FUSVector(1.f, 1.f, 1.f)).ToFVector() * P.DrawScale.Get<float>(Self, 1.f);
+		Now.Place = AArenaMapPart::MeshPlace(Body.GetActorLocation(), USUnits::FromUE2(P.Rotation.Get<FUSRotator>(Self)), FVector::ZeroVector, Scale,
+			USValues::Read<FUSVector>(Self, TEXT("PrePivot")).ToFVector());
+		Body.Look = FUE2NetScriptVisuals::GetLook(Self);
+	}
+	Body.SetScriptHidden(P.bHidden.Get<uint32>(Self) != 0);
+	Body.Show(Now);
+
+	USkeletalMeshComponent* const Mesh = Body.GetAnimated();
+	if (!Mesh)
+	{
+		return;
+	}
+	ArenaRuntimeSkeletal::CoverPose(*Mesh);
+	TArray<const FArenaAnimNotify*> Events;
+	const bool bEnds = Body.Anim.Show(*Mesh, *Self, Body.AnimPrefix, [&Events](const FArenaAnimNotify& Event) { Events.Add(&Event); });
+	if (Events.Num() > 0 || bEnds)
+	{
+		FScriptTimer T(W);
+		W->PullAll();
+		for (const FArenaAnimNotify* Event : Events)
+		{
+			USActors::AnimEvent(Self, *Event);
+		}
+		if (bEnds && !Self->IsPendingKill())
+		{
+			USActors::AnimEnd(Self);
+		}
+		W->PushAll();
+	}
 }
 
 void ArenaUScriptHooks::ScriptActorDamage(AActor* Body, float Damage, AController* EventInstigator, AActor* DamageCauser)

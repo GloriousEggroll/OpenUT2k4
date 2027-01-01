@@ -2,6 +2,7 @@
 #include "OpenUT2k4.h"
 #include "ArenaBakedLight.h"
 #include "ArenaCoronas.h"
+#include "ArenaWeather.h"
 #include "ArenaContent.h"
 #include "ArenaDecorations.h"
 #include "ArenaDrawOrder.h"
@@ -195,6 +196,11 @@ namespace ArenaRuntimeMapLocal
 	/** bBlockActors makes no difference for the static meshes of a map: UT2004 treats them as world geometry (measured). */
 	bool ActorCollides(const TSharedPtr<FJsonObject>& Actor)
 	{
+		// (a weapon locker is a pickup with a cylinder to touch; everybody walks through it: measured in AS-FallenCity, ONS-Torlan)
+		if (IsClass(Actor, TEXT("WeaponLocker")))
+		{
+			return false;
+		}
 		const TSharedPtr<FJsonObject> Props = ObjectField(Actor, TEXT("properties"));
 		bool bValue = true;
 		return !(Props.IsValid() && Props->TryGetBoolField(TEXT("bCollideActors"), bValue) && !bValue);
@@ -1661,10 +1667,10 @@ namespace ArenaRuntimeMapLocal
 void ArenaRuntimeMap::ApplyUE2MeshCollision(UStaticMeshComponent* Visual, UStaticMeshComponent* Model, bool bModelBox, bool bModelLine,
 	bool bBlockNonZeroExtent, bool bBlockZeroExtent)
 {
-	// players and what moves with an extent like them; physics bodies (vehicles, ragdolls; UE2 Karma); shots and sight
-	static const ECollisionChannel ExtentChannels[] = { ECC_Pawn, ECC_WorldStatic, ECC_WorldDynamic };
+	// players and what moves with an extent like them, and the boxes of Trace and of cameras (ArenaDamage::TraceBox); physics bodies (vehicles, ragdolls; UE2 Karma); shots and sight
+	static const ECollisionChannel ExtentChannels[] = { ECC_Pawn, ECC_WorldStatic, ECC_WorldDynamic, ECC_Camera };
 	static const ECollisionChannel PhysicsChannels[] = { ECC_Vehicle, ECC_PhysicsBody, ECC_Destructible };
-	static const ECollisionChannel LineChannels[] = { ECC_Visibility, ECC_Camera, ECC_Weapon, ECC_Projectile };
+	static const ECollisionChannel LineChannels[] = { ECC_Visibility, ECC_Weapon, ECC_Projectile };
 	const UBodySetup* Body = Visual && Visual->GetStaticMesh() ? Visual->GetStaticMesh()->GetBodySetup() : nullptr;
 	const bool bVisualHasCollision = Body && Body->CollisionTraceFlag == CTF_UseComplexAsSimple;
 	if (!Model)
@@ -1828,6 +1834,7 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 	const double TPrefetch = FPlatformTime::Seconds();
 
 	// ---- BSP and terrain ----
+	TArray<FVector> SkySurfaces;
 	TArray<UStaticMesh*> BspMeshes, SkyBspMeshes, BspCollisionMeshes, BackdropMeshes, TerrainMeshes, TerrainPawnMeshes, TerrainBoxMeshes;
 	TArray<FThroughPart> ThroughParts, SkyThroughParts; // (with baked light)
 	int32 BspTris = 0;
@@ -1835,6 +1842,9 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 	TArray<TArray<UStaticMesh*>> TerrainSectors; // (with baked light)
 	TArray<UArenaTerrainFloor*> TerrainFloors; // (of each of the TerrainMeshes)
 	TArray<int32> TerrainOf; // (the same: in TerrainPrims)
+	TArray<FName> TerrainNames; // (the same: of TerrainPrims)
+	TArray<int32> TerrainPawnOf, TerrainBoxOf;
+	const auto Named = [](const FString& Name) { return FName(ArenaRuntimeMap::NamePrefix + Name); };
 	TArray<TPair<int32, TSharedPtr<FArenaDecorations>>> LooseDecorations; // (on terrains of which nothing else is seen: their numbers)
 	{
 		TArray<FWorldPrim>& Prims = BspPrims;
@@ -1901,6 +1911,13 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 			All.Append(MoveTemp(Through));
 			return MakeArrayView(All).Left(NumSolid);
 		};
+		for (const FWorldPrim& Prim : BackdropPrims)
+		{
+			for (const uint32 Index : Prim.Idx)
+			{
+				SkySurfaces.Emplace(Prim.Pos[Index]);
+			}
+		}
 		BackdropMeshes = BuildWorldGeometry(MapName, TEXT("SkyBackdrop"), BackdropPrims);
 		BspCollisionMeshes = BuildWorldGeometry(MapName, TEXT("BSPCollision"), CollisionPrims);
 		BspMeshes = BuildWorldGeometry(MapName, TEXT("BSP"), SplitThrough(Prims, TEXT("BSPThrough"), ThroughParts));
@@ -1971,17 +1988,25 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 				TerrainSectors.Add(BuildTerrainSectors(MapName, i, Prims[i]));
 			}
 		}
-		TArray<FWorldPrim> CapsulePrims, BoxPrims;
-		for (const FWorldPrim& P : Prims)
+		for (int32 i = 0; i < Prims.Num(); ++i)
 		{
-			CapsulePrims.Add(PawnTerrain(P));
-			if (P.bInverted) // (the box stands on any other by the point under its middle: UArenaCharacterMovement::MeetsExactly)
+			const TSharedPtr<FJsonObject>* const Actor = ActorByIndex.Find(int32(NumberField(Terrains[Prims[i].Number]->AsObject(), TEXT("actor_index"), -1)));
+			TerrainNames.Add(Actor ? Named(StringField(*Actor, TEXT("name"))) : FName());
+			const FWorldPrim Lowered = PawnTerrain(Prims[i]);
+			TerrainPawnMeshes.Append(BuildWorldGeometry(MapName, *FString::Printf(TEXT("TerrainPawn%d"), i), MakeArrayView(&Lowered, 1)));
+			if (Prims[i].bInverted) // (the box stands on any other by the point under its middle: UArenaCharacterMovement::MeetsExactly)
 			{
-				BoxPrims.Add(PawnTerrain(P));
+				TerrainBoxMeshes.Append(BuildWorldGeometry(MapName, *FString::Printf(TEXT("TerrainPawnBox%d"), i), MakeArrayView(&Lowered, 1)));
+			}
+			while (TerrainPawnOf.Num() < TerrainPawnMeshes.Num())
+			{
+				TerrainPawnOf.Add(i);
+			}
+			while (TerrainBoxOf.Num() < TerrainBoxMeshes.Num())
+			{
+				TerrainBoxOf.Add(i);
 			}
 		}
-		TerrainPawnMeshes = BuildWorldGeometry(MapName, TEXT("TerrainPawn"), CapsulePrims);
-		TerrainBoxMeshes = BuildWorldGeometry(MapName, TEXT("TerrainPawnBox"), BoxPrims);
 	}
 	const double TWorld = FPlatformTime::Seconds();
 
@@ -2106,6 +2131,7 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 	{
 		if (AStaticMeshActor* Terrain = SpawnMeshActor(World, TerrainMeshes[i], FTransform::Identity, true))
 		{
+			Terrain->Tags.Add(TerrainNames[TerrainOf[i]]);
 			if (TerrainFloors[i])
 			{
 				Terrain->GetStaticMeshComponent()->AddAssetUserData(TerrainFloors[i]);
@@ -2150,10 +2176,12 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 	}
 	for (int32 Shape = 0; Shape < 2; ++Shape)
 	{
-		for (UStaticMesh* Mesh : Shape == 0 ? TerrainPawnMeshes : TerrainBoxMeshes)
+		const TArray<UStaticMesh*>& Meshes = Shape == 0 ? TerrainPawnMeshes : TerrainBoxMeshes;
+		for (int32 i = 0; i < Meshes.Num(); ++i)
 		{
-			if (AStaticMeshActor* Terrain = SpawnMeshActor(World, Mesh, FTransform::Identity, true))
+			if (AStaticMeshActor* Terrain = SpawnMeshActor(World, Meshes[i], FTransform::Identity, true))
 			{
+				Terrain->Tags.Add(TerrainNames[(Shape == 0 ? TerrainPawnOf : TerrainBoxOf)[i]]);
 				MakeCollisionOnly(Terrain);
 				UStaticMeshComponent* Comp = Terrain->GetStaticMeshComponent();
 				Comp->SetCollisionResponseToAllChannels(ECR_Ignore);
@@ -2195,6 +2223,14 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 			++Skipped;
 			continue;
 		}
+		const FName Its = Named(StringField(A, TEXT("name")));
+		Actor->Tags.Add(Its);
+		// (AArenaBreakable hides these and what they stop with)
+		const FName Breaks = IsClass(A, TEXT("DECO_Smashable")) || IsClass(A, TEXT("DECO_ExplodingBarrel")) ? FName(*StringField(A, TEXT("name"))) : FName();
+		if (!Breaks.IsNone())
+		{
+			Actor->Tags.Add(Breaks);
+		}
 		if (bCollides)
 		{
 			const FCollisionModel* Model = CollisionModels.Find(MeshPath);
@@ -2204,7 +2240,12 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 				if (AStaticMeshActor* ColActor = SpawnMeshActor(World, Model->Mesh, Actor->GetActorTransform(), true))
 				{
 					MakeCollisionOnly(ColActor);
+					ColActor->Tags.Add(Its);
 					ColComp = ColActor->GetStaticMeshComponent();
+					if (!Breaks.IsNone())
+					{
+						ColActor->Tags.Add(Breaks);
+					}
 				}
 			}
 			const bool bRound = !bMover && BoolField(ObjectField(A, TEXT("properties")), TEXT("bUseCylinderCollision"));
@@ -2222,6 +2263,7 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 				if (AStaticMeshActor* Col = Cylinder ? SpawnMeshActor(World, Cylinder, FTransform(Loc), true) : nullptr)
 				{
 					MakeCollisionOnly(Col);
+					Col->Tags.Add(Its);
 					UStaticMeshComponent* Comp = Col->GetStaticMeshComponent();
 					ArenaRuntimeMap::ApplyUE2MeshCollision(Comp, nullptr, false, false, bExtent, bLine);
 					for (const ECollisionChannel C : { ECC_Vehicle, ECC_PhysicsBody, ECC_Destructible })
@@ -2231,6 +2273,10 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 					}
 					// UArenaCharacterMovement::MeetsExactly: the box that our pawn is on a server meets it by its measures instead
 					Col->Tags.Add(TEXT("ArenaCylinder"));
+					if (!Breaks.IsNone())
+					{
+						Col->Tags.Add(Breaks);
+					}
 					Col->Tags.Add(TEXT("ArenaTerrainCapsule"));
 					ArenaHits::SetSurface(*Col, SurfaceType);
 					if (UArenaWorldZoneSubsystem* const Zones = bExtent ? UArenaWorldZoneSubsystem::Get(World) : nullptr)
@@ -2329,6 +2375,10 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 		{
 			Coronas->Begin(Doc);
 		}
+	}
+	if (UArenaWeatherSubsystem* const Weather = World->GetSubsystem<UArenaWeatherSubsystem>())
+	{
+		Weather->Begin(Doc, MoveTemp(SkySurfaces));
 	}
 	if (UArenaViews* const Views = UArenaViews::Get(World))
 	{

@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/GameSession.h"
+#include "HAL/PlatformProcess.h"
 #include "ArenaGameSession.generated.h"
 
 class FSocket;
@@ -85,6 +86,26 @@ namespace ArenaHost
 	 * a spectator-only local player). Returns false (with OutError) when it could not be started.
 	 */
 	OPENUT2K4_API bool LaunchDedicated(const FString& LevelAndOptions, FString& OutError);
+
+	/** Starts this executable once more, with that address and those arguments (and where the content is). OutProcess: the caller closes it. */
+	OPENUT2K4_API bool Launch(const FString& Url, const FString& Arguments, FProcHandle& OutProcess);
+
+	/** A game of UT2004's own code that runs here (Docs/UnrealScript.md "Script game server"), for those who ask the server. False: none does. */
+	struct FScriptPlayer
+	{
+		FString Name;
+		int32 Ping = 0;
+		int32 Score = 0;
+		int32 Team = -1;
+		bool bBot = false;
+	};
+	struct FScriptMatch
+	{
+		FString GameClass, GameName;
+		int32 GoalScore = 0, TimeLimit = 0;
+		TArray<FScriptPlayer> Players;
+	};
+	OPENUT2K4_API bool GetScriptMatch(FScriptMatch& Out);
 
 	/**
 	 * Asks host:port's query port (port + 1) for its info and waits up to TimeoutSeconds (game thread, blocking:

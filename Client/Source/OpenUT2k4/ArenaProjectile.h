@@ -45,7 +45,9 @@ public:
 	virtual void Explode(const FVector& HitLocation, const FVector& HitNormal, AActor* DirectHitActor, bool bWall = false);
 
 	/** Pulse rifle combo: detonate with ComboDamage / ComboRadius. Returns true if this is a combo core. */
-	virtual bool TriggerCombo(AController* ComboInstigator);
+	virtual bool TriggerCombo(AController* ComboInstigator, bool bChain = false);
+	/** The mines of the gun that laid it, too: they set off each other (ONSSkyMine). */
+	TSharedPtr<TArray<TWeakObjectPtr<AArenaProjectile>>> LaidMines;
 
 	const FArenaProjectileParams& GetParams() const { return Params; }
 	/** Its UT2004 class, empty: there is none like it. */
@@ -57,7 +59,9 @@ public:
 	bool IsBioOnGround() const { return Params.Kind == EArenaProjKind::BioGlob && bStuck; }
 	int32 GetGoopLevel() const { return Params.GoopLevel; }
 	/** Damage dealt to this projectile (shock core: combo for the shock beam; goop: detonates). */
-	void TakeProjectileDamage(AController* DamageInstigator, bool bShockBeam);
+	virtual void TakeProjectileDamage(AController* DamageInstigator, bool bShockBeam);
+	/** A blast near it is damage to it, too (one that has a TakeDamage of its own: ONSMortarShell). */
+	virtual bool IsHurtByBlasts() const { return false; }
 
 	UPROPERTY(VisibleAnywhere) TObjectPtr<USphereComponent> Collision;
 	UPROPERTY(VisibleAnywhere) TObjectPtr<UProjectileMovementComponent> Movement;
@@ -81,10 +85,10 @@ protected:
 	bool bExploded = false;
 
 	// ---- internals (ArenaProjectile.cpp) ----
-	UFUNCTION() void OnCollisionHit(UPrimitiveComponent* HitComp, AActor* OtherActor, UPrimitiveComponent* OtherComp, FVector NormalImpulse, const FHitResult& Hit);
-	UFUNCTION() void OnCollisionOverlap(UPrimitiveComponent* OverlappedComp, AActor* OtherActor, UPrimitiveComponent* OtherComp, int32 OtherBodyIndex, bool bFromSweep, const FHitResult& SweepResult);
+	UFUNCTION() virtual void OnCollisionHit(UPrimitiveComponent* HitComp, AActor* OtherActor, UPrimitiveComponent* OtherComp, FVector NormalImpulse, const FHitResult& Hit);
+	UFUNCTION() virtual void OnCollisionOverlap(UPrimitiveComponent* OverlappedComp, AActor* OtherActor, UPrimitiveComponent* OtherComp, int32 OtherBodyIndex, bool bFromSweep, const FHitResult& SweepResult);
 	UFUNCTION() void OnProjectileBounced(const FHitResult& ImpactResult, const FVector& ImpactVelocity);
-	UFUNCTION() void OnProjectileStopped(const FHitResult& ImpactResult);
+	UFUNCTION() virtual void OnProjectileStopped(const FHitResult& ImpactResult);
 
 	/** Stop ignoring the instigator pawn after the launch grace period. */
 	void EndInstigatorGrace();
@@ -104,9 +108,11 @@ protected:
 	void BioDrip();
 	void FlakShellExplode(const FVector& HitLocation, const FVector& HitNormal, const AActor* Other);
 	/** Radius damage at Loc; bShow: effects and sound of ours too (no destroy). */
-	void HurtRadiusAt(const FVector& Loc, const FVector& Normal, float Damage, float Radius, float Momentum, const FString& Name, bool bShow);
+	void HurtRadiusAt(const FVector& Loc, const FVector& Normal, float Damage, float Radius, float Momentum, const FString& Name, bool bShow, AActor* Spared = nullptr, AActor* Touched = nullptr);
 	/** What it shows and plays there by its class's own code (UArenaScriptEffects::RunProjectile). False: nothing did, it is for our effects. */
 	bool Show(UArenaScriptEffects::EHappens What, const FVector& Place, const FVector& Normal, const AActor* Other = nullptr, bool bGoesOn = false);
+	/** What else the code of its class has to know then. */
+	virtual void AddValues(UArenaScriptEffects::FActor& Its) const {}
 	/** Its script actor, once something happened to it that it survived. */
 	int32 Script = 0;
 	int32 BouncesLeft = 0;
@@ -140,11 +146,16 @@ public:
 protected:
 	float GraceEndTime = 0.f;
 	bool bStuck = false;
+	/** ONSSkyMine.Timer: the next mine goes off. */
+	void SetOffNext(AController* By);
 	FVector StuckNormal = FVector::UpVector;
 	FTimerHandle GraceTimer;
 
 	// ---- imported art (ArenaArtFX projectile table); the procedural Visual is hidden while it is shown ----
 	virtual void Tick(float DeltaSeconds) override;
+	/** On its way since the last frame it may have met a dead body, which it takes for a player. */
+	void MeetBodies();
+	TOptional<FVector> LastWay;
 	void BuildArt();
 	FName GetArtEffect(bool bExplosion) const;
 	const ArenaArtFX::FProjectileArt* ArtDesc = nullptr;

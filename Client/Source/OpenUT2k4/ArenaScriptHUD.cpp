@@ -24,9 +24,11 @@
 #include "ArenaONS_Vehicle.h"
 #include "ArenaPlaceView.h"
 #include "ArenaPlayerController.h"
+#include "ArenaRules_ONS.h"
 #include "ArenaPlayerState.h"
 #include "ArenaRules_MUT.h"
 #include "ArenaSPData.h"
+#include "ArenaScenes.h"
 #include "ArenaScriptEffects.h"
 #include "ArenaScriptPlayer.h"
 #include "ArenaTranslocator.h"
@@ -39,6 +41,7 @@
 #include "ArenaWeaponsExtra.h"
 #include "ArenaWorldZones.h"
 #include "Net/UE2Server.h"
+#include "Net/UE2ServerVoice.h"
 #include "OpenUT2k4.h"
 #include "UScript/ArenaUScript.h"
 #include "UScript/UScriptBridge.h"
@@ -175,6 +178,7 @@ public:
 		P.BaseMutator.Set<FUSObject*>(Game, Make(RT.FindClass(TEXT("Engine.Mutator"))));
 		P.GameDifficulty.Set<float>(Game, float(Mode->GetBotSkill()));
 		PutBool(Game, TEXT("bDisableReinforcements"), true); // (in ours nobody waits for them)
+		PutBool(Game, TEXT("bQuickStart"), Mode->GetMatchOptions().Contains(TEXT("QuickStart=true")));
 		MakeMissingPoints();
 		// (Assault's puts the objectives of the map in their order)
 		GRI = SpawnActor(static_cast<FUSClass*>(GetObj(Game, TEXT("GameReplicationInfoClass"))), nullptr, NAME_None, nullptr, nullptr, nullptr);
@@ -260,6 +264,10 @@ public:
 		else if (Function->Name == TEXT("ServerDropFlag"))
 		{
 			ArenaCommands::DropFlag(*Player);
+		}
+		else if (Function->Name == TEXT("ServerShowPathToBase") && Function->Parms.Num() >= 1)
+		{
+			ArenaCommands::ShowPath(*Player, *reinterpret_cast<const int32*>(At(0))); // (HUD_Assault asks for it, too)
 		}
 	}
 
@@ -364,10 +372,10 @@ public:
 		}
 		PullView();
 		const FHudFrame Frame = DrawHud(PC, ScriptHud, Canvas, Hud ? Hud->PlayerOwner.Get() : nullptr, bShowScores, [this]() { MarkPawns(PC, FindShownPawns()); });
-		Result.bHud = Frame.IsShown();
+		Result.bHud = Frame.IsShown() || GetScene(); // (a film may have nothing to say)
 		Result.bScoreboard = Result.bHud && bShowScores;
 		Errors += Frame.bError ? 1 : 0;
-		EmptyFrames = Frame.Draws == 0 && !Frame.bHidden ? EmptyFrames + 1 : 0;
+		EmptyFrames = Frame.Draws == 0 && !Frame.bHidden && !GetScene() ? EmptyFrames + 1 : 0;
 		DrawCost += Frame.Seconds;
 		if (Errors >= MaxErrors || EmptyFrames >= MaxEmptyFrames || Frame.Tokens > MaxTokens)
 		{
@@ -388,6 +396,42 @@ public:
 	}
 
 	bool HasFailed() const { return bFailed; }
+
+	bool DrawNodeMap(AHUD* Hud, UCanvas* Canvas, FArenaNodeMap& Map)
+	{
+		const UArenaRules_ONS* const Rules = Mode.IsValid() ? Cast<UArenaRules_ONS>(Mode->GetRules()) : nullptr;
+		if (bFailed || !bOnslaught || !Rules || !Native.IsValid())
+		{
+			return false;
+		}
+		const AArenaONS_PowerNode* const Always = Rules->GetStartNode(Native.Get());
+		SetObj(GetObj(PC, TEXT("PlayerReplicationInfo")), TEXT("StartCore"), Always ? Find(Always) : nullptr);
+		return FArenaScriptPlayer::DrawNodeMap(PC, GetObj(PC, TEXT("myHUD")), Canvas, Hud ? Hud->PlayerOwner.Get() : nullptr, Map);
+	}
+
+	bool ChooseNode(EArenaNodeChoice Choice)
+	{
+		UArenaRules_ONS* const Rules = Mode.IsValid() ? Cast<UArenaRules_ONS>(Mode->GetRules()) : nullptr;
+		AArenaONS_PowerNode* Node = nullptr;
+		for (const TPair<TWeakObjectPtr<const AActor>, FUSObject*>& Item : Stands)
+		{
+			if (NodeUnderMouse && Item.Value == NodeUnderMouse)
+			{
+				Node = const_cast<AArenaONS_PowerNode*>(Cast<AArenaONS_PowerNode>(Item.Key.Get()));
+			}
+		}
+		if (!Rules || !Node || !Native.IsValid())
+		{
+			return false;
+		}
+		switch (Choice)
+		{
+		case EArenaNodeChoice::Prefer: Rules->SetStartNode(Native.Get(), Rules->GetStartNode(Native.Get()) == Node ? nullptr : Node, false); break;
+		case EArenaNodeChoice::Begin: Rules->SetStartNode(Native.Get(), Node, true); Mode->RequestRespawn(Native.Get()); break;
+		case EArenaNodeChoice::Travel: Rules->Teleport(Native.Get(), Node); break;
+		}
+		return true;
+	}
 
 	/** The game tells the player something: a function of the controller of UT2004's player. */
 	void Call(const FString& Function, const TArray<ArenaMessages::FValue>& Values)
@@ -485,6 +529,11 @@ private:
 	static constexpr float PlaceTime = 1.5f;
 	FName State;
 	TArray<TPair<const AArenaONS_PowerNode*, const AArenaONS_PowerNode*>> Links;
+	FUSObject* SceneStand = nullptr;
+	TWeakObjectPtr<const AArenaSceneManager> ViewedScene;
+	/** The map's SceneSubtitles, with the line of this moment, and that line. */
+	FUSObject* SubTitleStand = nullptr;
+	FString SubTitleSeen;
 
 	bool bFailed = false;
 	int32 Errors = 0, EmptyFrames = 0, Frames = 0, Ticks = 0;
@@ -722,9 +771,12 @@ private:
 						Add(Vehicle->GetSeatCharacter(Seat), *Place);
 					}
 				}
-				if (Vehicle->GetSeatPawn())
+				for (int32 Seat = 1; Seat < Vehicle->GetNumSeats(); ++Seat)
 				{
-					AddSeat(*Vehicle->GetSeatPawn());
+					if (Vehicle->GetSeatPawn(Seat))
+					{
+						AddSeat(*Vehicle->GetSeatPawn(Seat));
+					}
 				}
 			}
 			else if (const AArenaAS_Turret* const Turret = Cast<AArenaAS_Turret>(Of); Turret && !Turret->IsDestroyedTurret())
@@ -825,6 +877,7 @@ private:
 			}
 		}
 		PullPlayers(RealSeconds);
+		PullVoice();
 		PullPawns();
 		PullSeats();
 		PullGame(RealSeconds);
@@ -842,6 +895,7 @@ private:
 		}
 		if (FUSObject* Controller = nullptr; ControllerOf.RemoveAndCopyValue(O, Controller))
 		{
+			ForgetVoice(O);
 			DestroyActor(O); // (a player's info leaves the list)
 			LinkController(Controller, false);
 			MarkPendingKill(Controller);
@@ -910,6 +964,48 @@ private:
 		return Info;
 	}
 
+	/** Voice chat of a game that we host: its channels, who is in them, and who speaks. */
+	void PullVoice()
+	{
+		const FUE2ServerVoice* const Voice = FUE2ServerVoice::Get();
+		if (!Voice || !Voice->IsEnabled())
+		{
+			return;
+		}
+		FUSObject* Info = VoiceInfo;
+		if (!Info)
+		{
+			Info = Make(FUSRuntime::Get().FindClass(Voice->HasTeamChannels() ? TEXT("UnrealGame.TeamVoiceReplicationInfo") : TEXT("UnrealGame.UnrealVoiceReplicationInfo")));
+			SetObj(PC, TEXT("VoiceReplicationInfo"), Info);
+			PutBool(Info, TEXT("bEnableVoiceChat"), true);
+		}
+		if (!Info)
+		{
+			return;
+		}
+		const TCHAR* const MaskNames[] = { TEXT("PublicMask"), TEXT("LocalMask"), TEXT("RedTeamMask"), TEXT("BlueTeamMask") };
+		for (int32 i = 0; i < 4; ++i)
+		{
+			Put<int32>(Info, MaskNames[i], Voice->GetMask(i));
+		}
+		Put<int32>(Info, TEXT("DefaultChannel"), Voice->GetDefaultChannel());
+		TArray<FUSObject*> Infos;
+		for (const APlayerState* const Base : GS->PlayerArray)
+		{
+			const AArenaPlayerState* const PS = Cast<AArenaPlayerState>(Base);
+			FUSObject* const O = PS && !PS->IsABot() ? InfoOf(PS) : nullptr;
+			if (O)
+			{
+				const FUE2ServerVoice::FShown Shown = Voice->GetShown(PS);
+				Put<uint8>(O, TEXT("VoiceID"), Shown.Id);
+				Put<int32>(O, TEXT("VoiceMemberMask"), Shown.Members);
+				Put<int32>(O, TEXT("ActiveChannel"), Shown.Active);
+				Infos.Add(O);
+			}
+		}
+		TickVoice(PC, GetObj(PC, TEXT("myHUD")), Info, GRI, Infos, false);
+	}
+
 	void PullPlayers(float RealSeconds)
 	{
 		const FUSEngineProps& P = USProps();
@@ -941,6 +1037,11 @@ private:
 			Put<uint8>(O, TEXT("DisabledObjectivesCount"), uint8(FMath::Clamp(bAssault ? PS->ObjectiveScore : 0, 0, 255)));
 			Put<uint8>(O, TEXT("DisabledFinalObjective"), uint8(FMath::Clamp(PS->LastObjectives, 0, 255)));
 			Put<uint8>(O, TEXT("DestroyedVehicles"), uint8(FMath::Clamp(PS->VehiclesDestroyed, 0, 255)));
+			if (bAssault)
+			{
+				PutBool(O, TEXT("bTeleportToSpawnArea"), PS->TeleportClock >= 0);
+				Put<int32>(O, TEXT("TeleportTime"), PS->TeleportClock);
+			}
 			if (const FString Name = PS->CharacterName.IsEmpty() ? FString(TEXT("Jakob")) : PS->CharacterName; Name != Read<FString>(O, TEXT("CharacterName")))
 			{
 				const ArenaSP::FPlayerRecord* const Record = ArenaSP::FindPlayer(Name);
@@ -1073,7 +1174,9 @@ private:
 		P.Health.Set<int32>(O, FMath::Max(0, FMath::CeilToInt(Health)));
 		P.HealthMax.Set<float>(O, HealthMax);
 		P.PawnPRI.Set<FUSObject*>(O, Find(Seat.GetPlayerState()));
-		P.PawnController.Set<FUSObject*>(O, ControllerOfPawn(Seat));
+		FUSObject* const By = ControllerOfPawn(Seat);
+		P.PawnController.Set<FUSObject*>(O, By);
+		P.SetActorOwner(O, By); // (Pawn.PossessedBy, UnPossessed: a Cicada asks it who looks)
 		Put<uint8>(O, TEXT("Team"), uint8(FMath::Clamp(Team, 0, 255)));
 		SetObj(O, TEXT("Driver"), Find(Rider));
 		PutBool(O, TEXT("bDriving"), Rider != nullptr);
@@ -1096,6 +1199,10 @@ private:
 			{
 				P.SetActorOwner(Gun, O);
 				P.Instigator.Set<FUSObject*>(Gun, O);
+				if (Read<uint32>(Gun, TEXT("bShowChargingBar")) != 0)
+				{
+					PutBool(O, TEXT("bShowChargingBar"), true); // (ONSWeapon.PostNetBeginPlay)
+				}
 			}
 			return Gun;
 		};
@@ -1136,18 +1243,53 @@ private:
 			}
 			PutBool(O, TEXT("bTeamLocked"), Vehicle.IsLocked());
 			Put<float>(O, TEXT("LastJumpTime"), Vehicle.GetLastJumpTime() + TimeSeconds - World->GetTimeSeconds());
-			for (FUSObject* const Gun : USValues::ReadObjects(O, TEXT("Weapons")))
+			const auto PullGun = [&](FUSObject* Gun, int32 Index)
 			{
-				PutBool(Gun, TEXT("bCorrectAim"), Vehicle.IsOnTarget(0));
-			}
-			if (const AArenaONS_VehicleSeat* const Seat = Vehicle.GetSeatPawn())
-			{
-				if (FUSObject* const Its = PullSeat(*Seat, Vehicle.GetTeam(), Vehicle.GetHealth(), Vehicle.GetMaxHealth(), Seat->GetRider()))
+				const FArenaVehicleGunState* const Its = Gun ? Vehicle.GetGunState(Index) : nullptr;
+				if (!Its)
 				{
+					return;
+				}
+				PutBool(Gun, TEXT("bCorrectAim"), Its->bOnTarget);
+				// (ChargeBar: what charges, what loads and what is worn down)
+				PutBool(Gun, TEXT("bHoldingFire"), Its->bHeld);
+				if (Its->bHeld)
+				{
+					Put<float>(Gun, TEXT("StartHoldTime"), float(Its->Since) + TimeSeconds - World->GetTimeSeconds());
+				}
+				Put<float>(Gun, TEXT("FireCountdown"), float(FMath::Max(Its->Ready - World->GetTimeSeconds(), 0.0)));
+				if (Vehicle.GetArms().Guns[Index].Kind == FArenaVehicleGun::EKind::Shield)
+				{
+					Put<float>(Gun, TEXT("CurrentShieldHealth"), Its->Shield);
+					PutBool(Gun, TEXT("bShieldActive"), Its->bShieldUp);
+				}
+				else if (Vehicle.GetArms().Guns[Index].Kind == FArenaVehicleGun::EKind::Volley)
+				{
+					// (what a Cicada draws about its volley)
+					PutBool(Gun, TEXT("bLocked"), Its->bLocked);
+					Put<FUSVector>(Gun, TEXT("LockedTarget"), USUnits::ToUE2(Its->Locked));
+					Put<int32>(Gun, TEXT("LoadedShotCount"), Its->Loaded);
+				}
+			};
+			const FArenaVehicleSeat* const Front = Vehicle.GetNumSeats() > 0 ? &Vehicle.GetArms().Seats[0] : nullptr;
+			const TArray<FUSObject*> Weapons = USValues::ReadObjects(O, TEXT("Weapons"));
+			for (int32 i = 0; Front && i < Weapons.Num(); ++i)
+			{
+				PullGun(Weapons[i], i == 0 ? Front->Gun : i == 1 ? Front->SecondGun : INDEX_NONE);
+			}
+			Put<uint8>(O, TEXT("ActiveWeapon"), Front && Front->SecondGun != INDEX_NONE && Vehicle.GetGunOf(0) == Front->SecondGun ? 1 : 0);
+			TArray<FUSObject*> Pawns;
+			for (int32 i = 1; i < Vehicle.GetNumSeats(); ++i)
+			{
+				const AArenaONS_VehicleSeat* const Seat = Vehicle.GetSeatPawn(i);
+				if (FUSObject* const Its = Seat ? PullSeat(*Seat, Vehicle.GetTeam(), Vehicle.GetHealth(), Vehicle.GetMaxHealth(), Seat->GetRider()) : nullptr)
+				{
+					Pawns.Add(Its);
 					SetObj(Its, TEXT("VehicleBase"), O);
-					PutBool(GetObj(Its, TEXT("Gun")), TEXT("bCorrectAim"), Vehicle.IsOnTarget(Seat->GetSeatIndex()));
+					PullGun(GetObj(Its, TEXT("Gun")), Vehicle.GetGunOf(i));
 				}
 			}
+			USValues::PutObjects(O, TEXT("WeaponPawns"), Pawns);
 		}
 		for (TActorIterator<AArenaAS_Turret> It(World.Get()); It; ++It)
 		{
@@ -1572,6 +1714,10 @@ private:
 		{
 			return Read<FName>(Pawn, TEXT("LandMovementState"), TEXT("PlayerWalking"));
 		}
+		if (GetScene())
+		{
+			return NAME_None; // (StartInterpolation)
+		}
 		if (PS && (PS->IsOnlyASpectator() || PS->bEliminated) && Native->GetViewTarget() != Own)
 		{
 			return TEXT("Spectating");
@@ -1589,6 +1735,52 @@ public:
 	}
 
 private:
+	const AArenaSceneManager* GetScene() const
+	{
+		const AArenaPlayerController* const Player = Cast<AArenaPlayerController>(Native.Get());
+		return Player ? Player->GetScene() : nullptr;
+	}
+
+	/** The filmed scene: the HUD asks the map's SceneManagers whether one runs, and has overlays of its own for the pictures. */
+	void PullScene(bool bNew)
+	{
+		const AArenaSceneManager* const Scene = GetScene();
+		FUSObject* const Hud = GetObj(PC, TEXT("myHUD"));
+		if (bNew)
+		{
+			ViewedScene = Scene;
+			PutBool(PC, TEXT("bViewingMatineeCinematic"), Scene != nullptr);
+			PutBool(Hud, TEXT("bHideHUD"), Scene && Scene->HidesHud());
+			if (!SceneStand)
+			{
+				SceneStand = Make(FUSRuntime::Get().FindClass(TEXT("Engine.SceneManager")));
+			}
+			if (SceneStand)
+			{
+				PutBool(SceneStand, TEXT("bIsRunning"), Scene != nullptr);
+				FUSObject* const One[] = { SceneStand };
+				USValues::PutObjects(Hud, TEXT("MySceneManagers"), One);
+			}
+		}
+		// (HUD.PostBeginPlay looks for the map's SceneSubtitles)
+		const UArenaScenes* const Scenes = Scene ? UArenaScenes::Get(Native.Get()) : nullptr;
+		if (!Scenes || !Scenes->HasSubTitles())
+		{
+			return;
+		}
+		if (!SubTitleStand)
+		{
+			SubTitleStand = Make(FUSRuntime::Get().FindClass(TEXT("Engine.SceneSubtitles")));
+			SetObj(Hud, TEXT("SubTitles"), SubTitleStand);
+		}
+		if (const FString& Line = Scenes->GetSubTitle(); SubTitleStand && Line != SubTitleSeen)
+		{
+			SubTitleSeen = Line;
+			USValues::PutLine(SubTitleStand, TEXT("SubTitles"), Line);
+			USValues::Put<int32>(SubTitleStand, TEXT("CurrentIndex"), Line.IsEmpty() ? INDEX_NONE : 0);
+		}
+	}
+
 	/** The player's pawn, whom he looks at, and what that one carries. */
 	void PullView()
 	{
@@ -1603,6 +1795,7 @@ private:
 		FUSObject* const Watched = Find(Place ? Place->Of.Get() : Seen);
 		SetObj(PC, TEXT("Pawn"), Pawn);
 		SetObj(PC, TEXT("AcknowledgedPawn"), Pawn);
+		PullScene(ViewedScene != GetScene());
 		SetObj(PC, TEXT("ViewTarget"), Watched ? Watched : Pawn && !Place ? Pawn : PC);
 		if (const FName Now = GetState(Own, Pawn); Now != State)
 		{
@@ -1677,6 +1870,9 @@ void UArenaScriptHUD::DrawSpeechMenu(AHUD* Hud, UCanvas* Canvas)
 		Scripts->DrawSpeechMenu(Canvas, Hud ? Hud->PlayerOwner.Get() : nullptr);
 	}
 }
+
+bool UArenaScriptHUD::DrawNodeMap(AHUD* Hud, UCanvas* Canvas, FArenaNodeMap& Map) { return Scripts && Scripts->DrawNodeMap(Hud, Canvas, Map); }
+bool UArenaScriptHUD::ChooseNode(EArenaNodeChoice Choice) { return Scripts && Scripts->ChooseNode(Choice); }
 
 bool UArenaScriptHUD::Tells() const
 {
@@ -1759,6 +1955,8 @@ bool UArenaScriptHUD::IsSpeechMenuOpen() const { return false; }
 bool UArenaScriptHUD::SpeechMenuKey(uint8, bool) { return false; }
 void UArenaScriptHUD::DrawSpeechMenu(AHUD*, UCanvas*) {}
 bool UArenaScriptHUD::Tells() const { return false; }
+bool UArenaScriptHUD::DrawNodeMap(AHUD*, UCanvas*, FArenaNodeMap&) { return false; }
+bool UArenaScriptHUD::ChooseNode(EArenaNodeChoice) { return false; }
 void UArenaScriptHUD::Call(const FString&, const TArray<ArenaMessages::FValue>&) {}
 void UArenaScriptHUD::ShowHit(const FVector&, float, const FString&) {}
 void UArenaScriptHUD::Tick(float DeltaTime) { Super::Tick(DeltaTime); }

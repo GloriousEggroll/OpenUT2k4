@@ -83,6 +83,11 @@ public:
 	void Die(const AArenaCharacter& Pawn, const FVector& Push);
 	/** Pawn.SetAnimAction of a monster: it does that, unless it is about something that nothing may interrupt. */
 	bool Act(const AArenaCharacter& Pawn, FName Sequence);
+	/**
+	 * Actor.SimAnim, as a server sends it for whoever has bReplicateAnimations: once each time that something else is played. Measured with
+	 * CamSim between UT2004's own programs: from there on it goes by itself, and hears of no end but the server's.
+	 */
+	void Take(FName Sequence, bool bLoop, uint8 Rate, uint8 Frame, uint8 TweenRate);
 	/** Its script has given the animations other names. */
 	void Relearn(const AArenaCharacter& Pawn);
 	/** From here on only what its script says. */
@@ -99,10 +104,13 @@ public:
 	/** The bones that turn: Pawn.RootBone, SpineBone1, SpineBone2, HeadBone. */
 	const FName* GetTorsoBones() const { return Names.Torso; }
 
+	/** True when it comes to its last frame, which a loop does each time. */
+	static bool Advance(FChannel& Channel, float Seconds, TArray<const FArenaAnimNotify*, TInlineAllocator<4>>& OutEvents);
+
 	// USPresentation::IBody
 	virtual bool Play(int32 Channel, FName Sequence, float Rate, float Tween, bool bLoop) override;
 	virtual void Stop(bool bAllButBase) override;
-	virtual void Blend(int32 Channel, float Alpha, float InSeconds, float OutSeconds, FName Bone) override;
+	virtual void Blend(int32 Channel, float Alpha, float In, float Out, FName Bone) override;
 	virtual void BlendTo(int32 Channel, float Alpha, float Seconds) override;
 	virtual void SetFrame(int32 Channel, float Frame, bool bIsNumber) override;
 	virtual bool Has(FName Sequence) const override { return Find(Sequence) != nullptr; }
@@ -148,8 +156,6 @@ private:
 	const FFound* Find(FName Sequence) const;
 	/** Starts it anew. False: there is none of that name. */
 	bool Start(int32 Channel, FName Sequence, float Rate, float Tween, bool bLoop);
-	/** True when it comes to its last frame, which a loop does each time. */
-	static bool Advance(FChannel& Channel, float Seconds, TArray<const FArenaAnimNotify*, TInlineAllocator<4>>& OutEvents);
 	void ReadNames();
 	/** What stands for the pawn in the scripts just now. */
 	FUSObject* FindScript(const AArenaCharacter& Pawn);
@@ -173,9 +179,7 @@ private:
 	FTorso Torso;
 
 	/** Of the second channel: AnimBlendParams, AnimBlendToAlpha. */
-	float Alpha = 0.f, AlphaGoal = 0.f, AlphaRate = 0.f, FadeIn = 0.f, FadeOut = 0.f;
-	/** Seconds since its sequence began. */
-	float UpperTime = 0.f;
+	float Alpha = 0.f, AlphaGoal = 0.f, AlphaRate = 0.f, FadeIn = 0.f;
 	FName UpperBone;
 
 	bool bHeavy = false, bIdle = false, bWasOnGround = true, bOver = false;

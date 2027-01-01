@@ -3,6 +3,7 @@
 #include "ArenaCharacter.h"
 #include "ArenaCharacterMovement.h"
 #include "ArenaDamage.h"
+#include "ArenaScriptEffects.h"
 #include "ArenaGameMode.h"
 #include "ArenaINV_Monster.h"
 #include "ArenaNavGraph.h"
@@ -795,7 +796,7 @@ void AArenaINV_MonsterController::TryToWalk(AArenaINV_Monster& M)
 	const double Radius = M.GetDef().Radius * Unit, Height = AArenaINV_Monster::GetHeight(M) * Unit;
 	FHitResult Hit;
 	if (!M.GetPhysicsVolume()->bWaterVolume
-		&& ArenaDamage::TraceBox(GetWorld(), M.GetPlace(), M.GetPlace() - FVector(0.0, 0.0, 100.0 * Unit), FVector(Radius, Radius, Height), FCollisionQueryParams(SCENE_QUERY_STAT(INVMonsterLand), false, &M), Hit)
+		&& ArenaDamage::TraceBox(GetWorld(), M.GetPlace(), M.GetPlace() - FVector(0.0, 0.0, 100.0 * Unit), FVector(Radius, Radius, Height), FCollisionQueryParams(SCENE_QUERY_STAT(INVMonsterLand), false, &M), Hit, false, UArenaScriptEffects::GetClassOf(M))
 		&& Hit.ImpactNormal.Z > 0.7)
 	{
 		M.Descend();
@@ -979,7 +980,7 @@ bool AArenaINV_MonsterController::TryToDuck(AArenaINV_Monster& M, FVector Way)
 	bool bHit = false;
 	for (int32 Side = 0;; ++Side)
 	{
-		bHit = ArenaDamage::TraceBox(GetWorld(), Own, Own + Way * (240.0 * Unit), Half, Query, Hit);
+		bHit = ArenaDamage::TraceBox(GetWorld(), Own, Own + Way * (240.0 * Unit), Half, Query, Hit, false, UArenaScriptEffects::GetClassOf(M));
 		if (!bHit || FVector::Dist(Hit.Location, Own) > 150.0 * Unit)
 		{
 			break;
@@ -991,7 +992,7 @@ bool AArenaINV_MonsterController::TryToDuck(AArenaINV_Monster& M, FVector Way)
 		Way *= -1.0;
 	}
 	const FVector There = bHit ? FVector(Hit.Location) : Own + Way * (240.0 * Unit);
-	if (!ArenaDamage::TraceBox(GetWorld(), There, There - FVector(0.0, 0.0, MaxStepHeight * Unit), Half, Query, Hit))
+	if (!ArenaDamage::TraceBox(GetWorld(), There, There - FVector(0.0, 0.0, MaxStepHeight * Unit), Half, Query, Hit, false, UArenaScriptEffects::GetClassOf(M)))
 	{
 		return false;
 	}
@@ -1005,16 +1006,16 @@ bool AArenaINV_MonsterController::TryStrafe(AArenaINV_Monster& M, FVector Way)
 	const FVector Half(Radius, Radius, M.GetHalfHeight()), Own = M.GetPlace();
 	const FCollisionQueryParams Query(SCENE_QUERY_STAT(INVMonsterStrafe), false, &M);
 	FHitResult Hit;
-	if (ArenaDamage::TraceBox(GetWorld(), Own, Own + Way * (MinStrafeDist * Unit), Half, Query, Hit))
+	if (ArenaDamage::TraceBox(GetWorld(), Own, Own + Way * (MinStrafeDist * Unit), Half, Query, Hit, false, UArenaScriptEffects::GetClassOf(M)))
 	{
 		Way *= -1.0;
-		if (ArenaDamage::TraceBox(GetWorld(), Own, Own + Way * (MinStrafeDist * Unit), Half, Query, Hit))
+		if (ArenaDamage::TraceBox(GetWorld(), Own, Own + Way * (MinStrafeDist * Unit), Half, Query, Hit, false, UArenaScriptEffects::GetClassOf(M)))
 		{
 			return false;
 		}
 	}
 	const FVector There = Own + Way * (MinStrafeDist * Unit);
-	if (M.GetCharacterMovement()->IsMovingOnGround() && !ArenaDamage::TraceBox(GetWorld(), There, There - FVector(0.0, 0.0, MaxStepHeight * Unit), Half, Query, Hit))
+	if (M.GetCharacterMovement()->IsMovingOnGround() && !ArenaDamage::TraceBox(GetWorld(), There, There - FVector(0.0, 0.0, MaxStepHeight * Unit), Half, Query, Hit, false, UArenaScriptEffects::GetClassOf(M)))
 	{
 		return false;
 	}
@@ -1135,7 +1136,7 @@ double AArenaINV_MonsterController::GetAimError(const AArenaCharacter& Whom, dou
 	// MonsterController.AdjustAimError
 	const AArenaINV_Monster& M = *GetMonster();
 	const FVector To = Whom.GetPlace() - M.GetPlace(), Moves = Whom.GetVelocity();
-	double Error = AimError * (Whom.IsInvisible() ? 2.5 : 1.0);
+	double Error = AimError * (Whom.IsHardToSee() ? 2.5 : 1.0);
 	Error *= FMath::Min(5.0, 12.0 - 11.0 * FVector::DotProduct(To.GetSafeNormal(), (To + 1.2 * Moves - M.GetVelocity()).GetSafeNormal()));
 	Error *= bDefendsMelee ? 0.5 : 1.0;
 	Error *= Moves.IsNearlyZero(1.0) ? 0.6 : 1.0;
@@ -1302,7 +1303,7 @@ bool AArenaINV_MonsterController::CanSee(const AArenaCharacter& Other) const
 	}
 	const FVector To = Other.GetPlace() - M->GetPlace();
 	const double Distance = To.Size() / Unit, Edge = Skill < 2.f ? 0.7 : Skill > 5.f ? 0.0 : 1.0 - 0.2 * Skill;
-	return Distance < 12000.0 && !(Other.IsInvisible() && Distance > 350.0) && FVector::DotProduct(To.GetSafeNormal(), GetControlRotation().Vector()) > Edge && HasLineOfSight(Other);
+	return Distance < 12000.0 && !(Other.IsHardToSee() && Distance > 350.0) && FVector::DotProduct(To.GetSafeNormal(), GetControlRotation().Vector()) > Edge && HasLineOfSight(Other);
 }
 
 bool AArenaINV_MonsterController::IsEnemyVisible()
@@ -1629,14 +1630,14 @@ bool AArenaINV_MonsterController::TryDirection(AArenaINV_Monster& M, const FVect
 		const FCollisionQueryParams Query(SCENE_QUERY_STAT(INVMonsterEngage), false, &M);
 		FVector Half = FVector(Radius, Radius, FMath::Max(6.0, Height - Radius)) * Unit;
 		FHitResult Hit;
-		if (ArenaDamage::TraceBox(GetWorld(), Own, Least, Half, Query, Hit))
+		if (ArenaDamage::TraceBox(GetWorld(), Own, Least, Half, Query, Hit, false, UArenaScriptEffects::GetClassOf(M)))
 		{
 			return false;
 		}
 		if (M.GetCharacterMovement()->IsMovingOnGround())
 		{
 			Half.X = Half.Y = FMath::Min(14.0, 0.5 * Radius) * Unit;
-			if (!ArenaDamage::TraceBox(GetWorld(), Least, Least - FVector(0.0, 0.0, (Radius + MaxStepHeight) * Unit), Half, Query, Hit))
+			if (!ArenaDamage::TraceBox(GetWorld(), Least, Least - FVector(0.0, 0.0, (Radius + MaxStepHeight) * Unit), Half, Query, Hit, false, UArenaScriptEffects::GetClassOf(M)))
 			{
 				return false;
 			}

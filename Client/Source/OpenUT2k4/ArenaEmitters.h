@@ -91,10 +91,13 @@ struct OPENUT2K4_API FArenaParticleParams
 	ETurn Turn = ETurn::None;
 	EAim Aim = EAim::None;
 	/**
-	 * UseSkeletalLocationAs PTSU_SpawnOffset: each particle starts on one of the bones of what the emitter shows with (SetSkeleton), any of
-	 * the part of their list that RelativeBoneIndexRange says, and is on its own from then on.
+	 * UseSkeletalLocationAs: each particle starts on one of the bones of what the emitter shows with (SetSkeleton), any of the part of
+	 * their list that RelativeBoneIndexRange says. With PTSU_SpawnOffset it is on its own from then on, with PTSU_Location it also makes
+	 * every move of that bone (measured). A bone is where the mesh as it is stored has it, times SkeletalScale, seen from the emitter:
+	 * where that actor stands and how large it is does not matter. Only those of a limp body are where they are in the world.
 	 */
-	bool bOnBones = false;
+	bool bOnBones = false, bFollowsBones = false;
+	FVector BoneScale = FVector::OneVector;
 	FVector2D BoneRange = FVector2D(0.0, 1.0);
 	FString TexturePath;
 	FString MeshPath;
@@ -355,6 +358,8 @@ struct FArenaParticle
 	bool bTrailWorn = false;
 	/** How many came before it. */
 	int32 Birth = 0;
+	/** The bone it started on. */
+	int32 Bone = INDEX_NONE;
 	bool bAlive = false;
 	/** It came to rest on something, on which it keeps trembling. */
 	bool bLies = false;
@@ -462,6 +467,8 @@ public:
 	};
 
 	void SetParticleMaterial(UMaterialInterface* InMaterial);
+	/** An actor's skin, blended as its Style says; Gain: that much brighter. Before it is registered. False: there is no such texture. */
+	bool SetSkin(const FString& TexturePath, int32 RenderStyle, float Gain = 1.f);
 	/** What it covers. Center is its place among everything that blends (from far to near). */
 	void SetWorldBounds(const FBox& Box, const FVector& Center);
 	/** That place. */
@@ -659,6 +666,8 @@ protected:
 		int32 NextMeshPoint = 0;
 		/** On whose bones they start (bOnBones). */
 		TWeakObjectPtr<const USkeletalMeshComponent> Skeleton;
+		/** Where its bones were a moment ago (bFollowsBones). */
+		TArray<FVector> BonePlaces;
 		/** How many of its particles took their start from another emitter's. */
 		uint32 Followed = 0;
 		/** What is due of the next particle. */
@@ -767,6 +776,9 @@ protected:
 	/** Looks what is in its way next. */
 	void LookAhead(const FEmitterState& E, FArenaParticle& Pt, const FVector& From, float DeltaSeconds) const;
 	void Simulate(FEmitterState& E, float DeltaSeconds);
+	/** Where a bone counts as being (bOnBones): of the emitter's own frame, or in the world if the body is limp. */
+	FVector GetBonePlace(const FEmitterState& E, const USkeletalMeshComponent& Mesh, int32 Bone) const;
+	void FollowBones(FEmitterState& E) const;
 	void SimulateOld(FEmitterState& E, float DeltaSeconds);
 	/** Lays the points of a bolt. */
 	void MakeBolt(const FArenaParticleParams& P, FArenaParticle& Pt);

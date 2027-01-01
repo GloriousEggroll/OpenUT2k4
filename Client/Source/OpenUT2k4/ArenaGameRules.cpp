@@ -325,7 +325,7 @@ AActor* UArenaGameRules::PickBestStart(AController* Player, const TArray<APlayer
 				NearestEnemy = FMath::Min(NearestEnemy, Dist);
 			}
 		}
-		float Score = FMath::Min(NearestEnemy, 3000.f) + FMath::FRandRange(0.f, 1200.f);
+		float Score = FMath::Min(NearestEnemy, 3000.f) + FMath::FRandRange(0.f, 1200.f) + float(RateStart(*Start));
 		if (bBlocked)
 		{
 			Score -= 100000.f;

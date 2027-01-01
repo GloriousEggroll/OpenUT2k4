@@ -22,6 +22,8 @@ struct FArenaKeptEffect
 	/** Properties of it that are places ("EndEffect"; ours, cm) or numbers ("TargetState"). Those that its class does not have do not matter. */
 	TArray<TPair<FName, FVector>, TInlineAllocator<2>> Places;
 	TArray<TPair<FName, int32>, TInlineAllocator<2>> Numbers;
+	/** Functions of it to call with a yes or no ("SetStatus"). */
+	TArray<TPair<FName, bool>, TInlineAllocator<1>> Calls;
 };
 
 namespace ArenaRagdoll
@@ -67,6 +69,8 @@ public:
 		double LastSeen = 0.0;
 		/** It is a server's: only its simulated functions run, and PostNetBeginPlay finds its values. */
 		bool bFromServer = false;
+		/** One that stays (Keep) runs as in the game itself, not as on a client: its class has code that is not simulated. */
+		bool bAsGame = false;
 	};
 
 	/** What happens to a projectile. Each is a function of its class. */
@@ -164,6 +168,9 @@ public:
 		/** Its barrel points at that place (ONSWeapon.bCorrectAim): it neither turns there still nor has come to one of its limits. */
 		bool bOnTarget = true;
 		int32 Team = 0;
+		/** Which of its two barrels shoots (1, -1; 0: as its class says), and how high the sound of its release is. */
+		double Side = 0.0;
+		float Pitch = 1.f;
 		/** Where it differs from its class ("WeaponFireAttachmentBone", "Dummy02"). */
 		TArray<TPair<FName, FString>> Values;
 	};
@@ -177,6 +184,10 @@ public:
 		AltShot,
 		/** A shot hits something at Target that is no player (SpawnHitEffects). */
 		Hit,
+		/** Its trigger is held and it charges, it is fully charged, and it shoots what it has got (ONSRVWebLauncher, ONSPRVRearGun). */
+		Charge,
+		Charged,
+		Release,
 		/** It fires no more (ClientStopFire). */
 		Stop
 	};
@@ -185,6 +196,11 @@ public:
 	 * its body (Drop). Normal, Other: of what is hit. False: its class cannot be run.
 	 */
 	bool RunGun(const FGun& Gun, EFires What, int32& Held, const FVector& Normal = FVector::ZeroVector, const AActor* Other = nullptr);
+	/**
+	 * Runs a function without parameters of a gun's class ("SpawnTargetBeam"), as the game itself does, not a client: what it shows and plays by code
+	 * that is not simulated. Its timers go on as a client's. False: it cannot be run.
+	 */
+	bool TellGun(const FGun& Gun, FName Function, int32& Held);
 	/** Puts a gun's script actor where the gun is, and aims it (in UT2004 the engine does that). */
 	static void Aim(FUSObject& Gun, const FGun& Now);
 
@@ -268,6 +284,8 @@ public:
 		bool bTracks = false, bRotors = false;
 	};
 	bool GetWreckRules(const AActor& Vehicle, FWreckRules& Out);
+	/** How one of our vehicles moves by the class that it is of there. */
+	bool GetVehicleRules(const AActor& Vehicle, struct FArenaVehicleRules& Out);
 	/** By which class of UT2004 the scripts know a pawn or a vehicle of ours. */
 	static FString GetClassOf(const AActor& Pawn);
 	/** Where it is for UT2004, and which way it points. */

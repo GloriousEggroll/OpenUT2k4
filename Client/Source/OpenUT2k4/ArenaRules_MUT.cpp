@@ -1,12 +1,12 @@
 #include "ArenaRules_MUT.h"
 #include "OpenUT2k4.h"
-#include "ArenaMUT_Aura.h"
 #include "ArenaGameMode.h"
 #include "ArenaGameState.h"
 #include "ArenaPlayerState.h"
 #include "ArenaCharacter.h"
 #include "ArenaBotController.h"
 #include "ArenaHUD.h"
+#include "ArenaPickup.h"
 #include "ArenaMessages.h"
 #include "ArenaSPData.h"
 #include "ArenaWeapon.h"
@@ -16,29 +16,25 @@
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/PlayerController.h"
+#include "GameFramework/PlayerStart.h"
+#include "Kismet/GameplayStatics.h"
+#include "ArenaUE2World.h"
+#include "ArenaWeaponsExtra.h"
 #include "GameFramework/CharacterMovementComponent.h"
 
 ARENA_REGISTER_RULES(UArenaRules_MUT, "MUT", "Mutant");
 
 namespace ArenaMUT
 {
-	constexpr float DamageScale = 2.f;
-	/** Damage the Mutant takes from others. Everyone hunts it, so it needs to soak a lot to last 30-60 s. */
-	constexpr float DamageTakenScale = 0.2f;
-	/** Health on mutating (above MaxHealth, like a big health pack); shield is filled to MaxShield. */
-	constexpr float StartHealth = 199.f;
-	constexpr float SpeedScale = 1.3f;
-	/** Health per second (up to MaxHealth), then half of it as shield (up to ShieldRegenCap). */
-	constexpr float RegenPerSecond = 10.f;
-	constexpr float ShieldRegenCap = 100.f;
 	constexpr float FeederCheckInterval = 0.5f;
 
-	/** One of xMutantGame's numbers of points. */
-	int32 GetPoints(const TCHAR* Property, int32 Fallback)
+	/** One of xMutantGame's numbers. */
+	float GetNumber(const TCHAR* Property, float Fallback)
 	{
 		const FString Value = ArenaSP::GetStockValue(TEXT("BonusPack.xMutantGame"), Property);
-		return Value.IsEmpty() ? Fallback : FCString::Atoi(*Value);
+		return Value.IsEmpty() ? Fallback : FCString::Atof(*Value);
 	}
+	int32 GetPoints(const TCHAR* Property, int32 Fallback) { return int32(GetNumber(Property, float(Fallback))); }
 
 	enum EObjectiveTag : int32
 	{
@@ -46,6 +42,7 @@ namespace ArenaMUT
 		TagChaseMutant = 2
 	};
 
+	FLinearColor MutantColor() { return FLinearColor(0.75f, 0.2f, 1.f); }
 	FLinearColor FeederColor() { return FLinearColor(0.35f, 1.f, 0.45f); }
 
 	/** World marker: ring + label + distance when on screen, an arrow at the screen edge otherwise. */
@@ -151,38 +148,47 @@ AArenaPlayerState* UArenaRules_MUT::FindFlagged(const AArenaGameState* GS, int32
 // Mutant status
 // =============================================================================================
 
-void UArenaRules_MUT::ApplyMutantBuffs(AArenaCharacter* Pawn, bool bInitial)
+void UArenaRules_MUT::Equip(AArenaCharacter& Pawn) const
 {
-	if (!Pawn || Pawn->IsDead())
+	// SetMutant: "something to start with", then EquipMutant and Weapon.SuperMaxOutAmmo
+	Pawn.GiveHealth(150.f, 150.f);
+	Pawn.GiveShield(100.f, ArenaTuning::MaxShield);
+	const TSubclassOf<AArenaWeapon> Weapons[] = { AWeap_GooLauncher::StaticClass(), AWeap_ShardCannon::StaticClass(), AWeap_ArcLinker::StaticClass(), AWeap_RotaryGun::StaticClass(),
+		AWeap_RocketLauncher::StaticClass(), AWeap_PulseRifle::StaticClass(), AWeap_RailRifle::StaticClass() };
+	for (const TSubclassOf<AArenaWeapon>& Weapon : Weapons)
+	{
+		if (!Pawn.FindWeapon(Weapon) && !(GameMode && GameMode->IsInstagib()))
+		{
+			Pawn.GiveWeapon(Weapon);
+		}
+	}
+	for (AArenaWeapon* const Weapon : Pawn.GetWeapons())
+	{
+		if (Weapon && !Weapon->bInfiniteAmmo && !Weapon->IsA<AWeap_WarheadLauncher>())
+		{
+			Weapon->Ammo = 999;
+		}
+	}
+}
+
+void UArenaRules_MUT::Teleport(AController& Controller, AArenaCharacter& Pawn) const
+{
+	// RandomTeleportMutant
+	const AActor* const Start = GameMode->ChoosePlayerStart(&Controller);
+	if (!Start)
 	{
 		return;
 	}
-	if (bInitial)
+	const FRotator Look(0.0, Start->GetActorRotation().Yaw, 0.0);
+	bool bGone = false;
+	for (double Up = 0.0; Up <= 40.0 && !bGone; Up += 8.0)
 	{
-		Pawn->GiveHealth(ArenaMUT::StartHealth, ArenaMUT::StartHealth);
-		Pawn->GiveShield(ArenaTuning::MaxShield, ArenaTuning::MaxShield);
-		if (!(GameMode && GameMode->IsInstagib()))
-		{
-			for (const TSubclassOf<AArenaWeapon>& W : ArenaWeaponList::AllWeapons())
-			{
-				if (W && !Pawn->FindWeapon(W))
-				{
-					Pawn->GiveWeapon(W);
-				}
-			}
-			for (AArenaWeapon* W : Pawn->GetWeapons())
-			{
-				if (W && !W->bInfiniteAmmo && W->Ammo < W->MaxAmmo)
-				{
-					W->AddAmmo(W->MaxAmmo - W->Ammo);
-				}
-			}
-		}
+		bGone = Pawn.TeleportTo(Start->GetActorLocation() + FVector(0.0, 0.0, Up * ArenaUE2World::Scale), Look);
 	}
-	if (UCharacterMovementComponent* Move = Pawn->GetCharacterMovement())
+	if (bGone)
 	{
-		const float ComboScale = Pawn->GetActiveCombo() == EArenaCombo::Speed ? 1.4f : 1.f;
-		Move->MaxWalkSpeed = ArenaTuning::GroundSpeed * ArenaMUT::SpeedScale * ComboScale;
+		Controller.SetControlRotation(Look);
+		Pawn.GetCharacterMovement()->StopMovementImmediately();
 	}
 }
 
@@ -206,25 +212,11 @@ void UArenaRules_MUT::MakeMutant(AController* Controller)
 	}
 	Mutant = Controller;
 	PS->ModeFlags |= FlagMutant;
-	RegenAccum = 0.f;
+	DegenAccum = 0.f;
 	PS->MultiKillCount = 1; // (SetMutant: the kill that made him the Mutant counts for no further one)
-	ApplyMutantBuffs(Pawn, true);
-
-	if (!Aura.IsValid())
-	{
-		FActorSpawnParameters Params;
-		Params.Owner = Pawn;
-		Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-		if (AArenaMUT_Aura* NewAura = GetWorld()->SpawnActor<AArenaMUT_Aura>(AArenaMUT_Aura::StaticClass(), Pawn->GetActorLocation(), FRotator::ZeroRotator, Params))
-		{
-			NewAura->AttachToActor(Pawn, FAttachmentTransformRules::SnapToTargetNotIncludingScale);
-			Aura = NewAura;
-		}
-	}
-
-	ArenaAssets::PlaySoundAt(Pawn, TEXT("S_Pickup_Power"), Pawn->GetActorLocation());
-	GameMode->BroadcastCenterMessage(FString::Printf(TEXT("%s has mutated!"), *PS->GetPlayerName()), AArenaMUT_Aura::AuraColor(), 3.f, TEXT("S_Spree"));
-	GameMode->SendCenterMessage(Controller, TEXT("You are the MUTANT - every kill scores"), AArenaMUT_Aura::AuraColor(), 3.f);
+	Pawn->SetMutated(true);
+	Equip(*Pawn);
+	Teleport(*Controller, *Pawn);
 	TellMutant();
 	UE_LOG(LogOpenUT2k4, Log, TEXT("MUT: %s is now the Mutant"), *PS->GetPlayerName());
 }
@@ -234,13 +226,7 @@ void UArenaRules_MUT::ClearMutant()
 	AController* Old = Mutant.Get();
 	if (AArenaCharacter* OldPawn = Old ? Cast<AArenaCharacter>(Old->GetPawn()) : nullptr)
 	{
-		if (OldPawn->IsAlive())
-		{
-			if (UCharacterMovementComponent* Move = OldPawn->GetCharacterMovement())
-			{
-				Move->MaxWalkSpeed = ArenaTuning::GroundSpeed;
-			}
-		}
+		OldPawn->SetMutated(false);
 	}
 	if (const AArenaGameState* GS = GetGameState())
 	{
@@ -252,11 +238,6 @@ void UArenaRules_MUT::ClearMutant()
 			}
 		}
 	}
-	if (AArenaMUT_Aura* OldAura = Aura.Get())
-	{
-		OldAura->Destroy();
-	}
-	Aura = nullptr;
 	if (Old)
 	{
 		UE_LOG(LogOpenUT2k4, Log, TEXT("MUT: the Mutant (%s) lost the status"), Old->PlayerState ? *Old->PlayerState->GetPlayerName() : TEXT("?"));
@@ -301,10 +282,12 @@ void UArenaRules_MUT::UpdateBottomFeeder()
 	};
 	AArenaPlayerState* const Old = FindFlagged(GS, FlagBottomFeeder);
 	AArenaPlayerState* New = nullptr;
+	const FString Wanted = GameMode ? UGameplayStatics::ParseOption(GameMode->OptionsString, TEXT("BottomFeeder")) : FString();
+	const bool bWanted = Wanted.IsEmpty() || Wanted.ToBool(); // (bEnableBottomFeeder)
 	for (APlayerState* const P : GS->PlayerArray)
 	{
 		AArenaPlayerState* const PS = Cast<AArenaPlayerState>(P);
-		if (PS && !PS->IsOnlyASpectator() && !(PS->ModeFlags & FlagMutant) && (!New || Compare(*New, *PS) > 0))
+		if (PS && bWanted && !PS->IsOnlyASpectator() && !(PS->ModeFlags & FlagMutant) && (!New || Compare(*New, *PS) > 0))
 		{
 			New = PS;
 		}
@@ -330,10 +313,6 @@ void UArenaRules_MUT::UpdateBottomFeeder()
 	{
 		New->ModeFlags |= FlagBottomFeeder;
 		Tell(New, 3);
-		if (GameMode)
-		{
-			GameMode->SendCenterMessage(Cast<AController>(New->GetOwner()), TEXT("You're the Bottom Feeder - anyone is fair game"), ArenaMUT::FeederColor(), 3.f);
-		}
 		UE_LOG(LogOpenUT2k4, Log, TEXT("MUT: bottom feeder is now %s (score %.0f)"), *New->GetPlayerName(), New->GetScore());
 	}
 }
@@ -362,7 +341,7 @@ void UArenaRules_MUT::Tick(float DeltaSeconds)
 		return;
 	}
 
-	if (Mutant.IsValid() || Aura.IsValid())
+	if (!Mutant.IsExplicitlyNull())
 	{
 		AController* C = Mutant.Get();
 		AArenaCharacter* Pawn = C ? Cast<AArenaCharacter>(C->GetPawn()) : nullptr;
@@ -374,15 +353,14 @@ void UArenaRules_MUT::Tick(float DeltaSeconds)
 		}
 		else
 		{
-			ApplyMutantBuffs(Pawn, false);
-			RegenAccum += DeltaSeconds * ArenaMUT::RegenPerSecond;
-			if (RegenAccum >= 1.f)
+			// (Tick, xMutantPawn.MutantDamage: he has to go on killing)
+			const float Interval = FMath::Max(0.05f, ArenaMUT::GetNumber(TEXT("DegenInterval"), 0.8f));
+			for (DegenAccum += DeltaSeconds; DegenAccum > Interval && !Pawn->IsDead(); DegenAccum -= Interval)
 			{
-				const float Whole = FMath::FloorToFloat(RegenAccum);
-				RegenAccum -= Whole;
-				if (!Pawn->GiveHealth(Whole, ArenaTuning::MaxHealth))
+				Pawn->Health -= 1.f;
+				if (Pawn->Health <= 0.f)
 				{
-					Pawn->GiveShield(Whole * 0.5f, ArenaMUT::ShieldRegenCap);
+					Pawn->Suicide(TEXT("BonusPack.DamTypeMutant"));
 				}
 			}
 		}
@@ -443,18 +421,33 @@ bool UArenaRules_MUT::AreOnSameTeam(const AController* A, const AController* B) 
 	return ((PA->ModeFlags | PB->ModeFlags) & (FlagMutant | FlagBottomFeeder)) == 0;
 }
 
-float UArenaRules_MUT::ModifyDamage(float Damage, AController* InstigatorController, AArenaCharacter* Victim) const
+bool UArenaRules_MUT::CanPickUp(AArenaCharacter* Character, AArenaPickup* Pickup) const
 {
-	float Result = Super::ModifyDamage(Damage, InstigatorController, Victim);
-	if (Result > 0.f && Victim && InstigatorController && InstigatorController != Victim->GetController() && HasFlag(InstigatorController, FlagMutant))
+	// (PickupQuery)
+	if (Character && Pickup && Character->IsMutated())
 	{
-		Result *= ArenaMUT::DamageScale;
+		switch (Pickup->GetPickupType())
+		{
+		case EArenaPickupType::HealthVial:
+		case EArenaPickupType::HealthPack:
+		case EArenaPickupType::SuperHealth:
+		case EArenaPickupType::ShieldSmall:
+		case EArenaPickupType::ShieldLarge:
+		case EArenaPickupType::DoubleDamage:
+		case EArenaPickupType::Adrenaline:
+			return false;
+		default:
+			break;
+		}
 	}
-	else if (Result > 0.f && Victim && InstigatorController && InstigatorController != Victim->GetController() && HasFlag(Victim->GetController(), FlagMutant))
-	{
-		Result *= ArenaMUT::DamageTakenScale;
-	}
-	return Result;
+	return Super::CanPickUp(Character, Pickup);
+}
+
+double UArenaRules_MUT::RateStart(const APlayerStart& Start) const
+{
+	// RatePlayerStart: 10 more for each unit it is away from the Mutant, where chance makes up to 3000
+	const APawn* const Its = Mutant.IsValid() ? Mutant->GetPawn() : nullptr;
+	return Its ? 10.0 * 1200.0 / 3000.0 * FVector::Dist(Start.GetActorLocation(), Its->GetActorLocation()) / ArenaUE2World::Scale : 0.0;
 }
 
 bool UArenaRules_MUT::ScoreKill(AController* Killer, AController* Victim, bool bHeadshot)
@@ -480,7 +473,6 @@ bool UArenaRules_MUT::ScoreKill(AController* Killer, AController* Victim, bool b
 		}
 		if (bVictimMutant)
 		{
-			GameMode->BroadcastCenterMessage(TEXT("The Mutant destroyed itself - next kill takes the power"), AArenaMUT_Aura::AuraColor(), 3.f);
 			ClearMutant();
 			TellMutant();
 		}
@@ -502,6 +494,10 @@ bool UArenaRules_MUT::ScoreKill(AController* Killer, AController* Victim, bool b
 		Points = KillerPS->IsABot() ? Base : VictimPS && (VictimPS->ModeFlags & FlagBottomFeeder) ? ArenaMUT::GetPoints(TEXT("BottomFeederKillScore"), 5)
 			: FMath::Min(Base + FMath::Max(0, KillerPS->MultiKillCount - 1) * ArenaMUT::GetPoints(TEXT("MultiKillBonus"), 1), ArenaMUT::GetPoints(TEXT("MaxMultiKillScore"), 4));
 		KillerPS->ObjectiveScore++;
+		if (AArenaCharacter* const Body = Cast<AArenaCharacter>(Killer->GetPawn()))
+		{
+			Body->GiveHealth(ArenaMUT::GetNumber(TEXT("MutantKillHealthBonus"), 25.f), 150.f);
+		}
 	}
 	else if (bNoMutant || bKillerFeeder)
 	{
@@ -511,7 +507,6 @@ bool UArenaRules_MUT::ScoreKill(AController* Killer, AController* Victim, bool b
 
 	if (bVictimMutant)
 	{
-		GameMode->BroadcastCenterMessage(FString::Printf(TEXT("%s brought down the Mutant!"), *KillerPS->GetPlayerName()), FLinearColor(1.f, 0.85f, 0.3f), 2.5f);
 		UE_LOG(LogOpenUT2k4, Log, TEXT("MUT: %s killed the Mutant %s"), *KillerPS->GetPlayerName(), *VictimPS->GetPlayerName());
 	}
 	if (bVictimMutant || bNoMutant)
@@ -529,14 +524,6 @@ void UArenaRules_MUT::OnKilled(AController* Killer, AController* Victim, AArenaC
 	{
 		ClearMutant();
 		UpdateBottomFeeder();
-	}
-	if (AArenaMUT_Aura* A = Aura.Get())
-	{
-		if (VictimPawn && A->GetAttachParentActor() == VictimPawn)
-		{
-			A->Destroy();
-			Aura = nullptr;
-		}
 	}
 }
 
@@ -665,7 +652,7 @@ void UArenaRules_MUT::DrawHUD(AArenaHUD* HUD, UCanvas* Canvas)
 		HUD->DrawUTMutant(MutantPS && MutantPS != MyPS ? MutantPS->GetPlayerName() : FString(), MutantLocPtr, FeederPS == MyPS);
 		return;
 	}
-	const FLinearColor MutCol = AArenaMUT_Aura::AuraColor();
+	const FLinearColor MutCol = ArenaMUT::MutantColor();
 
 	// ---- panel under the score: who is the Mutant / Bottom Feeder ----
 	const float Right = D.W() - D.S(24.f);

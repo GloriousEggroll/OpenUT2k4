@@ -7,6 +7,7 @@
 #include "../ArenaZoom.h"
 
 struct FUE2ObjectRef;
+enum class EArenaNodeChoice : uint8;
 class AHUD;
 class UCanvas;
 class UWorld;
@@ -76,6 +77,8 @@ public:
 	 * HUD.Message): true when that HUD draws it (ours then only plays its sounds), false when ours shows it.
 	 */
 	bool FeedMessage(int32 Channel, const FString& Function, const TArray<TPair<FName, FUE2NetValue>>& Params);
+	/** A message that a script on our side tells our controller (ReceiveLocalizedMessage of "Package.Class"), nothing the server knows of. */
+	bool ShowMessage(const TCHAR* Class, int32 Switch);
 	// ---- the local player's mod weapons run as script (Net/UE2NetScriptWeapon.h) ----
 	enum class EWeaponCommand : uint8 { BringUp, PutDown, StartFire, StopFire };
 	struct FScriptWeaponState
@@ -264,12 +267,18 @@ public:
 	/** The speech menu of UT2004's console (FArenaScriptPlayer). A key goes to all interactions, as every real one does there. */
 	void ToggleSpeechMenu();
 	bool IsSpeechMenuOpen() const;
+	/** Onslaught's map in the menu, and a click on the node that was under the mouse (UArenaScriptHUD). */
+	bool DrawNodeMap(AHUD* Hud, UCanvas* Canvas, struct FArenaNodeMap& Map);
+	bool ChooseNode(EArenaNodeChoice Choice);
 	bool SpeechMenuKey(uint8 Key, bool bPressed);
 	void DrawSpeechMenu(AHUD* Hud, UCanvas* Canvas);
 	/** A console command for the mod's code: an exec function of our controller, pawn or weapon in the mirror (BW's
 	 *  reload / weapon special binds ...). True when one ran. bModOnly: only exec functions a mod's class declares
 	 *  (console commands we do not know: UTComp's "mymenu"). */
 	bool ConsoleExec(const FString& Command, bool bModOnly = false);
+	/** Voice chat's: "Speak Team", "Join <name> <password>" ... And the channel that the player speaks on (empty: none). */
+	bool VoiceCommand(const FString& Command);
+	FString GetVoiceChannel() const;
 
 	// ---- mods' menus: their GUI2K4 / XInterface pages run as script (UScript/UScriptGUI.h) ----
 	/** A mod menu is open (it takes the mouse and keys: Net/UE2NetModMenus). */
@@ -289,6 +298,12 @@ public:
 	void DispatchFireKey(bool bAlt, bool bPressed);
 	void MenuMouse(float X, float Y);
 	void CloseMenus();
+	/** Its LevelInfo.TimeDilation and Pauser: in a demo the playback bar and the arrow keys set them. */
+	bool GetLevelSpeed(float& OutDilation, bool& bOutPaused) const;
+	/** A key of the player's for the console of the scripts, which sets a demo's speed with the arrows (ExtendedConsole.KeyEvent). */
+	bool ConsoleKey(uint8 Key, bool bPressed);
+	/** PlayerController.ShowMenu in a demo: the playback bar (DemoMenuClass). */
+	bool OpenDemoMenu();
 	/** GUIController.OpenMenu (test hook / console). */
 	bool OpenMenu(const FString& MenuClass);
 	/** Test hooks: the top menu's component tree; a click on one of its components (object name or caption). */

@@ -98,6 +98,17 @@ TStatId UArenaCoronaSubsystem::GetStatId() const
 	RETURN_QUICK_DECLARE_CYCLE_STAT(UArenaCoronaSubsystem, STATGROUP_Tickables);
 }
 
+void UArenaCoronaSubsystem::Switch(FName Tag, bool bOn)
+{
+	for (FCorona& C : Coronas)
+	{
+		if (!Tag.IsNone() && C.Tag == Tag)
+		{
+			C.bOff = !bOn;
+		}
+	}
+}
+
 void UArenaCoronaSubsystem::Begin(const TSharedPtr<FJsonObject>& Map)
 {
 	using namespace ArenaCoronasLocal;
@@ -126,7 +137,10 @@ void UArenaCoronaSubsystem::Begin(const TSharedPtr<FJsonObject>& Map)
 			(*Defaults)->TryGetObjectField(Record->GetStringField(TEXT("class")), Class);
 		}
 		const FArenaUE2Props P = FArenaUE2Props::Merge(Class ? *Class : nullptr, Own ? *Own : nullptr);
-		if (!P.Bool(TEXT("bCorona")))
+		// (a script may switch one on that has a name of its own)
+		const FName Tag = P.Name(TEXT("Tag"));
+		const bool bOn = P.Bool(TEXT("bCorona"));
+		if (!bOn && (Tag.IsNone() || Tag == FName(*Record->GetStringField(TEXT("class")))))
 		{
 			continue;
 		}
@@ -142,8 +156,10 @@ void UArenaCoronaSubsystem::Begin(const TSharedPtr<FJsonObject>& Map)
 			continue;
 		}
 		FCorona& C = Coronas.AddDefaulted_GetRef();
+		C.Tag = Tag;
+		C.bOff = !bOn;
 		C.Location = P.Vec(TEXT("Location")) * Scale;
-		C.Color = ColorOf(P.Num(TEXT("LightHue")), P.Num(TEXT("LightSaturation"), 255.0));
+		C.Color = ColorOf(P.Num(TEXT("LightHue")), P.Num(TEXT("LightSaturation")));
 		const FVector Scale3D = P.Vec(TEXT("DrawScale3D"), FVector::OneVector);
 		C.Scale = FVector2D(Scale3D) * (HalfWidth * P.Num(TEXT("DrawScale"), 1.0));
 		if (Scale3D.X != Scale3D.Y)

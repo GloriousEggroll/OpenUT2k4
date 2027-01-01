@@ -118,6 +118,8 @@ public:
 	bool Translocate();
 	/** TransLauncher.DrainCharges (BallShoot with bBallDrainsTransloc). */
 	void DrainCharges();
+	/** Weapon.GiveAmmo: as many as a new one has. */
+	void FillCharges();
 	/** TransLauncher.Reselect: the translocator key pressed while held: look through the beacon / back. */
 	void Reselect();
 	void ViewCamera();

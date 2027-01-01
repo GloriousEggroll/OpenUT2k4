@@ -199,17 +199,7 @@ namespace ArenaSPUI
 				{
 					if (const FPlayerRecord* Rec = FindPlayer(A->GetPlayerName()))
 					{
-						Bot->Accuracy = Rec->Accuracy;
-						Bot->ReactionTimeAdjust = Rec->ReactionTime;
-						Bot->Jumpiness = Rec->Jumpiness;
-						Bot->StrafingAbility = Rec->StrafingAbility;
-						Bot->SetAggressiveness(Rec->Aggressiveness);
-						Bot->SetCombatStyle(Rec->CombatStyle);
-						Bot->SetTactics(Rec->Tactics);
-						if (!Rec->FavoriteWeapon.IsEmpty())
-						{
-							Bot->SetFavoriteWeaponUE2(Rec->FavoriteWeapon);
-						}
+						Bot->TakeAfter(*Rec);
 						UE_LOG(LogOpenUT2k4, Log, TEXT("SinglePlayer: bot %s: accuracy %.2f, reaction %.2f, jumpiness %.2f, strafing %.2f, aggressiveness %.2f, combat style %.2f, tactics %.2f, favorite %s"),
 							*A->GetPlayerName(), Rec->Accuracy, Rec->ReactionTime, Rec->Jumpiness, Rec->StrafingAbility, Rec->Aggressiveness, Rec->CombatStyle, Rec->Tactics,
 							*Rec->FavoriteWeapon);
@@ -615,6 +605,13 @@ void FArenaSinglePlayerPage::ProcessProfileEvents()
 			bInitialDraft = true;
 			RebuildTabs();
 			SetActiveTab(ETab::TeamManagement);
+			continue;
+		case FMenuRequest::Tutorial:
+			if (UArenaUserSettings* const U = UArenaUserSettings::Get(); U && !(TEXT(";") + U->UnlockedTutorials + TEXT(";")).Contains(TEXT(";") + R.Param1 + TEXT(";")))
+			{
+				U->UnlockedTutorials += (U->UnlockedTutorials.IsEmpty() ? TEXT("") : TEXT(";")) + R.Param1;
+				U->Save();
+			}
 			continue;
 		case FMenuRequest::Injury:
 			D.Kind = EDialog::Injury;
@@ -1103,6 +1100,23 @@ void FArenaSinglePlayerPage::StartMatch()
 	const FString Level = AArenaLevelBuilder::GetLevelForLayout(M.LevelName);
 	UE_LOG(LogOpenUT2k4, Log, TEXT("SinglePlayer: starting match: %s?%s"), *Level, *Options);
 	UGameplayStatics::OpenLevel(HUD, FName(*Level), true, Options);
+}
+
+void FArenaSinglePlayerPage::StartTutorial(const FString& Map, const FString& GameType)
+{
+	// UT2K4SPTab_Tutorials.OnTutorialClick: with a profile its end leads back to these pages
+	if (GP)
+	{
+		GP->bInLadderGame = true;
+		GP->SpecialEvent.Reset();
+		GP->bLmdFresh = false;
+		SaveProfile();
+		Session().bReturnToPage = true;
+	}
+	const FString Level = AArenaLevelBuilder::GetLevelForLayout(Map);
+	const FString Options = FString::Printf(TEXT("Mode=%s?Layout=%s?Bots=0?QuickStart=true"), *GameTypeToMode(GameType), *Map);
+	UE_LOG(LogOpenUT2k4, Log, TEXT("SinglePlayer: starting tutorial: %s?%s"), *Level, *Options);
+	UGameplayStatics::OpenLevel(Owner.Get(), FName(*Level), true, Options);
 }
 
 bool FArenaSinglePlayerPage::CreateProfile()

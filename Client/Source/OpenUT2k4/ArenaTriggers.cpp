@@ -6,6 +6,7 @@
 #include "ArenaPlayerController.h"
 #include "ArenaRules_AS.h"
 #include "ArenaRuntimeContent.h"
+#include "ArenaScenes.h"
 #include "ArenaSounds.h"
 #include "Components/CapsuleComponent.h"
 #include "Engine/World.h"
@@ -412,6 +413,13 @@ void AArenaCounter::InitFromUE2(const FArenaUE2ActorDesc& Desc)
 	PrimaryActorTick.bStartWithTickEnabled = false;
 }
 
+void AArenaBlockedPath::InitFromUE2(const FArenaUE2ActorDesc& Desc)
+{
+	Super::InitFromUE2(Desc);
+	bBlocked = bStartBlocked = Desc.Props.Bool(TEXT("bBlocked"));
+	PrimaryActorTick.bStartWithTickEnabled = false;
+}
+
 void AArenaCounter::Trigger(AActor* Other, APawn* EventInstigator)
 {
 	if (Remaining <= 0)
@@ -655,42 +663,127 @@ void AArenaTeleporter::Trigger(AActor* Other, APawn* EventInstigator)
 void AArenaScriptedTrigger::InitFromUE2(const FArenaUE2ActorDesc& Desc)
 {
 	Super::InitFromUE2(Desc);
-	for (const TSharedPtr<FJsonValue>& V : Desc.Props.Array(TEXT("Actions")))
+	FArenaScriptedAction::Read(Desc, Actions);
+	for (FArenaScriptedAction& A : Actions)
 	{
-		const FString Ref = FArenaUE2Props::ToString(V);
+		if (A.Is(TEXT("ACTION_PlaySound")) || A.Is(TEXT("ACTION_PlayAmbientSound")))
+		{
+			A.Sound = ArenaRuntimeContent::LoadSoundByObjectPath(A.Object);
+		}
+	}
+}
+
+void FArenaScriptedAction::Read(const FArenaUE2ActorDesc& Sequence, TArray<FArenaScriptedAction>& Out)
+{
+	for (const TSharedPtr<FJsonValue>& V : Sequence.Props.Array(TEXT("Actions")))
+	{
 		FString Class;
 		TArray<FString> Chain;
 		FArenaUE2Props P;
-		FArenaScriptedAction& A = Actions.AddDefaulted_GetRef();
-		if (!Desc.GetSubobject(Ref, Class, Chain, P))
+		FArenaScriptedAction& A = Out.AddDefaulted_GetRef();
+		if (!Sequence.GetSubobject(FArenaUE2Props::ToString(V), Class, Chain, P))
 		{
 			A.Class = TEXT("Missing");
 			continue;
 		}
 		A.Class = Class;
-		A.EventName = P.Name(TEXT("Event"));
-		if (Class.Equals(TEXT("ACTION_WaitForEvent"), ESearchCase::IgnoreCase))
+		const auto First = [&P](std::initializer_list<const TCHAR*> Keys)
 		{
-			A.EventName = P.Name(TEXT("ExternalEvent"));
-		}
-		else if (Class.Equals(TEXT("ACTION_DestroyActor"), ESearchCase::IgnoreCase))
+			for (const TCHAR* Key : Keys)
+			{
+				if (P.Has(Key))
+				{
+					return Key;
+				}
+			}
+			return TEXT("");
+		};
+		A.EventName = P.Name(First({ TEXT("ExternalEvent"), TEXT("Event"), TEXT("DestroyTag"), TEXT("DestinationTag"), TEXT("ViewTargetTag"), TEXT("DamageTag"), TEXT("ObjectiveTag"), TEXT("HideActorTag"),
+			TEXT("PlayerSpawnManagerTag"), TEXT("SentinelTag"), TEXT("SoundEmitterActorTag"), TEXT("TriggeredConditionTag") }));
+		const bool bPicture = A.Is(TEXT("ACTION_DrawHUDMaterial"));
+		A.Duration = float(P.Num(First({ TEXT("PauseTime"), TEXT("DisplayTime") }), bPicture ? 1.0 : 0.0));
+		A.JumpIndex = int32(P.Num(First({ TEXT("JumpToAction"), TEXT("MessageNum"), TEXT("NewTeam"), TEXT("Team"), TEXT("DamageAmount"), TEXT("NumShots"), TEXT("ActionNumber") }), 0));
+		if (P.Has(TEXT("JumpAction")))
 		{
-			A.EventName = P.Name(TEXT("DestroyTag"));
+			// (EJumpType, as a number or by its name)
+			static const TCHAR* const Kinds[] = { TEXT("JUMP_Normal"), TEXT("JUMP_Double"), TEXT("JUMP_DodgeLeft"), TEXT("JUMP_DodgeRight") };
+			const FString Kind = P.Str(TEXT("JumpAction"));
+			A.JumpIndex = int32(P.Num(TEXT("JumpAction"), 0.0));
+			for (int32 i = 0; i < UE_ARRAY_COUNT(Kinds); ++i)
+			{
+				A.JumpIndex = Kind.Equals(Kinds[i], ESearchCase::IgnoreCase) ? i : A.JumpIndex;
+			}
 		}
-		A.Duration = float(P.Num(TEXT("PauseTime"), 0.0));
-		A.JumpIndex = int32(P.Num(TEXT("JumpToAction"), 0));
 		A.Volume = float(P.Num(TEXT("Volume"), 1.0));
-		A.Text = P.Str(TEXT("Message"));
-		const FString Snd = P.Str(TEXT("Sound"));
-		if (!Snd.IsEmpty())
+		A.Text = P.Str(First({ TEXT("Message"), TEXT("CommandStr") }));
+		A.Object = P.Str(First({ TEXT("Sound"), TEXT("MessageClass"), TEXT("newWeapon"), TEXT("NewWeapon"), TEXT("DamageType"), TEXT("HUDMaterial"), TEXT("FiringMode") }));
+		A.bFirst = P.Bool(First({ TEXT("bPressFire"), TEXT("bPlaySpawnEffect"), TEXT("bHidden"), TEXT("bCorona"), TEXT("bEnabled"), TEXT("bActive"), TEXT("bClearInstigator") }),
+			A.Is(TEXT("ACTION_SetObjectiveActiveStatus")));
+		A.bSecond = P.Bool(First({ TEXT("bPressAltFire"), TEXT("bAffectAllPlayers") }), A.Is(TEXT("ACTION_PlayMusic")));
+		if (A.Is(TEXT("ACTION_DamageInstigator")))
 		{
-			A.Sound = ArenaRuntimeContent::LoadSoundByObjectPath(Snd);
+			A.JumpIndex = int32(P.Num(TEXT("Damage"), 10.0));
 		}
+		else if (A.Is(TEXT("ACTION_PlayerViewShake")))
+		{
+			A.JumpIndex = int32(P.Num(TEXT("Intensity"), 25.0));
+			A.Amount = float(P.Num(TEXT("Radius"), 2000.0));
+		}
+		else if (A.Is(TEXT("ACTION_PlayExplosionSound")))
+		{
+			A.Volume = float(P.Num(TEXT("SoundVolumeScale"), 1.0));
+			A.Reach = float(P.Num(TEXT("SoundRadiusScale"), 1.0));
+			A.Pitch = float(P.Num(TEXT("SoundPitchScale"), 1.0));
+		}
+		else if (A.Is(TEXT("ACTION_PlayMusic")))
+		{
+			A.Text = P.Str(TEXT("Song"));
+		}
+		A.bForTrigger = P.Bool(TEXT("bValidForTrigger"), true);
+		A.Rect = FVector4f(float(P.Num(TEXT("PosX"), 0.4)), float(P.Num(TEXT("PosY"), 0.4)), float(P.Num(TEXT("Width"), 0.2)), float(P.Num(TEXT("Height"), 0.2)));
+	}
+}
+
+void AArenaScriptedTrigger::SkipSection()
+{
+	for (int32 Nesting = 0; Actions.IsValidIndex(Current); ++Current)
+	{
+		const FArenaScriptedAction& A = Actions[Current];
+		if (A.Is(TEXT("ACTION_IfCondition")) || A.Is(TEXT("ACTION_IfRandomPct")))
+		{
+			++Nesting;
+		}
+		else if (A.Is(TEXT("ACTION_EndSection")) && --Nesting < 0)
+		{
+			return;
+		}
+	}
+}
+
+void AArenaScriptedTrigger::PlayExplosion(const FArenaScriptedAction& A)
+{
+	constexpr int32 Kinds = 11;
+	int32& Played = Exploded.FindOrAdd(Current);
+	Played = Played == (1 << Kinds) - 1 ? 0 : Played; // (there it would look for one for ever)
+	int32 Kind = FMath::RandRange(0, 41) % Kinds;
+	while (Played & (1 << Kind))
+	{
+		Kind = FMath::RandRange(0, 41) % Kinds;
+	}
+	Played |= 1 << Kind;
+	const UArenaScenes* const Scenes = UArenaScenes::Get(this);
+	const FArenaSceneSubject* const From = A.EventName.IsNone() || !Scenes ? nullptr : Scenes->FindTagged(A.EventName);
+	if (A.EventName.IsNone() || From)
+	{
+		ArenaSounds::Play(GetWorld(), ArenaRuntimeContent::LoadSoundByObjectPath(FString::Printf(TEXT("ONSVehicleSounds-S.Explosions.Explosion%02d"), Kind + 1)),
+			From ? Scenes->GetPlace(*From) : GetActorLocation(), 4.f * A.Volume, 1600.f * A.Reach, A.Pitch);
 	}
 }
 
 void AArenaScriptedTrigger::ResetUE2()
 {
+	Exploded.Reset();
+	Cause.Reset();
 	Current = 0;
 	WaitUntil = -1.f;
 	WaitEvent = NAME_None;
@@ -713,6 +806,7 @@ void AArenaScriptedTrigger::OnAnyEvent(FName Name, AActor* Other, APawn* EventIn
 	if (bTrigger && !WaitEvent.IsNone() && Name == WaitEvent)
 	{
 		WaitEvent = NAME_None;
+		Cause = EventInstigator;
 		++Current;
 		Run();
 	}
@@ -724,6 +818,10 @@ void AArenaScriptedTrigger::Tick(float DeltaSeconds)
 	if (WaitUntil >= 0.f && GetWorld()->GetTimeSeconds() >= WaitUntil)
 	{
 		WaitUntil = -1.f;
+		if (Actions.IsValidIndex(Current) && Actions[Current].Is(TEXT("ACTION_PlayExplosionSound")))
+		{
+			PlayExplosion(Actions[Current]); // (ActionCompleted)
+		}
 		++Current;
 		Run();
 	}
@@ -763,20 +861,51 @@ void AArenaScriptedTrigger::Run()
 				return;
 			}
 		}
-		else if (C.Equals(TEXT("ACTION_TriggerEvent"), ESearchCase::IgnoreCase))
+		else if (A.Is(TEXT("ACTION_DrawHUDMaterial")))
 		{
-			FireEvent(A.EventName, nullptr, true);
+			if (UArenaScenes* const Scenes = UArenaScenes::Get(this))
+			{
+				Scenes->Pictures.Add({ A.Object, A.Rect, GetWorld()->GetTimeSeconds() + A.Duration });
+			}
+			if (A.Duration > 0.f)
+			{
+				WaitUntil = GetWorld()->GetTimeSeconds() + A.Duration;
+				return;
+			}
 		}
-		else if (C.Equals(TEXT("ACTION_UntriggerEvent"), ESearchCase::IgnoreCase))
-		{
-			FireEvent(A.EventName, nullptr, false);
-		}
-		else if (C.StartsWith(TEXT("ACTION_Play")) && C.Contains(TEXT("Sound")))
+		else if (A.Is(TEXT("ACTION_PlaySound")) || A.Is(TEXT("ACTION_PlayAmbientSound")))
 		{
 			if (A.Sound)
 			{
 				ArenaSounds::Play(GetWorld(), A.Sound, GetActorLocation(), A.Volume);
 			}
+		}
+		else if (A.Is(TEXT("ACTION_PlayExplosionSound")))
+		{
+			PlayExplosion(A);
+			PlayExplosion(A);
+			WaitUntil = GetWorld()->GetTimeSeconds() + 0.33f;
+			return;
+		}
+		else if (A.Is(TEXT("ACTION_IfCondition")))
+		{
+			const AArenaTriggeredCondition* Condition = nullptr;
+			if (const UArenaEventSubsystem* const Events = UArenaEventSubsystem::Get(this))
+			{
+				for (AActor* const It : Events->GetTaggedActors(A.EventName))
+				{
+					Condition = Condition ? Condition : Cast<AArenaTriggeredCondition>(It);
+				}
+			}
+			++Current;
+			if (!Condition || !Condition->IsEnabled())
+			{
+				SkipSection();
+			}
+			continue;
+		}
+		else if (A.Is(TEXT("ACTION_EndSection")))
+		{
 		}
 		else if (C.Equals(TEXT("ACTION_GotoAction"), ESearchCase::IgnoreCase))
 		{
@@ -790,24 +919,7 @@ void AArenaScriptedTrigger::Run()
 			}
 			continue;
 		}
-		else if (C.Equals(TEXT("ACTION_DisplayMessage"), ESearchCase::IgnoreCase))
-		{
-			if (APlayerController* PC = GetWorld()->GetFirstPlayerController())
-			{
-				ArenaTriggersLocal::ShowMessage(PC->GetPawn(), A.Text, true);
-			}
-		}
-		else if (C.Equals(TEXT("ACTION_DestroyActor"), ESearchCase::IgnoreCase))
-		{
-			if (UArenaEventSubsystem* Events = UArenaEventSubsystem::Get(this))
-			{
-				for (AActor* T : Events->GetTaggedActors(A.EventName))
-				{
-					T->Destroy();
-				}
-			}
-		}
-		else if (UArenaEventSubsystem::IsLogging())
+		else if (!UArenaScenes::Do(*this, Cause.Get(), A) && UArenaEventSubsystem::IsLogging())
 		{
 			UE_LOG(LogOpenUT2k4, Log, TEXT("UE2Event: %s skips unsupported %s"), *UE2Name, *C);
 		}

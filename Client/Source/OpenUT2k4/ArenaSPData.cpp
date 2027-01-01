@@ -53,15 +53,35 @@ namespace ArenaSPDataLocal
 	FString GetStr(FUSObject* O, const TCHAR* Name, int32 Index = 0)
 	{
 		FUSProperty* P = Prop(O, Name);
-		if (!P || Index >= P->ArrayDim)
+		if (!P || Index < 0)
+		{
+			return FString();
+		}
+		const uint8* At = nullptr;
+		if (P->Type == EUSType::Array && P->Inner)
+		{
+			// (a list without a fixed length: its element, not the text of the whole)
+			const FUSScriptArray& List = *reinterpret_cast<const FUSScriptArray*>(Addr(O, P, 0));
+			if (!List.Data || Index >= List.Num)
+			{
+				return FString();
+			}
+			P = P->Inner;
+			At = List.Data + int64(Index) * P->ElementSize;
+		}
+		else if (Index < P->ArrayDim)
+		{
+			At = reinterpret_cast<const uint8*>(Addr(O, P, Index));
+		}
+		else
 		{
 			return FString();
 		}
 		FString Out;
-		P->ExportText(Out, Addr(O, P, Index), true);
+		P->ExportText(Out, At, true);
 		if (P->Type == EUSType::Object || P->Type == EUSType::Class)
 		{
-			const FUSObject* Ref = *reinterpret_cast<FUSObject* const*>(Addr(O, P, Index));
+			const FUSObject* Ref = *reinterpret_cast<FUSObject* const*>(At);
 			return Ref ? Ref->GetPathName() : FString();
 		}
 		return Out;

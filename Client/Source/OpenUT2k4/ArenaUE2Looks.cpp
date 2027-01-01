@@ -1,6 +1,8 @@
 #include "ArenaUE2Looks.h"
 #include "ArenaFluid.h"
 #include "ArenaMapBanner.h"
+#include "ArenaMapFigure.h"
+#include "UScript/ArenaScriptActor.h"
 #include "ArenaSoftMesh.h"
 #include "ArenaAS_Turret.h"
 #include "ArenaBR_Ball.h"
@@ -13,11 +15,12 @@
 #include "ArenaINV_Monster.h"
 #include "ArenaMapPart.h"
 #include "ArenaMover.h"
-#include "ArenaMUT_Aura.h"
 #include "ArenaONS_Vehicle.h"
 #include "ArenaPickup.h"
 #include "ArenaProjectile.h"
 #include "ArenaProjectileLook.h"
+#include "ArenaScriptEffects.h"
+#include "ArenaSPData.h"
 #include "ArenaRagdoll.h"
 #include "ArenaTranslocator.h"
 #include "ArenaUE2Effects.h"
@@ -220,7 +223,7 @@ FArenaActorLook ArenaUE2Looks::LookOf(const AActor& Actor, int32 Part)
 	else if (const AArenaCharacter* Character = Cast<AArenaCharacter>(&Actor))
 	{
 		const AUE2NetPawn* Net = Cast<AUE2NetPawn>(Character);
-		Look.Glow = Character->IsA<AArenaINV_Monster>() || (Net && Net->bNetMonster) ? 60 : 40;
+		Look.Glow = Net && Net->IsOfOwnKind() ? Net->GetKindGlow() : Character->IsA<AArenaINV_Monster>() ? 60 : 40;
 		Look.MaxLights = 8;
 		Look.bDynamicLights = Look.bDramatic = true;
 		Look.bUnlit = Net && Net->IsUnlit();
@@ -260,6 +263,14 @@ FArenaActorLook ArenaUE2Looks::LookOf(const AActor& Actor, int32 Part)
 	{
 		Look = Banner->GetLook();
 	}
+	else if (const AArenaMapFigure* Figure = Cast<AArenaMapFigure>(&Actor))
+	{
+		Look = Figure->GetLook();
+	}
+	else if (const AArenaScriptActor* Scripted = Cast<AArenaScriptActor>(&Actor))
+	{
+		Look = Scripted->Look;
+	}
 	else if (const AUE2NetScriptVisual* Visual = Cast<AUE2NetScriptVisual>(&Actor))
 	{
 		Look = Visual->Look;
@@ -271,7 +282,7 @@ FArenaActorLook ArenaUE2Looks::LookOf(const AActor& Actor, int32 Part)
 	}
 	else if (Flag || Actor.IsA<AArenaCarryable>() || Actor.IsA<AArenaBR_Goal>() || Actor.IsA<AArenaProjectile>() || Actor.IsA<AUE2NetProjectile>()
 		|| Actor.IsA<AArenaSeekerRocket>() || Actor.IsA<AArenaStickyGrenade>() || Actor.IsA<AArenaCrawlerMine>() || Actor.IsA<AArenaGib>() || Actor.IsA<AArenaFXActor>()
-		|| Actor.IsA<AArenaTransEffect>() || Actor.IsA<AArenaMUT_Aura>() || Actor.IsA<AArenaStagedBlast>()
+		|| Actor.IsA<AArenaTransEffect>() || Actor.IsA<AArenaStagedBlast>()
 		|| Actor.IsA<AUE2NetBeam>())
 	{
 		Look.bUnlit = true;
@@ -472,6 +483,47 @@ bool ArenaUE2Looks::LightsOfEffect(const FString& Effect, TArray<FArenaUE2Light,
 	return Out.Num() > 0;
 }
 
+namespace
+{
+	/** What its class says of its shadow and its lights. */
+	const FArenaVehicleLook* ReadVehicleLook(const FString& Class)
+	{
+		static TMap<FString, TUniquePtr<FArenaVehicleLook>> Known;
+		if (const TUniquePtr<FArenaVehicleLook>* const Found = Known.Find(Class))
+		{
+			return Found->Get();
+		}
+		const auto Value = [&Class](const TCHAR* Name, int32 Index = 0) { const FString Text = ArenaSP::GetStockValue(Class, Name, Index); return Text == TEXT("None") ? FString() : Text; };
+		const auto Place = [](const FString& Text)
+		{
+			return FVector(FCString::Atod(*ArenaSP::StructField(Text, TEXT("X"))), FCString::Atod(*ArenaSP::StructField(Text, TEXT("Y"))), FCString::Atod(*ArenaSP::StructField(Text, TEXT("Z"))));
+		};
+		TUniquePtr<FArenaVehicleLook> New = MakeUnique<FArenaVehicleLook>();
+		const auto Number = [&Value](const TCHAR* Name, double& Out) { const FString Text = Value(Name); Out = Text.IsEmpty() ? Out : FCString::Atod(*Text); };
+		New->bShadow = !Value(TEXT("bDrawVehicleShadow")).Equals(TEXT("False"), ESearchCase::IgnoreCase);
+		Number(TEXT("ShadowMaxTraceDist"), New->ShadowRange);
+		Number(TEXT("ShadowCullDistance"), New->ShadowCullDistance);
+		New->HeadlightTexture = Value(TEXT("HeadlightCoronaMaterial"));
+		Number(TEXT("HeadlightCoronaMaxSize"), New->HeadlightSize);
+		for (const FString& Lamp : ArenaSP::GetStockArray(Class, TEXT("HeadlightCoronaOffset")))
+		{
+			New->Headlights.Add(Place(Lamp));
+		}
+		if (Value(TEXT("bMakeBrakeLights")).ToBool())
+		{
+			New->BrakeTexture = Value(TEXT("BrakeLightMaterial"));
+			New->BrakeLights = { Place(Value(TEXT("BrakeLightOffset"), 0)), Place(Value(TEXT("BrakeLightOffset"), 1)) };
+		}
+		New->BeamTexture = Value(TEXT("HeadlightProjectorMaterial"));
+		New->BeamOffset = Place(Value(TEXT("HeadlightProjectorOffset")));
+		const FString Turn = Value(TEXT("HeadlightProjectorRotation"));
+		const auto Angle = [&Turn](const TCHAR* Axis) { return FCString::Atod(*ArenaSP::StructField(Turn, Axis)) * 360.0 / 65536.0; };
+		New->BeamRotation = FRotator(Angle(TEXT("Pitch")), Angle(TEXT("Yaw")), Angle(TEXT("Roll")));
+		Number(TEXT("HeadlightProjectorScale"), New->BeamScale);
+		return Known.Add(Class, MoveTemp(New)).Get();
+	}
+}
+
 const FArenaVehicleLook* ArenaUE2Looks::VehicleLookOf(const AActor& Actor, FArenaVehicleState& OutState)
 {
 	if (const AUE2NetVehicle* Net = Cast<AUE2NetVehicle>(&Actor))
@@ -514,7 +566,7 @@ const FArenaVehicleLook* ArenaUE2Looks::VehicleLookOf(const AActor& Actor, FAren
 		Buggy.BeamRotation = Transport.BeamRotation = FRotator(-1000.0 * 360.0 / 65536.0, 0.0, 0.0);
 		return Out;
 	}();
-	return Looks.IsValidIndex(int32(Vehicle->GetVehicleType())) ? &Looks[int32(Vehicle->GetVehicleType())] : nullptr;
+	return Looks.IsValidIndex(int32(Vehicle->GetVehicleType())) ? &Looks[int32(Vehicle->GetVehicleType())] : ReadVehicleLook(UArenaScriptEffects::GetClassOf(*Vehicle));
 }
 
 const UMeshComponent* ArenaUE2Looks::VehicleBodyOf(const AActor& Actor)

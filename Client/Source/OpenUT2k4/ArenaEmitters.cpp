@@ -5,6 +5,8 @@
 #include "ArenaDrawOrder.h"
 #include "ArenaMaterialProgram.h"
 #include "ArenaPlaceView.h"
+#include "ArenaRagdoll.h"
+#include "ArenaRuntimeSkeletal.h"
 #include "ArenaRuntimeContent.h"
 #include "ArenaRuntimeContentPrivate.h"
 #include "ArenaSkybox.h"
@@ -587,7 +589,9 @@ void FArenaParticleParams::Load(const FString& UE2Class, const TArray<FString>& 
 	Space = ReadEnum(P, TEXT("CoordinateSystem"), ESpace::Independent, ESpace::Absolute);
 	Turn = ReadEnum(P, TEXT("UseRotationFrom"), ETurn::None, ETurn::Normal);
 	Aim = ReadEnum(P, TEXT("GetVelocityDirectionFrom"), EAim::None, EAim::Radial);
-	bOnBones = int32(P.Num(TEXT("UseSkeletalLocationAs"), 0)) == 1 || P.Str(TEXT("UseSkeletalLocationAs")) == TEXT("PTSU_SpawnOffset");
+	bFollowsBones = int32(P.Num(TEXT("UseSkeletalLocationAs"), 0)) == 2 || P.Str(TEXT("UseSkeletalLocationAs")) == TEXT("PTSU_Location");
+	bOnBones = bFollowsBones || int32(P.Num(TEXT("UseSkeletalLocationAs"), 0)) == 1 || P.Str(TEXT("UseSkeletalLocationAs")) == TEXT("PTSU_SpawnOffset");
+	BoneScale = P.Vec(TEXT("SkeletalScale"), FVector::OneVector);
 	BoneRange = P.Range(TEXT("RelativeBoneIndexRange"), FVector2D(0.f, 1.f));
 	TexturePath = P.Str(TEXT("Texture"));
 	if (TexturePath.StartsWith(TEXT("Engine.S_")))
@@ -1317,6 +1321,21 @@ void UArenaParticleComponent::GetUsedMaterials(TArray<UMaterialInterface*>& OutM
 	{
 		OutMaterials.Add(Material);
 	}
+}
+
+bool UArenaParticleComponent::SetSkin(const FString& TexturePath, int32 RenderStyle, float Gain)
+{
+	using namespace ArenaEmittersLocal;
+	FArenaParticleParams P;
+	bool bFadeAlphaOnly;
+	P.Style = OldStyleOf(RenderStyle, TexturePath, bFadeAlphaOnly);
+	UMaterialInstanceDynamic* const Mat = CreateParticleMaterial(P, LoadParticleTexture(TexturePath), this);
+	if (Mat)
+	{
+		Mat->SetVectorParameterValue(TEXT("Tint"), FLinearColor(Gain, Gain, Gain, 1.f));
+		SetParticleMaterial(Mat);
+	}
+	return Mat != nullptr;
 }
 
 bool UArenaActorSpriteComponent::SetSprite(const FString& TexturePath, int32 RenderStyle)
@@ -2143,8 +2162,16 @@ void AArenaEmitter::SpawnParticle(FEmitterState& E, FArenaParticle& Pt, float Ag
 	{
 		// (measured: every bone is as likely as any other, and the last one never comes)
 		const int32 Last = Mesh->GetNumBones() - 1;
-		const FVector Bone = Mesh->GetBoneTransform(FMath::Clamp(int32(RandRange(Rng, P.BoneRange) * Last), 0, Last - 1)).GetLocation();
-		Origin = bRelative ? Frame.InverseTransformPosition(Bone) : Bone;
+		Pt.Bone = FMath::Clamp(int32(RandRange(Rng, P.BoneRange) * Last), 0, Last - 1);
+		const FVector BoneAt = GetBonePlace(E, *Mesh, Pt.Bone);
+		if (ArenaRagdoll::IsLimp(*Mesh))
+		{
+			Origin = bRelative ? Frame.InverseTransformPosition(BoneAt) : BoneAt;
+		}
+		else
+		{
+			Origin += Turn.RotateVector(BoneAt);
+		}
 	}
 	Start = Turn.RotateVector(Start);
 	Velocity = Turn.RotateVector(Velocity);
@@ -2537,8 +2564,42 @@ bool AArenaEmitter::Collide(FEmitterState& E, FArenaParticle& Pt, const FVector&
 	return Pt.LastHit <= 0 || Pt.Hits < Pt.LastHit;
 }
 
+FVector AArenaEmitter::GetBonePlace(const FEmitterState& E, const USkeletalMeshComponent& Mesh, int32 Bone) const
+{
+	if (ArenaRagdoll::IsLimp(Mesh))
+	{
+		return Mesh.GetBoneTransform(Bone).GetLocation();
+	}
+	return ArenaRuntimeSkeletal::ToRawSpace(Mesh.GetSkeletalMeshAsset(), Mesh.GetBoneTransform(Bone, FTransform::Identity).GetLocation()) * E.P.BoneScale * ArenaUE2World::Scale;
+}
+
+void AArenaEmitter::FollowBones(FEmitterState& E) const
+{
+	const USkeletalMeshComponent* const Mesh = E.Skeleton.Get();
+	const int32 Num = Mesh ? Mesh->GetNumBones() : 0;
+	const bool bKnown = Num > 0 && E.BonePlaces.Num() == Num;
+	TArray<FVector> Now;
+	Now.Reserve(Num);
+	for (int32 i = 0; i < Num; ++i)
+	{
+		Now.Add(GetBonePlace(E, *Mesh, i));
+	}
+	for (FArenaParticle& Pt : E.Particles)
+	{
+		if (bKnown && Pt.bAlive && Now.IsValidIndex(Pt.Bone))
+		{
+			Pt.Location += Now[Pt.Bone] - E.BonePlaces[Pt.Bone];
+		}
+	}
+	E.BonePlaces = MoveTemp(Now);
+}
+
 void AArenaEmitter::Simulate(FEmitterState& E, float Dt)
 {
+	if (E.P.bFollowsBones)
+	{
+		FollowBones(E);
+	}
 	const FArenaParticleParams& P = E.P;
 	if (E.Particles.Num() != P.MaxParticles)
 	{

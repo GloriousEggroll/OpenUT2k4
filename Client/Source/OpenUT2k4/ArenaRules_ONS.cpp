@@ -1,5 +1,9 @@
 #include "ArenaRules_ONS.h"
 #include "OpenUT2k4.h"
+#include "ArenaMidGameMenu.h"
+#include "Net/UE2ServerWorld.h"
+#include "ArenaDamage.h"
+#include "ArenaUE2World.h"
 #include "ArenaONS_PowerNode.h"
 #include "ArenaONS_Vehicle.h"
 #include "ArenaONS_VehicleFactory.h"
@@ -7,6 +11,7 @@
 #include "ArenaGameState.h"
 #include "ArenaPlayerState.h"
 #include "ArenaPlayerController.h"
+#include "ArenaArtVehicles.h"
 #include "ArenaSPData.h"
 #include "Components/CapsuleComponent.h"
 #include "ArenaCharacter.h"
@@ -41,8 +46,6 @@ namespace ArenaONSRules
 		TagVehicle = 7104
 	};
 
-	constexpr float VehicleTripDist = 2200.f;
-	constexpr float VehicleSearchDist = 2600.f;
 	constexpr float UseReach = 260.f;
 
 	bool JsonString(const TSharedPtr<FJsonObject>& Obj, const TCHAR* Key, FString& Out)
@@ -504,6 +507,25 @@ bool UArenaRules_ONS::ParseImported(AArenaLevelBuilder* Builder, TArray<FONSNode
 		}
 		FONSFactoryDef F;
 		F.Type = MapVehicleClass(Names);
+		// its own class, with all that it says; and what stands in the factory's (ONSVehicleFactory)
+		const TSharedPtr<FJsonObject>* VehicleClass = nullptr;
+		if (M.Json.IsValid() && M.Json->TryGetObjectField(TEXT("vehicle_class"), VehicleClass) && JsonString(*VehicleClass, TEXT("path"), S))
+		{
+			F.Type = ArenaArtVehicles::FindType(S).Get(F.Type);
+			FString Package;
+			S.Split(TEXT("."), &Package, nullptr);
+			for (const FString& From : { Package, FString(TEXT("Onslaught")) })
+			{
+				if (F.Factory.IsEmpty() && ArenaSP::IsKindOf(From + TEXT(".") + M.Class, TEXT("Onslaught.ONSVehicleFactory")))
+				{
+					F.Factory = From + TEXT(".") + M.Class;
+				}
+			}
+		}
+		if (M.Json.IsValid())
+		{
+			M.Json->TryGetBoolField(TEXT("reverse_blue_team_direction"), F.bTurnsForBlue);
+		}
 		F.SourceClass = Names[0];
 		F.Location = M.Location;
 		F.Yaw = M.Rotation.Yaw;
@@ -995,19 +1017,14 @@ void UArenaRules_ONS::SpawnFactories()
 		{
 			continue;
 		}
-		FVector Floor = F.Location;
-		FHitResult Hit;
-		FCollisionQueryParams QP(SCENE_QUERY_STAT(ArenaONSBay), false);
-		if (World->LineTraceSingleByChannel(Hit, F.Location + FVector(0.f, 0.f, 150.f), F.Location - FVector(0.f, 0.f, 1500.f), ECC_Visibility, QP))
-		{
-			Floor = Hit.ImpactPoint;
-		}
-		const FTransform T(FRotator(0.f, F.Yaw, 0.f), Floor);
+		const FTransform T(FRotator(0.f, F.Yaw, 0.f), F.Location);
 		AArenaONS_VehicleFactory* Factory = World->SpawnActorDeferred<AArenaONS_VehicleFactory>(AArenaONS_VehicleFactory::StaticClass(), T, nullptr, nullptr,
 			ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
 		if (Factory)
 		{
 			Factory->InitFactory(F.Type, Owner, F.RespawnTime);
+			Factory->Class = F.Factory;
+			Factory->bTurnsForBlue = F.bTurnsForBlue;
 			Factory->FinishSpawning(T);
 			Factories.Add(Factory);
 		}
@@ -1642,7 +1659,6 @@ void UArenaRules_ONS::NotifyLeftVehicle(AController* C, AArenaONS_Vehicle* Vehic
 	UWorld* World = GetWorld();
 	if (C && World && Cast<AArenaBotController>(C))
 	{
-		NoVehicleUntil.Add(C, World->GetTimeSeconds() + (bGaveUp ? 25.f : 10.f));
 		if (AArenaBotController* Bot = Cast<AArenaBotController>(C))
 		{
 			Bot->ForceGoalUpdate();
@@ -1742,6 +1758,36 @@ AArenaONS_PowerNode* UArenaRules_ONS::GetStartNode(const AController* Player) co
 	return Its ? Its->Always.Get() : nullptr;
 }
 
+bool UArenaRules_ONS::IsAtNode(const AArenaCharacter& Its, int32 Team) const
+{
+	constexpr double TriggerRadius = 230.0 * ArenaUE2World::Scale, TriggerHalfHeight = 200.0 * ArenaUE2World::Scale;
+	const UPrimitiveComponent* const Ground = Its.GetMovementBase();
+	return Nodes.ContainsByPredicate([&](const AArenaONS_PowerNode* Node)
+	{
+		if (!Node || !Node->IsOwnedBy(Team))
+		{
+			return false;
+		}
+		const FVector Off = Its.GetActorLocation() - (Node->HasMapPlace() ? Node->GetMapPlace() : Node->GetActorLocation());
+		return (Ground && Ground->GetOwner() == Node) || (Off.Size2D() < TriggerRadius + Its.GetCapsuleComponent()->GetScaledCapsuleRadius()
+			&& FMath::Abs(Off.Z) < TriggerHalfHeight + Its.GetCapsuleComponent()->GetScaledCapsuleHalfHeight());
+	});
+}
+
+void UArenaRules_ONS::OnKilled(AController* Killer, AController* Victim, AArenaCharacter* VictimPawn, const FString& WeaponName, bool bHeadshot)
+{
+	Super::OnKilled(Killer, Victim, VictimPawn, WeaponName, bHeadshot);
+	// (ONSPlayerReplicationInfo.OwnerDied)
+	if (const APlayerController* const Player = Cast<APlayerController>(Victim); Player && Player->IsLocalController())
+	{
+		ArenaMidGameMenu::ShowMapSoon();
+	}
+	else if (Victim)
+	{
+		UE2ServerHooks::ShowMap(*Victim); // (if they have joined)
+	}
+}
+
 bool UArenaRules_ONS::Teleport(AController* Player, AArenaONS_PowerNode* To)
 {
 	AArenaCharacter* const Its = Player ? Cast<AArenaCharacter>(Player->GetPawn()) : nullptr;
@@ -1750,20 +1796,7 @@ bool UArenaRules_ONS::Teleport(AController* Player, AArenaONS_PowerNode* To)
 	{
 		return false;
 	}
-	// ONSPlayerReplicationInfo.GetCurrentNode: on the node, or within its ONSPCTeleportTrigger
-	constexpr double TriggerRadius = 230.0 * ArenaUE2World::Scale, TriggerHalfHeight = 200.0 * ArenaUE2World::Scale;
-	const UPrimitiveComponent* const Ground = Its->GetMovementBase();
-	const bool bAtNode = Nodes.ContainsByPredicate([&](const AArenaONS_PowerNode* Node)
-	{
-		if (!Node || !Node->IsOwnedBy(Team))
-		{
-			return false;
-		}
-		const FVector Off = Its->GetActorLocation() - (Node->HasMapPlace() ? Node->GetMapPlace() : Node->GetActorLocation());
-		return (Ground && Ground->GetOwner() == Node) || (Off.Size2D() < TriggerRadius + Its->GetCapsuleComponent()->GetScaledCapsuleRadius()
-			&& FMath::Abs(Off.Z) < TriggerHalfHeight + Its->GetCapsuleComponent()->GetScaledCapsuleHalfHeight());
-	});
-	if (!bAtNode)
+	if (!IsAtNode(*Its, Team))
 	{
 		UE_LOG(LogOpenUT2k4, Verbose, TEXT("ONS: %s is at no node of theirs to go to %s from (%s)"), *Its->GetName(), *To->UE2SourceName, *Its->GetActorLocation().ToCompactString());
 		return false;
@@ -1962,6 +1995,20 @@ bool UArenaRules_ONS::OnPlayerUse(AController* Controller)
 				break;
 			}
 		}
+		// (ONSPowerCore.UsedBy: the map, to go to another node by)
+		if (IsAtNode(*Char, GetTeamOf(Controller)))
+		{
+			if (const APlayerController* const Player = Cast<APlayerController>(Controller); Player && Player->IsLocalController())
+			{
+				ArenaMidGameMenu::OpenMap(ArenaMidGameMenu::GetPlayer(), true);
+			}
+			else
+			{
+				using FValue = ArenaMessages::FValue;
+				UE2ServerHooks::Call(*Controller, TEXT("ClientOpenMenu"), { FValue::Text(ArenaSP::GetStockValue(TEXT("Onslaught.ONSOnslaughtGame"), TEXT("LoginMenuClass"))), FValue::Bool(false), FValue::Text(TEXT("TL")) });
+			}
+			return true;
+		}
 		return false;
 	}
 	if (AArenaONS_Vehicle* V = ArenaONS::GetControlledVehicle(Controller))
@@ -2080,7 +2127,8 @@ bool UArenaRules_ONS::GetDriveDestination(AController* Driver, const FVector& Fr
 	const APlayerState* PS = Driver ? Driver->PlayerState.Get() : nullptr;
 	const uint32 Seed = PS ? uint32(PS->GetPlayerId()) : 0u;
 	FArenaBotObjective O;
-	if (!ChooseNodeObjective(Team, From, Seed, false, O))
+	const AArenaBotController* const Bot = Cast<AArenaBotController>(Driver);
+	if (!ChooseNodeObjective(Team, From, Seed, Bot && Bot->IsDefender(), O))
 	{
 		return false;
 	}
@@ -2090,45 +2138,42 @@ bool UArenaRules_ONS::GetDriveDestination(AController* Driver, const FVector& Fr
 	return true;
 }
 
-AArenaONS_Vehicle* UArenaRules_ONS::FindVehicleForBot(AArenaBotController* Bot, const FVector& Location, float MaxDist, const FVector& Destination) const
+AArenaONS_Vehicle* UArenaRules_ONS::FindVehicleForBot(AArenaBotController* Bot, const FVector& Location, float MaxDist, bool bDefends, const AArenaONS_PowerNode* Defended) const
 {
-	AArenaCharacter* Char = Bot ? Bot->GetArenaPawn() : nullptr;
-	UWorld* World = GetWorld();
+	// SquadAI.CheckVehicle, VehicleDesireability
+	AArenaCharacter* const Char = Bot ? Bot->GetArenaPawn() : nullptr;
+	const UWorld* const World = GetWorld();
 	if (!Char || !World)
 	{
 		return nullptr;
 	}
+	const FCollisionQueryParams Query(SCENE_QUERY_STAT(ArenaONSBotVehicle), false, Char);
 	const float Now = World->GetTimeSeconds();
 	AArenaONS_Vehicle* Best = nullptr;
-	float BestD = MaxDist;
+	double BestRating = 0.0;
 	for (const TWeakObjectPtr<AArenaONS_Vehicle>& WV : Vehicles)
 	{
-		AArenaONS_Vehicle* V = WV.Get();
-		if (!V || V->IsDestroyedVehicle() || V->GetFreeSeat() != 0 || !V->CanBeEnteredBy(Char) || V->GetHealthFraction() < 0.3f)
+		AArenaONS_Vehicle* const V = WV.Get();
+		if (!V || V->GetFreeSeat() != 0 || !V->CanBeEnteredBy(Char))
 		{
 			continue;
 		}
-		if (const TPair<TWeakObjectPtr<AController>, float>* R = Reservations.Find(V))
-		{
-			if (R->Key.IsValid() && R->Key.Get() != Bot && Now < R->Value)
-			{
-				continue;
-			}
-		}
-		const FVector VL = V->GetActorLocation();
-		if (FMath::Abs(VL.Z - Location.Z) > 400.f)
+		const double Dist = FVector::Dist(V->GetActorLocation(), Location);
+		// (ONSSquadAI.VehicleDesireability: near what he defends only its own guns)
+		if (V->IsStand() ? !bDefends || !Defended || V->GetPowerNode() != Defended : Defended && FVector::Dist(Location, Defended->GetActorLocation()) < 2000.0 * ArenaUE2World::Scale)
 		{
 			continue;
 		}
-		// Only worth it if the vehicle still has a real trip ahead of it.
-		if (!Destination.IsZero() && FVector::Dist(VL, Destination) < V->GetSpec().BotArriveRadius + 1200.f)
+		double Rating = Dist < MaxDist ? V->GetBotRating(Bot->GetTeam(), bDefends) : 0.0;
+		const TPair<TWeakObjectPtr<AController>, float>* const Reserved = Reservations.Find(V);
+		if (Rating <= 0.0 || (Bot->IsEnemyVisible() && V->GetHealthFraction() < 0.125f) || (Reserved && Reserved->Key.IsValid() && Reserved->Key.Get() != Bot && Now < Reserved->Value))
 		{
 			continue;
 		}
-		const float D = FVector::Dist(VL, Location);
-		if (D < BestD)
+		Rating += MaxDist / FMath::Max(Dist, 1.0) * 0.01;
+		if (Rating > BestRating && (V->IsLocked() || ArenaDamage::IsFree(World, V->GetActorLocation(), Location + FVector(0.0, 0.0, 88.0), Query)))
 		{
-			BestD = D;
+			BestRating = Rating;
 			Best = V;
 		}
 	}
@@ -2155,10 +2200,12 @@ void UArenaRules_ONS::GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBo
 
 	// Far away: take a vehicle if one is close.
 	const float Now = World->GetTimeSeconds();
-	const float* Until = NoVehicleUntil.Find(Bot);
-	if (FVector::Dist(P->GetActorLocation(), O.Location) > VehicleTripDist && (!Until || Now >= *Until))
 	{
-		if (AArenaONS_Vehicle* V = FindVehicleForBot(Bot, P->GetActorLocation(), VehicleSearchDist, O.Location))
+		// (ONSSquadAI.MaxVehicleDist)
+		const bool bDefends = O.Tag == TagDefend;
+		const float Reach = float(FMath::Min(3000.0 * ArenaUE2World::Scale, bDefends ? TNumericLimits<double>::Max() : FVector::Dist(P->GetActorLocation(), O.Location)));
+		const bool bNear = O.Actor.IsValid() && FVector::Dist(P->GetActorLocation(), O.Actor->GetActorLocation()) < 2000.0 * ArenaUE2World::Scale && O.Tag != TagAttack; // (ONSSquadAI.VehicleDesireability)
+		if (AArenaONS_Vehicle* V = bNear && !bDefends ? nullptr : FindVehicleForBot(Bot, P->GetActorLocation(), Reach, bDefends, bDefends ? Cast<AArenaONS_PowerNode>(O.Actor.Get()) : nullptr))
 		{
 			FArenaBotObjective VO(V->GetActorLocation(), V, O.Priority + 0.3f, EArenaBotAction::Use, TagVehicle);
 			VO.bTrackActor = true;
@@ -2612,7 +2659,7 @@ void UArenaRules_ONS::DrawHUD(AArenaHUD* HUD, UCanvas* Canvas)
 		// Above the normal vitals panel when we only spectate a vehicle.
 		const float Y = D.H() - PH - D.S(Cast<AArenaCharacter>(OwnPawn) ? 215.f : 30.f);
 		D.Panel(X, Y, PW, PH, TeamCol);
-		D.Text(FString::Printf(TEXT("%s%s"), *S.Name, Seat == 1 ? TEXT("  (gunner)") : TEXT("")), X + D.S(16.f), Y + D.S(8.f), ArenaHudStyle::TextWhite(), D.S(24.f));
+		D.Text(FString::Printf(TEXT("%s%s"), *S.Name, Seat > 0 ? TEXT("  (gunner)") : TEXT("")), X + D.S(16.f), Y + D.S(8.f), ArenaHudStyle::TextWhite(), D.S(24.f));
 		D.Text(S.Role, X + PW - D.S(16.f), Y + D.S(14.f), ArenaHudStyle::TextDim(), D.S(14.f), EArenaAlign::Right);
 		const float HF = V->GetHealthFraction();
 		const FLinearColor HC = HF < 0.3f ? FLinearColor(1.f, 0.25f, 0.2f) : ArenaHudStyle::HealthColor();
@@ -2622,15 +2669,13 @@ void UArenaRules_ONS::DrawHUD(AArenaHUD* HUD, UCanvas* Canvas)
 		float RowY = Y + D.S(68.f);
 		for (uint8 Mode = 0; Mode < 2; ++Mode)
 		{
-			const FArenaONS_GunSpec* G = V->FindGun(Seat, Mode);
-			if (!G)
+			const int32 Gun = V->GetGunOf(Seat);
+			if (Mode != 0 || Gun == INDEX_NONE || !V->GetArms().Guns[Gun].bShowsCharge)
 			{
 				continue;
 			}
-			const float H = FMath::Clamp(V->GetGunHeat(Seat, Mode), 0.f, 1.f);
-			const FLinearColor C = H > 0.85f ? FLinearColor(1.f, 0.3f, 0.15f) : FLinearColor(1.f, 0.75f, 0.25f);
-			D.Text(FString::Printf(TEXT("%s %s"), Mode == 0 ? TEXT("FIRE") : TEXT("ALT"), *G->Name), X + D.S(16.f), RowY, ArenaHudStyle::TextWhite(), D.S(13.f));
-			D.Bar(X + D.S(200.f), RowY + D.S(3.f), PW - D.S(216.f), D.S(9.f), G->bBoost ? 1.f - H : H, G->bBoost ? ArenaHudStyle::AccentBlue() : C);
+			D.Text(TEXT("CHARGE"), X + D.S(16.f), RowY, ArenaHudStyle::TextWhite(), D.S(13.f));
+			D.Bar(X + D.S(200.f), RowY + D.S(3.f), PW - D.S(216.f), D.S(9.f), V->GetCharge(Gun), FLinearColor(1.f, 0.75f, 0.25f));
 			RowY += D.S(22.f);
 		}
 		const int32 Kmh = FMath::RoundToInt(V->GetVelocity().Size() * 0.036f);
@@ -2654,17 +2699,12 @@ void UArenaRules_ONS::DrawHUD(AArenaHUD* HUD, UCanvas* Canvas)
 		D.Line(CX, CY - D.S(14.f), CX, CY - D.S(5.f), XC, D.S(2.f));
 		D.Line(CX, CY + D.S(5.f), CX, CY + D.S(14.f), XC, D.S(2.f));
 		// Turret aim marker
-		const FArenaONS_GunSpec* Main = V->FindGun(Seat, 0);
-		if (Main && Main->bTurret)
+		if (const int32 Gun = V->GetGunOf(Seat); Gun != INDEX_NONE)
 		{
-			const USceneComponent* Barrel = Seat == 1 ? V->RearBarrelRoot.Get() : V->BarrelRoot.Get();
-			if (Barrel)
+			const FVector P = Canvas->Project(V->GetFirePlace(Gun) + V->GetGunAim(Gun) * 4000.f);
+			if (P.Z > 0.f)
 			{
-				const FVector P = Canvas->Project(Barrel->GetComponentLocation() + Barrel->GetForwardVector() * 4000.f);
-				if (P.Z > 0.f)
-				{
-					D.Arc(P.X, P.Y, D.S(9.f), D.S(12.f), 0.f, 2.f * PI, FLinearColor(1.f, 0.6f, 0.2f, 0.9f), 20);
-				}
+				D.Arc(P.X, P.Y, D.S(9.f), D.S(12.f), 0.f, 2.f * PI, FLinearColor(1.f, 0.6f, 0.2f, 0.9f), 20);
 			}
 		}
 	}
@@ -2710,4 +2750,25 @@ FString UArenaRules_ONS::GetDeadScreenMessage(const AArenaPlayerState* Player) c
 		return FString();
 	}
 	return TEXT("Press FIRE to respawn at the front line");
+}
+
+TOptional<UArenaGameRules::FWayGoal> UArenaRules_ONS::GetWayGoal(const AController& Player, int32 Team) const
+{
+	// ONSOnslaughtGame.ShowPathTo: the nearest node that team can take, or hold against others
+	const APawn* const Pawn = Player.GetPawn();
+	const AArenaONS_PowerNode* Best = nullptr;
+	double Nearest = 0.0;
+	for (const AArenaONS_PowerNode* const Node : Nodes)
+	{
+		if (!Pawn || !Node || (Node->GetStage() == EArenaONS_Stage::Active && Node->GetTeam() == Team) || !IsPoweredBy(*Node, Team))
+		{
+			continue;
+		}
+		if (const double Far = FVector::Dist(Pawn->GetActorLocation(), Node->GetActorLocation()); !Best || Far < Nearest)
+		{
+			Best = Node;
+			Nearest = Far;
+		}
+	}
+	return Best ? FWayGoal{ Best->GetActorLocation(), Team } : TOptional<FWayGoal>();
 }

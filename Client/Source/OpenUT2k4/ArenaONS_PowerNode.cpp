@@ -478,6 +478,18 @@ bool AArenaONS_PowerNode::StartConstruction(int32 InTeam, AController* By)
 	return true;
 }
 
+void AArenaONS_PowerNode::HurtByMap(float Amount)
+{
+	if (HasAuthority() && Health > 0.f && Amount > 0.f)
+	{
+		Health -= Amount;
+		if (Health <= 0.f)
+		{
+			BreakDown(nullptr);
+		}
+	}
+}
+
 void AArenaONS_PowerNode::ForceOwner(int32 InTeam)
 {
 	if (!HasAuthority() || bIsCore || (InTeam != 0 && InTeam != 1))

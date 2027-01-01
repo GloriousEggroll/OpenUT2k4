@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "UE2DemoRecorder.h"
 #include "Engine/EngineBaseTypes.h"
 #include "UE2BoxPawn.h"
 #include "../ArenaUE2World.h"
@@ -155,7 +156,7 @@ public:
 	 *  agreement not answered yet): Fire cannot spawn us. */
 	bool IsHeldAsSpectator() const;
 
-	enum class EInput : uint8 { Fire, AltFire, FireRelease, AltFireRelease, NextWeapon, PrevWeapon, Slot, Use, Suicide, ThrowWeapon, DropFlag, Horn };
+	enum class EInput : uint8 { Fire, AltFire, FireRelease, AltFireRelease, NextWeapon, PrevWeapon, Slot, Use, Suicide, ThrowWeapon, DropFlag, Horn, BasePath };
 	/** PlayerController.FindGoodView: he looks down at what is left of him, or at the winner. Dead he cannot turn (nor start again) for the first second. */
 	void LookDown(float HoldSeconds);
 	/** PlayerController.bFrozen */
@@ -169,6 +170,10 @@ public:
 	bool HandleInput(APlayerController* PC, EInput Input, int32 Value = 0);
 
 	// console / script commands
+	/** adminlogin, adminlogout, admin: for the server to judge. */
+	void Admin(const TCHAR* Function, const FString& Line);
+	/** ServerChatRestriction: ArenaChatBans */
+	void RestrictChat(int32 PlayerId, uint8 Type);
 	void Say(const FString& Text, bool bTeam);
 	/** He begins to write, or is done (PlayerController.Typing): the server shows it to the others. */
 	void SetTyping(bool bTyping);
@@ -294,7 +299,9 @@ private:
 	/** Controller.ClientSetLocation (Place in units) and ClientSetRotation (none): the server puts us somewhere, turned like that (UT2004 angles). */
 	void PutUs(const FVector* Place, const FIntVector& Rotation);
 	/** Level.TimeDilation of the server: how fast its game runs (GameInfo.SetGameSpeed: 1.1 x GameSpeed). */
+public:
 	void SetTimeDilation(float Dilation) const;
+private:
 	/**
 	 * PlayerController.MaxResponseTime, in game seconds: a frame moves our pawn for this long at most, though the clock goes on by all of it. The
 	 * server moves the pawn no further by one move either, and by itself while it hears nothing: after a longer frame its correction moves us on.
@@ -302,8 +309,27 @@ private:
 	float GetMoveLimit() const;
 	/** The gun we fire in a vehicle turns towards what we look at: the server tells its driver nothing of that. */
 	void AimOwnGun() const;
+	/** The driver of an SPMA whose camera is out: he sees through it, and the keys that drive turn the gun and set how far it shoots (ONSArtillery.Tick, RawInput). */
+	void AimMortar(float DeltaSeconds, float Forward, float Strafe);
+	void EndMortar();
+	/** Its driver changes how far it shoots (NextWeapon, PrevWeapon). False: no camera is out. */
+	bool ChangeMortar(int32 Way);
+	struct FMortar
+	{
+		TWeakObjectPtr<AActor> Eye;
+		bool bDeployed = false;
+		double Yaw = 0.0, SentYaw = 1000.0, SentAt = 0.0, NextMark = 0.0, NextWords = 0.0;
+		float Power = 0.25f, SentPower = -1.f;
+		FVector Mark = FVector::ZeroVector;
+		bool bCanHit = false;
+		/** The mark on the ground (ONSMortarTargetBeam), of UArenaScriptEffects. */
+		int32 Shown = 0;
+	};
+	FMortar Mortar;
 	void TickFireEffects();
 public:
+	/** The camera of the SPMA that we drive, while it is out. */
+	const AActor* GetMortarCamera() const { return Mortar.Eye.Get(); }
 	/** PlayerController.Mutate's server call (ServerMutate). */
 	void Mutate(const FString& Text);
 	/** PlayerController.BecomeSpectator, or BecomeActivePlayer for one who watches: the server says whether they may. */
@@ -332,6 +358,10 @@ private:
 	void UpdatePing();
 
 	void SetOwnPawnChannel(int32 Channel, const TCHAR* Why);
+public:
+	/** Where we are and look, as the server knows us (for a demo of this game) */
+	void GetOwn(FUE2DemoRecorder::FOwn& Out) const;
+private:
 	void ApplyOwnName(const FUE2NetActor& PRI);
 	void TrySpawnLocalPawn();
 	/** What PlayerController.ClientRestart answers for the pawn that the server has given us. */
@@ -370,6 +400,8 @@ private:
 
 	int32 OwnPawnChannel = 0;
 	int32 OwnPRIChannel = 0;
+	/** xPlayer.PlayerTick: whoever is known here for the first time has their demo begun (bAutoDemoRec). */
+	bool bAutoDemoSeen = false;
 	/** The vehicle (or gunner seat) we drive, 0 on foot. */
 	int32 DrivingChannel = 0;
 	/** The guided Redeemer warhead we fly (our pawn while it flies), 0 when none. */
@@ -528,6 +560,7 @@ private:
 	/** A held fire the server has not been told of yet: the weapon is not ready (UE2 retries ClientStartFire every frame). */
 	bool bStartPending[2] = { false, false };
 	TUniquePtr<class FUE2NetNewNet> NewNet;
+	TUniquePtr<class FUE2VoiceClient> Voice;
 	/** Client-side parts of server mods (Net/UE2NetModClient.h): hit sounds, ready-up, warmup. */
 	TUniquePtr<class FUE2NetModClient> ModClient;
 	bool bInActorOpen = false;

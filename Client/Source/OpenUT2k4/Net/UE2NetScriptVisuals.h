@@ -102,6 +102,8 @@ public:
 	static ArenaSounds::FHum GetHum(const FUSObject& Obj);
 	/** How UE2 lights the actors of a class. */
 	static FArenaActorLook GetLight(FUSClass* Class);
+	/** How it lights this one. */
+	static FArenaActorLook GetLook(FUSObject* Obj);
 	/** For the summary log: visuals made by kind. */
 	FString Describe() const;
 

@@ -181,6 +181,58 @@ bool UE2Codec::WriteProperty(FUE2BitWriter& W, FUSProperty* Prop, const FUE2NetV
 			return false;
 		}
 		const FName StructName = Struct->Name;
+		if (Ctx.bWhole && (StructName == TEXT("Vector") || StructName == TEXT("Rotator") || StructName == TEXT("CompressedPosition")))
+		{
+			const auto PutVector = [&W](const FUE2NetValue* V)
+			{
+				const FVector3f Its = V ? V->V : FVector3f::ZeroVector;
+				for (const float C : { Its.X, Its.Y, Its.Z })
+				{
+					W.WriteFloat(C);
+				}
+			};
+			const auto PutRotator = [&W](const FUE2NetValue* V)
+			{
+				const FIntVector Its = V ? V->R : FIntVector::ZeroValue;
+				for (const int32 C : { Its.X, Its.Y, Its.Z })
+				{
+					W.WriteInt32(C);
+				}
+			};
+			if (StructName == TEXT("Vector"))
+			{
+				PutVector(Value);
+			}
+			else if (StructName == TEXT("Rotator"))
+			{
+				PutRotator(Value);
+			}
+			else
+			{
+				PutVector(FindMember(Value, TEXT("Location")));
+				PutRotator(FindMember(Value, TEXT("Rotation")));
+				PutVector(FindMember(Value, TEXT("Velocity")));
+			}
+			return true;
+		}
+		if (Ctx.bWhole && StructName == TEXT("Quat"))
+		{
+			for (const TCHAR* const Name : { TEXT("X"), TEXT("Y"), TEXT("Z"), TEXT("W") })
+			{
+				const FUE2NetValue* const Its = FindMember(Value, Name);
+				W.WriteFloat(Its ? Its->F : 0.f);
+			}
+			return true;
+		}
+		if (Ctx.bWhole && StructName == TEXT("Plane"))
+		{
+			const FVector4f P = Value ? Value->P : FVector4f(0, 0, 0, 0);
+			for (const float C : { P.X, P.Y, P.Z, P.W })
+			{
+				W.WriteFloat(C);
+			}
+			return true;
+		}
 		if (StructName == TEXT("Vector"))
 		{
 			WriteCompressedVector(W, Value ? Value->V : FVector3f::ZeroVector);

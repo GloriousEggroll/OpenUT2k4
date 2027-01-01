@@ -131,6 +131,12 @@ namespace ArenaGUI2K4Local
 		ImgStyleAll(ComboList, EImgStyle::PartialScaled);
 		Borders(ComboList, 5, 3, 5, 3);
 		Add(TEXT("ComboListBox"), ComboList);
+		// STY2ContextMenu (extends STY2ListBox): Controls.editboxSquareFill_f
+		FStyle Context = ListBox;
+		Fill5(Context.FontColors, FColor(14, 37, 95), FColor(44, 108, 203), FColor(14, 41, 106), FColor(14, 41, 106), FColor(32, 32, 80));
+		AllImages(Context, TEXT("2K4Menus.Controls.editboxSquareFill_f"));
+		Borders(Context, 10, 5, 10, 5);
+		Add(TEXT("ContextMenu"), Context);
 
 		// STY2TextButton: UT2MainMenuFont, (207,185,103) / (244,237,205), no image
 		FStyle TextButton = GUI2Styles();
@@ -1008,11 +1014,11 @@ void FGUI::InjectClick(float X, float Y, bool bPixels)
 	InjectedClicks.Add(bPixels ? FVector2D(X, Y) : FVector2D(SafeX + X * SafeW, Y * D.H()));
 }
 
-void FGUI::InjectButton(bool bDown)
+void FGUI::InjectButton(bool bDown, const FKey& Button)
 {
 	FGuiEvent E;
 	E.Type = bDown ? FGuiEvent::EType::MouseDown : FGuiEvent::EType::MouseUp;
-	E.Key = EKeys::LeftMouseButton;
+	E.Key = Button;
 	FArenaGUIInput::Get().Push(E);
 }
 
@@ -1080,7 +1086,7 @@ void FGUI::Begin(UCanvas* Canvas, APlayerController* InPC, bool bCaptureInput)
 	FontsThisFrame.Reset();
 
 	// input of this frame
-	bMousePressed = bMouseReleased = bDoubleClick = false;
+	bMousePressed = bMouseReleased = bDoubleClick = bRightReleased = false;
 	Wheel = 0;
 	Keys.Reset();
 	Chars.Reset();
@@ -1163,6 +1169,7 @@ void FGUI::Begin(UCanvas* Canvas, APlayerController* InPC, bool bCaptureInput)
 					bMouseDown = false;
 					bMouseReleased = true;
 				}
+				bRightReleased |= E.Key == EKeys::RightMouseButton;
 				break;
 			case FGuiEvent::EType::Wheel:
 				Wheel += E.Delta > 0.f ? 1 : (E.Delta < 0.f ? -1 : 0);
@@ -2181,6 +2188,7 @@ bool FGUI::Combo(uint32 InId, const FRect& R, const FString& Caption, int32& Ind
 	auto OpenList = [&]()
 	{
 		PopupId = InId;
+		bPopupMenu = false;
 		PopupItems = Items;
 		PopupHover = FMath::Clamp(Index, 0, Items.Num() - 1);
 		const int32 Visible = FMath::Min(8, Items.Num()); // GUIComboBox.MaxVisibleItems
@@ -2231,6 +2239,40 @@ bool FGUI::Combo(uint32 InId, const FRect& R, const FString& Caption, int32& Ind
 	return bChanged;
 }
 
+int32 FGUI::ContextMenu(uint32 InId, const FRect& R, const TArray<FString>& Items)
+{
+	if (PopupResultId == InId)
+	{
+		PopupResultId = 0;
+		return PopupResult;
+	}
+	if (PopupId == InId)
+	{
+		PopupItems = Items;
+	}
+	else if (Items.Num() > 0 && RightClicked(R))
+	{
+		const FStyle& S = GetStyle(TEXT("ContextMenu"));
+		const FFontRef F = StyleFont(S, EMenuState::Blurry, EFontScale::Small);
+		float Width = 0.f;
+		for (const FString& Item : Items)
+		{
+			Width = FMath::Max(Width, TextSize(F, Item).X);
+		}
+		PopupId = InId;
+		bPopupMenu = true;
+		PopupItems = Items;
+		PopupHover = INDEX_NONE;
+		PopupScroll = 0;
+		PopupBar = 0.f;
+		PopupRect = FRect(MousePos.X, MousePos.Y, Width + L(S.BorderOffsets[0] + S.BorderOffsets[2]), F.Height * Items.Num() + L(S.BorderOffsets[1] + S.BorderOffsets[3]));
+		PopupRect.X = FMath::Max(0.f, FMath::Min(PopupRect.X, D.W() - PopupRect.W));
+		PopupRect.Y = FMath::Max(0.f, FMath::Min(PopupRect.Y, D.H() - PopupRect.H));
+		PlaySound(ESound::Click);
+	}
+	return INDEX_NONE;
+}
+
 void FGUI::DrawPopup()
 {
 	if (PopupId == 0)
@@ -2243,10 +2285,10 @@ void FGUI::DrawPopup()
 		PopupId = 0;
 		return;
 	}
-	const FStyle& S = GetStyle(TEXT("ComboListBox"));
+	const FStyle& S = GetStyle(bPopupMenu ? TEXT("ContextMenu") : TEXT("ComboListBox"));
 	const FFontRef F = StyleFont(S, EMenuState::Blurry, EFontScale::Small);
 	const float RowH = F.Height;
-	const int32 Visible = FMath::Min(8, Num);
+	const int32 Visible = bPopupMenu ? Num : FMath::Min(8, Num);
 	// a scroll bar under the combo's button, as wide as it
 	const float BarW = Num > Visible ? PopupBar : 0.f;
 	const FRect Bar(PopupRect.R() - BarW, PopupRect.Y, BarW, PopupRect.H);
@@ -2260,7 +2302,7 @@ void FGUI::DrawPopup()
 	if (AnyKey({ EKeys::Down, EKeys::Gamepad_DPad_Down, EKeys::Gamepad_LeftStick_Down })) PopupHover = FMath::Min(Num - 1, PopupHover + 1);
 	Keys.Remove(EKeys::Up); Keys.Remove(EKeys::Down); Keys.Remove(EKeys::Gamepad_DPad_Up); Keys.Remove(EKeys::Gamepad_DPad_Down);
 	Keys.Remove(EKeys::Gamepad_LeftStick_Up); Keys.Remove(EKeys::Gamepad_LeftStick_Down); Keys.Remove(EKeys::Tab);
-	if (PopupHover < PopupScroll) PopupScroll = PopupHover;
+	if (PopupHover < PopupScroll) PopupScroll = FMath::Max(0, PopupHover);
 	if (PopupHover >= PopupScroll + Visible) PopupScroll = PopupHover - Visible + 1;
 	PopupScroll = FMath::Clamp(PopupScroll, 0, FMath::Max(0, Num - Visible));
 	const float Top = PopupRect.Y + L(3.f);
@@ -2276,8 +2318,32 @@ void FGUI::DrawPopup()
 		PopupScroll = Moved;
 		PopupHover = FMath::Clamp(PopupHover, Moved, Moved + Visible - 1);
 	}
+	if (bPopupMenu)
+	{
+		const FRect In = PopupRect.Inset(L(S.BorderOffsets[0]), L(S.BorderOffsets[1]), L(S.BorderOffsets[2]), L(S.BorderOffsets[3]));
+		if (PopupRect.Contains(MousePos) && !bKeyboardNav)
+		{
+			const int32 Row = FMath::FloorToInt((MousePos.Y - In.Y) / RowH);
+			PopupHover = PopupItems.IsValidIndex(Row) && PopupItems[Row] != TEXT("-") ? Row : INDEX_NONE;
+		}
+		for (int32 i = 0; i < Num; ++i)
+		{
+			const FRect Row(In.X, In.Y + i * RowH, In.W, RowH);
+			if (PopupItems[i] == TEXT("-"))
+			{
+				D.Rect(Row.X, Row.Y + RowH * 0.5f, Row.W, FMath::Max(1.f, FMath::RoundToFloat(L(1.f))), ToLinear(S.FontColors[0]));
+				continue;
+			}
+			const FStyle& Sel = GetStyle(TEXT("ListSelection"));
+			if (i == PopupHover)
+			{
+				D.Rect(Row.X, Row.Y, Row.W, Row.H, ToLinear(Sel.ImgColors[int32(EMenuState::Focused)]));
+			}
+			TextIn(F, PopupItems[i], Row, ToLinear(i == PopupHover ? Sel.FontColors[int32(EMenuState::Focused)] : S.FontColors[0]), EAlign::Left);
+		}
+	}
 
-	for (int32 i = 0; i < Visible; ++i)
+	for (int32 i = 0; i < Visible && !bPopupMenu; ++i)
 	{
 		const int32 Item = PopupScroll + i;
 		const FRect Row(PopupRect.X + L(4.f), Top + i * RowH, Bar.X - PopupRect.X - L(10.f), RowH);
@@ -2299,10 +2365,13 @@ void FGUI::DrawPopup()
 	}
 	else if (bMouseReleased && PopupRect.Contains(MousePos) && PressedId != PopupId && !Bar.Contains(MousePos) && CaptureId == 0)
 	{
-		PopupResult = PopupHover;
-		PopupResultId = PopupId;
-		bClose = true;
-		PlaySound(ESound::Click);
+		if (PopupItems.IsValidIndex(PopupHover))
+		{
+			PopupResult = PopupHover;
+			PopupResultId = PopupId;
+			bClose = true;
+			PlaySound(ESound::Click);
+		}
 	}
 	if (AnyKey({ EKeys::Enter, EKeys::SpaceBar, EKeys::Gamepad_FaceButton_Bottom }))
 	{
@@ -2847,6 +2916,10 @@ bool FGUI::List(uint32 InId, const FRect& R, const TArray<FListItem>& Items, int
 				}
 				LastClickTime.Add(InId, Now);
 			}
+		}
+		if (Hovered(Rows) && bRightReleased)
+		{
+			Take(); // (its context menu is about that row)
 		}
 		if (DragList == InId)
 		{

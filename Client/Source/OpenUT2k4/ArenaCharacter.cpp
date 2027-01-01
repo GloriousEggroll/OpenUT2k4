@@ -8,6 +8,7 @@
 #include "ArenaRuntimeContent.h"
 #include "ArenaRuntimeSkeletal.h"
 #include "OpenUT2k4.h"
+#include "ArenaONS_Vehicle.h"
 #include "ArenaAssets.h"
 #include "ArenaWeapon.h"
 #include "ArenaWeaponHand.h"
@@ -34,6 +35,7 @@
 #include "ArenaScriptEffects.h"
 #include "ArenaScriptHUD.h"
 #include "ArenaTranslocator.h"
+#include "ArenaUE2Effects.h"
 #include "ArenaUE2World.h"
 #include "ArenaWeaponEffects.h"
 #include "ArenaWeapons.h"
@@ -515,7 +517,7 @@ void AArenaCharacter::AwardAdrenaline(float Amount)
 {
 	// Controller.AwardAdrenaline: Adrenaline = clamp(Adrenaline + Amount, 0, AdrenalineMax), also during a combo
 	const AArenaGameMode* const Mode = GetWorld()->GetAuthGameMode<AArenaGameMode>();
-	if (bDead || (Mode && Mode->GetRules() && !Mode->GetRules()->HasAdrenaline()))
+	if (bDead || !bAdrenalineEnabled || (Mode && Mode->GetRules() && !Mode->GetRules()->HasAdrenaline()))
 	{
 		return;
 	}
@@ -549,7 +551,7 @@ void AArenaCharacter::AwardAdrenaline(const AController* To, float Amount)
 
 bool AArenaCharacter::GiveAdrenaline(float Amount)
 {
-	if (bDead || Adrenaline >= ArenaTuning::MaxAdrenaline || ActiveCombo != EArenaCombo::None)
+	if (bDead || !bAdrenalineEnabled || Adrenaline >= ArenaTuning::MaxAdrenaline || ActiveCombo != EArenaCombo::None)
 	{
 		return false;
 	}
@@ -602,7 +604,97 @@ float AArenaCharacter::GetRefireScale() const
 
 bool AArenaCharacter::IsBerserk() const
 {
-	return SuperBerserk <= 1.f && (ArenaUE2World::IsUE2NetWorld(GetWorld()) ? bNetBerserk : ActiveCombo == EArenaCombo::Berserk);
+	return SuperBerserk <= 1.f && (ArenaUE2World::IsUE2NetWorld(GetWorld()) ? bNetBerserk : bMutated || ActiveCombo == EArenaCombo::Berserk);
+}
+
+bool AArenaCharacter::IsInvisible() const
+{
+	return !bDead && (ArenaUE2World::IsUE2NetWorld(GetWorld()) ? bNetInvisible : bMutated || ActiveCombo == EArenaCombo::Invisible);
+}
+
+void AArenaCharacter::SetMutated(bool bNow)
+{
+	if (bNow == bMutated)
+	{
+		return;
+	}
+	bMutated = bNow;
+	bAdrenalineEnabled = !bNow;
+	if (bNow)
+	{
+		Adrenaline = FMath::Min(Adrenaline, ArenaTuning::MaxAdrenaline - 1.f);
+	}
+	UpdateMovementForCombo();
+}
+
+void AArenaCharacter::UpdateInvisible()
+{
+	USkeletalMeshComponent* const Body = bSkeletalBody || bCustomBody ? GetMesh() : nullptr;
+	UMaterialInterface* Skin = nullptr;
+	if (Body && (IsInvisible() || SeenSkins.Num() > 0))
+	{
+		const FString Path = ArenaSP::GetStockValue(GlowsAsMutant() ? TEXT("BonusPack.xMutantPawn") : TEXT("XGame.xPawn"), TEXT("InvisMaterial"));
+		Skin = Path.IsEmpty() ? nullptr : ArenaRuntimeContent::LoadMaterialByObjectPath(Path);
+	}
+	if (Skin && IsInvisible())
+	{
+		// (another skin may come while he is)
+		SeenSkins.SetNum(FMath::Max(SeenSkins.Num(), Body->GetNumMaterials()));
+		for (int32 i = 0; i < Body->GetNumMaterials(); ++i)
+		{
+			if (UMaterialInterface* const Its = Body->GetMaterial(i); Its != Skin)
+			{
+				if (Its != InvisibleSkin)
+				{
+					SeenSkins[i] = Its;
+				}
+				Body->SetMaterial(i, Skin);
+			}
+		}
+		InvisibleSkin = Skin;
+	}
+	else if (SeenSkins.Num() > 0)
+	{
+		for (int32 i = 0; Body && i < SeenSkins.Num() && i < Body->GetNumMaterials(); ++i)
+		{
+			if (Body->GetMaterial(i) == InvisibleSkin)
+			{
+				Body->SetMaterial(i, SeenSkins[i]);
+			}
+		}
+		SeenSkins.Reset();
+		InvisibleSkin = nullptr;
+	}
+}
+
+void AArenaCharacter::UpdateMutantGlow()
+{
+	USkeletalMeshComponent* const Body = bSkeletalBody || bCustomBody ? GetMesh() : nullptr;
+	AArenaEmitter* Glow = MutantGlow.Get();
+	if (!Body || bDead || !GlowsAsMutant())
+	{
+		if (Glow)
+		{
+			Glow->SetSkeleton(0, nullptr);
+			Glow->Kill();
+			MutantGlow = nullptr;
+		}
+		return;
+	}
+	// (xMutantPawn.TickFX)
+	const FVector Place = GetPlace() - FVector(0.0, 0.0, 49.0 * ArenaUE2World::Scale);
+	const FRotator Turn(0.0, GetActorRotation().Yaw - 90.0, 0.0);
+	if (!Glow)
+	{
+		Glow = ArenaUE2Effects::SpawnEmitter(GetWorld(), TEXT("BonusPack.MutantGlow"), Place, Turn, 0.f);
+		MutantGlow = Glow;
+	}
+	if (Glow)
+	{
+		Glow->SetActorLocationAndRotation(Place, Turn);
+		Glow->SetSkeleton(0, Body);
+		Glow->SetActorHiddenInGame(IsHidden() || IsViewedInFirstPerson()); // (bOwnerNoSee)
+	}
 }
 
 void AArenaCharacter::ShowArrival(bool bStarts)
@@ -942,7 +1034,7 @@ void AArenaCharacter::DropCarried()
 	}
 	else if (CarriedObject)
 	{
-		CarriedObject->Throw(GetActorLocation(), GetVelocity() * 0.5, GetController());
+		CarriedObject->Drop(GetController());
 	}
 }
 
@@ -1078,7 +1170,8 @@ void AArenaCharacter::OnDirectionTap(EArenaDir Dir)
 			else if (Match(D::Back, D::Back, D::Back, D::Back)) Combo = EArenaCombo::Booster;
 			else if (Match(D::Right, D::Right, D::Left, D::Left)) Combo = EArenaCombo::Invisible;
 			else if (Match(D::Forward, D::Forward, D::Back, D::Back)) Combo = EArenaCombo::Berserk;
-			if (Combo != EArenaCombo::None)
+			const AArenaGameMode* const Mode = GetWorld()->GetAuthGameMode<AArenaGameMode>();
+			if (Combo != EArenaCombo::None && !(Mode && Mode->GetRules() && !Mode->GetRules()->AllowsCombo(Combo)))
 			{
 				TapHistory.Reset();
 				ActivateCombo(Combo);
@@ -1837,23 +1930,20 @@ void AArenaCharacter::UpdateMovementForCombo()
 	UCharacterMovementComponent* Move = GetCharacterMovement();
 	const bool bSpeed = ActiveCombo == EArenaCombo::Speed;
 	// XGame.ComboSpeed: GroundSpeed / AirSpeed / WaterSpeed / AirControl x1.4, JumpZ x1.5
-	Move->MaxWalkSpeed = ArenaTuning::GroundSpeed * (bSpeed ? 1.4f : 1.f);
-	Move->MaxSwimSpeed = ArenaTuning::WaterSpeed * (bSpeed ? 1.4f : 1.f);
-	Move->JumpZVelocity = ArenaTuning::JumpZ * (bSpeed ? 1.5f : 1.f);
-	Move->AirControl = ArenaTuning::AirControl * (bSpeed ? 1.4f : 1.f);
+	// (xMutantGame.SetMutant: all of them x1.5)
+	const float Faster = bMutated ? 1.5f : bSpeed ? 1.4f : 1.f;
+	Move->MaxWalkSpeed = ArenaTuning::GroundSpeed * Faster;
+	Move->MaxSwimSpeed = ArenaTuning::WaterSpeed * Faster;
+	Move->JumpZVelocity = ArenaTuning::JumpZ * (bMutated || bSpeed ? 1.5f : 1.f);
+	Move->AirControl = ArenaTuning::AirControl * Faster;
 
-	const bool bInvisible = ActiveCombo == EArenaCombo::Invisible;
+	// (a body without the art of UT2004 has no skin to be invisible with)
 	for (UStaticMeshComponent* Part : BodyParts)
 	{
 		if (Part)
 		{
-			Part->SetVisibility(!bInvisible);
+			Part->SetVisibility(!IsInvisible());
 		}
-	}
-	if (bSkeletalBody)
-	{
-		GetMesh()->SetVisibility(!bInvisible);
-		UpdateThirdPersonWeapon();
 	}
 }
 
@@ -1884,12 +1974,12 @@ bool AArenaCharacter::CheckShieldReflect(const FVector& HitLocation, FVector& Ou
 	return ShieldGun && Health > 0.f && ShieldGun->CheckReflect(HitLocation, OutRefNormal, AmmoDrain);
 }
 
-bool AArenaCharacter::IsHeadshotUE2(const FVector& HitLocation, const FVector& RayDir) const
+bool AArenaCharacter::IsHeadshotUE2(const FVector& HitLocation, const FVector& RayDir, const FVector* HeadAt) const
 {
 	// Pawn.IsHeadShot: distance from the head centre to the segment HitLocation + Ray x 2 x (CollisionHeight +
 	// CollisionRadius), compared with HeadRadius 9 UU (18 cm)
 	const float Radius = GetHalfWidth(), HalfHeight = GetHalfHeight();
-	const FVector Head = GetHeadLocation();
+	const FVector Head = HeadAt ? *HeadAt : GetHeadLocation();
 	const FVector M = RayDir.GetSafeNormal() * (2.f * HalfHeight + 2.f * Radius);
 	FVector Diff = Head - HitLocation;
 	const float T = FVector::DotProduct(M, Diff);
@@ -1957,6 +2047,10 @@ float AArenaCharacter::ReceiveArenaDamage(float Damage, AController* InstigatorC
 	}
 
 	Health -= Damage;
+	if (AArenaONS_Vehicle* const Vehicle = Health <= 0.f ? ArenaONS::GetRiddenVehicle(this) : nullptr)
+	{
+		Vehicle->RiderDied(*this); // (Vehicle.DriverDied)
+	}
 	LastHitTime = GetWorld()->GetTimeSeconds();
 	VelocityBeforeHit = OldVelocity;
 	LastHitMomentum = Push;
@@ -2053,6 +2147,17 @@ void AArenaCharacter::StrikeBody(const FString& DamageType, const FVector& Way, 
 	if (bDead && GetMesh() && !Corpse.IsDissolving())
 	{
 		ArenaRagdoll::Strike(*GetMesh(), DamageType, Way, Location);
+		if (ArenaSP::GetStockValue(DamageType, TEXT("bRagdollBullet")).ToBool())
+		{
+			Corpse.Prolong();
+		}
+		if (UArenaScriptEffects* const Effects = UArenaScriptEffects::Get(this))
+		{
+			if (const UArenaScriptEffects::FGlow Glow = Effects->GetDeathGlow(DamageType); !Glow.Material.IsEmpty())
+			{
+				SetOverlay(Glow.Material, Glow.Seconds, true);
+			}
+		}
 	}
 }
 
@@ -2076,18 +2181,27 @@ void AArenaCharacter::SetWeaponOverlay(bool bView, const FString& Material, floa
 	}
 }
 
+FString AArenaCharacter::GetWeaponGlow() const
+{
+	return IsInvisible() ? ArenaSP::GetStockValue(GlowsAsMutant() ? TEXT("BonusPack.xMutantPawn") : TEXT("XGame.xPawn"), TEXT("InvisMaterial"))
+		: !bDead && GetDoubleDamageRemaining() > 0.f ? FString(TEXT("XGameShaders.PlayerShaders.WeaponUDamageShader")) : FString();
+}
+
 void AArenaCharacter::UpdateOverlay()
 {
+	UpdateInvisible();
+	UpdateMutantGlow();
 	const double Now = GetWorld()->GetTimeSeconds();
 	Overlay.Show(bSkeletalBody || bCustomBody ? GetMesh() : nullptr, Now);
 	// xPawn.SetWeaponOverlay (a server says it itself)
 	const float Doubled = bDead ? 0.f : GetDoubleDamageRemaining();
-	if (!ArenaUE2World::IsUE2NetWorld(GetWorld()) && (Doubled > 0.f || WeaponOverlay.IsOn() || CarriedOverlay.IsOn()))
+	if (!ArenaUE2World::IsUE2NetWorld(GetWorld()) && (IsInvisible() || Doubled > 0.f || WeaponOverlay.IsOn() || CarriedOverlay.IsOn()))
 	{
-		static const FString Material(TEXT("XGameShaders.PlayerShaders.WeaponUDamageShader"));
-		WeaponOverlay.Set(Material, Doubled, true, Now);
-		CarriedOverlay.Set(Material, Doubled, true, Now);
-		SecondOverlay.Set(Material, Doubled, true, Now);
+		const FString Material = GetWeaponGlow();
+		const float Seconds = IsInvisible() ? 1.f : Doubled;
+		WeaponOverlay.Set(Material, Seconds, true, Now);
+		CarriedOverlay.Set(Material, Seconds, true, Now);
+		SecondOverlay.Set(Material, Seconds, true, Now);
 	}
 	WeaponOverlay.Show(CurrentWeapon ? CurrentWeapon->GetViewMesh() : nullptr, Now);
 	CarriedOverlay.Show(ThirdPersonWeapon, Now);
@@ -2287,8 +2401,6 @@ void AArenaCharacter::Die(AController* Killer, AActor* DamageCauser, const FStri
 			Move->DisableMovement();
 			Move->StopMovementImmediately();
 			Capsule->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-			SkelMesh->SetCollisionResponseToChannel(ECC_Weapon, ECR_Ignore);
-			SkelMesh->SetCollisionResponseToChannel(ECC_Projectile, ECR_Ignore);
 			UE_LOG(LogOpenUT2k4, Verbose, TEXT("%s ragdolls (push %s)"), *GetName(), *Blow.Momentum.ToCompactString());
 		}
 		else
@@ -2476,7 +2588,8 @@ void AArenaCharacter::SetupSkeletalBody()
 	{
 		// the player's chosen character (?Character=, Settings > Player): its mesh and skin from the .upl record
 		const AArenaPlayerState* APS = Cast<AArenaPlayerState>(PS);
-		Record = APS && !APS->CharacterName.IsEmpty() ? ArenaSP::FindPlayer(APS->CharacterName) : nullptr;
+		const FString Own = APS && !APS->CharacterName.IsEmpty() ? APS->CharacterName : PlacedCharacter;
+		Record = Own.IsEmpty() ? nullptr : ArenaSP::FindPlayer(Own);
 		Model = Record ? ArenaArt::FindCharacterModelForMesh(Record->Mesh, Record->BodySkin) : nullptr;
 	}
 	if (!Model)
@@ -2507,7 +2620,7 @@ void AArenaCharacter::SetupSkeletalBody()
 	SkelMesh->SetOwnerNoSee(true);
 	SkelMesh->SetCastShadow(true);
 	SkelMesh->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::OnlyTickPoseWhenRendered;
-	SkelMesh->SetVisibility(!IsInvisible());
+	SkelMesh->SetVisibility(true);
 
 	for (UStaticMeshComponent* Part : BodyParts)
 	{
@@ -2541,7 +2654,8 @@ void AArenaCharacter::ApplyBodySkin()
 	{
 		return;
 	}
-	const int32 Team = GetTeam();
+	// (one that the map has placed keeps the skins it has there, whatever team its script gives it)
+	const int32 Team = PlacedCharacter.IsEmpty() ? GetTeam() : ArenaTeam::None;
 	if (Team == AppliedSkinTeam)
 	{
 		return;
@@ -2570,7 +2684,8 @@ void AArenaCharacter::ApplyBodySkin()
 		const APlayerState* OwnerPS = GetPlayerState();
 		const AArenaPlayerState* OwnerAPS = Cast<AArenaPlayerState>(OwnerPS);
 		const ArenaSP::FPlayerRecord* Rec = OwnerAPS && !OwnerAPS->CharacterName.IsEmpty() ? ArenaSP::FindPlayer(OwnerAPS->CharacterName)
-			: (OwnerPS && ArenaArt::FindCharacterOverride(OwnerPS->GetPlayerName()) ? ArenaSP::FindPlayer(OwnerPS->GetPlayerName()) : nullptr);
+			: (OwnerPS && ArenaArt::FindCharacterOverride(OwnerPS->GetPlayerName()) ? ArenaSP::FindPlayer(OwnerPS->GetPlayerName())
+			: PlacedCharacter.IsEmpty() ? nullptr : ArenaSP::FindPlayer(PlacedCharacter));
 		if (Rec)
 		{
 			ArenaArt::ApplyFaceSkin(SkelMesh, Rec->FaceSkin, Team);
@@ -2584,7 +2699,7 @@ void AArenaCharacter::ApplyBodySkin()
 		{
 			const APlayerState* OwnerPS = GetPlayerState();
 			const AArenaPlayerState* OwnerAPS = Cast<AArenaPlayerState>(OwnerPS);
-			if (OwnerPS && (ArenaArt::FindCharacterOverride(OwnerPS->GetPlayerName()) || (OwnerAPS && !OwnerAPS->CharacterName.IsEmpty())))
+			if (!PlacedCharacter.IsEmpty() || (OwnerPS && (ArenaArt::FindCharacterOverride(OwnerPS->GetPlayerName()) || (OwnerAPS && !OwnerAPS->CharacterName.IsEmpty()))))
 			{
 				if (UTexture* Own = ArenaArt::LoadBodySkin(BodySkinName))
 				{
@@ -2677,7 +2792,7 @@ void AArenaCharacter::UpdateThirdPersonWeapon()
 		}
 	}
 	ArenaArt::PlaceInHand(*ThirdPersonWeapon, *Art, *GetMesh());
-	ThirdPersonWeapon->SetVisibility(!IsInvisible());
+	ThirdPersonWeapon->SetVisibility(true);
 	if (ArenaCharacterArt::CVarDebugArt.GetValueOnGameThread() != 0)
 	{
 		UE_LOG(LogOpenUT2k4, Log, TEXT("ArtDebug %s holds %s: socket %s world %s (actor %s) vis %d"), *GetName(), *WeaponMesh->GetName(),
@@ -2715,7 +2830,7 @@ void AArenaCharacter::HoldSecond(USkeletalMesh* Gun, const FVector& Place, const
 	}
 	OffhandWeapon->SetRelativeLocationAndRotation(ArenaRuntimeSkeletal::GetAttachOffset(Place, *GetMesh(), true), Rotation);
 	OffhandWeapon->SetRelativeScale3D(FVector(Scale));
-	OffhandWeapon->SetVisibility(!IsInvisible());
+	OffhandWeapon->SetVisibility(true);
 }
 
 TOptional<FRotator> AArenaCharacter::GetArmRotation() const

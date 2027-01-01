@@ -27,6 +27,8 @@ namespace ArenaRuntimeMap
 	OPENUT2K4_API extern const FName PickupSparksTag;
 	/** Tag of the Bombing Run goals (xBombDelivery) the map draws. */
 	OPENUT2K4_API extern const FName GoalTag;
+	/** The first letters of the tag with the UE2 actor's name that whatever stands for a static mesh or a terrain has ("UE2:StaticMeshActor65"). */
+	inline const TCHAR* const NamePrefix = TEXT("UE2:");
 	/** On the components of static meshes, the ones that collide in their place too: neither BSP nor terrain. */
 	OPENUT2K4_API extern const FName MeshTag;
 

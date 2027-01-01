@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "UE2Demo.h"
 #include "UE2NetBits.h"
 #include "UE2NetPackageMap.h"
 
@@ -103,6 +104,8 @@ public:
 		/** Stats account (sent when bTrackStats, both are set and the server has STATS=1). */
 		FString StatsUsername;
 		FString StatsPassword;
+		/** A UT2004 demo to play instead of a server (Net/UE2Demo.h): its packets come from this file, and nothing is sent. */
+		FString DemoFile;
 		/** -UE2NetTrace: log every decoded actor, property and function call. */
 		bool bTrace = false;
 		/** -UE2NetTraceBits: also log the raw bits of every actor bunch (protocol debugging). */
@@ -131,6 +134,8 @@ public:
 	void Tick(double Now);
 	/** Packages we lack are skipped (SKIP), the rest announced (HAVE), then JOIN. Call once the map is loaded. */
 	void SendJoin();
+	/** The channel of voice chat, which the server opens when asked for it (0: there is none). */
+	int32 VoiceChannel = 0;
 	/** Closes the control channel (the server logs the player out) and the socket. */
 	void Close(const FString& Reason);
 	/** A mod can issue DISCONNECT during packet processing. Wait until the next network tick to close. */
@@ -150,6 +155,16 @@ public:
 	FAntiTCCSession AntiTCCSession;
 	/** A crash's last resort: sends the control channel's close at once and leaves everything else as it is. */
 	void SendEmergencyClose();
+
+	/** The demo being played, else null; how far it is, and how fast it runs (0: it stands still). */
+	const UE2Demo::FReader* GetDemo() const { return Demo.Get(); }
+	double GetDemoTime() const { return DemoTime; }
+	void SetDemoSpeed(float Speed) { DemoSpeed = Speed; }
+	float GetDemoSpeed() const { return DemoSpeed; }
+	/** The demo that is being recorded of what arrives (Net/UE2DemoRecorder.h), else null. It ends with the connection. */
+	TSharedPtr<class FUE2DemoRecorder> Recorder;
+	/** What the server last told by ClientSetHUD */
+	const TArray<TPair<FName, FUE2NetValue>>& GetHUD() const { return HUDTold; }
 
 	EState GetState() const { return State; }
 	bool IsOpen() const { return State != EState::Idle && State != EState::Closed; }
@@ -217,6 +232,10 @@ public:
 	/** Bytes that arrived on a file channel; bClose: the server closed the channel (the file is complete, or refused). */
 	TFunction<void(int32 Channel, const TArray<uint8>& Data, bool bClose)> OnFileData;
 
+	/** Voice chat (UE2Voice.h): what comes in on its channel, reliably (its messages) or not (speech), and what goes out on it. */
+	TFunction<void(TConstArrayView<uint8> Data, bool bControl)> OnVoice;
+	void SendVoice(TConstArrayView<uint8> Data, bool bControl);
+
 	// ---- statistics ----
 	int32 PacketsIn = 0;
 	int32 PacketsOut = 0;
@@ -273,6 +292,13 @@ private:
 
 	// packets
 	void ReceivePackets(double Now);
+	bool OpenDemo(FString& OutError);
+	void TickDemo(double Now);
+	TArray<TPair<FName, FUE2NetValue>> HUDTold;
+	TUniquePtr<UE2Demo::FReader> Demo;
+	double DemoTime = 0.0;
+	double DemoTickTime = 0.0;
+	float DemoSpeed = 1.f;
 	void ReceivedRawPacket(const uint8* Data, int32 Count, double Now);
 	void ReceivedAck(int32 AckId);
 	void ReceivedNak(int32 NakId);

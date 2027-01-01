@@ -14,9 +14,11 @@
 class AHUD;
 class UCanvas;
 class FArenaSinglePlayerPage;
+struct FArenaLayoutInfo;
 struct FArenaRulesEntry;
 class UArenaGameRules;
 class FArenaServerBrowserPage;
+class FArenaCommunityPage;
 
 /**
  * The front end menus in UT2004's GUI2K4 look, drawn by AArenaMenuHUD (ArenaGUI2K4.h):
@@ -30,13 +32,14 @@ class FArenaServerBrowserPage;
  *  - Host Game (UT2K4GamePageMP): the same tabs plus Server Rules (server name, players, spectators, password, port,
  *    LAN server, advertising); LISTEN / DEDICATED / BACK (ArenaGameSession.h)
  *  - Settings (UT2K4SettingsPage, ArenaGUI2K4Pages::FSettingsPage)
+ *  - Community: demos, movies and the way to our UT2004 Content screen (ArenaCommunityPage.h)
  *  - Join Game: the server browser for stock UT2004 servers (UT2K4ServerBrowser, Net/ArenaServerBrowserPage.h)
  * Before any content exists the same layout is drawn with procedural stand-ins.
  */
 class OPENUT2K4_API FArenaMenuScreens
 {
 public:
-	enum class EPage : uint8 { Main, InstantAction, Settings, ServerBrowser, HostGame, SinglePlayer };
+	enum class EPage : uint8 { Main, InstantAction, Settings, ServerBrowser, HostGame, SinglePlayer, Community };
 
 	explicit FArenaMenuScreens(AHUD* InOwner);
 	~FArenaMenuScreens();
@@ -49,7 +52,7 @@ public:
 
 private:
 	void SetPage(EPage NewPage);
-	enum class EStart : uint8 { Local, Listen, Dedicated };
+	enum class EStart : uint8 { Local, Watch, Listen, Dedicated };
 	void StartMatch(EStart How = EStart::Local);
 	void LoadFromSettings();
 	void SaveToSettings() const;
@@ -64,6 +67,13 @@ private:
 	const UArenaGameRules* GetModeDefaults() const;
 	static int32 FindModeIndex(const FString& ModeId);
 	void SetMode(int32 NewModeIndex);
+	/** A mode of ours, or a game type that only UT2004's own code can run (its class). */
+	void SetGameType(const FString& ModeId);
+	bool FitsGameType(const FArenaLayoutInfo& Layout) const;
+	/** Why UT2004's own code has to run this match: what our game can't do. Empty: it hasn't got to. */
+	FString NeedsOwnCode() const;
+	/** The line above the footer. */
+	void DrawHostMessage(const ArenaGUI2K4::FRect& Footer);
 	void ApplyTestCommand(const FString& Name, const FString& Value);
 	void RunLegacyTestHooks();
 
@@ -83,6 +93,9 @@ private:
 	ArenaGUI2K4Pages::FSettingsPage Settings;
 	/** Join Game: the UT2004 server browser (Net/ArenaServerBrowserPage.h), created when first opened */
 	TUniquePtr<FArenaServerBrowserPage> Browser;
+	/** Community (ArenaCommunityPage.h), created when first opened */
+	TUniquePtr<FArenaCommunityPage> Community;
+	void OpenContentSetup();
 	ArenaGUI2K4Pages::FAutomation Automation;
 #if ARENA_HAS_SINGLEPLAYER
 	/** Single Player (ArenaSinglePlayer.h), created when first opened */
@@ -109,6 +122,8 @@ private:
 	/** Result of the last LISTEN / DEDICATED (shown in the footer area) */
 	FString HostMessage;
 	int32 ModeIndex = 0;
+	/** Its class, when it is none of our modes (ModeIndex: the one that is most like it). */
+	FString OwnGame;
 	FString LayoutId;
 	int32 NumBots = 7;
 	int32 BotSkill = 3;

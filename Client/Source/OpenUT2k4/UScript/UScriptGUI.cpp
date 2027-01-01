@@ -156,7 +156,7 @@ namespace
 			*ListBase = nullptr, *List = nullptr, *MCList = nullptr, *MCListBox = nullptr, *MCHeader = nullptr, *ScrollBar = nullptr,
 			*ScrollZone = nullptr, *Numeric = nullptr, *MenuOption = nullptr, *TabControl = nullptr, *TabButton = nullptr, *TabPanel = nullptr,
 			*Panel = nullptr, *Section = nullptr, *ScrollText = nullptr, *ToolTip = nullptr, *Styles = nullptr, *Font = nullptr,
-			*Controller = nullptr, *ContextMenu = nullptr, *VertList = nullptr, *TitleBar = nullptr;
+			*Controller = nullptr, *ContextMenu = nullptr, *VertList = nullptr, *TitleBar = nullptr, *StateButton = nullptr;
 
 		void Resolve()
 		{
@@ -206,6 +206,7 @@ namespace
 			Controller = C(TEXT("GUIController"));
 			ContextMenu = C(TEXT("GUIContextMenu"));
 			TitleBar = C(TEXT("GUITitleBar"));
+			StateButton = C(TEXT("StateButton"));
 		}
 	};
 
@@ -2596,6 +2597,17 @@ struct FUSGUI::FImpl
 		{
 			DrawEditBox(C);
 		}
+		else if (Is(C, KC.StateButton))
+		{
+			// (a picture for each state)
+			const FUSProperty* const P = Prop(C, TEXT("Images"), EUSType::Object);
+			const int32 St = State(C);
+			FUSObject* const Image = P && St < P->ArrayDim ? reinterpret_cast<FUSObject* const*>(C->Data + P->Offset)[St] : nullptr;
+			if (Image)
+			{
+				DrawMaterial(Image, BoundsOf(C), ISTY_Scaled, FColor::White, MSTY_Alpha);
+			}
+		}
 		else if (Is(C, KC.GFXButton))
 		{
 			DrawGFXButton(C);
@@ -2729,9 +2741,9 @@ struct FUSGUI::FImpl
 			{
 				return;
 			}
-			if (Page == Top && GetB(Page, TEXT("BackgroundRStyle")) == MSTY_Modulated && !GetO(Page, TEXT("Background")))
+			if (Page == Top && i > 0 && GetB(Page, TEXT("BackgroundRStyle")) == MSTY_Modulated && !GetO(Page, TEXT("Background")))
 			{
-				// a popup page darkens what is under it (UE2 modulates the world and the pages below by InactiveFadeColor)
+				// a popup page darkens the pages under it (InactiveFadeColor), but not the world (seen with a demo's playback bar)
 				const FUSColor F = GetC(Page, TEXT("InactiveFadeColor"));
 				Fill(FBox4{ 0.f, 0.f, ScreenW(), ScreenH() }, FColor(0, 0, 0, uint8(255 - FMath::Min<int32>(F.R, 255))));
 			}
@@ -3242,6 +3254,52 @@ struct FUSGUI::FImpl
 		}
 	}
 
+	/** GUIComponent.Animate and Resize: the native part goes on to the next point in the time it is given, and says when it is there. */
+	void Animate(FUSObject* C, float DeltaSeconds, int32 Depth = 0)
+	{
+		if (!C || !C->Data || C->IsPendingKill() || Depth > 24)
+		{
+			return;
+		}
+		for (const uint8 Type : { uint8(0), uint8(1) }) // (AT_Position, AT_Dimension)
+		{
+			FUSProperty* const P = Prop(C, Type ? TEXT("SizeFrame") : TEXT("MotionFrame"), EUSType::Array);
+			FUSScriptArray* const Points = P ? reinterpret_cast<FUSScriptArray*>(C->Data + P->Offset) : nullptr;
+			if (!Points || Points->Num <= 0 || !Points->Data)
+			{
+				continue;
+			}
+			const TCHAR* const Names[2] = { Type ? TEXT("WinWidth") : TEXT("WinLeft"), Type ? TEXT("WinHeight") : TEXT("WinTop") };
+			float* const Next = reinterpret_cast<float*>(Points->Data); // (a vector: where to, and in how many seconds)
+			const bool bThere = Next[2] <= DeltaSeconds;
+			for (int32 i = 0; i < 2; ++i)
+			{
+				const float From = GetF(C, Names[i]);
+				SetF(C, Names[i], bThere ? Next[i] : From + (Next[i] - From) * DeltaSeconds / Next[2]);
+			}
+			if (!bThere)
+			{
+				Next[2] -= DeltaSeconds;
+				continue;
+			}
+			--Points->Num;
+			FMemory::Memmove(Points->Data, Points->Data + 3 * sizeof(float), Points->Num * 3 * sizeof(float));
+			CallDelegate(C, TEXT("OnArrival"), [C, Type](FUSParms& Parms) { Parms.Object(C).Byte(Type); });
+			if (!C->IsPendingKill() && Points->Num == 0)
+			{
+				CallEvent(C, TEXT("EndAnimation"), [C, Type](FUSParms& Parms) { Parms.Object(C).Byte(Type); });
+			}
+		}
+		if (!C->IsPendingKill() && Is(C, K().Multi))
+		{
+			const FObjArray Controls = GetArr(C, TEXT("Controls"));
+			for (int32 i = 0; i < Controls.Num(); ++i)
+			{
+				Animate(Controls[i], DeltaSeconds, Depth + 1);
+			}
+		}
+	}
+
 	void Tick(float DeltaSeconds)
 	{
 		Now += DeltaSeconds;
@@ -3249,6 +3307,13 @@ struct FUSGUI::FImpl
 		if (!C)
 		{
 			return;
+		}
+		{
+			const FObjArray Pages = Stack();
+			for (int32 i = 0; i < Pages.Num(); ++i)
+			{
+				Animate(Pages[i], DeltaSeconds);
+			}
 		}
 		SetF(C, TEXT("RenderDelta"), DeltaSeconds);
 		SetF(C, TEXT("LastRenderTime"), float(Now));

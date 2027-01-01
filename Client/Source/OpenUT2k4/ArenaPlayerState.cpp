@@ -48,9 +48,10 @@ void AArenaPlayerState::Reset()
 {
 	Super::Reset();
 	Kills = Deaths = Suicides = Captures = Returns = Spree = 0;
-	MultiKillCount = 0;
+	MultiKillCount = NumMultiKills = NumSprees = 0;
 	HeadShots = FlakKills = ComboKills = RunOver = 0;
 	VehiclesDestroyed = LastObjectives = 0;
+	TeleportClock = INDEX_NONE;
 	Lives = -1;
 	bEliminated = false;
 	ObjectiveScore = 0;

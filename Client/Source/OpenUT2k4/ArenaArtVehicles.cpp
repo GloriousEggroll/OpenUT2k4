@@ -10,6 +10,8 @@
 #include "ArenaSPData.h"
 #include "ArenaUE2Effects.h"
 #include "ArenaUE2World.h"
+#include "ArenaVehicleDrive.h"
+#include "ArenaVehicleGuns.h"
 #include "Components/PoseableMeshComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/MaterialBillboardComponent.h"
@@ -25,6 +27,10 @@
 #include "Sound/SoundAttenuation.h"
 #include "UObject/StrongObjectPtr.h"
 #include "Misc/Paths.h"
+#include "Net/UE2NetModContent.h"
+#include "Net/UE2NetModWeapons.h"
+#include "UScript/ArenaUScript.h"
+#include "UScript/UScriptRuntime.h"
 
 // =================================================================================================
 // Table
@@ -52,33 +58,15 @@ namespace ArenaArtVehiclesPrivate
 			A.Mesh = TEXT("SkeletalMeshes/ONSVehicles-A/HoverBike");
 			A.MeshOffset = FVector(20.f, 0.f, -25.f);
 			A.Skins = { { TEXT("Materials/VMVehicles-TX/HoverBikeGroup_HoverBikeChassisFinalRED"), TEXT("Materials/VMVehicles-TX/HoverBikeGroup_HoverBikeChassisFinalBLUE") } };
-			{
-				// (the mesh is invisible: it only says where the shots come from)
-				FGun G;
-				G.Mesh = TEXT("SkeletalMeshes/ONSWeapons-A/PlasmaGun");
-				G.AttachBone = TEXT("PlasmaGunAttachment");
-				G.Aim = EAim::Driver;
-				G.YawBone = TEXT("PlasmaGunBarrel");
-				G.PitchBone = TEXT("PlasmaGunBarrel");
-				G.MuzzleBone = TEXT("PlasmaGunBarrel");
-				G.MuzzleOffset = FVector(50.f, 0.f, 0.f);
-				G.MuzzleSpread = 100.f;
-				G.ServesGuns = { 0 };
-				G.bTeamSkin = false;
-				A.Guns.Add(G);
-			}
 			A.Wreck = TEXT("StaticMeshes/ONSDeadVehicles-SM/HoverBikeDead");
 			A.StartSound = TEXT("Sounds/ONSVehicleSounds-S/HoverBike_HoverBikeStart01");
 			A.StopSound = TEXT("Sounds/ONSVehicleSounds-S/HoverBike_HoverBikeStop01");
 			A.ExplodeSound = TEXT("Sounds/ONSVehicleSounds-S/Explosions_VehicleExplosion02");
-			A.GunSound[0] = TEXT("Sounds/ONSVehicleSounds-S/HoverBike_HoverBikeFire01");
-			A.GunSoundInterval[0] = 0.3f;
 			A.HalfExtent = FVector(175.f, 120.f, 50.f);
 			A.SuspensionPoints = { FVector(100.f, 80.f, -45.f), FVector(100.f, -80.f, -45.f), FVector(-100.f, 80.f, -45.f), FVector(-100.f, -80.f, -45.f) };
 			A.RestLength = 100.f;
 			A.RestCompression = 0.4f;
 			A.WheelRadius = 0.f;
-			A.Muzzles[0] = { FVector(165.f, 30.f, -40.f), FVector(165.f, -30.f, -40.f) };
 		}
 
 		// ---- Dustrunner: 4-wheel buggy ----
@@ -89,33 +77,17 @@ namespace ArenaArtVehiclesPrivate
 			A.Mesh = TEXT("SkeletalMeshes/ONSVehicles-A/RV");
 			A.MeshOffset = FVector(10.f, 0.f, -10.f);
 			A.Skins = { { TEXT("Materials/VMVehicles-TX/RVGroup_RVChassisFinalRED"), TEXT("Materials/VMVehicles-TX/RVGroup_RVChassisFinalBLUE") } };
-			A.Wheels = { { TEXT("tire"), 0, true }, { TEXT("tire03"), 1, true }, { TEXT("tire02"), 2, false }, { TEXT("tire04"), 3, false } };
-			{
-				FGun G;
-				G.Mesh = TEXT("SkeletalMeshes/ONSWeapons-A/RVnewGun");
-				G.AttachBone = TEXT("ChainGunAttachment");
-				G.Aim = EAim::Driver;
-				G.YawBone = TEXT("rvGUNTurret");
-				G.PitchBone = TEXT("rvGUNbody");
-				G.MuzzleBone = TEXT("RVfirePoint");
-				G.ServesGuns = { 0 };
-				G.bTeamSkin = false;
-				A.Guns.Add(G);
-			}
+			A.Wheels = { { TEXT("tire"), 0, 1 }, { TEXT("tire03"), 1, 1 }, { TEXT("tire02"), 2, 0 }, { TEXT("tire04"), 3, 0 } };
 			A.Wreck = TEXT("StaticMeshes/ONSDeadVehicles-SM/RVDead");
 			A.StartSound = TEXT("Sounds/ONSVehicleSounds-S/RV_RVStart01");
 			A.StopSound = TEXT("Sounds/ONSVehicleSounds-S/RV_RVStop01");
 			A.ExplodeSound = TEXT("Sounds/ONSVehicleSounds-S/Explosions_VehicleExplosion01");
-			A.GunSound[0] = TEXT("Sounds/ONSVehicleSounds-S/WebLauncher_WebFire");
-			A.GunSoundInterval[0] = 0.25f;
 			A.HalfExtent = FVector(180.f, 110.f, 40.f);
 			// Same order as the wheel bones: front right, front left, rear right, rear left.
 			A.SuspensionPoints = { FVector(130.6f, 114.9f, -40.f), FVector(130.6f, -111.7f, -40.f), FVector(-140.5f, 113.6f, -40.f), FVector(-140.3f, -111.7f, -40.f) };
 			A.RestLength = 40.f;
 			A.RestCompression = 0.45f;
 			A.WheelRadius = 49.f;
-			A.TurretPivot = FVector(-155.f, 0.f, 50.f);
-			A.Muzzles[0] = { FVector(-50.f, 10.f, 87.f) };
 		}
 
 		// ---- Bulwark: tank ----
@@ -123,7 +95,7 @@ namespace ArenaArtVehiclesPrivate
 			FVehicleArt& A = T[int32(EArenaONS_VehicleType::Bulwark)];
 			A.UE2Class = TEXT("Onslaught.ONSHoverTank");
 			A.BuildEffect = TEXT("Onslaught.ONSTankBuildEffect");
-			A.Mesh = TEXT("SkeletalMeshes/ONSVehicles-A/HoverTank");
+			A.Mesh = TEXT("SkeletalMeshes/ONSNewTank-A/HoverTank");
 			A.MeshOffset = FVector(0.f, 0.f, -40.f);
 			A.Skins = { { TEXT("Materials/VMVehicles-TX/HoverTankGroup_HoverTankChassisFinalRED"), TEXT("Materials/VMVehicles-TX/HoverTankGroup_HoverTankChassisFinalBLUE") } };
 			for (const TCHAR* Bone : { TEXT("RollerR1"), TEXT("RollerR2"), TEXT("RollerR3"), TEXT("RollerR4"), TEXT("RollerR5") })
@@ -134,48 +106,16 @@ namespace ArenaArtVehiclesPrivate
 			{
 				A.Spinners.Add({ Bone, 57.f, -1.f });
 			}
-			{
-				FGun G;
-				G.Mesh = TEXT("SkeletalMeshes/ONSWeapons-A/HoverTankCannon");
-				G.AttachBone = TEXT("TankCannonWeapon");
-				G.Aim = EAim::Driver;
-				G.YawBone = TEXT("TankTurret");
-				G.PitchBone = TEXT("TankBarrel");
-				G.MuzzleBone = TEXT("TankBarrel");
-				G.MuzzleOffset = FVector(440.f, 0.f, 12.f);
-				G.ServesGuns = { 0 };
-				A.Guns.Add(G);
-			}
-			{
-				// Coaxial repeater on the turret roof: yaws with the turret, pitches with the barrel.
-				FGun G;
-				G.Mesh = TEXT("SkeletalMeshes/ONSWeapons-A/TankMachineGun");
-				G.AttachBone = TEXT("TankTurret");
-				G.ParentGun = 0;
-				G.AttachOffset = FVector(0.f, 0.f, 83.2f);
-				G.Aim = EAim::Driver;
-				G.PitchBone = TEXT("Object02");
-				G.MuzzleBone = TEXT("Object02");
-				G.MuzzleOffset = FVector(170.f, 0.f, 16.f);
-				G.ServesGuns = { 1 };
-				A.Guns.Add(G);
-			}
 			A.Wreck = TEXT("StaticMeshes/ONSDeadVehicles-SM/TankDead");
 			A.StartSound = TEXT("Sounds/ONSVehicleSounds-S/Tank_TankStart01");
 			A.StopSound = TEXT("Sounds/ONSVehicleSounds-S/Tank_TankStop01");
 			A.ExplodeSound = TEXT("Sounds/ONSVehicleSounds-S/Explosions_VehicleExplosion01");
-			A.GunSound[0] = TEXT("Sounds/ONSVehicleSounds-S/Tank_TankFire01");
-			A.GunSound[1] = TEXT("Sounds/ONSVehicleSounds-S/Tank_TankMachineGun01");
 			A.HalfExtent = FVector(400.f, 265.f, 60.f);
 			A.SuspensionPoints = { FVector(300.f, 215.f, -60.f), FVector(300.f, -215.f, -60.f), FVector(0.f, 215.f, -60.f), FVector(0.f, -215.f, -60.f),
 				FVector(-300.f, 215.f, -60.f), FVector(-300.f, -215.f, -60.f) };
 			A.RestLength = 45.f;
 			A.RestCompression = 0.45f;
 			A.WheelRadius = 33.f;
-			A.TurretPivot = FVector(-145.7f, 0.f, 133.3f);
-			A.BarrelPivot = FVector(144.1f, 0.f, 16.3f);
-			A.Muzzles[0] = { FVector(440.f, 0.f, 12.f) };
-			A.Muzzles[1] = { FVector(26.f, 0.f, 88.f) };
 		}
 
 		// ---- Kestrel: gunship ----
@@ -186,41 +126,21 @@ namespace ArenaArtVehiclesPrivate
 			A.Mesh = TEXT("SkeletalMeshes/ONSVehicles-A/AttackCraft");
 			A.MeshOffset = FVector(110.f, 0.f, -10.f);
 			A.Skins = { { TEXT("Materials/VMVehicles-TX/AttackCraftGroup_AttackCraftChassisFinalRED"), TEXT("Materials/VMVehicles-TX/AttackCraftGroup_AttackCraftChassisFInalBLUE") } };
-			{
-				// (the mesh is invisible: it only says where the shots come from)
-				FGun G;
-				G.Mesh = TEXT("SkeletalMeshes/ONSWeapons-A/PlasmaGun");
-				G.AttachBone = TEXT("PlasmaGunAttachment");
-				G.Aim = EAim::Driver;
-				G.YawBone = TEXT("PlasmaGunBarrel");
-				G.PitchBone = TEXT("PlasmaGunBarrel");
-				G.MuzzleBone = TEXT("PlasmaGunBarrel");
-				G.MuzzleOffset = FVector(0.f, 0.f, 0.f);
-				G.MuzzleSpread = 200.f;
-				G.ServesGuns = { 0, 1 };
-				G.bTeamSkin = false;
-				A.Guns.Add(G);
-			}
 			A.Wreck = TEXT("StaticMeshes/ONSDeadVehicles-SM/AttackCraftDead");
 			A.StartSound = TEXT("Sounds/ONSVehicleSounds-S/AttackCraft_AttackCraftStartUp");
 			A.StopSound = TEXT("Sounds/ONSVehicleSounds-S/AttackCraft_AttackCraftShutDown");
 			A.ExplodeSound = TEXT("Sounds/ONSVehicleSounds-S/Explosions_VehicleExplosion03");
-			A.GunSound[0] = TEXT("Sounds/ONSVehicleSounds-S/AttackCraft_AttackCraftFire01");
-			A.GunSoundInterval[0] = 0.15f;
 			A.HalfExtent = FVector(270.f, 155.f, 90.f);
 			A.SuspensionPoints = { FVector(120.f, 70.f, -80.f), FVector(120.f, -70.f, -80.f), FVector(-160.f, 70.f, -80.f), FVector(-160.f, -70.f, -80.f) };
 			A.RestLength = 110.f;
 			A.RestCompression = 0.25f;
 			A.WheelRadius = 0.f;
-			A.Muzzles[0] = { FVector(250.f, 22.f, -100.f), FVector(250.f, -22.f, -100.f) };
-			A.Muzzles[1] = { FVector(120.f, 150.f, -55.f), FVector(120.f, -150.f, -55.f) };
 		}
 
 		// ---- Caravan: transport with a rear gunner ----
 		{
 			FVehicleArt& A = T[int32(EArenaONS_VehicleType::Caravan)];
 			A.UE2Class = TEXT("Onslaught.ONSPRV");
-			A.SeatClass = TEXT("Onslaught.ONSPRVRearGunPawn");
 			A.BuildEffect = TEXT("Onslaught.ONSPRVBuildEffect");
 			A.Mesh = TEXT("SkeletalMeshes/ONSVehicles-A/PRVchassis");
 			A.MeshOffset = FVector(40.f, 0.f, -32.f);
@@ -228,47 +148,109 @@ namespace ArenaArtVehiclesPrivate
 			A.Skins = { { TEXT("Materials/VMVehicles-TX/NEWprvGroup_newPRVredSHAD"), TEXT("Materials/VMVehicles-TX/NEWprvGroup_newPRVshad") } };
 			// Licence tag panel: no material on the mesh (the source game fills it in from script).
 			A.SlotMaterials = { { 3, TEXT("Materials/VMVehicles-TX/NEWprvGroup_PRVtag") } };
-			A.Wheels = { { TEXT("RightFrontTIRE"), 0, true }, { TEXT("LeftFrontTIRE"), 1, true }, { TEXT("RightRearTIRe"), 2, false }, { TEXT("LeftRearTIRE"), 3, false } };
-			{
-				FGun G;
-				G.Mesh = TEXT("SkeletalMeshes/ONSWeapons-A/PRVrearGUN");
-				G.AttachBone = TEXT("Dummy02");
-				G.Aim = EAim::Rear;
-				G.YawBone = TEXT("REARgunBASE");
-				G.PitchBone = TEXT("REARgunTURRET");
-				G.MuzzleBone = TEXT("Dummy02");
-				G.MuzzleSpread = 24.f;
-				G.ServesGuns = { 0, 1 };
-				A.Guns.Add(G);
-			}
-			{
-				// Roof gun pod: decoration (the Caravan has one gunner seat).
-				FGun G;
-				G.Mesh = TEXT("SkeletalMeshes/ONSWeapons-A/PRVsideGun");
-				G.AttachBone = TEXT("Dummy01");
-				A.Guns.Add(G);
-			}
+			A.Wheels = { { TEXT("RightFrontTIRE"), 0, 1 }, { TEXT("LeftFrontTIRE"), 1, 1 }, { TEXT("RightRearTIRe"), 2, 0 }, { TEXT("LeftRearTIRE"), 3, 0 } };
 			A.Wreck = TEXT("StaticMeshes/ONSDeadVehicles-SM/newPRVdead");
 			A.StartSound = TEXT("Sounds/ONSVehicleSounds-S/PRV_PRVStart01");
 			A.StopSound = TEXT("Sounds/ONSVehicleSounds-S/PRV_PRVStop01");
 			A.ExplodeSound = TEXT("Sounds/ONSVehicleSounds-S/Explosions_VehicleExplosion04");
-			A.GunSound[0] = TEXT("Sounds/ONSVehicleSounds-S/PRV_PRVFire02");
-			A.GunSound[1] = TEXT("Sounds/ONSVehicleSounds-S/PRV_PRVFire04");
-			A.GunSoundInterval[0] = 0.25f;
 			A.HalfExtent = FVector(328.f, 184.f, 88.f);
 			A.SuspensionPoints = { FVector(229.1f, 164.3f, -62.8f), FVector(229.1f, -164.3f, -62.8f), FVector(-194.9f, 164.3f, -62.8f), FVector(-194.9f, -164.3f, -62.8f) };
 			A.RestLength = 36.f;
 			A.RestCompression = 0.45f;
 			A.WheelRadius = 71.f;
-			A.RearTurretPivot = FVector(-213.9f, -6.6f, -16.7f);
-			A.RearBarrelPivot = FVector(22.1f, -1.8f, 142.8f);
-			A.RearSeatOffset = FVector(0.f, 0.f, 160.f);
-			A.Muzzles[0] = { FVector(141.f, 9.6f, 41.6f), FVector(141.f, -9.6f, 41.6f) };
-			A.Muzzles[1] = { FVector(141.f, 0.f, 48.f) };
 		}
 		return T;
 	}
 
+	struct FEntry
+	{
+		FVehicleArt Art;
+		bool bFitted = false;
+	};
+
+	/** Those of the table, then what FindType has read (each stays where it is). */
+	TArray<TUniquePtr<FEntry>>& GetEntries()
+	{
+		static TArray<TUniquePtr<FEntry>> Entries = []
+		{
+			TArray<TUniquePtr<FEntry>> Out;
+			for (FVehicleArt& Art : BuildTable())
+			{
+				Out.Add_GetRef(MakeUnique<FEntry>())->Art = MoveTemp(Art);
+			}
+			return Out;
+		}();
+		return Entries;
+	}
+
+	const TCHAR* Keep(const FString& Text)
+	{
+		static TArray<TUniquePtr<FString>> Kept;
+		return Text.IsEmpty() ? nullptr : **Kept.Add_GetRef(MakeUnique<FString>(Text));
+	}
+
+	/** "ONSBPAnimations.ArtilleryMesh" as a path of ArenaArt; empty for None. */
+	FString ContentPath(const TCHAR* Folder, const FString& Object)
+	{
+		FString Package, Name;
+		return Object.Split(TEXT("."), &Package, &Name) ? FString::Printf(TEXT("%s/%s/%s"), Folder, *Package, *Name.Replace(TEXT("."), TEXT("_"))) : FString();
+	}
+
+	bool ReadClass(const FString& Class, FVehicleArt& Out)
+	{
+		const auto Value = [&Class](const TCHAR* Name) { const FString Text = ArenaSP::GetStockValue(Class, Name); return Text == TEXT("None") ? FString() : Text; };
+		const FString Mesh = Value(TEXT("Mesh"));
+		if (Mesh.IsEmpty() || Value(TEXT("HealthMax")).IsEmpty())
+		{
+			return false;
+		}
+		UE2NetModContent::EnsureConverted(Mesh, TEXT("SkeletalMesh"));
+		Out.Mesh = Keep(ContentPath(TEXT("SkeletalMeshes"), Mesh));
+		if (!Out.Mesh || !ArenaArt::Load<USkeletalMesh>(Out.Mesh))
+		{
+			return false;
+		}
+		FUSClass* const Its = ArenaUScript::EnsureRuntime() ? FUSRuntime::Get().FindClass(Class) : nullptr;
+		FArenaVehicleRules Rules;
+		const bool bStands = ArenaSP::IsKindOf(Class, TEXT("Onslaught.ONSStationaryWeaponPawn"));
+		if (!Its || !Its->GetDefaultObject() || !(bStands || ArenaVehicleDrive::ReadRules(*Its->GetDefaultObject(), Rules)))
+		{
+			return false;
+		}
+		if (bStands)
+		{
+			Rules = FArenaVehicleRules();
+		}
+		using ArenaKarma::EKind;
+		Out.Mode = bStands ? EArenaONS_DriveMode::Stands : Rules.Karma.Kind == EKind::Wheels ? EArenaONS_DriveMode::Wheeled : Rules.Karma.Kind == EKind::Hover ? EArenaONS_DriveMode::Hover
+			: Rules.Karma.Kind == EKind::Treads ? EArenaONS_DriveMode::Tracked : EArenaONS_DriveMode::Flyer;
+		for (int32 i = 0; i < Rules.WheelBones.Num(); ++i)
+		{
+			Out.Wheels.Add({ Keep(Rules.WheelBones[i].ToString()), i, Rules.Karma.Wheels[i].Steers });
+		}
+		Out.UE2Class = Keep(Class);
+		Out.Name = Value(TEXT("VehicleNameString"));
+		const FString Scale = Value(TEXT("DrawScale"));
+		Out.Scale = Scale.IsEmpty() ? 1.f : FMath::Max(FCString::Atof(*Scale), 0.01f);
+		const UE2NetModWeapons::FLook& Look = UE2NetModWeapons::FindLook(Class);
+		Out.OwnSkins = Look.Skins;
+		Out.TeamSkins[0] = Look.RedSkin;
+		Out.TeamSkins[1] = Look.BlueSkin;
+		if (const FString Wreck = Value(bStands ? TEXT("StaticMesh") : TEXT("DestroyedVehicleMesh")); !Wreck.IsEmpty())
+		{
+			UE2NetModContent::EnsureConverted(Wreck, TEXT("StaticMesh"));
+			Out.Wreck = Keep(ContentPath(TEXT("StaticMeshes"), Wreck));
+		}
+		Out.StartSound = Keep(ContentPath(TEXT("Sounds"), Value(TEXT("StartUpSound"))));
+		Out.StopSound = Keep(ContentPath(TEXT("Sounds"), Value(TEXT("ShutDownSound"))));
+		const TArray<FString> Bangs = ArenaSP::GetStockArray(Class, TEXT("ExplosionSounds"));
+		Out.ExplodeSound = Bangs.Num() ? Keep(ContentPath(TEXT("Sounds"), Bangs[0])) : nullptr;
+		if (ArenaSP::IsKindOf(Class, TEXT("Onslaught.ONSHoverTank")))
+		{
+			Out.Spinners = BuildTable()[int32(EArenaONS_VehicleType::Bulwark)].Spinners;
+		}
+		return true;
+	}
 }
 
 uint8 ArenaArtVehicles::GetEnginePitch(const FString& UE2Class, double Speed)
@@ -300,10 +282,114 @@ uint8 ArenaArtVehicles::GetEnginePitch(const FString& UE2Class, double Speed)
 	return uint8(Rule->MaxSpeed > 0.0 ? FMath::Lerp(Rule->From, Rule->To, FMath::Min(Speed / Rule->MaxSpeed, 1.0)) : Rule->From);
 }
 
+namespace ArenaArtVehiclesPrivate
+{
+	FTransform GetStoredPlace(const USkinnedAsset& Mesh, int32 Bone)
+	{
+		const FReferenceSkeleton& Ref = Mesh.GetRefSkeleton();
+		FTransform T = Ref.GetRefBonePose()[Bone];
+		for (int32 P = Ref.GetParentIndex(Bone); P != INDEX_NONE; P = Ref.GetParentIndex(P))
+		{
+			T = T * Ref.GetRefBonePose()[P];
+		}
+		return T;
+	}
+
+	/** The guns that its class puts on it. False: there is no such class yet. */
+	bool FitGuns(FVehicleArt& A)
+	{
+		const FArenaVehicleArms& Arms = ArenaVehicleGuns::Get(A.UE2Class);
+		A.Guns.Reset();
+		for (const FArenaVehicleGun& Gun : Arms.Guns)
+		{
+			FGun& Its = A.Guns.Add_GetRef({ Gun.Mesh, Gun.At, Gun.Scale, Gun.YawBone, Gun.PitchBone });
+			if (!A.Name.IsEmpty())
+			{
+				const UE2NetModWeapons::FLook& Look = UE2NetModWeapons::FindLook(Gun.Class);
+				Its.TeamSkins[0] = Look.RedSkin;
+				Its.TeamSkins[1] = Look.BlueSkin;
+			}
+		}
+		return Arms.Seats.Num() > 0;
+	}
+
+	/** UT2004 moves a vehicle as the boxes that its mesh has for Karma. False: its mesh isn't there. */
+	bool FitHull(FVehicleArt& A)
+	{
+		const USkeletalMesh* const Mesh = ArenaArt::IsEnabled() && A.Mesh ? ArenaArt::Load<USkeletalMesh>(A.Mesh) : nullptr;
+		if (!Mesh)
+		{
+			return false;
+		}
+		TArray<FBox> Boxes;
+		for (const ArenaRuntimeSkeletal::FHitBox& It : ArenaRuntimeSkeletal::GetHitBoxes(Mesh))
+		{
+			const int32 Bone = It.bKarma ? Mesh->GetRefSkeleton().FindBoneIndex(It.Bone) : INDEX_NONE;
+			if (Bone != INDEX_NONE)
+			{
+				const FBox Box = FBox(It.Center - It.Half, It.Center + It.Half).TransformBy(GetStoredPlace(*Mesh, Bone));
+				Boxes.Add(FBox(Box.Min * A.Scale, Box.Max * A.Scale));
+			}
+		}
+		if (Boxes.IsEmpty())
+		{
+			return true;
+		}
+		Boxes.StableSort([](const FBox& X, const FBox& Y) { return X.GetVolume() > Y.GetVolume(); });
+		const FVector Middle = Boxes[0].GetCenter();
+		A.MeshOffset = -Middle;
+		A.HalfExtent = FVector::ZeroVector;
+		for (FBox& Box : Boxes)
+		{
+			Box = Box.ShiftBy(-Middle);
+			A.HalfExtent = A.HalfExtent.ComponentMax(Box.Min.GetAbs()).ComponentMax(Box.Max.GetAbs());
+			UE_LOG(LogOpenUT2k4, Verbose, TEXT("Vehicle art: hull of %s: %s .. %s, its origin at %s"), A.UE2Class, *Box.Min.ToCompactString(), *Box.Max.ToCompactString(), *A.MeshOffset.ToCompactString());
+		}
+		A.Hull = MoveTemp(Boxes);
+		return true;
+	}
+}
+
 const ArenaArtVehicles::FVehicleArt* ArenaArtVehicles::Find(EArenaONS_VehicleType Type)
 {
-	static const TArray<FVehicleArt> Table = ArenaArtVehiclesPrivate::BuildTable();
-	return Table.IsValidIndex(int32(Type)) ? &Table[int32(Type)] : nullptr;
+	TArray<TUniquePtr<ArenaArtVehiclesPrivate::FEntry>>& Entries = ArenaArtVehiclesPrivate::GetEntries();
+	if (!Entries.IsValidIndex(int32(Type)))
+	{
+		return nullptr;
+	}
+	ArenaArtVehiclesPrivate::FEntry& Its = *Entries[int32(Type)];
+	if (!Its.bFitted)
+	{
+		const bool bHull = ArenaArtVehiclesPrivate::FitHull(Its.Art), bGuns = ArenaArtVehiclesPrivate::FitGuns(Its.Art);
+		Its.bFitted = bHull && bGuns;
+	}
+	return &Its.Art;
+}
+
+TOptional<EArenaONS_VehicleType> ArenaArtVehicles::FindType(const FString& UE2Class)
+{
+	TArray<TUniquePtr<ArenaArtVehiclesPrivate::FEntry>>& Entries = ArenaArtVehiclesPrivate::GetEntries();
+	for (int32 i = 0; i < Entries.Num(); ++i)
+	{
+		if (UE2Class.Equals(Entries[i]->Art.UE2Class, ESearchCase::IgnoreCase))
+		{
+			return EArenaONS_VehicleType(i);
+		}
+	}
+	bool bMoves = false;
+	for (const TCHAR* const Kind : { TEXT("Onslaught.ONSWheeledCraft"), TEXT("Onslaught.ONSHoverCraft"), TEXT("Onslaught.ONSTreadCraft"), TEXT("Onslaught.ONSChopperCraft"), TEXT("Onslaught.ONSStationaryWeaponPawn") })
+	{
+		bMoves |= !UE2Class.IsEmpty() && ArenaSP::IsKindOf(UE2Class, Kind);
+	}
+	FVehicleArt Art;
+	if (!bMoves || !ArenaArt::IsEnabled() || Entries.Num() > MAX_uint8 || !ArenaArtVehiclesPrivate::ReadClass(UE2Class, Art))
+	{
+		return TOptional<EArenaONS_VehicleType>();
+	}
+	Art.Name = Art.Name.IsEmpty() ? UE2Class.RightChop(UE2Class.Find(TEXT(".")) + 1) : Art.Name;
+	UE_LOG(LogOpenUT2k4, Log, TEXT("Vehicle art: %s (%s) is type %d: %s"), *UE2Class, *Art.Name, Entries.Num(), Art.Mesh);
+	Entries.Add_GetRef(MakeUnique<ArenaArtVehiclesPrivate::FEntry>())->Art = MoveTemp(Art);
+	return EArenaONS_VehicleType(Entries.Num() - 1);
 }
 
 USkeletalMesh* ArenaArtVehicles::LoadChassis(EArenaONS_VehicleType Type)
@@ -339,20 +425,6 @@ void ArenaArtVehicles::ApplyToSpec(const FVehicleArt& Art, FArenaONS_VehicleSpec
 	S.CameraDistance = Value(Art.UE2Class, TEXT("TPCamDistance"), S.CameraDistance / ArenaUE2World::Scale) * ArenaUE2World::Scale;
 	S.CameraHeight = Place(TEXT("TPCamWorldOffset"), FVector(0.0, 0.0, S.CameraHeight)).Z;
 	S.CameraLookAt = Art.MeshOffset + Place(TEXT("TPCamLookat"), FVector::ZeroVector);
-	if (const FArenaONS_GunSpec* const Turret = S.Guns.FindByPredicate([](const FArenaONS_GunSpec& Gun) { return Gun.bTurret && !Gun.UE2Class.IsEmpty(); }))
-	{
-		constexpr float Degrees = 360.f / 65536.f;
-		S.TurretMaxPitch = Value(Turret->UE2Class, TEXT("PitchUpLimit"), S.TurretMaxPitch / Degrees) * Degrees;
-		S.TurretMinPitch = (Value(Turret->UE2Class, TEXT("PitchDownLimit"), S.TurretMinPitch / Degrees + 65536.f) - 65536.f) * Degrees;
-		S.TurretRate = Value(Turret->UE2Class, TEXT("RotationsPerSecond"), S.TurretRate / 360.f) * 360.f;
-	}
-	for (int32 i = 0; i < S.Guns.Num() && i < 4; ++i)
-	{
-		if (Art.Muzzles[i].Num() > 0)
-		{
-			S.Guns[i].Muzzles = Art.Muzzles[i];
-		}
-	}
 }
 
 UMaterialInterface* ArenaArtVehicles::LoadSkin(const FSkin& Skin, int32 Team)
@@ -402,9 +474,9 @@ namespace
 		return C;
 	}
 
-	int32 BoneIndexOf(const UPoseableMeshComponent* C, const TCHAR* Bone)
+	int32 BoneIndexOf(const UPoseableMeshComponent* C, FName Bone)
 	{
-		return (C && Bone) ? C->GetBoneIndex(FName(Bone)) : INDEX_NONE;
+		return C && !Bone.IsNone() ? C->GetBoneIndex(Bone) : INDEX_NONE;
 	}
 }
 
@@ -420,6 +492,7 @@ bool FArenaVehicleArtRig::Build(AActor* Owner, USceneComponent* Parent, EArenaON
 	Art = A;
 	Chassis = MakePoseable(Owner, Parent, Mesh, NAME_None, A->MeshOffset);
 	Chassis->SetRelativeScale3D(FVector(A->Scale));
+	Chassis->SetVisibility(A->Mode != EArenaONS_DriveMode::Stands); // (the pawn behind the gun is hidden)
 	for (const TPair<int32, const TCHAR*>& SM : A->SlotMaterials)
 	{
 		if (UMaterialInterface* M = ArenaArt::Load<UMaterialInterface>(SM.Value))
@@ -427,16 +500,51 @@ bool FArenaVehicleArtRig::Build(AActor* Owner, USceneComponent* Parent, EArenaON
 			Chassis->SetMaterial(SM.Key, M);
 		}
 	}
+	for (int32 i = 0; i < A->OwnSkins.Num(); ++i)
+	{
+		if (UMaterialInterface* M = A->OwnSkins[i].IsEmpty() ? nullptr : ArenaRuntimeContent::LoadMaterialByObjectPath(A->OwnSkins[i]))
+		{
+			Chassis->SetMaterial(i, M);
+		}
+	}
 
 	WheelBones.Reset();
 	for (const FWheel& W : A->Wheels)
 	{
-		WheelBones.Add(BoneIndexOf(Chassis, W.Bone));
+		WheelBones.Add(BoneIndexOf(Chassis, FName(W.Bone)));
+	}
+	Struts.Reset();
+	Moving = FMoving();
+	FUSClass* const Its = A->UE2Class && ArenaUScript::EnsureRuntime() ? FUSRuntime::Get().FindClass(A->UE2Class) : nullptr;
+	FArenaVehicleRules Rules;
+	if (Its && Its->GetDefaultObject() && ArenaVehicleDrive::ReadRules(*Its->GetDefaultObject(), Rules))
+	{
+		for (int32 i = 0; i < A->Wheels.Num(); ++i)
+		{
+			FStrut& Strut = Struts.AddDefaulted_GetRef();
+			const int32 Wheel = Rules.WheelBones.IndexOfByKey(FName(A->Wheels[i].Bone));
+			Strut.Bone = Wheel != INDEX_NONE && !Rules.Struts[Wheel].Key.IsNone() ? BoneIndexOf(Chassis, Rules.Struts[Wheel].Key) : INDEX_NONE;
+			if (Strut.Bone != INDEX_NONE && WheelBones[i] != INDEX_NONE)
+			{
+				// SupportPivotDistance, as measured: from its middle to the wheel's (WheelPosition), sideways
+				const FTransform Rest = GetRefComponentSpace(Chassis, Strut.Bone);
+				Strut.Axis = Rest.GetRotation().RotateVector(Rules.Struts[Wheel].Value);
+				Strut.Arm = GetWheelPlace(Rules.WheelBones[Wheel], Rules.WheelOffsets[Wheel]).Y * ArenaUE2World::Scale - Rest.GetLocation().Y;
+			}
+		}
+	}
+	if (ArenaSP::IsKindOf(A->UE2Class, TEXT("OnslaughtBP.ONSDualAttackCraft")))
+	{
+		Moving.Engines = BoneIndexOf(Chassis, TEXT("Engines"));
+		Moving.Fans[0] = BoneIndexOf(Chassis, TEXT("Fans_Left"));
+		Moving.Fans[1] = BoneIndexOf(Chassis, TEXT("Fans_Right"));
+		Moving.Rudder = BoneIndexOf(Chassis, TEXT("Rudder"));
+		Moving.FanRate = FCString::Atod(*ArenaSP::GetStockValue(A->UE2Class, TEXT("FanYawRate"))) * 360.0 / 65536.0;
 	}
 	SpinnerBones.Reset();
 	for (const FSpinner& S : A->Spinners)
 	{
-		SpinnerBones.Add(BoneIndexOf(Chassis, S.Bone));
+		SpinnerBones.Add(BoneIndexOf(Chassis, FName(S.Bone)));
 	}
 
 	Guns.Reset();
@@ -444,18 +552,19 @@ bool FArenaVehicleArtRig::Build(AActor* Owner, USceneComponent* Parent, EArenaON
 	GunPitchBones.Reset();
 	for (const FGun& G : A->Guns)
 	{
-		USkeletalMesh* GunMesh = ArenaArt::Load<USkeletalMesh>(G.Mesh);
-		USceneComponent* GunParent = Chassis;
-		if (G.ParentGun >= 0)
+		USkeletalMesh* GunMesh = G.Mesh.IsEmpty() ? nullptr : ArenaArt::Load<USkeletalMesh>(*G.Mesh);
+		UPoseableMeshComponent* GC = GunMesh ? MakePoseable(Owner, Chassis, GunMesh, G.AttachBone, FVector::ZeroVector) : nullptr;
+		if (GC)
 		{
-			GunParent = Guns.IsValidIndex(G.ParentGun) ? Guns[G.ParentGun].Get() : nullptr;
+			GC->SetRelativeScale3D(FVector(G.Scale / A->Scale)); // (the chassis's scale moves the bone, not the gun's size)
 		}
-		UPoseableMeshComponent* GC = (GunMesh && GunParent) ? MakePoseable(Owner, GunParent, GunMesh, G.AttachBone ? FName(G.AttachBone) : NAME_None, G.AttachOffset) : nullptr;
 		Guns.Add(GC);
 		GunYawBones.Add(BoneIndexOf(GC, G.YawBone));
 		GunPitchBones.Add(BoneIndexOf(GC, G.PitchBone));
 	}
 
+	Riders.SetNum(FMath::Max(ArenaVehicleGuns::Get(A->UE2Class).Seats.Num(), 1));
+	Places.SetNum(Riders.Num());
 	SkinTeam = -2;
 	SetTeam(Team);
 	UpdatePose(FArenaVehicleArtPose());
@@ -488,12 +597,22 @@ void FArenaVehicleArtRig::SetTeam(int32 Team)
 			}
 		}
 	};
-	Apply(Chassis);
-	for (int32 g = 0; g < Guns.Num(); ++g)
+	const auto Dress = [Team](UPoseableMeshComponent* C, const FString (&Skins)[2])
 	{
-		if (Art->Guns.IsValidIndex(g) && Art->Guns[g].bTeamSkin)
+		const FString& Skin = Skins[Team == 1 ? 1 : 0];
+		if (UMaterialInterface* M = C && !Skin.IsEmpty() ? ArenaRuntimeContent::LoadMaterialByObjectPath(Skin) : nullptr)
 		{
-			Apply(Guns[g]);
+			C->SetMaterial(0, M);
+		}
+	};
+	Apply(Chassis);
+	Dress(Chassis, Art->TeamSkins);
+	for (int32 i = 0; i < Guns.Num(); ++i)
+	{
+		Apply(Guns[i]);
+		if (Art->Guns.IsValidIndex(i))
+		{
+			Dress(Guns[i], Art->Guns[i].TeamSkins);
 		}
 	}
 }
@@ -514,7 +633,7 @@ FTransform FArenaVehicleArtRig::GetRefComponentSpace(const UPoseableMeshComponen
 	return T;
 }
 
-void FArenaVehicleArtRig::PoseBone(UPoseableMeshComponent* Mesh, int32 BoneIndex, const FTransform& ComponentSpace, TMap<int32, FTransform>& Posed) const
+void FArenaVehicleArtRig::PoseBone(UPoseableMeshComponent* Mesh, int32 BoneIndex, const FTransform& ComponentSpace, TMap<int32, FTransform>& Posed, const TArray<FTransform>* Base) const
 {
 	const USkinnedAsset* Asset = Mesh ? Mesh->GetSkinnedAsset() : nullptr;
 	if (!Asset || BoneIndex == INDEX_NONE || !Mesh->BoneSpaceTransforms.IsValidIndex(BoneIndex))
@@ -536,10 +655,71 @@ void FArenaVehicleArtRig::PoseBone(UPoseableMeshComponent* Mesh, int32 BoneIndex
 	}
 	for (int32 i = Chain.Num() - 1; i >= 0; --i)
 	{
-		ParentCS = Ref.GetRefBonePose()[Chain[i]] * ParentCS;
+		ParentCS = (Base ? (*Base)[Chain[i]] : Ref.GetRefBonePose()[Chain[i]]) * ParentCS;
 	}
 	Mesh->BoneSpaceTransforms[BoneIndex] = ComponentSpace.GetRelativeTransform(ParentCS);
 	Posed.Add(BoneIndex, ComponentSpace);
+}
+
+void FArenaVehicleArtRig::PoseMoving(const FArenaVehicleArtPose& Pose, TMap<int32, FTransform>& Posed)
+{
+	// ONSDualAttackCraft.Tick
+	FMoving& M = Moving;
+	constexpr double Unit = 360.0 / 65536.0;
+	const double Step = Pose.DeltaSeconds;
+	const auto Follow = [Step](double& Now, double& Want, double& Left)
+	{
+		if (Now != Want && Left > 0.0)
+		{
+			Now += (Want - Now) * (Step / Left);
+			Left -= Step;
+			if (Left <= 0.0)
+			{
+				Left = 0.0;
+				Want = Now;
+			}
+		}
+	};
+	if (M.Thrust != Pose.Thrust)
+	{
+		M.Thrust = Pose.Thrust;
+		M.WantPitch = 10240.0 * Unit * Pose.Thrust;
+		M.PitchTime = 1.0;
+	}
+	Follow(M.Pitch, M.WantPitch, M.PitchTime);
+	M.Fan = FMath::Fmod(M.Fan + M.FanRate * Step, 360.0);
+	const int32 Yaw = FMath::RoundToInt32(Chassis->GetComponentRotation().Yaw / Unit) & 65535;
+	if (Yaw != M.LastYaw)
+	{
+		if (Yaw > 0 && M.LastYaw > 0)
+		{
+			M.WantTail = (M.LastYaw > Yaw ? -6144.0 : 6144.0) * Unit;
+			M.TailTime = 1.0;
+		}
+	}
+	else
+	{
+		M.WantTail = 0.0;
+		M.TailTime = 1.0;
+	}
+	M.LastYaw = Yaw;
+	Follow(M.Tail, M.WantTail, M.TailTime);
+	const double Dead = 2048.0 * Unit;
+	const double Tail = FMath::Abs(M.Tail) > Dead ? M.Tail - FMath::Sign(M.Tail) * Dead : 0.0;
+	// (SetBoneRotation turns the other way round, as measured: with 8192 of pitch a bone's X axis points down, with 8192 of yaw to the left)
+	const auto Turn = [&](int32 Bone, const FRotator& By)
+	{
+		if (Bone != INDEX_NONE)
+		{
+			FTransform CS = GetRefComponentSpace(Chassis, Bone);
+			CS.SetRotation(CS.GetRotation() * By.Quaternion());
+			PoseBone(Chassis, Bone, CS, Posed);
+		}
+	};
+	Turn(M.Engines, FRotator(-M.Pitch, 0.0, 0.0));
+	Turn(M.Fans[0], FRotator(0.0, -M.Fan, 0.0));
+	Turn(M.Fans[1], FRotator(0.0, -M.Fan, 0.0));
+	Turn(M.Rudder, FRotator(0.0, -Tail, 0.0));
 }
 
 void FArenaVehicleArtRig::UpdatePose(const FArenaVehicleArtPose& Pose)
@@ -553,6 +733,28 @@ void FArenaVehicleArtRig::UpdatePose(const FArenaVehicleArtPose& Pose)
 	// ---- chassis: wheels and rollers ----
 	{
 		TMap<int32, FTransform> Posed;
+		if (Pose.Anim)
+		{
+			const FString Set = ArenaSP::GetStockValue(Art->UE2Class, TEXT("Mesh"));
+			const UArenaRuntimeAnimSequence* const Sequence = Cast<UArenaRuntimeAnimSequence>(ArenaRuntimeSkeletal::LoadAnimationByObjectPath(Set, Pose.Anim));
+			const FReferenceSkeleton& Ref = Chassis->GetSkinnedAsset()->GetRefSkeleton();
+			for (int32 Bone = 1; Sequence && Bone < Ref.GetNum() && Bone < Chassis->BoneSpaceTransforms.Num(); ++Bone)
+			{
+				FTransform Place = Ref.GetRefBonePose()[Bone];
+				if (WheelBones.Contains(Bone) || !Sequence->GetBoneAt(Ref.GetBoneName(Bone), Pose.AnimTime, Place))
+				{
+					continue;
+				}
+				if (Pose.Lost.Contains(Ref.GetBoneName(Bone)))
+				{
+					Place.SetScale3D(FVector(UE_KINDA_SMALL_NUMBER)); // (SetBoneScale 0)
+				}
+				Chassis->BoneSpaceTransforms[Bone] = Place;
+				Posed.Add(Bone, FTransform::Identity);
+			}
+			Posed.Reset();
+			Chassis->MarkRefreshTransformDirty();
+		}
 		for (int32 i = 0; i < Art->Wheels.Num() && i < WheelBones.Num(); ++i)
 		{
 			const int32 Bone = WheelBones[i];
@@ -563,10 +765,29 @@ void FArenaVehicleArtRig::UpdatePose(const FArenaVehicleArtPose& Pose)
 			const FWheel& W = Art->Wheels[i];
 			FTransform CS = GetRefComponentSpace(Chassis, Bone);
 			const float Offset = Pose.WheelOffsets.IsValidIndex(W.SuspensionIndex) ? Pose.WheelOffsets[W.SuspensionIndex] : 0.f;
-			const FQuat Delta = FRotator(0.f, W.bSteer ? Pose.SteerDegrees : 0.f, 0.f).Quaternion() * FRotator(-Pose.WheelSpin, 0.f, 0.f).Quaternion();
+			if (const FStrut Strut = Struts.IsValidIndex(i) ? Struts[i] : FStrut(); Strut.Bone != INDEX_NONE && FMath::Abs(Strut.Arm) > 1.0)
+			{
+				// (measured with all four that have them: up by the arc tangent, and the wheels that hang on it go with it)
+				const FTransform Rest = GetRefComponentSpace(Chassis, Strut.Bone);
+				const double Up = (Strut.Axis ^ FVector(0.0, Strut.Arm, 0.0)).Z >= 0.0 ? 1.0 : -1.0;
+				FTransform Turned = Rest;
+				Turned.SetRotation(FQuat(Strut.Axis, Up * FMath::Atan2(double(Offset), FMath::Abs(Strut.Arm))) * Rest.GetRotation());
+				PoseBone(Chassis, Strut.Bone, Turned, Posed);
+				const FReferenceSkeleton& Ref = Chassis->GetSkinnedAsset()->GetRefSkeleton();
+				if (Ref.BoneIsChildOf(Bone, Strut.Bone))
+				{
+					CS = CS.GetRelativeTransform(Rest) * Turned;
+				}
+			}
+			const float Rolled = Pose.WheelSpins.IsValidIndex(W.SuspensionIndex) ? Pose.WheelSpins[W.SuspensionIndex] : Pose.WheelSpin;
+			const FQuat Delta = FRotator(0.f, W.Steers * Pose.SteerDegrees, 0.f).Quaternion() * FRotator(-Rolled, 0.f, 0.f).Quaternion();
 			CS.SetRotation(Delta * CS.GetRotation());
 			CS.AddToTranslation(FVector(0.f, 0.f, Offset / Art->Scale));
 			PoseBone(Chassis, Bone, CS, Posed);
+		}
+		if (Moving.Engines != INDEX_NONE || Moving.Rudder != INDEX_NONE)
+		{
+			PoseMoving(Pose, Posed);
 		}
 		if (Art->Spinners.Num() > 0)
 		{
@@ -603,32 +824,60 @@ void FArenaVehicleArtRig::UpdatePose(const FArenaVehicleArtPose& Pose)
 	for (int32 g = 0; g < Guns.Num() && g < Art->Guns.Num(); ++g)
 	{
 		UPoseableMeshComponent* GC = Guns[g];
-		const FGun& G = Art->Guns[g];
-		if (!GC || G.Aim == EAim::None)
+		if (!GC || !Pose.Aims.IsValidIndex(g))
 		{
 			continue;
 		}
-		const float Yaw = G.Aim == EAim::Rear ? Pose.RearTurretYaw : Pose.TurretYaw;
-		const float Pitch = G.Aim == EAim::Rear ? Pose.RearTurretPitch : Pose.TurretPitch;
+		const float Yaw = float(Pose.Aims[g].X), Pitch = float(Pose.Aims[g].Y);
 		TMap<int32, FTransform> Posed;
+		// (what turns does so from where its animation has it)
+		TArray<FTransform> Base = GC->GetSkinnedAsset()->GetRefSkeleton().GetRefBonePose();
+		if (const FReferenceSkeleton& Ref = GC->GetSkinnedAsset()->GetRefSkeleton(); Pose.GunAnims.IsValidIndex(g) && Pose.GunAnims[g].Key)
+		{
+			// ("SkeletalMeshes/ONSBPAnimations/ArtilleryCannonMesh")
+			FString Set = Art->Guns[g].Mesh;
+			Set.RemoveFromStart(TEXT("SkeletalMeshes/"));
+			Set.ReplaceCharInline(TEXT('/'), TEXT('.'));
+			if (const UArenaRuntimeAnimSequence* const Sequence = Cast<UArenaRuntimeAnimSequence>(ArenaRuntimeSkeletal::LoadAnimationByObjectPath(Set, Pose.GunAnims[g].Key)))
+			{
+				for (int32 Bone = 0; Bone < Base.Num() && Bone < GC->BoneSpaceTransforms.Num(); ++Bone)
+				{
+					if (Sequence->GetBoneAt(Ref.GetBoneName(Bone), Pose.GunAnims[g].Value, Base[Bone]))
+					{
+						GC->BoneSpaceTransforms[Bone] = Base[Bone];
+					}
+				}
+			}
+		}
+		const auto GetBase = [&Base, GC](int32 Bone)
+		{
+			const FReferenceSkeleton& Ref = GC->GetSkinnedAsset()->GetRefSkeleton();
+			FTransform T = Base[Bone];
+			for (int32 P = Ref.GetParentIndex(Bone); P != INDEX_NONE; P = Ref.GetParentIndex(P))
+			{
+				T = T * Base[P];
+			}
+			return T;
+		};
 		const int32 YawBone = GunYawBones[g];
 		const int32 PitchBone = GunPitchBones[g];
 		const FQuat YawQ = FRotator(0.f, YawBone != INDEX_NONE ? Yaw : 0.f, 0.f).Quaternion();
 		FVector YawPivot = FVector::ZeroVector;
 		if (YawBone != INDEX_NONE)
 		{
-			FTransform CS = GetRefComponentSpace(GC, YawBone);
+			FTransform CS = GetBase(YawBone);
 			YawPivot = CS.GetLocation();
-			CS.SetRotation(YawQ * CS.GetRotation());
-			PoseBone(GC, YawBone, CS, Posed);
+			// (one bone for both: the barrel of a Manta)
+			CS.SetRotation((PitchBone == YawBone ? FRotator(Pitch, Yaw, 0.f).Quaternion() : YawQ) * CS.GetRotation());
+			PoseBone(GC, YawBone, CS, Posed, &Base);
 		}
-		if (PitchBone != INDEX_NONE)
+		if (PitchBone != INDEX_NONE && PitchBone != YawBone)
 		{
-			FTransform CS = GetRefComponentSpace(GC, PitchBone);
+			FTransform CS = GetBase(PitchBone);
 			const FQuat Full = FRotator(Pitch, YawBone != INDEX_NONE ? Yaw : 0.f, 0.f).Quaternion();
 			CS.SetRotation(Full * CS.GetRotation());
 			CS.SetLocation(YawPivot + YawQ.RotateVector(CS.GetLocation() - YawPivot));
-			PoseBone(GC, PitchBone, CS, Posed);
+			PoseBone(GC, PitchBone, CS, Posed, &Base);
 		}
 		if (Posed.Num() > 0)
 		{
@@ -706,77 +955,75 @@ TOptional<FVector> FArenaRider::GetSeat() const
 	return Body && Sits.IsValid() ? TOptional<FVector>(Body->GetComponentLocation() - FVector(0.0, 0.0, AArenaCharacter::GetBodyOffset(ArenaTuning::CapsuleHalfHeight))) : TOptional<FVector>();
 }
 
+TOptional<FVector> FArenaRider::GetHead() const
+{
+	const FName Bone = Body && Sits.IsValid() ? ArenaRuntimeSkeletal::FindBone(*Body, FName(TEXT("Bip01 Head"))) : NAME_None;
+	if (Bone.IsNone())
+	{
+		return TOptional<FVector>();
+	}
+	const FTransform Head = Body->GetSocketTransform(Bone);
+	return Head.GetLocation() + Head.GetUnitAxis(EAxis::X) * 6.0 * ArenaUE2World::Scale;
+}
+
+void FArenaRider::HideFromHimself(bool bNow)
+{
+	if (Body && Body->bOwnerNoSee != bNow)
+	{
+		Body->SetOwnerNoSee(bNow);
+	}
+}
+
 void FArenaVehicleArtRig::SetRider(int32 Seat, const AArenaCharacter* Who)
 {
-	if (!IsValid() || Seat < 0 || Seat >= int32(UE_ARRAY_COUNT(Riders)))
+	const FArenaVehicleArms& Arms = ArenaVehicleGuns::Get(IsValid() ? Art->UE2Class : TEXT(""));
+	if (!IsValid() || Seat < 0 || Seat >= FMath::Min(Riders.Num(), Arms.Seats.Num()))
 	{
 		return;
 	}
 	// a gunner sits on his gun and turns with it (ONSWeaponPawn.AttachDriver)
 	USceneComponent* At = Chassis;
-	if (Seat > 0)
+	const bool bOnGun = Seat > 0 || Art->Mode == EArenaONS_DriveMode::Stands;
+	if (bOnGun)
 	{
-		const int32 Gun = Art->Guns.IndexOfByPredicate([](const ArenaArtVehicles::FGun& G) { return G.Aim == ArenaArtVehicles::EAim::Rear; });
-		At = Guns.IsValidIndex(Gun) ? Guns[Gun].Get() : nullptr;
+		At = Guns.IsValidIndex(Arms.Seats[Seat].Gun) ? Guns[Arms.Seats[Seat].Gun].Get() : nullptr;
 	}
 	FPlace& Place = Places[Seat];
 	if (!Place.bKnown && Who && At)
 	{
 		Place.bKnown = true;
-		const FString Class = Seat == 0 ? Art->UE2Class : Art->SeatClass;
+		const FString& Class = Arms.Seats[Seat].Class;
 		Place.bShows = ArenaSP::GetStockValue(Class, TEXT("bDrawDriverInTP")).ToBool();
 		Place.Offset.InitFromString(ArenaSP::GetStockValue(Class, TEXT("DrivePos")));
-		if (Seat > 0)
+		if (bOnGun)
 		{
-			Place.Bone = ArenaRuntimeSkeletal::FindBone(*At, FName(*ArenaSP::GetStockValue(ArenaSP::GetStockValue(Class, TEXT("GunClass")), TEXT("GunnerAttachmentBone"))));
+			Place.Bone = ArenaRuntimeSkeletal::FindBone(*At, Arms.Guns[Arms.Seats[Seat].Gun].RiderBone);
 		}
-		Place.Offset = ArenaRuntimeSkeletal::GetAttachOffset(Place.Offset, *At, !Place.Bone.IsNone()) * (Seat > 0 ? At->GetComponentScale().X : 1.0);
+		Place.Offset = ArenaRuntimeSkeletal::GetAttachOffset(Place.Offset, *At, !Place.Bone.IsNone()) * (bOnGun ? At->GetComponentScale().X : 1.0);
 		UE_LOG(LogOpenUT2k4, Verbose, TEXT("Vehicle art: seat %d of %s: %s at %s of %s"), Seat, *Class, Place.bShows ? TEXT("shown") : TEXT("not shown"), *Place.Offset.ToCompactString(), *Place.Bone.ToString());
 	}
 	Riders[Seat].Show(Place.bShows ? Who : nullptr, At, Place.Bone, Place.Offset, Place.Turn);
+	Riders[Seat].HideFromHimself(Art->Mode == EArenaONS_DriveMode::Stands); // (he looks out of it)
 }
 
-bool FArenaVehicleArtRig::GetMuzzle(int32 GunIndex, int32 Shot, FVector& OutLocation) const
+TOptional<FVector> FArenaVehicleArtRig::GetBonePlace(FName Bone) const
 {
-	if (!IsValid())
-	{
-		return false;
-	}
-	for (int32 g = 0; g < Guns.Num() && g < Art->Guns.Num(); ++g)
-	{
-		const ArenaArtVehicles::FGun& G = Art->Guns[g];
-		const UPoseableMeshComponent* GC = Guns[g];
-		if (!GC || !G.MuzzleBone || !G.ServesGuns.Contains(GunIndex))
-		{
-			continue;
-		}
-		const FName Bone(G.MuzzleBone);
-		if (GC->GetBoneIndex(Bone) == INDEX_NONE)
-		{
-			return false;
-		}
-		const FTransform T = GC->GetSocketTransform(Bone, RTS_World);
-		FVector Local = G.MuzzleOffset;
-		if (G.MuzzleSpread > 0.f)
-		{
-			Local.Y += (Shot % 2 == 0 ? 0.5f : -0.5f) * G.MuzzleSpread;
-		}
-		OutLocation = T.TransformPosition(Local);
-		return true;
-	}
-	return false;
+	const USkinnedAsset* const Mesh = Chassis ? Chassis->GetSkinnedAsset() : nullptr;
+	const int32 Index = Mesh ? Mesh->GetRefSkeleton().FindBoneIndex(Bone) : INDEX_NONE;
+	return Index != INDEX_NONE ? TOptional<FVector>(GetRefComponentSpace(Chassis, Index).GetLocation()) : TOptional<FVector>();
 }
 
-UPoseableMeshComponent* FArenaVehicleArtRig::GetGun(int32 GunIndex) const
+FVector FArenaVehicleArtRig::GetWheelPlace(FName Bone, const FVector& Offset) const
 {
-	for (int32 g = 0; IsValid() && g < Guns.Num() && g < Art->Guns.Num(); ++g)
+	const USkinnedAsset* const Mesh = Chassis ? Chassis->GetSkinnedAsset() : nullptr;
+	const int32 Index = Mesh ? Mesh->GetRefSkeleton().FindBoneIndex(Bone) : INDEX_NONE;
+	if (Index == INDEX_NONE)
 	{
-		if (Guns[g] && Art->Guns[g].ServesGuns.Contains(GunIndex))
-		{
-			return Guns[g];
-		}
+		return Offset;
 	}
-	return nullptr;
+	// (measured with all five that have wheels: a Hellbender's 15 along X go sideways, a Paladin's 7 become 11.2)
+	const FTransform Rest = GetRefComponentSpace(Chassis, Index);
+	return Rest.GetLocation() / ArenaUE2World::Scale + Rest.GetRotation().RotateVector(Offset) * ArenaRuntimeSkeletal::GetMeshScale(Mesh);
 }
 
 FTransform FArenaVehicleArtRig::GetChassisTransform() const

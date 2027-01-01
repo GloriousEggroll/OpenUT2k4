@@ -306,6 +306,10 @@ namespace ArenaGUI2K4
 		}
 		/** True when a custom widget was clicked (released over it) or activated with Enter / A while focused. */
 		bool WasClicked(uint32 Id, const FRect& R);
+		/** GUIComponent.OnRightClick: the right button has been let go over it. */
+		bool RightClicked(const FRect& R) const { return bRightReleased && Hovered(R); }
+		/** GUIContextMenu: a right click in R opens it at the mouse ("-": a line; no items: none). Returns the item chosen, or INDEX_NONE. */
+		int32 ContextMenu(uint32 Id, const FRect& R, const TArray<FString>& Items);
 
 		// ---- state / navigation ----
 		bool IsFocused(uint32 Id) const { return Focused == Id; }
@@ -343,7 +347,7 @@ namespace ArenaGUI2K4
 		void InjectWheel(int32 Delta);
 		/** Puts the mouse at a place of the page (0..1) and keeps it there; its left button goes down or up. */
 		void InjectMouse(float X, float Y) { InjectedMouse = FVector2D(X, Y); }
-		static void InjectButton(bool bDown);
+		static void InjectButton(bool bDown, const FKey& Button = EKeys::LeftMouseButton);
 
 	private:
 		struct FWidgetState
@@ -382,6 +386,7 @@ namespace ArenaGUI2K4
 
 		// input of this frame
 		FVector2D MousePos = FVector2D::ZeroVector;
+		bool bRightReleased = false;
 		bool bMouseDown = false;
 		bool bMousePressed = false;
 		bool bMouseReleased = false;
@@ -420,6 +425,8 @@ namespace ArenaGUI2K4
 		/** width of its scroll bar */
 		float PopupBar = 0.f;
 		TArray<FString> PopupItems;
+		/** it is a context menu, not the list of a combo */
+		bool bPopupMenu = false;
 		int32 PopupHover = -1;
 		int32 PopupScroll = 0;
 		int32 PopupResult = -1;

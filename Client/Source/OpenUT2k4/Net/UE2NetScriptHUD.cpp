@@ -60,6 +60,8 @@
 #include "UE2NetPackageMap.h"
 #include "UE2NetModContent.h"
 #include "UE2NetPlay.h"
+#include "../ArenaMidGameMenu.h"
+#include "../ArenaNodeMap.h"
 #include "UE2NetScriptVisuals.h"
 #include "UE2NetActors.h"
 #include "UE2NetModWeapons.h"
@@ -1030,6 +1032,25 @@ struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 		return O;
 	}
 
+	/** The other side can name any object for any property. One of another class has other things where the property's class has its own. */
+	bool Fits(const FUSProperty& P, FUSObject& Its, const FUE2ObjectRef& From)
+	{
+		bool bFits = true;
+		if (P.Type == EUSType::Class)
+		{
+			bFits = !From.IsDynamic() && Connection.GetPackageMap().GetObjectClassName(From) == TEXT("Class");
+		}
+		else if (P.PropertyClass && P.PropertyClass->Name != TEXT("Object") && (Its.Data || P.PropertyClass->IsChildOf(RTActor())))
+		{
+			bFits = Its.Class && Its.Class->IsChildOf(P.PropertyClass);
+		}
+		if (!bFits)
+		{
+			UE_LOG(LogUE2Net, Verbose, TEXT("UE2NetScriptHUD: %s can't be the %s"), *Its.GetPathName(), *P.Name.ToString());
+		}
+		return bFits;
+	}
+
 	bool WriteValue(FUSProperty* P, uint8* Addr, const FUE2NetValue& V, int32 OwnerChannel, const FString& Key)
 	{
 		using EK = FUE2NetValue::EKind;
@@ -1044,8 +1065,11 @@ struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 		case EUSType::Array: return true; // UE2 does not send the contents of a dynamic array.
 		case EUSType::Object:
 		case EUSType::Class:
-			*reinterpret_cast<FUSObject**>(Addr) = ResolveRef(V.Obj, OwnerChannel, Key);
+		{
+			FUSObject* const Its = ResolveRef(V.Obj, OwnerChannel, Key);
+			*reinterpret_cast<FUSObject**>(Addr) = Its && Fits(*P, *Its, V.Obj) ? Its : nullptr;
 			return true;
+		}
 		case EUSType::Struct:
 		{
 			if (V.Kind == EK::Vector && P->ElementSize >= int32(sizeof(FUSVector)))
@@ -1676,6 +1700,7 @@ struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 		SeatObj = O == SeatObj ? nullptr : SeatObj;
 		SeatEntered = O == SeatEntered ? nullptr : SeatEntered;
 		LostSeat = O == LostSeat ? nullptr : LostSeat;
+		DemoSeen = O == DemoSeen ? nullptr : DemoSeen;
 		SeatLeft = O == SeatLeft ? nullptr : SeatLeft;
 		Followed = O == Followed ? nullptr : Followed;
 		if (Visuals && Visuals->SeenFrom == O)
@@ -1710,7 +1735,7 @@ struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 		{
 			Forget(O);
 		}
-		for (const FUSObject* const O : { static_cast<const FUSObject*>(SeatObj), SeatEntered, static_cast<const FUSObject*>(LostSeat), static_cast<const FUSObject*>(SeatLeft) })
+		for (const FUSObject* const O : { static_cast<const FUSObject*>(SeatObj), SeatEntered, static_cast<const FUSObject*>(LostSeat), static_cast<const FUSObject*>(SeatLeft), static_cast<const FUSObject*>(DemoSeen) })
 		{
 			if (O && O->IsPendingKill())
 			{
@@ -2414,6 +2439,23 @@ struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 
 	int32 MessagesFed = 0, MessagesFailed = 0;
 
+	bool ShowMessage(const TCHAR* Class, int32 Switch)
+	{
+		CheckPlayerController();
+		FUSObject* const PC = GetPC();
+		FUSClass* const Its = bReady && PC && GetHud() ? FUSRuntime::Get().FindClass(Class) : nullptr;
+		FUSObject* const Default = Its ? Its->GetDefaultObject() : nullptr;
+		FUSFunction* const F = Default ? USVM::FindFunction(Default, TEXT("ClientReceive")) : nullptr;
+		if (!F)
+		{
+			return false;
+		}
+		FUSParms P(F);
+		P.Object(PC).Int(Switch).Object(nullptr).Object(nullptr).Object(nullptr);
+		P.Call(Default);
+		return true;
+	}
+
 	bool FeedMessage(int32 Channel, const FString& Function, const TArray<TPair<FName, FUE2NetValue>>& Params)
 	{
 		CheckPlayerController();
@@ -2752,7 +2794,7 @@ struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 		static const FName OfPlayer[] = { TEXT("PlayWinMessage"), TEXT("SetProgressMessage"), TEXT("ClearProgressMessages"), TEXT("SetProgressTime"),
 			TEXT("ClientUpdateFlagHolder"), TEXT("PlayAnnouncement"), TEXT("PlayStatusAnnouncement"), TEXT("PlayRewardAnnouncement"), TEXT("QueueAnnouncement"),
 			TEXT("ClientDelayedAnnouncement"), TEXT("ClientDelayedAnnouncementNamed"), TEXT("ClientVoiceMessage"), TEXT("ClientSetUDamageTime"),
-			TEXT("ClientDamageShake") }; // (what it does to the view is taken over by SyncShake)
+			TEXT("ClientDamageShake"), TEXT("ChatRoomMessage"), TEXT("ClientSetActiveRoom") }; // (what it does to the view is taken over by SyncShake)
 		const bool bOfPlayer = MakeArrayView(OfPlayer).Contains(Function->Name);
 		FUSObject* O = bOfPlayer || MakeArrayView(Known).Contains(Function->Name) ? MirrorOfChannel(A.Channel) : nullptr;
 		if (bOfPlayer && O != GetPC() && O != GetObj(GetPC(), TEXT("Pawn")))
@@ -3744,8 +3786,16 @@ struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 		return true;
 	}
 
+	/** Voice chat's commands of PlayerController: "Speak Team", "Join <name> <password>", "SpeakLast" ... */
+	bool VoiceCommandImpl(const FString& Command)
+	{
+		TGuardValue<bool> Scope(Script->bClientScope, true);
+		return ConsoleExecImpl(Command);
+	}
+
 	void Close(const FUE2NetActor& A)
 	{
+		ForgetVoice(MirrorOfChannel(A.Channel));
 		FUSObject* O = nullptr;
 		if (!Mirrors.RemoveAndCopyValue(A.Channel, O) || !O || O == Level)
 		{
@@ -3763,6 +3813,17 @@ struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 			ClientRuns.Remove(O);
 			return;
 		}
+		if (O == DemoSeen && Connection.GetDemo())
+		{
+			ChannelOf.Remove(O); // (he has died: we look at his body until he is back)
+			bDemoSeenLeft = true;
+			return;
+		}
+		Discard(A.Channel, O);
+	}
+
+	void Discard(int32 Channel, FUSObject* O)
+	{
 		if (ClientRuns.Contains(O))
 		{
 			USProps().bPendingDelete.Set<uint32>(O, 1u);
@@ -3779,7 +3840,7 @@ struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 			GRI = nullptr;
 			USProps().GRI.Set<FUSObject*>(Level, nullptr);
 		}
-		if (A.Channel == PCChannel)
+		if (Channel == PCChannel)
 		{
 			PCChannel = 0;
 			bOpeningPC = false;
@@ -3873,6 +3934,10 @@ struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 			}
 		}
 		SetObj(CanvasObj, TEXT("Viewport"), PlayerObj);
+		if (Connection.GetDemo())
+		{
+			USValues::Put<uint32>(PC, TEXT("bDemoOwner"), 1u); // (the demo driver owns whoever plays it, also a client's demo)
+		}
 		// Player.GUIController before the controller's own code runs (mods open their menus through it)
 		{
 			// The viewport services have stable names across travel. We construct them
@@ -4221,7 +4286,8 @@ struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 		// a level's actors live in its game time (Level.TimeDilation), menus and interactions don't
 		const AWorldSettings* Settings = World.IsValid() ? World->GetWorldSettings() : nullptr;
 		// (however long a frame lasted, it counts as 0.4 of its seconds at most: FUE2NetPlay::SetTimeDilation)
-		const float DeltaSeconds = FMath::Min(RealSeconds * (Settings ? Settings->TimeDilation : 1.1f), 0.4f);
+		const bool bStands = Connection.GetDemo() && World.IsValid() && World->IsPaused();
+		const float DeltaSeconds = bStands ? 0.f : FMath::Min(RealSeconds * (Settings ? Settings->TimeDilation : 1.1f), 0.4f);
 		CheckPlayerController();
 		RebuildPRIArray();
 		TimeSeconds += DeltaSeconds;
@@ -4280,6 +4346,19 @@ struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 		TickHeldScriptWeapon(DeltaSeconds);
 		FillModInfoRefs(GetPC());
 		SyncPawnWeapon(GetObj(GetPC(), TEXT("Pawn")));
+		if (FUSObject* const PC = GetPC(); PC && !Connection.GetDemo())
+		{
+			TArray<FUSObject*> Infos;
+			for (const TPair<int32, FUSObject*>& M : Mirrors)
+			{
+				if (M.Value && ChainHas(M.Value->Class, TEXT("PlayerReplicationInfo")))
+				{
+					Infos.Add(M.Value);
+				}
+			}
+			TGuardValue<bool> Scope(Script->bClientScope, true);
+			TickVoice(PC, GetHud(), GetObj(PC, TEXT("VoiceReplicationInfo")), GetObj(Level, TEXT("GRI")), Infos, true);
+		}
 		if (Gui)
 		{
 			Gui->Tick(RealSeconds);
@@ -4325,6 +4404,20 @@ struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 	}
 	uint64 ViewCached = 0;
 
+	void SeeInDemo(FUSObject* Pawn)
+	{
+		if (Pawn != DemoSeen)
+		{
+			FUSObject* const Before = bDemoSeenLeft ? DemoSeen : nullptr;
+			DemoSeen = Pawn;
+			bDemoSeenLeft = false;
+			if (Before && !Before->IsPendingKill())
+			{
+				Discard(-1, Before);
+			}
+		}
+	}
+
 	/** The pawn we look at (followed player or our own), as the HUD's PlayerOwner.ViewTarget. */
 	void UpdateViewTarget(FUSObject* PC, APlayerController* UPC)
 	{
@@ -4350,6 +4443,29 @@ struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 			Target = Pawn && !Pawn->IsPendingKill() ? Pawn : PC;
 		}
 		SetObj(PC, TEXT("ViewTarget"), Target);
+		if (Connection.GetDemo())
+		{
+			if (UPC && NW && NW->IsFreeCamera() && ChainHas(PC->Class, TEXT("DemoRecSpectator")))
+			{
+				SetObj(PC, TEXT("ViewTarget"), Target = PC);
+				SetObj(PC, TEXT("Pawn"), nullptr);
+				SeeInDemo(nullptr);
+			}
+			else if (IsPawn(*Target))
+			{
+				SeeInDemo(Target);
+			}
+			else if (DemoSeen && !DemoSeen->IsPendingKill())
+			{
+				SetObj(PC, TEXT("ViewTarget"), Target = DemoSeen); // (his body has left its channel)
+			}
+			if (Target != PC && ChainHas(Target->Class, TEXT("Pawn")))
+			{
+				CallWith(Target, TEXT("GetDemoRecordingWeapon"), [](FUSParms&) {});
+			}
+			USValues::Put<uint32>(PC, TEXT("bBehindView"), AUE2NetPawn::bBehindView ? 1u : 0u);
+			return;
+		}
 		int32 WarheadChannel = 0;
 		if (const AArenaGuidedWarhead* const Warhead = Play ? Play->GetWarhead(WarheadChannel) : nullptr)
 		{
@@ -4620,6 +4736,13 @@ struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 					*ScoreboardClassName, ScoreErrors, ScoreEmptyFrames);
 			}
 		}
+		if (FUSObject* const Console = Connection.GetDemo() ? GetObj(GetObj(PC, TEXT("Player")), TEXT("Console")) : nullptr)
+		{
+			// (how fast the demo runs)
+			Backend.Begin(CanvasObj, Canvas, UPC, true);
+			CallWith(Console, TEXT("PostRender"), [this](FUSParms& P) { P.Object(CanvasObj); });
+			Backend.End();
+		}
 		ForgetDestroyed();
 		Script->CleanupDestroyed();
 		const double Now = FPlatformTime::Seconds();
@@ -4675,6 +4798,11 @@ struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 	/** Menu sounds played (by sound path). */
 	TMap<FString, int32> InterfaceSounds;
 
+	/** UT2K4PlayerLoginMenu and what the games make of it. */
+	static bool IsLoginMenu(const FString& MenuClass)
+	{
+		return MenuClass.StartsWith(TEXT("GUI2K4."), ESearchCase::IgnoreCase) && MenuClass.EndsWith(TEXT("LoginMenu"), ESearchCase::IgnoreCase);
+	}
 	/** xVoting's pages stay ours (Net/UE2NetMapVote: the mid-game menu's Map Voting tab). */
 	static bool IsNativeMenu(const FString& MenuClass)
 	{
@@ -4706,6 +4834,13 @@ struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 		FUSParms Args(F);
 		FString Menu;
 		UnpackArguments(A.Channel, Function, F, Params, Args, &Menu);
+		if (IsLoginMenu(Menu) && N != TEXT("ClientCloseMenu"))
+		{
+			// ONSPowerCore.UsedBy: "TL", the map to go to another node by. (That menu is ours: ArenaMidGameMenu.)
+			const bool bTravels = Params.ContainsByPredicate([](const TPair<FName, FUE2NetValue>& P) { return P.Key == TEXT("Msg1") && P.Value.S == TEXT("TL"); });
+			ArenaMidGameMenu::OpenMap(ArenaMidGameMenu::GetPlayer(), bTravels);
+			return true;
+		}
 		const bool bRun = !IsNativeMenu(Menu);
 		if (bRun)
 		{
@@ -4874,7 +5009,9 @@ struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 		const FUE2NetPlay* Play = FUE2NetPlay::Get();
 		FUSObject* W = MirrorOfChannel(Play ? Play->GetCurrentWeaponChannel() : 0);
 		FUSFunction* F = W && W->Data ? USVM::FindFunction(W, TEXT("RenderOverlays")) : nullptr;
-		if (!Canvas || !F || bWeaponOverlayFailed)
+		// (after a death the weapon may still be there for a moment, with nobody who holds it)
+		const FUSObject* const Holder = F ? USValues::Read<FUSObject*>(W, TEXT("Instigator")) : nullptr;
+		if (!Canvas || !Holder || Holder->IsPendingKill() || bWeaponOverlayFailed)
 		{
 			return EArenaOptics::Own;
 		}
@@ -4911,6 +5048,10 @@ struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 	const FUSObject* SeatEntered = nullptr;
 	/** What we were killed in, and look at from then on. */
 	FUSObject* LostSeat = nullptr;
+	/** The one whose view a demo shows, also when he is dead. */
+	FUSObject* DemoSeen = nullptr;
+	/** His channel is closed. */
+	bool bDemoSeenLeft = false;
 	/** The one that the server has had told that he is out of it, and in which frame: what else it tells it then still is about him. */
 	FUSObject* SeatLeft = nullptr;
 	uint64 SeatLeftIn = 0;
@@ -5108,6 +5249,8 @@ struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 		LeaveSeatImpl();
 		SeatObj = Seat;
 		LostSeat = nullptr;
+		DemoSeen = nullptr;
+		bDemoSeenLeft = false;
 		// The server's calls are here before the seat's Controller is (that is replicated after them). So ActivateOverlay does nothing, and
 		// what one sees around the eye in a stationary turret is the gun's own cockpit, tilted like the gun, and not the HUDOverlay
 		// (measured; the same when one gets in again).
@@ -5732,7 +5875,7 @@ void FUE2NetScriptHUD::FunctionCall(const FUE2NetActor& Actor, FUSFunction* Func
 	{
 		return;
 	}
-	if (Function->Name != TEXT("ClientSetHUD") || !ChainHas(Actor.Class, TEXT("PlayerController")))
+	if ((Function->Name != TEXT("ClientSetHUD") && Function->Name != TEXT("DemoClientSetHUD")) || !ChainHas(Actor.Class, TEXT("PlayerController")))
 	{
 		if (Actor.Channel == Impl->PCChannel && Function->Name == TEXT("NewClientPlayTakeHit"))
 		{
@@ -5818,6 +5961,7 @@ bool FUE2NetScriptHUD::FeedMessage(int32 Channel, const FString& Function, const
 	return Impl->FeedMessage(Channel, Function, Params);
 }
 
+bool FUE2NetScriptHUD::ShowMessage(const TCHAR* Class, int32 Switch) { return Impl->ShowMessage(Class, Switch); }
 bool FUE2NetScriptHUD::IsScriptWeapon(int32 Channel) const { return Impl->bReady && Impl->IsScriptWeaponImpl(Channel); }
 uint64 FUE2NetScriptHUD::GetVoice(int32 Channel) const
 {
@@ -5955,6 +6099,8 @@ void FUE2NetScriptHUD::TickStandInWeapon(int32 Channel, bool bHeld0, bool bHeld1
 void FUE2NetScriptHUD::StandInFired(int32 Channel, uint8 Mode) { if (Impl->bReady) Impl->StandInFiredImpl(Channel, Mode); }
 float FUE2NetScriptHUD::GetScriptFireRate(int32 Channel, uint8 Mode) const { return Impl->bReady ? Impl->GetScriptFireRateImpl(Channel, Mode) : -1.f; }
 bool FUE2NetScriptHUD::ConsoleExec(const FString& Command, bool bModOnly) { return Impl->bReady && Impl->ConsoleExecImpl(Command, bModOnly); }
+bool FUE2NetScriptHUD::VoiceCommand(const FString& Command) { return Impl->bReady && Impl->VoiceCommandImpl(Command); }
+FString FUE2NetScriptHUD::GetVoiceChannel() const { return Impl->bReady ? FArenaScriptPlayer::GetVoiceChannel(Impl->GetPC()) : FString(); }
 bool FUE2NetScriptHUD::IsMenuOpen() const { return Impl->bReady && Impl->IsMenuOpenImpl(); }
 FString FUE2NetScriptHUD::GetMenuName() const { return Impl->bReady && Impl->Gui ? Impl->Gui->TopMenuName() : FString(); }
 bool FUE2NetScriptHUD::DrawMenus(AHUD* Hud, UCanvas* Canvas) { return Impl->bReady && Impl->DrawMenusImpl(Hud, Canvas); }
@@ -5965,12 +6111,43 @@ void FUE2NetScriptHUD::ToggleSpeechMenu() { if (Impl->bReady) { Impl->ToggleSpee
 bool FUE2NetScriptHUD::IsSpeechMenuOpen() const { return Impl->bReady && Impl->IsSpeechMenuOpen(); }
 bool FUE2NetScriptHUD::SpeechMenuKey(uint8 Key, bool bPressed) { return Impl->bReady && Impl->IsSpeechMenuOpen() && Impl->SendKey(Key, bPressed); }
 void FUE2NetScriptHUD::DrawSpeechMenu(AHUD* Hud, UCanvas* Canvas) { if (Impl->bReady) { Impl->DrawSpeechMenu(Canvas, Hud ? Hud->PlayerOwner.Get() : nullptr); } }
+bool FUE2NetScriptHUD::DrawNodeMap(AHUD* Hud, UCanvas* Canvas, FArenaNodeMap& Map)
+{
+	return Impl->bReady && Impl->DrawNodeMap(Impl->GetPC(), Impl->GetHud(), Canvas, Hud ? Hud->PlayerOwner.Get() : nullptr, Map);
+}
+bool FUE2NetScriptHUD::ChooseNode(EArenaNodeChoice Choice)
+{
+	const bool bAsked = Impl->bReady && Impl->AskForNode(Impl->GetPC(), Choice);
+	if (FUE2NetPlay* const Play = bAsked && Choice == EArenaNodeChoice::Begin ? FUE2NetPlay::Get() : nullptr)
+	{
+		Play->RequestRestart();
+	}
+	return bAsked;
+}
 bool FUE2NetScriptHUD::TurnWheel(bool bUp) { return Impl->TurnWheelImpl(bUp); }
 bool FUE2NetScriptHUD::MenuKey(uint8 Key, uint8 Action, float Delta) { return Impl->bReady && Impl->Gui && Impl->Gui->KeyEvent(Key, Action, Delta); }
 bool FUE2NetScriptHUD::MenuType(uint8 Key, const FString& Unicode) { return Impl->bReady && Impl->Gui && Impl->Gui->KeyType(Key, Unicode); }
 void FUE2NetScriptHUD::DispatchFireKey(bool bAlt, bool bPressed) { if (Impl->bReady) { Impl->DispatchFireKeyImpl(bAlt, bPressed); } }
 void FUE2NetScriptHUD::MenuMouse(float X, float Y) { if (Impl->bReady && Impl->Gui) { Impl->Gui->MouseMove(X, Y); } }
 void FUE2NetScriptHUD::CloseMenus() { if (Impl->bReady && Impl->Gui) { Impl->Gui->CloseAll(); } }
+bool FUE2NetScriptHUD::GetLevelSpeed(float& OutDilation, bool& bOutPaused) const
+{
+	FUSObject* const Level = Impl->bReady ? Impl->Script->Level : nullptr;
+	if (!Level || !Level->Data)
+	{
+		return false;
+	}
+	OutDilation = USValues::Read<float>(Level, TEXT("TimeDilation"), 1.1f);
+	bOutPaused = USValues::Read<FUSObject*>(Level, TEXT("Pauser"), nullptr) != nullptr;
+	return true;
+}
+bool FUE2NetScriptHUD::ConsoleKey(uint8 Key, bool bPressed) { return Impl->bReady && Impl->SendKey(Key, bPressed); }
+bool FUE2NetScriptHUD::OpenDemoMenu()
+{
+	FUSObject* const PC = Impl->bReady ? Impl->GetPC() : nullptr;
+	const FString Its = PC ? USValues::Read<FString>(PC, TEXT("DemoMenuClass"), FString()) : FString();
+	return OpenMenu(Its.IsEmpty() ? TEXT("GUI2K4.UT2K4DemoPlayback") : Its);
+}
 bool FUE2NetScriptHUD::OpenMenu(const FString& MenuClass)
 {
 	FUSObject* C = Impl->bReady && Impl->Gui ? Impl->Gui->GetController() : nullptr;
@@ -6058,6 +6235,7 @@ bool FUE2NetScriptHUD::RunProjectile(const AActor&, const UArenaScriptEffects::F
 bool FUE2NetScriptHUD::Fly(const AActor&, float, FFlight&) { return false; }
 void FUE2NetScriptHUD::LetFly(int32, AActor&) {}
 bool FUE2NetScriptHUD::FeedMessage(int32, const FString&, const TArray<TPair<FName, FUE2NetValue>>&) { return false; }
+bool FUE2NetScriptHUD::ShowMessage(const TCHAR*, int32) { return false; }
 bool FUE2NetScriptHUD::IsScriptWeapon(int32) const { return false; }
 uint64 FUE2NetScriptHUD::GetVoice(int32) const { return 0; }
 bool FUE2NetScriptHUD::IsScriptVotingTest() { return false; }
@@ -6100,6 +6278,8 @@ void FUE2NetScriptHUD::TickStandInWeapon(int32, bool, bool, float) {}
 void FUE2NetScriptHUD::StandInFired(int32, uint8) {}
 float FUE2NetScriptHUD::GetScriptFireRate(int32, uint8) const { return -1.f; }
 bool FUE2NetScriptHUD::ConsoleExec(const FString&, bool) { return false; }
+bool FUE2NetScriptHUD::VoiceCommand(const FString&) { return false; }
+FString FUE2NetScriptHUD::GetVoiceChannel() const { return FString(); }
 bool FUE2NetScriptHUD::IsMenuOpen() const { return false; }
 FString FUE2NetScriptHUD::GetMenuName() const { return FString(); }
 bool FUE2NetScriptHUD::DrawMenus(AHUD*, UCanvas*) { return false; }
@@ -6116,6 +6296,11 @@ bool FUE2NetScriptHUD::MenuType(uint8, const FString&) { return false; }
 void FUE2NetScriptHUD::MenuMouse(float, float) {}
 void FUE2NetScriptHUD::CloseMenus() {}
 bool FUE2NetScriptHUD::OpenMenu(const FString&) { return false; }
+bool FUE2NetScriptHUD::GetLevelSpeed(float&, bool&) const { return false; }
+bool FUE2NetScriptHUD::OpenDemoMenu() { return false; }
+bool FUE2NetScriptHUD::ConsoleKey(uint8, bool) { return false; }
+bool FUE2NetScriptHUD::DrawNodeMap(AHUD*, UCanvas*, FArenaNodeMap&) { return false; }
+bool FUE2NetScriptHUD::ChooseNode(EArenaNodeChoice) { return false; }
 FString FUE2NetScriptHUD::GetModBind(const FString&) const { return FString(); }
 void FUE2NetScriptHUD::SetModBind(const FString&, const FString&) {}
 FString FUE2NetScriptHUD::DumpMenus() const { return FString(); }

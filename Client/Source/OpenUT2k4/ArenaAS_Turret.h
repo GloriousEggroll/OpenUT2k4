@@ -229,6 +229,8 @@ public:
 	void SetOrders(const FVector* AimPoint, bool bFire, bool bAltFire = false);
 	/** (tests) A sentinel opens or closes. */
 	void Wake(bool bAwake);
+	/** ASVehicle_Sentinel.AwakeSentinel */
+	void AwakeSentinel();
 
 	// ---- manning ----
 	bool CanBeEnteredBy(const AArenaCharacter* Char) const;

@@ -1,4 +1,7 @@
 #include "ArenaGUI2K4Pages.h"
+#include "ScriptServer/ArenaScriptHost.h"
+#include "Algo/AnyOf.h"
+#include "ArenaSPData.h"
 #include "OpenUT2k4.h"
 #include "ArenaCacheRecords.h"
 #include "ArenaContent.h"
@@ -17,6 +20,7 @@
 #include "ArenaPlayerController.h"
 
 #include "Engine/Engine.h"
+#include "ArenaVoiceCodec.h"
 #include "Engine/World.h"
 #include "HAL/FileManager.h"
 #include "Misc/CommandLine.h"
@@ -37,7 +41,7 @@ namespace ArenaGUI2K4PagesLocal
 	}
 
 	// ---- settings model: our UArenaUserSettings rows in the UT2K4SettingsPage tabs ----
-	enum class EKind : uint8 { Check, Combo, Slider, Spinner, FPSLimit, Name, StatsName, StatsPassword };
+	enum class EKind : uint8 { Check, Combo, Slider, Spinner, FPSLimit, Name, StatsName, StatsPassword, Text };
 	enum ETab : int32 { TabDisplay, TabAudio, TabPlayer, TabGame, TabInput, TabWeapons, TabHUD, TabGraphics, NumTabs };
 
 	struct FRow
@@ -97,6 +101,28 @@ namespace ArenaGUI2K4PagesLocal
 			R.Tab = TabGraphics;
 			R.Kind = EKind::Combo;
 		}
+		// voice chat (GUI2K4.VoiceChatConfig, and the switch of the Audio tab)
+		const struct { const TCHAR* Id; EKind Kind; const TCHAR* LocSection; const TCHAR* LocKey; } VoiceRows[] = {
+			{ TEXT("VoiceChat"), EKind::Check, TEXT("UT2K4Tab_AudioSettings"), TEXT("EnableVoiceChat.Caption") },
+			{ TEXT("VoiceVolume"), EKind::Slider, TEXT("VoiceChatConfig"), TEXT("VoiceVolume.Caption") },
+			{ TEXT("VoiceQuality"), EKind::Combo, TEXT("VoiceChatConfig"), TEXT("VoiceQuality.Caption") },
+			{ TEXT("VoiceQualityLAN"), EKind::Combo, TEXT("VoiceChatConfig"), TEXT("VoiceQualityLAN.Caption") },
+			{ TEXT("VoicePassword"), EKind::Text, TEXT("VoiceChatConfig"), TEXT("ChatPasswordEdit.Caption") },
+			{ TEXT("VoiceJoinPublic"), EKind::Check, TEXT("VoiceChatConfig"), TEXT("AutoJoinPublic.Caption") },
+			{ TEXT("VoiceJoinLocal"), EKind::Check, TEXT("VoiceChatConfig"), TEXT("AutoJoinLocal.Caption") },
+			{ TEXT("VoiceJoinTeam"), EKind::Check, TEXT("VoiceChatConfig"), TEXT("AutoJoinTeam.Caption") },
+			{ TEXT("VoiceAutoSpeak"), EKind::Check, TEXT("VoiceChatConfig"), TEXT("AutoSpeakCheckbox.Caption") },
+			{ TEXT("VoiceDefaultChannel"), EKind::Text, TEXT("VoiceChatConfig"), TEXT("DefaultActiveChannelEditBox.Caption") } };
+		for (int32 i = 0; i < UE_ARRAY_COUNT(VoiceRows); ++i)
+		{
+			FRow& R = Rows.AddDefaulted_GetRef();
+			R.Id = FName(VoiceRows[i].Id);
+			R.Tab = TabAudio;
+			R.Section = i < 5 ? 1 : 2;
+			R.Kind = VoiceRows[i].Kind;
+			R.LocSection = VoiceRows[i].LocSection;
+			R.LocKey = VoiceRows[i].LocKey;
+		}
 		FRow Name;
 		Name.Id = FName(TEXT("PlayerName"));
 		Name.Tab = TabPlayer;
@@ -125,6 +151,30 @@ namespace ArenaGUI2K4PagesLocal
 		return Rows;
 	}
 
+	/** The words of voice chat's rows where UT2004's files don't have them. */
+	const TCHAR* VoiceWords(FName Id, bool bHint)
+	{
+		static const struct { const TCHAR* Id; const TCHAR* Label; const TCHAR* Hint; } Words[] = {
+			{ TEXT("VoiceChat"), TEXT("Enable Voice Chat"), TEXT("Talk with other players through your microphone, which is only on while you hold a key to talk.") },
+			{ TEXT("VoiceVolume"), TEXT("Voice Chat Volume"), TEXT("Adjusts the volume of other players' voice chat communication.") },
+			{ TEXT("VoiceQuality"), TEXT("Internet Quality"), TEXT("Determines the codec used to transmit voice chat to and from internet servers.") },
+			{ TEXT("VoiceQualityLAN"), TEXT("LAN Quality"), TEXT("Determines the codec used to transmit voice chat to and from LAN servers.") },
+			{ TEXT("VoicePassword"), TEXT("Chat Password"), TEXT("Set a password on your personal chat room to limit who is allowed to join") },
+			{ TEXT("VoiceJoinPublic"), TEXT("Autojoin Public Channel"), TEXT("Automatically join the 'Public' channel upon connecting to a server.") },
+			{ TEXT("VoiceJoinLocal"), TEXT("Autojoin Local Channel"), TEXT("Automatically join the 'Local' channel upon connecting to a server.") },
+			{ TEXT("VoiceJoinTeam"), TEXT("Autojoin Team Channel"), TEXT("Automatically join the 'Team' channel upon connecting to a server.") },
+			{ TEXT("VoiceAutoSpeak"), TEXT("Auto-select Active Channel"), TEXT("Speak on a channel as soon as you join a server.") },
+			{ TEXT("VoiceDefaultChannel"), TEXT("Default Channel Name"), TEXT("The channel to speak on when you join a server; empty for the usual one of the game type.") } };
+		for (const auto& Its : Words)
+		{
+			if (Id == FName(Its.Id))
+			{
+				return bHint ? Its.Hint : Its.Label;
+			}
+		}
+		return nullptr;
+	}
+
 	FString RowLabel(const FRow& R)
 	{
 		if (const ArenaGraphicsQuality::FOption* Option = ArenaGraphicsQuality::Find(R.Id))
@@ -132,7 +182,8 @@ namespace ArenaGUI2K4PagesLocal
 			return Option->Label;
 		}
 		const FString S = R.Id.ToString();
-		const FString Ours = R.Kind == EKind::Name ? FString(TEXT("Player Name"))
+		const TCHAR* const Voice = VoiceWords(R.Id, false);
+		const FString Ours = Voice ? FString(Voice) : R.Kind == EKind::Name ? FString(TEXT("Player Name"))
 			: S == TEXT("TrackStats") ? FString(TEXT("Track Stats"))
 			: S == TEXT("StatsUsername") ? FString(TEXT("UserName"))
 			: S == TEXT("StatsPassword") ? FString(TEXT("Password"))
@@ -142,6 +193,10 @@ namespace ArenaGUI2K4PagesLocal
 
 	FString RowHint(const FRow& R)
 	{
+		if (const TCHAR* const Words = VoiceWords(R.Id, true))
+		{
+			return Words;
+		}
 		if (const ArenaGraphicsQuality::FOption* Option = ArenaGraphicsQuality::Find(R.Id))
 		{
 			return Option->Hint;
@@ -188,6 +243,7 @@ namespace ArenaGUI2K4PagesLocal
 		if (S == TEXT("RayTracing")) return ArenaRayTracing::NumChoices;
 		if (S == TEXT("Upscaler")) return ArenaUpscalerSettings::NumUpscalers;
 		if (S == TEXT("UpscalerQuality")) return ArenaUpscalerSettings::NumQualities;
+		if (S.StartsWith(TEXT("VoiceQuality"))) return 2;
 		return 0;
 	}
 
@@ -199,6 +255,7 @@ namespace ArenaGUI2K4PagesLocal
 		if (S == TEXT("RayTracing")) return ArenaRayTracing::GetChoiceText(I);
 		if (S == TEXT("Upscaler")) return ArenaUpscalerSettings::GetUpscalerText(I);
 		if (S == TEXT("UpscalerQuality")) return ArenaUpscalerSettings::GetQualityText(I);
+		if (S.StartsWith(TEXT("VoiceQuality"))) return I == 0 ? TEXT("Less Bandwidth") : TEXT("Better Quality");
 		return FString();
 	}
 
@@ -214,6 +271,7 @@ namespace ArenaGUI2K4PagesLocal
 		if (S == TEXT("RayTracing")) return U->RayTracing;
 		if (S == TEXT("Upscaler")) return U->Upscaler;
 		if (S == TEXT("UpscalerQuality")) return U->UpscalerQuality;
+		if (S.StartsWith(TEXT("VoiceQuality"))) return ArenaVoiceCodec::FromName(S == TEXT("VoiceQuality") ? U->VoiceCodec : U->VoiceLANCodec) == EArenaVoiceCodec::Wide ? 1 : 0;
 		return 0;
 	}
 
@@ -237,6 +295,17 @@ namespace ArenaGUI2K4PagesLocal
 		else if (S == TEXT("RayTracing")) { U->RayTracing = I; U->Save(); ArenaRayTracing::Apply(); }
 		else if (S == TEXT("Upscaler")) { U->Upscaler = I; U->Save(); ArenaUpscalerSettings::Apply(); }
 		else if (S == TEXT("UpscalerQuality")) { U->UpscalerQuality = I; U->Save(); ArenaUpscalerSettings::Apply(); }
+		else if (S.StartsWith(TEXT("VoiceQuality")))
+		{
+			(S == TEXT("VoiceQuality") ? U->VoiceCodec : U->VoiceLANCodec) = ArenaVoiceCodec::GetName(I == 0 ? EArenaVoiceCodec::Narrow : EArenaVoiceCodec::Wide);
+			U->Save();
+		}
+	}
+
+	/** The bit of UArenaUserSettings::VoiceAutoJoin of one of its rows. */
+	int32 VoiceChannelOf(FName Id)
+	{
+		return Id == FName(TEXT("VoiceJoinPublic")) ? 1 : Id == FName(TEXT("VoiceJoinLocal")) ? 2 : Id == FName(TEXT("VoiceJoinTeam")) ? 4 : 0;
 	}
 
 	bool GetCheck(FName Id)
@@ -252,6 +321,9 @@ namespace ArenaGUI2K4PagesLocal
 		if (S == TEXT("TrackStats")) return U->bTrackStats;
 		if (S == TEXT("FullRayTracing")) return U->FullRayTracing != 0;
 		if (S == TEXT("LowLatency")) return U->LowLatency != 0;
+		if (S == TEXT("VoiceChat")) return U->bVoiceChat;
+		if (S == TEXT("VoiceAutoSpeak")) return U->bVoiceAutoSpeak;
+		if (const int32 Channel = VoiceChannelOf(Id)) return (U->VoiceAutoJoin & Channel) != 0;
 		return false;
 	}
 
@@ -267,6 +339,7 @@ namespace ArenaGUI2K4PagesLocal
 		if (S == TEXT("Brightness")) return { UArenaUserSettings::MinBrightness, UArenaUserSettings::MaxBrightness, UArenaUserSettings::BrightnessStep };
 		if (S == TEXT("FOV")) return { UArenaUserSettings::MinFOV, UArenaUserSettings::MaxFOV, 5.f };
 		if (S == TEXT("FSRSharpness")) return { 0.f, 1.f, 0.1f };
+		if (S == TEXT("VoiceVolume")) return { 1.f, 10.f, 1.f };
 		return { 0.f, 1.f, 0.05f };
 	}
 
@@ -279,6 +352,7 @@ namespace ArenaGUI2K4PagesLocal
 		if (S == TEXT("FSRSharpness")) return &U->FSRSharpness;
 		if (S == TEXT("Volume")) return &U->Volume;
 		if (S == TEXT("MusicVolume")) return &U->MusicVolume;
+		if (S == TEXT("VoiceVolume")) return &U->VoiceChatVolume;
 		return nullptr;
 	}
 
@@ -313,6 +387,14 @@ namespace ArenaGUI2K4PagesLocal
 		else if (S == TEXT("Brightness")) U->Brightness = 0.f;
 		else if (S == TEXT("Volume")) { U->Volume = 1.f; U->ApplyAudio(); }
 		else if (S == TEXT("MusicVolume")) U->MusicVolume = 0.6f;
+		else if (S == TEXT("VoiceChat")) U->bVoiceChat = true;
+		else if (S == TEXT("VoiceVolume")) U->VoiceChatVolume = 4.f;
+		else if (S == TEXT("VoiceQuality")) U->VoiceCodec = TEXT("CODEC_48NB");
+		else if (S == TEXT("VoiceQualityLAN")) U->VoiceLANCodec = TEXT("CODEC_96WB");
+		else if (S == TEXT("VoicePassword")) U->VoiceChatPassword.Reset();
+		else if (S == TEXT("VoiceDefaultChannel")) U->VoiceDefaultChannel.Reset();
+		else if (S == TEXT("VoiceAutoSpeak")) U->bVoiceAutoSpeak = true;
+		else if (VoiceChannelOf(R.Id)) U->VoiceAutoJoin = 5;
 		else if (S == TEXT("RayTracing")) { SetChoice(R.Id, 0); return; }
 		else if (S == TEXT("FullRayTracing")) { if (U->FullRayTracing != 0) U->ChangeSetting(R.Id, 1); return; }
 		else if (S == TEXT("Upscaler")) { SetChoice(R.Id, 0); return; }
@@ -350,7 +432,10 @@ namespace ArenaGUI2K4PagesLocal
 			{ nullptr, nullptr, TEXT("Detail Settings"), 0.13f, 0.02f, 0.74f, 0.46f } };
 		case TabAudio: return {
 			// AudioBK1 "Sound Effects"
-			{ TEXT("UT2K4Tab_AudioSettings"), TEXT("AudioBK1.Caption"), TEXT("Sound Effects"), 0.004063f, 0.017393f, 0.987773f, 0.45f } };
+			{ TEXT("UT2K4Tab_AudioSettings"), TEXT("AudioBK1.Caption"), TEXT("Sound Effects"), 0.004063f, 0.017393f, 0.987773f, 0.24f },
+			// VoiceChatConfig, a page of its own there
+			{ nullptr, nullptr, TEXT("Voice Chat"), 0.004063f, 0.28f, 0.491849f, 0.44f },
+			{ nullptr, nullptr, TEXT("Voice Channels"), 0.500000f, 0.28f, 0.491849f, 0.44f } };
 		case TabPlayer: return {
 			// PlayerBK1 "3D View", PlayerBK2 "Misc."
 			{ TEXT("UT2K4Tab_PlayerSettings"), TEXT("PlayerBK1.Caption"), TEXT("Character"), 0.004063f, 0.017969f, 0.446758f, 0.963631f },
@@ -726,6 +811,18 @@ bool FSettingsPage::Draw(FGUI& G)
 			}
 			break;
 		}
+		case EKind::Text:
+		{
+			const bool bPassword = R.Id == FName(TEXT("VoicePassword"));
+			FString& Value = bPassword ? U->VoiceChatPassword : U->VoiceDefaultChannel;
+			FString Text = Value;
+			if (G.EditBox(Id, Box, Label, Text, HintText, 0.5f, 32))
+			{
+				Value = Text.TrimStartAndEnd();
+				U->Save();
+			}
+			break;
+		}
 		case EKind::Check:
 		{
 			bool b = GetCheck(R.Id);
@@ -734,6 +831,21 @@ bool FSettingsPage::Draw(FGUI& G)
 				if (R.Id == FName(TEXT("TrackStats")))
 				{
 					U->bTrackStats = !U->bTrackStats;
+					U->Save();
+				}
+				else if (R.Id == FName(TEXT("VoiceChat")))
+				{
+					U->bVoiceChat = !U->bVoiceChat;
+					U->Save();
+				}
+				else if (R.Id == FName(TEXT("VoiceAutoSpeak")))
+				{
+					U->bVoiceAutoSpeak = !U->bVoiceAutoSpeak;
+					U->Save();
+				}
+				else if (const int32 Channel = VoiceChannelOf(R.Id))
+				{
+					U->VoiceAutoJoin ^= Channel;
 					U->Save();
 				}
 				else
@@ -774,7 +886,7 @@ bool FSettingsPage::Draw(FGUI& G)
 			}
 			const FSliderDef Def = SliderDef(R.Id);
 			bool bReleased = false;
-			if (G.Slider(Id, Box, Label, *V, Def.Min, Def.Max, Def.Step, U->GetSettingValueText(R.Id), HintText, bReleased, 0.5f))
+			if (G.Slider(Id, Box, Label, *V, Def.Min, Def.Max, Def.Step, R.Id == FName(TEXT("VoiceVolume")) ? FString::FromInt(FMath::RoundToInt(*V)) : U->GetSettingValueText(R.Id), HintText, bReleased, 0.5f))
 			{
 				ApplySlider(R.Id);
 			}
@@ -947,6 +1059,39 @@ const TArray<FGameTypeInfo>& ArenaGUI2K4Pages::GetGameTypes()
 			AddMode(E, nullptr);
 		}
 	}
+	// what else there is: UT2004's cache lists it (UT2K4Tab_GameTypeBase.PopulateGameTypes: its own ones first, then those of mods)
+	const int32 Ours = Types.Num();
+	TArray<FRecord> Records = ArenaCacheRecords::Read(TEXT("Game"));
+	for (const FString& Package : ArenaCacheRecords::GetUnlisted())
+	{
+		for (const FString& Class : ArenaUScript::ListClasses(Package, TEXT("Engine.GameInfo")))
+		{
+			Records.Add({ { TEXT("ClassName"), Class }, { TEXT("FallbackName"), ArenaSP::GetStockValue(Class, TEXT("GameName")) }, { TEXT("FallbackDesc"), ArenaSP::GetStockValue(Class, TEXT("Description")) },
+				{ TEXT("Screenshot"), ArenaSP::GetStockValue(Class, TEXT("ScreenShotName")) }, { TEXT("MapPrefix"), ArenaSP::GetStockValue(Class, TEXT("MapPrefix")) } });
+		}
+	}
+	for (const FRecord& R : Records)
+	{
+		const auto Value = [&R](const TCHAR* Key) { const FString* const Its = R.Find(Key); return Its ? *Its : FString(); };
+		FGameTypeInfo T;
+		T.GameClass = T.ModeId = Value(TEXT("ClassName"));
+		if (T.GameClass.IsEmpty() || Algo::AnyOf(Map, [&T](const FMap& M) { return T.GameClass.Equals(M.GameClass, ESearchCase::IgnoreCase); })
+			|| Types.ContainsByPredicate([&T](const FGameTypeInfo& Its) { return Its.ModeId.Equals(T.ModeId, ESearchCase::IgnoreCase); })
+			|| !ArenaScriptHost::CanRunGame(T.GameClass, T.BaseMode))
+		{
+			continue;
+		}
+		T.Name = LocRef(Value(TEXT("GameName")), Value(TEXT("FallbackName")));
+		T.Name = T.Name.IsEmpty() ? T.GameClass : T.Name;
+		T.Description = LocRef(Value(TEXT("Description")), Value(TEXT("FallbackDesc")));
+		// (the record leaves the group out)
+		T.Screenshot = Value(TEXT("Screenshot")).Replace(TEXT("UT2004Thumbnails."), TEXT("UT2004Thumbnails.Shaders."));
+		T.MapPrefix = Value(TEXT("MapPrefix"));
+		// (GameInfo.GameTypeGroup isn't in every record: those of UT2004's own packages are its own)
+		const FString Package = T.GameClass.Left(T.GameClass.Find(TEXT(".")));
+		T.bCustom = !Algo::AnyOf(Map, [&Package](const FMap& M) { return FString(M.GameClass).StartsWith(Package + TEXT("."), ESearchCase::IgnoreCase); });
+		T.bCustom ? Types.Add(T) : Types.Insert(T, Ours);
+	}
 	return Types;
 }
 
@@ -1033,8 +1178,11 @@ const TArray<FMutatorInfo>& ArenaGUI2K4Pages::GetMutators()
 		const FString* FD = R.Find(TEXT("FallbackDesc"));
 		const FString* FN = R.Find(TEXT("FriendlyName"));
 		const FString* DS = R.Find(TEXT("Description"));
-		M.FriendlyName = FN ? LocRef(*FN, FB ? *FB : Name) : (FB ? *FB : Name);
-		M.Description = DS ? LocRef(*DS, FD ? *FD : FString()) : (FD ? *FD : FString());
+		// (a class that isn't localized says it itself)
+		const auto Own = [Class](const TCHAR* Prop, const FString& Else) { const FString Value = ArenaSP::GetStockValue(*Class, Prop); return Value.IsEmpty() ? Else : Value; };
+		const FString OwnName = Own(TEXT("FriendlyName"), FB ? *FB : Name), OwnText = Own(TEXT("Description"), FD ? *FD : FString());
+		M.FriendlyName = FN ? LocRef(*FN, OwnName) : OwnName;
+		M.Description = DS ? LocRef(*DS, OwnText) : OwnText;
 		if (const FString* GN = R.Find(TEXT("GroupName")))
 		{
 			M.GroupName = *GN;
@@ -1072,6 +1220,13 @@ const TArray<FMutatorInfo>& ArenaGUI2K4Pages::GetMutators()
 		IFileManager::Get().FindFilesRecursive(Files, *UC, TEXT("*.int"), true, false);
 		for (const FString& F : Files) ScanInt(F);
 	}
+	for (const FString& Package : ArenaCacheRecords::GetUnlisted())
+	{
+		for (const FString& Class : ArenaUScript::ListClasses(Package, TEXT("Engine.Mutator")))
+		{
+			AddRecord({ { TEXT("ClassName"), Class } });
+		}
+	}
 	// which ones the script runtime can run
 	const bool bVM = ArenaUScript::IsAvailable() && ArenaUScript::EnsureRuntime();
 	for (FMutatorInfo& M : List)
@@ -1083,13 +1238,14 @@ const TArray<FMutatorInfo>& ArenaGUI2K4Pages::GetMutators()
 			continue;
 		}
 		FString Reason;
-		M.bCanRun = ArenaUScript::CanRun(M.ClassName, &Reason);
+		M.bCanRun = ArenaScriptHost::RunsWithoutIt(M.ClassName, &Reason);
+		M.bOnServer = !M.bCanRun && ArenaScriptHost::CanRunMutator(M.ClassName);
 		M.Reason = Reason;
 		UE_LOG(LogOpenUT2k4, Verbose, TEXT("Menus: mutator %s: %s"), *M.ClassName, Reason.IsEmpty() ? TEXT("ok") : *Reason);
 	}
 	List.Sort([](const FMutatorInfo& A, const FMutatorInfo& B) { return A.FriendlyName < B.FriendlyName; });
-	UE_LOG(LogOpenUT2k4, Log, TEXT("Menus: %d mutators found (%d can run)"), List.Num(),
-		List.FilterByPredicate([](const FMutatorInfo& M) { return M.bCanRun; }).Num());
+	UE_LOG(LogOpenUT2k4, Log, TEXT("Menus: %d mutators found (%d run in our game, %d with UT2004's own code)"), List.Num(),
+		List.FilterByPredicate([](const FMutatorInfo& M) { return M.bCanRun; }).Num(), List.FilterByPredicate([](const FMutatorInfo& M) { return M.bOnServer; }).Num());
 	return List;
 }
 
@@ -1182,6 +1338,12 @@ TArray<TPair<FString, FString>> FAutomation::Tick(FGUI& G, double Now, UWorld* W
 		else if (C.Name == TEXT("Down") || C.Name == TEXT("Up"))
 		{
 			FGUI::InjectButton(C.Name == TEXT("Down"));
+		}
+		else if (C.Name == TEXT("Right"))
+		{
+			// (a right click where Mouse= has put it)
+			FGUI::InjectButton(true, EKeys::RightMouseButton);
+			FGUI::InjectButton(false, EKeys::RightMouseButton);
 		}
 		else if (C.Name == TEXT("WeaponYaw"))
 		{

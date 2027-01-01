@@ -147,6 +147,8 @@ public:
 	 */
 	UPROPERTY(config) int32 LowLatency = 0;
 	UPROPERTY(config) FString PlayerName = TEXT("Player");
+	/** ONSPlayerReplicationInfo.ShowMapOnDeath: the map of Onslaught after a death: 0 never, 1 when the body is still, 2 at once. */
+	UPROPERTY(config) int32 ShowMapOnDeath = 1;
 	/** Master volume 0..1 */
 	UPROPERTY(config) float Volume = 1.f;
 	/** Music volume 0..1, on top of the master volume (UArenaMusicSubsystem reads it every frame) */
@@ -170,6 +172,8 @@ public:
 	UPROPERTY(config) int32 MenuFPSLimit = DefaultMenuFPSLimit;
 	UPROPERTY(config) int32 OfflineFPSLimit = 0;
 	UPROPERTY(config) int32 OnlineFPSLimit = 0;
+	/** Every game on a server is recorded as a demo (XGame.xPlayer bAutoDemoRec, which has no entry in UT2004's menu either). */
+	UPROPERTY(config) bool bAutoDemoRec = false;
 
 	UPROPERTY(config) bool bShowPerformanceOverlay = false;
 
@@ -220,6 +224,8 @@ public:
 	UPROPERTY(config) int32 LastTeam = 0;
 	/** Mutators chosen on the Instant Action Mutators tab ("Package.Class,Package.Class", the ?Mutator= option). */
 	UPROPERTY(config) FString LastMutators;
+	/** UT2004's own scripts run every match started here (ArenaScriptHost), not only those that need it. */
+	UPROPERTY(config) bool bUT2004GameCode = false;
 	/** Instant Action map list: only maps of the UT2004 install ("Only Official Maps"), no custom maps. */
 	UPROPERTY(config) bool bLastOfficialMapsOnly = false;
 
@@ -243,6 +249,8 @@ public:
 	 * .upl records ("MALCOLM", "CLANLORD", "XAN"), separated by ";".
 	 */
 	UPROPERTY(config) FString UnlockedCharacters;
+	/** UT2K4SPTab_Tutorials.unlockButton: whose pictures are the bright ones ("TDM;CTF"). */
+	UPROPERTY(config) FString UnlockedTutorials;
 
 	// ---- Host Game (server rules tab, ArenaGameSession.h) ----
 	UPROPERTY(config) FString HostServerName = TEXT("OpenUT2k4 Server");
@@ -250,6 +258,11 @@ public:
 	UPROPERTY(config) int32 HostMaxSpectators = 2;
 	/** Game password players must give to join (empty = open). */
 	UPROPERTY(config) FString HostPassword;
+	/** AccessControl.AdminPassword: with it players may administrate the server from within the game (empty = nobody). */
+	UPROPERTY(config) FString HostAdminPassword;
+	/** The web page for administrators (ArenaWebAdmin). UT2004 offers port 80, which programs of ordinary users don't get on Linux. */
+	UPROPERTY(config) bool bHostWebAdmin = false;
+	UPROPERTY(config) int32 HostWebAdminPort = 8080;
 	/** UDP game port; the query port is this + 1 (as UT2004). */
 	UPROPERTY(config) int32 HostPort = 7777;
 	/** UT2K4Tab_ServerRulesPanel.bLANServer: LAN play (more bandwidth per client). */
@@ -266,8 +279,31 @@ public:
 	/** Server browser filters: hide servers without players / full servers. */
 	UPROPERTY(config) bool bBrowserHideEmpty = false;
 	UPROPERTY(config) bool bBrowserHideFull = false;
-	/** Last server browser tab. */
-	UPROPERTY(config) int32 BrowserTab = 2;
+	/** Last server browser tab (its id: "DM", "Favourites"...). */
+	UPROPERTY(config) FString BrowserPage = TEXT("DM");
+	/** The names the Buddies tab looks for. */
+	UPROPERTY(config) TArray<FString> Buddies;
+	/** Players whose text, speech or voice isn't wanted: "<player id>|<ArenaChatBans bits>". */
+	UPROPERTY(config) TArray<FString> ChatRestrictions;
+
+	// ---- voice chat (ArenaVoice.h): GUI2K4.VoiceChatConfig, with UT2004's defaults ----
+	/** UseVoIP */
+	UPROPERTY(config) bool bVoiceChat = true;
+	/** VoiceVolume, 1 to 10: how loud the others are. */
+	UPROPERTY(config) float VoiceChatVolume = 4.f;
+	/** VoiceChatCodec, VoiceChatLANCodec: "CODEC_48NB" (4.8 kbit/s) or "CODEC_96WB" (9.6 kbit/s, clearer). */
+	UPROPERTY(config) FString VoiceCodec = TEXT("CODEC_48NB");
+	UPROPERTY(config) FString VoiceLANCodec = TEXT("CODEC_96WB");
+	/** AutoJoinMask: the channels entered with a game; 1 Public, 2 Local, 4 Team. */
+	UPROPERTY(config) int32 VoiceAutoJoin = 5;
+	/** bEnableInitialChatRoom, DefaultActiveChannel: one of them is spoken on from the start (empty: the game's own choice). */
+	UPROPERTY(config) bool bVoiceAutoSpeak = true;
+	UPROPERTY(config) FString VoiceDefaultChannel;
+	/** ChatPassword: what others need to enter the player's own channel. */
+	UPROPERTY(config) FString VoiceChatPassword;
+	/** What a voice is multiplied by. */
+	float GetVoiceGain() const;
+
 	/**
 	 * UT2004 master servers ("host:port[,group]"). Empty = the community masters the OldUnreal 3374 patch lists in its
 	 * Default.ini; one master of each group is asked (the masters of a group share their lists).

@@ -23,6 +23,7 @@ No engine source code of UT2004 was used. The details stand as comments where th
 | Terrain layers | `ArenaTerrain.*` |
 | Grass, bushes and stones on terrain | `ArenaDecorations.*` |
 | Fog, sky box, zones | `ArenaZoneFog.*`, `ArenaSkybox.*`, `ArenaWorldZones.*` |
+| Rain and snow | `ArenaWeather.*` |
 | Particles | `ArenaEmitters.*`, `ArenaUE2Effects.*` (effect classes from the packages) |
 | Muzzle flashes and the other effects of weapons | `ArenaWeaponEffects.*`, `ArenaBeams.*`, `ArenaProjectileLook.*`, for mods `Net/UE2NetScriptVisuals.*` |
 | Hits, blood, explosions, wrecks, vehicles' guns: UT2004's own classes at work | `ArenaScriptEffects.*` |
@@ -43,6 +44,7 @@ No engine source code of UT2004 was used. The details stand as comments where th
 | The opening | `ArenaCinematic.*` |
 | Water, waving meshes | `ArenaFluid.*`, `ArenaSoftMesh.*`, `ArenaMovingMesh.*` |
 | Parts of map objects, team banners | `ArenaMapPart.*`, `ArenaMapBanner.*` |
+| Animated figures of maps (sharks, straps, bodies in tanks) | `ArenaMapFigure.*`; those of a map's own classes: `UScript/ArenaScriptActor.*` |
 | Comparing with the original | `ArenaReferenceView.cpp` (`arena.UE2*` commands) |
 
 `arena.BakedLighting 0` (applies when a level loads) switches all of it off: the level gets UE5 lights, shadows and
@@ -278,6 +280,33 @@ As in UT2004, the emitters of a map stand still while they are out of view, and 
 (`SecondsBeforeInactive`, `bSuspendWhenNotVisible`). Out of view means outside the sides of the picture. UT2004 also
 asks whether their zone can be seen through the zone portals; ours does not, so behind walls they run more often here.
 
+## Rain and snow
+
+`ArenaWeather.*` runs the maps' `xWeatherEffect`. UT2004's scripts can read its particles (`pcl`), so its rules were measured there:
+
+- There are always `numParticles`, all started when the level starts. One begins anew when its life is over, when it is farther from the eye
+  than `maxPclEyeDist`: so all of them are in sight, however large the box is.
+- The box they start in lies 300 units from the eye in the direction the eye has moved since the weather was last drawn. The eye of
+  the sky zone counts for that, so while sky is in view it is the direction from the `SkyZoneInfo` to the eye, whichever way
+  one walks. Indoors it is the player's own way, and the eye itself if they stand still.
+- Rain keeps its velocity. For snow, each picture changes X and Y with the chance `deviation` by up to 20 units per second, and
+  takes a quarter off what is above 40. That is per picture, not per second: at 236 pictures per second the snow storm of ONS-FrostBite loses
+  its speed much sooner than at 60, in UT2004 and here.
+- Walls do not stop it. The volumes with the same Tag do (`NoRain`, `NoSnow`).
+- A flake's colour is 2 x texture x min(1, `ScaleGlow` x min(1, L)). L is (1 - (distance / `maxPclEyeDist`)^2) x max(1, Size / 2) x a share that
+  rises from 0 at the start to 1 at 5 % of life left, and falls to 0 from there.
+
+With flakes put in the same places, UT2004's picture is that formula to 0.2 of 255 levels. Ours has the same places and brightness, but
+the filter of the upscaler makes small flakes a little softer. In running games the number in view, their mean distance and
+brightness agree on BR-IceFields, DM-Sulphur, CTF-Grendelkeep and, at the same frame rate, ONS-FrostBite.
+
+One thing is done in another way: UT2004 finds out through the zone portals whether sky is in view. The converted maps do not have these, so
+`IsSkyInView` draws lines through the open space of the BSP to places on the sky. It takes a few pictures to find a small opening.
+
+**Textures of a single size.** A texture stored without smaller versions is drawn from its full size at every distance: snow (`smoke_a`),
+muzzle flashes, link beams. The loader (`ArenaRuntimeTextures.cpp`) used to add smaller ones, which cost distant flakes half their
+brightness.
+
 ## Grass and stones
 
 The decoration layers of a terrain (`TerrainInfo.DecoLayers`) name a mesh and say how densely it grows where
@@ -475,6 +504,15 @@ effects of `ArenaArtFX` come instead (`arena.ScriptEffects 0`).
   what the kind of damage says, spinning about where they were hit. Blood jets hang on them. What is torn off is up to
   `xPawn.DoDamageFX`: hard hits, headshots and explosions take the head, limbs or the upper half (`ArenaRagdoll::TearOff`), and
   the rest goes on falling; a telefrag leaves nothing but gibs.
+- **Dead bodies can be shot** (own games; `ArenaRagdoll::Strike`, `AArenaProjectile::MeetBodies`). Measured on a limp body: lines meet
+  its limbs, shells with a size meet the upright cylinder of the pawn (25 x 44) about its place. Damage with `bThrowRagdoll` throws
+  the body, `bRagdollBullet` tugs at it 65 times of 100 and keeps it 0.2 s longer, everything else pushes the limb it hits. The
+  `DamageOverlayMaterial` shows as on the living. A dissolving body stops nothing. `arena.UE2Limp` prints what lines meet.
+- **Sparks on bones** (`UseSkeletalLocationAs`, the glow of the Mutant): a particle starts at the bone's place in the raw mesh (without
+  `MeshScale`, `MeshOrigin`, `RotOrigin`) times `SkeletalScale`. The place, turn and `DrawScale` of the actor do not count, only
+  `UseRotationFrom` turns it. `PTSU_Location` adds the movement of the bone each frame, `PTSU_SpawnOffset` does not. The last bone is
+  never chosen. On a limp body they lie at the true places of the bones.
+- **Invisible players** wear `InvisMaterial` on all skins, the Mutant `MutantGlowFinal` and `BonusPack.MutantGlow`; their weapon wears the same.
 - **Dead bodies dissolve** (`ArenaCorpse`, `xPawn.StartDeRes`): a body lives for `RagdollLifeSpan` (13 s), or 9.5 s once it has
   come to rest. After 2 s and then every second it is taken away if nobody looks at it; one's own stays as long as one watches
   it. In its last 6 s it turns into green light, sheds sparks, is lifted by its spine and fades. No more than four bodies are
@@ -563,11 +601,35 @@ What follows is the same in own games and on servers, except where it says other
   side of its way. Where there is none, one stays in. The view stays as it is, getting in as well as out.
 - **Vehicles are solid** as their boxes are (`ArenaHitBoxes`), the ones that shots meet too; one can stand on most of them and ride along.
 - **Vehicles' cameras** have the distances and heights of their classes; the mouse wheel moves them.
+- **Driving** in own and hosted games (`ArenaKarmaDrive`, `ArenaVehicleDrive`): wheels, hover jets, treads and rotors are worked out as Karma
+  does it, from the classes' own numbers (mass, inertia, springs, tyres, gears, `UprightStiffness`), at 0.9 of the game's time. In the air a
+  car's rolling, pitching and turning die down by `AirRollDamping`, `AirPitchDamping` and `TurnDamping`, with a driver or without. A hit
+  pushes by `KAddImpulse` (`VehicleMomentumScaling`, `MomentumMult`), never above `KMaxAngularSpeed`.
+- **Impacts** cost health by how fast one is slowed down in one step (`ImpactDamageThreshold`, `ImpactDamageMult`). That depends on the
+  length of the step in UT2004 as well: a server with 27 steps in a second takes about half of what one with 54 does.
+- **Guns and seats** (`ArenaVehicleGuns` reads the classes, `ArenaVehicleFire` runs them): every seat has its own pawn and camera, guns turn with
+  their `RotationsPerSecond` inside their limits, fire from their bones and sides (`DualFireOffset`), and hold or charge as their class says.
+  The Scorpion's web is `AArenaWebProjectile`, its blades follow the arms' animation (`SetBlades`, `RunBlades`), kill who stands
+  in them and break off at everything else. On servers the arms come as `SimAnim` (127 + 127 x how far it is; rate 124 + 31 x speed, 124: stands).
+- **Monsters and animals on servers** wear the mesh, skins, size and glow of their class (`AUE2NetPawn::SetKind`), play their `SimAnim` and
+  die as their class does.
 
 Our own games also take UT2004's values for what counts: speed 1.1 (the match clock runs in real seconds), damage by the kind of weapon and what
 is hit (`VehicleDamageScaling`, who sits in a vehicle, bots at the easy levels), armour that stops what `bArmorStops` says, heads as large as the
 model's, nodes that take 30 s to build, the link gun that mends vehicles, turrets and nodes, Assault's vehicles and turrets as each map sets them
 up (health, locks, points), monsters that move and fight by their classes and come in UT2004's waves. `Docs/GameModes.md` has the modes.
+
+Volumes that stop classes (`BlockingVolume.bClassBlocker`, `BlockedClasses`) stop these and their subclasses, and nobody else; a trace
+without a class passes. Chaos takes no notice of the filter mask of a contact, so each list of classes of a map gets an object channel of its
+own (ECC_GameTraceChannel11 to 16, six lists; `AArenaBlockingVolume::GetPassing`). A volume whose faces look inwards encloses nothing and
+stops nobody (`FArenaBrushShape::GetSolidFaces`).
+
+What breaks (`AArenaBreakable`): barricades and road signs (`DECO_Smashable`) and barrels (`DECO_ExplodingBarrel`), with the values of their
+classes. A vehicle breaks them before it is there, at any speed, and loses none of it (measured at 148 to 785 units a second). A player
+has to run into them at more than 500, and not into signs. A sign breaks from one hit above 40, a barricade from 50 in all; they stand
+again after 30 seconds, barrels only in a new round. A barrel sets off those on top of it at once and those beside it 0.2 seconds later.
+
+After its shot an SPMA rocks by 19.5 degrees instead of 13.3 and rolls back 43 units instead of 30 to 35.
 
 ## Sounds
 
@@ -646,6 +708,9 @@ arena.UE2Put, arena.UE2Body, arena.UE2Fire, arena.UE2Key     the player's place,
 arena.UE2Hit at|boom|touch|explode|land ...  what the class of a projectile or hit effect shows there
 arena.UE2Wound, arena.UE2Kill                a hit on the last test body, a deadly one
 arena.UE2Gun, arena.UE2Turret, arena.UE2Node, arena.UE2Glow     a vehicle's gun, a turret, a power node, a glow
+arena.UE2Ball give | throw red|blue, arena.TestBall <file>     Bombing Run's ball: to a player, at a goal; repeats logged throws
+arena.UE2Gun seat <n> <fire> <alt>     who sits there holds these buttons (0 or 1)
+arena.DriveList <file>     drives vehicles by a list and logs them; the original does the same with the mutator CamDrive (UE2LookRig/phy)
 arena.UE2Mark, arena.UE2Sound, arena.UE2Event     a mark, a sound, an event of the map
 arena.UE2Flash, arena.UE2Beam, arena.UE2Shield     effects on the guns of test players
 arena.UE2Slow <factor>                       slow motion, for things that last a tenth of a second
@@ -672,10 +737,12 @@ Over 132 maps (mostly 4 views each) the mean difference is 2.4 of 255 per colour
 
 ## Known differences
 
-- Not there yet: weather, animated decorations other than flags and banners.
-- Dead bodies cannot be shot around (`xPawn.Dying.TakeDamage`).
-- The glow of the Mutant is missing on servers: its particles sit on the bones of the body (`PTSU_Location`). Own games have one of ours.
-- The big map that UT2004 opens after a death in Onslaught, and the wisp that shows the way to the base, are missing.
+- Players and animals that a map places (the kangaroos of AS-BP2-Outback) are there when UT2004's own code runs the match (UnrealScript.md, "Script game server"), which the menus choose for such maps by themselves.
+- `bHighDetail` and `bSuperHighDetail` do nothing: things with these flags are always there, as with UT2004's highest world detail.
+- On servers shots pass through dead bodies on our side; in own games they do what `xPawn.Dying.TakeDamage` says.
+- The names of bots, their looks and skills come from the `.upl` lists (GameModes.md, `AddBot`); changes made with UT2004's bot configuration page (`CustomBotConfig`) are not read.
+- Whoever becomes the Mutant sees no purple flash (`ClientFlash`).
+- The map window that UT2004 opens after a death in Onslaught (`ShowMapOnDeath`) has no "Link Designer" button.
 - A body that is shot out of a minigun turret is not pushed back.
 - A see-through part of a gun that hides what lies behind it hides less here: three pipes behind the arc of the
   translocator, the posts behind the windscreen of the minigun turret.
@@ -691,5 +758,4 @@ Over 132 maps (mostly 4 views each) the mean difference is 2.4 of 255 per colour
 - UT2004 never shows a completely flat mesh that lies exactly in the plane of a BSP surface (a spider's web in
   DM-1on1-Albatross). OpenUT2k4 does.
 - One material of the stock content needs more layers than a program has; no map uses it.
-- Vehicles of our own game modes drive and shoot by numbers of ours and are not pushed by hits, and turrets and vehicles are only
-  seen from behind there. The manned guns that stand on 14 Onslaught maps (`ONSManualGunPawn`) are only there on servers.
+- The manned guns that stand on 14 Onslaught maps (`ONSManualGunPawn`) are only there on servers.

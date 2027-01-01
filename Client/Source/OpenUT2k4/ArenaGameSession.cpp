@@ -2,6 +2,10 @@
 #include "OpenUT2k4.h"
 #include "ArenaBranding.h"
 #include "ArenaContent.h"
+#include "ArenaAdmin.h"
+#include "WebAdmin/ArenaWebAdmin.h"
+#include "Server/ArenaDedicatedServer.h"
+#include "Server/ArenaServerConfig.h"
 #include "ArenaGameMode.h"
 #include "ArenaGameState.h"
 #include "ArenaLevelBuilder.h"
@@ -146,12 +150,28 @@ void AArenaGameSession::InitOptions(const FString& Options)
 		ServerName = FString::Printf(TEXT("%s Server"), ArenaBranding::GameTitle());
 	}
 	GamePassword = DecodeOption(UGameplayStatics::ParseOption(Options, TEXT("GamePassword")));
+	if (GamePassword.IsEmpty() && UGameplayStatics::HasOption(Options, TEXT("UE2Script")))
+	{
+		GamePassword = FPlatformMisc::GetEnvironmentVariable(TEXT("OPENUT2K4_GAME_PASSWORD")); // (Host Game: ArenaScriptHost::Start)
+	}
 	bLANServer = UGameplayStatics::GetIntOption(Options, TEXT("LANServer"), 0) != 0;
 	bAdvertise = UGameplayStatics::GetIntOption(Options, TEXT("Advertise"), 1) != 0;
 	bUE2Host = UGameplayStatics::GetIntOption(Options, TEXT("UE2Host"), 0) != 0;
 	UE2Port = FMath::Clamp(UGameplayStatics::GetIntOption(Options, TEXT("UE2Port"), 7777), 1, 65534);
 	bUE2Dedicated = UGameplayStatics::GetIntOption(Options, TEXT("UE2Dedicated"), 0) != 0;
 	OptionsString = Options;
+	if (ArenaDedicatedServer::IsServerMode())
+	{
+		const FArenaServerConfig& Config = ArenaDedicatedServer::GetConfig();
+		ArenaAdmin::SetHostLogin(Config.AdminName, Config.AdminPassword);
+		Config.bWebAdmin ? void(ArenaWebAdmin::Start(Config.WebAdminAddress, Config.WebAdminPort)) : ArenaWebAdmin::Stop();
+	}
+	else
+	{
+		const UArenaUserSettings* const S = UArenaUserSettings::Get();
+		ArenaAdmin::SetHostLogin(FString(), bUE2Host ? S->HostAdminPassword : FString());
+		bUE2Host && S->bHostWebAdmin ? void(ArenaWebAdmin::Start(FString(), S->HostWebAdminPort)) : ArenaWebAdmin::Stop();
+	}
 }
 
 FString AArenaGameSession::ApproveLogin(const FString& Options)
@@ -162,7 +182,8 @@ FString AArenaGameSession::ApproveLogin(const FString& Options)
 		const FString Given = DecodeOption(UGameplayStatics::ParseOption(Options, TEXT("Password")));
 		// the listen server's own player logs in with the server's URL (?GamePassword=): never refuse it (a failed
 		// local login is fatal in UEngine::LoadMap)
-		const bool bHost = DecodeOption(UGameplayStatics::ParseOption(Options, TEXT("GamePassword"))) == GamePassword;
+		// (nor the one of a script game's server, whose password isn't in its URL: whoever comes over the network is asked by FUE2Server)
+		const bool bHost = GetNetMode() == NM_Standalone || DecodeOption(UGameplayStatics::ParseOption(Options, TEXT("GamePassword"))) == GamePassword;
 		if (!bHost && Given != GamePassword)
 		{
 			// UT2004's failure codes: NEEDPW without one, WRONGPW for a wrong one
@@ -198,6 +219,13 @@ void AArenaGameSession::BeginPlay()
 		// the master server uplink only when the player ticked "Show in Server Browsers"
 		Settings.bAdvertise = UGameplayStatics::HasOption(OptionsString, TEXT("Advertise")) && bAdvertise && !FParse::Param(FCommandLine::Get(), TEXT("UE2NoUplink"));
 		Settings.bListen = !bUE2Dedicated;
+		Settings.ScriptGame = UGameplayStatics::ParseOption(OptionsString, TEXT("UE2Script"));
+		if (!Settings.ScriptGame.IsEmpty())
+		{
+			Settings.ScriptOptions = OptionsString;
+			Settings.AdminPassword = ArenaDedicatedServer::IsServerMode() ? ArenaDedicatedServer::GetConfig().AdminPassword : FPlatformMisc::GetEnvironmentVariable(TEXT("OPENUT2K4_ADMIN_PASSWORD"));
+			Settings.bListen = false;
+		}
 		FString Error;
 		if (FUE2Server::Start(World, Settings, Error))
 		{
@@ -205,12 +233,20 @@ void AArenaGameSession::BeginPlay()
 			UE_LOG(LogOpenUT2k4, Log, TEXT("Host: UE2 server \"%s\" on port %d, max %d players / %d spectators%s%s"), *ServerName, GamePort, MaxPlayers, MaxSpectators,
 				GamePassword.IsEmpty() ? TEXT("") : TEXT(", password"), bLANServer ? TEXT(", LAN") : TEXT(""));
 			// LAN listing always (the LAN tab and Open IP); the internet uplink is the server's (bAdvertise)
-			OpenQuerySockets();
+			// (a game for this computer's player alone answers nobody)
+			if (!UGameplayStatics::HasOption(OptionsString, TEXT("UE2Private")))
+			{
+				OpenQuerySockets();
+			}
 		}
 		else
 		{
 			UE_LOG(LogOpenUT2k4, Warning, TEXT("Host: the UE2 server could not start: %s"), *Error);
 			SetActorTickEnabled(false);
+			if (uint32 Owner = 0; FParse::Value(FCommandLine::Get(), TEXT("ScriptGameOwner="), Owner))
+			{
+				FPlatformMisc::RequestExitWithStatus(false, 1); // (ArenaScriptHost::Start waits for it)
+			}
 		}
 		return;
 	}
@@ -239,10 +275,7 @@ void AArenaGameSession::BeginPlay()
 
 void AArenaGameSession::EndPlay(const EEndPlayReason::Type Reason)
 {
-	if (bUE2Host)
-	{
-		FUE2Server::Stop(TEXT("the match ended"));
-	}
+	FUE2Server::Stop(TEXT("the match ended"));
 	CloseQuerySockets();
 	Super::EndPlay(Reason);
 }
@@ -371,6 +404,14 @@ void AArenaGameSession::Answer(uint8 Type, const TSharedRef<FInternetAddr>& To)
 		}
 	}
 	const bool bUE2 = bUE2Host && ArenaHost::IsUE2Hosting();
+	ArenaHost::FScriptMatch Match;
+	const bool bScript = bUE2 && ArenaHost::GetScriptMatch(Match);
+	FString GameType = ArenaHost::UE2GameType(GM->GetModeId());
+	if (bScript)
+	{
+		NumPlayers = Match.Players.Num();
+		GameType = Match.GameClass.RightChop(Match.GameClass.Find(TEXT(".")) + 1);
+	}
 	FWriter W;
 	W.Header(Type);
 	if (Type == 0)
@@ -386,7 +427,7 @@ void AArenaGameSession::Answer(uint8 Type, const TSharedRef<FInternetAddr>& To)
 		W.I32(GamePort + 1);
 		W.String(ServerName);
 		W.String(ShortMapName(GM));
-		W.String(ArenaHost::UE2GameType(GM->GetModeId()));
+		W.String(GameType);
 		W.I32(NumPlayers);
 		W.I32(MaxPlayers);
 		W.I32(0);                     // ping
@@ -398,9 +439,9 @@ void AArenaGameSession::Answer(uint8 Type, const TSharedRef<FInternetAddr>& To)
 		const auto Rule = [&W](const FString& K, const FString& V) { W.String(K); W.String(V); };
 		Rule(TEXT("ServerMode"), (bUE2 ? bUE2Dedicated : GetWorld()->GetNetMode() == NM_DedicatedServer) ? TEXT("dedicated") : TEXT("non-dedicated"));
 		Rule(TEXT("ServerVersion"), FString::Printf(TEXT("%s %s"), ArenaBranding::GameTitle(), ArenaBranding::VersionTag()));
-		Rule(TEXT("GameMode"), GS->ModeName);
-		Rule(TEXT("GoalScore"), FString::FromInt(GS->GoalScore));
-		Rule(TEXT("TimeLimit"), FString::FromInt(GS->TimeLimit));
+		Rule(TEXT("GameMode"), bScript ? Match.GameName : GS->ModeName);
+		Rule(TEXT("GoalScore"), FString::FromInt(bScript ? Match.GoalScore : GS->GoalScore));
+		Rule(TEXT("TimeLimit"), FString::FromInt(bScript ? Match.TimeLimit : GS->TimeLimit));
 		Rule(TEXT("MaxSpectators"), FString::FromInt(MaxSpectators));
 		Rule(TEXT("GamePassword"), GamePassword.IsEmpty() ? TEXT("False") : TEXT("True"));
 		Rule(TEXT("LANServer"), bLANServer ? TEXT("True") : TEXT("False"));
@@ -409,7 +450,19 @@ void AArenaGameSession::Answer(uint8 Type, const TSharedRef<FInternetAddr>& To)
 	else
 	{
 		int32 Id = 0;
-		for (const APlayerState* PS : GS->PlayerArray)
+		for (const ArenaHost::FScriptPlayer& Its : Match.Players)
+		{
+			W.I32(++Id);
+			W.String(Its.Name);
+			W.I32(Its.Ping);
+			W.I32(Its.Score);
+			W.I32(Its.Team == 0 ? int32(1u << 29) : (Its.Team == 1 ? int32(1u << 30) : 0));
+			if (W.Data.Num() > 1200)
+			{
+				break;
+			}
+		}
+		for (const APlayerState* PS : bScript ? TArray<TObjectPtr<APlayerState>>() : GS->PlayerArray)
 		{
 			const AArenaPlayerState* APS = Cast<AArenaPlayerState>(PS);
 			if (!PS || PS->IsOnlyASpectator())
@@ -505,7 +558,12 @@ bool ArenaHost::LaunchDedicated(const FString& LevelAndOptions, FString& OutErro
 		OutError = TEXT("The dedicated server can only host UT2004 maps.");
 		return false;
 	}
-	FString Url = FString::Printf(TEXT("%s?game=%s"), *Map, *UE2GameType(Opt(TEXT("Mode"))));
+	const FString ScriptGame = Opt(TEXT("UE2Script"));
+	FString Url = FString::Printf(TEXT("%s?game=%s"), *Map, ScriptGame.IsEmpty() ? *UE2GameType(Opt(TEXT("Mode"))) : *ScriptGame);
+	if (!ScriptGame.IsEmpty())
+	{
+		Url += TEXT("?ScriptGame=True");
+	}
 	const auto Add = [&Url, &Opt](const TCHAR* From, const TCHAR* To)
 	{
 		const FString V = Opt(From);
@@ -531,20 +589,39 @@ bool ArenaHost::LaunchDedicated(const FString& LevelAndOptions, FString& OutErro
 	{
 		Url += TEXT("?Advertise=1");
 	}
-	FString Args;
-#if WITH_EDITOR
-	Args = FString::Printf(TEXT("\"%s\" \"%s\" -game -OpenUT2k4Server -nullrhi -nosound"), *FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath()), *Url);
-#else
-	Args = FString::Printf(TEXT("\"%s\" -OpenUT2k4Server -nullrhi -nosound"), *Url);
-#endif
-	Args += FString::Printf(TEXT(" -port=%d -unattended -log=OpenUT2k4Server.log"), FMath::Clamp(S->HostPort, 1, 65534));
-	if (FParse::Param(Cmd, TEXT("RuntimeContent")))
+	FString Args = FString::Printf(TEXT(" -OpenUT2k4Server -nullrhi -nosound -port=%d -unattended -log=OpenUT2k4Server.log"), FMath::Clamp(S->HostPort, 1, 65534));
+	if (S->bHostWebAdmin)
 	{
-		Args += TEXT(" -RuntimeContent");
+		Args += FString::Printf(TEXT(" -WebAdminPort=%d"), S->HostWebAdminPort);
 	}
 	if (FParse::Param(Cmd, TEXT("UE2NoUplink")))
 	{
 		Args += TEXT(" -NoUplink -UE2NoUplink");
+	}
+	// (everybody on this computer can read a command line: this one goes by the environment)
+	FPlatformMisc::SetEnvironmentVar(TEXT("OPENUT2K4_ADMIN_PASSWORD"), *S->HostAdminPassword);
+	FProcHandle Proc;
+	if (!Launch(Url, Args, Proc))
+	{
+		OutError = TEXT("The dedicated server could not be started.");
+		return false;
+	}
+	FPlatformProcess::CloseProc(Proc);
+	return true;
+}
+
+bool ArenaHost::Launch(const FString& Url, const FString& Arguments, FProcHandle& OutProcess)
+{
+	const TCHAR* const Cmd = FCommandLine::Get();
+#if WITH_EDITOR
+	FString Args = FString::Printf(TEXT("\"%s\" \"%s\" -game"), *FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath()), *Url);
+#else
+	FString Args = FString::Printf(TEXT("\"%s\""), *Url);
+#endif
+	Args += Arguments;
+	if (FParse::Param(Cmd, TEXT("RuntimeContent")))
+	{
+		Args += TEXT(" -RuntimeContent");
 	}
 	Args += FString::Printf(TEXT(" \"-ContentCache=%s\""), *ArenaContent::GetCacheDir());
 	FString Value;
@@ -558,15 +635,9 @@ bool ArenaHost::LaunchDedicated(const FString& LevelAndOptions, FString& OutErro
 	}
 	const FString Exe = FPlatformProcess::ExecutablePath();
 	const int32 PwAt = Args.Find(TEXT("?GamePassword="), ESearchCase::IgnoreCase);
-	UE_LOG(LogOpenUT2k4, Log, TEXT("Host: starting a dedicated server: %s %s"), *Exe, PwAt >= 0 ? *(Args.Left(PwAt) + TEXT("?GamePassword=... (password set)")) : *Args);
-	FProcHandle Proc = FPlatformProcess::CreateProc(*Exe, *Args, true, false, false, nullptr, 0, nullptr, nullptr);
-	if (!Proc.IsValid())
-	{
-		OutError = TEXT("The dedicated server could not be started.");
-		return false;
-	}
-	FPlatformProcess::CloseProc(Proc);
-	return true;
+	UE_LOG(LogOpenUT2k4, Log, TEXT("Host: starting a server: %s %s"), *Exe, PwAt >= 0 ? *(Args.Left(PwAt) + TEXT("?GamePassword=... (password set)")) : *Args);
+	OutProcess = FPlatformProcess::CreateProc(*Exe, *Args, true, false, false, nullptr, 0, nullptr, nullptr);
+	return OutProcess.IsValid();
 }
 
 bool ArenaHost::ProbeOpenServer(const FString& Host, int32 Port, float TimeoutSeconds)

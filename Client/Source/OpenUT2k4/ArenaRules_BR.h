@@ -35,9 +35,9 @@ public:
 	virtual void GetNavHints(TArray<FVector>& OutPoints) const override;
 	virtual void OnMatchStart() override;
 	virtual void Tick(float DeltaSeconds) override;
-	virtual bool ScoreKill(AController* Killer, AController* Victim, bool bHeadshot) override;
 
 	// bots
+	virtual TOptional<FWayGoal> GetWayGoal(const AController& Player, int32 Team) const override;
 	virtual void GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBotObjective>& OutGoals) override;
 	virtual bool UpdateBotObjective(AArenaBotController* Bot, FArenaBotObjective& Objective) override;
 	virtual float GetBotEnemyWeight(AArenaBotController* Bot, AArenaCharacter* Candidate) const override;
@@ -68,7 +68,16 @@ public:
 	};
 
 protected:
-	void ScoreGoal(int32 ScoringTeam, AController* Scorer, int32 Points, bool bCarried);
+	void ScoreGoal(int32 ScoringTeam, AController* Scorer, bool bCarried);
+	void TouchHole(AArenaBR_Goal& Goal, AArenaCharacter& Who);
+	/** A second of the pause after a score has gone; at its end everybody is put back to the starts of their team. */
+	void CountReset();
+	void StartNewRound();
+	/** "blow up all redeemer guided warheads" */
+	void DetonateWarheads() const;
+	/** They go to one of the next points of the carrier's way (BombingRunSquadAI.TryPassTo). */
+	static bool SharesWay(const AArenaBotController& Carrier, const AArenaBotController& Mate);
+	bool PrefersShot(const AArenaBotController& Bot, const AArenaCharacter& P, int32 Team) const;
 	bool FindPositions(AArenaLevelBuilder* Builder, FVector& OutCenter, FVector OutFloor[2], FVector OutHoop[2], TOptional<FTransform>& OutSpawn) const;
 	void BotCarrierThink(AArenaBotController* Bot, AArenaCharacter* P);
 	/** Where carriers score at each goal (a jump-in spot level with the ring, or the floor under a walk-in ring). */
@@ -78,16 +87,27 @@ protected:
 
 	UPROPERTY() TObjectPtr<AArenaBR_Ball> Ball;
 	UPROPERTY() TObjectPtr<AArenaBR_Goal> Goals[2];
-	TWeakObjectPtr<AController> SacrificeController;
+	/** Where somebody was in the last frame, and which goals they touched then. */
+	struct FNearHole
+	{
+		TOptional<FVector> Place;
+		bool bIn[2] = { false, false };
+	};
+	TMap<TWeakObjectPtr<AArenaCharacter>, FNearHole> NearHoles;
+	/** GameInfo.ResetCountDown: seconds until the next round, 0: it is being played. */
+	int32 ResetCountDown = 0;
+	float SecondsOfReset = 0.f;
 	TMap<TWeakObjectPtr<AController>, float> NextBotThinkTime;
-	float ScoreLockUntil = 0.f;
 	/** The team that had the ball last (xBombFlag.OldTeam). */
 	int32 TeamOfBall = -1;
-	/** Time the current carrier got the ball (bots don't pass right after a catch). */
-	float CarrierSince = 0.f;
+	/** The next point of the carrier's way when it was last asked what to do with the ball, and when it is asked again at the latest. */
+	FVector CarrierPoint = FVector::ZeroVector;
+	float NextCarrierOrders = 0.f;
+	/** It is on its way to one of the map's spots for throws at that goal. */
+	bool bToShootSpot = false;
+	TArray<FVector> ShootSpots[2];
 	/** UT2004 BombingRunSquadAI.ScoringRand: rolled when the ball is picked up (low = this carrier prefers shooting). */
 	float CarrierScoringRand = 1.f;
-	float NextPassTime[2] = { 0.f, 0.f };
 	FVector ApproachSpot[2] = { FVector::ZeroVector, FVector::ZeroVector };
 	bool bDiveGoal[2] = { false, false };
 	/** The jump-in spot is a jump pad that throws its rider through the ring. */

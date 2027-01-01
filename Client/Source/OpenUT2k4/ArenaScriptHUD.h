@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "ArenaMessages.h"
+#include "ArenaNodeMap.h"
 #include "Subsystems/WorldSubsystem.h"
 #include "ArenaScriptHUD.generated.h"
 
@@ -50,6 +51,11 @@ public:
 	bool IsSpeechMenuOpen() const;
 	bool SpeechMenuKey(uint8 Key, bool bPressed);
 	void DrawSpeechMenu(AHUD* Hud, UCanvas* Canvas);
+
+	/** Onslaught's map in the menu. False: UT2004's scripts can't draw it. */
+	bool DrawNodeMap(AHUD* Hud, UCanvas* Canvas, FArenaNodeMap& Map);
+	/** The player has clicked on the node that was under the mouse. False: there was none for that. */
+	bool ChooseNode(EArenaNodeChoice Choice);
 
 	virtual bool DoesSupportWorldType(const EWorldType::Type WorldType) const override;
 	virtual void Deinitialize() override;

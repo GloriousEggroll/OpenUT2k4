@@ -1,4 +1,5 @@
 #include "ArenaRules_DOM.h"
+#include "ArenaDefense.h"
 #include "OpenUT2k4.h"
 #include "ArenaAssets.h"
 #include "ArenaGameMode.h"
@@ -724,6 +725,12 @@ void UArenaRules_DOM::GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBo
 		else
 		{
 			// Ours: guard it from a spot nearby
+			FArenaDefense* const Defense = bMine ? FArenaDefense::Get(GetWorld()) : nullptr;
+			if (FArenaBotObjective Place(FVector::ZeroVector, Pt, bDefender ? 1.2f : 0.85f, EArenaBotAction::Defend, Tag_Hold); Defense && Defense->Choose(*Bot, Loc, Place))
+			{
+				OutGoals.Add(Place);
+				continue;
+			}
 			FVector Spot = Loc;
 			const FArenaBotObjective* Current = Bot->GetCurrentObjective();
 			if (Current && Current->Tag == Tag_Hold && Current->Actor.Get() == Pt && !Bot->HasReachedGoal())
@@ -911,4 +918,15 @@ void UArenaRules_DOM::DrawHUD(AArenaHUD* HUD, UCanvas* Canvas)
 			}
 		}
 	}
+}
+
+TOptional<UArenaGameRules::FWayGoal> UArenaRules_DOM::GetWayGoal(const AController& Player, int32 Team) const
+{
+	// xDomPoint.BetterObjectiveThan: the last one that team holds, else the first
+	const AArenaDOM_ControlPoint* Best = nullptr;
+	for (const AArenaDOM_ControlPoint* const Point : Points)
+	{
+		Best = Point && (!Best || Point->OwnerTeam == Team) ? Point : Best;
+	}
+	return Best ? FWayGoal{ Best->GetActorLocation(), Team } : TOptional<FWayGoal>();
 }

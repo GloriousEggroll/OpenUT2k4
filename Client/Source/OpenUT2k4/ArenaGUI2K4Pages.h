@@ -64,6 +64,12 @@ namespace ArenaGUI2K4Pages
 		FString Description;
 		/** UT2004Thumbnails shot material (MaterialSequence) */
 		FString Screenshot;
+		/** One that ours has no mode for (Vehicle CTF, those of mods): its class, which is its ModeId, too. UT2004's own code runs it (ArenaScriptHost). */
+		FString GameClass;
+		/** ... which of our modes it is like, and what its maps' names begin with. */
+		FString BaseMode, MapPrefix;
+		/** ... not one of the game's own: listed under "Custom Game Types". */
+		bool bCustom = false;
 	};
 	/** Game types in UT2K4Tab_GameTypeBase.GamePos order, names / descriptions localized from the install's cache records. */
 	OPENUT2K4_API const TArray<FGameTypeInfo>& GetGameTypes();
@@ -79,6 +85,8 @@ namespace ArenaGUI2K4Pages
 		FString Description;
 		FString GroupName;
 		bool bCanRun = true;
+		/** Our own game can't, but UT2004's own code does with it (ArenaScriptHost). */
+		bool bOnServer = false;
 		FString Reason;
 	};
 	/**

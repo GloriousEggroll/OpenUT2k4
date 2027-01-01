@@ -3,11 +3,21 @@
 #include "OpenUT2k4.h"
 #include "ArenaGameState.h"
 #include "ArenaGameMode.h"
+#include "ArenaAdmin.h"
+#include "ArenaChatBans.h"
+#include "Net/UE2ServerVoice.h"
 #include "ArenaSinglePlayer.h"
+#include "Net/ArenaServerBrowser.h"
 #include "ArenaGUI2K4.h"
 #include "ArenaGUI2K4Pages.h"
 #include "ArenaPlayerController.h"
 #include "ArenaPlayerState.h"
+#include "ArenaCharacter.h"
+#include "ArenaNodeMap.h"
+#include "ArenaScriptHUD.h"
+#include "ArenaUE2World.h"
+#include "ArenaUserSettings.h"
+#include "Net/UE2NetScriptHUD.h"
 #include "Net/UE2NetPlay.h"
 #include "Net/UE2Server.h"
 #include "Net/UE2NetJoin.h"
@@ -42,6 +52,12 @@ namespace ArenaMidGameMenuLocal
 		bool bShowVoteTab = false;
 		/** The Map Voting tab's index when the menu was last drawn (INDEX_NONE: none). */
 		int32 VoteTabIndex = INDEX_NONE;
+		/** Onslaught's map: open the menu with it, it is there to go to another node by (UT2K4Tab_OnslaughtMap.bNodeTeleporting). */
+		bool bShowMapTab = false;
+		bool bTravels = false;
+		/** ONSPlayerReplicationInfo.bPendingMapDisplay: when its timer comes next (0: nothing to show), PlayerController.bMenuBeforeRespawn. */
+		double MapDueAt = 0.0;
+		bool bMapFirst = false;
 		bool bWasOpen = false;
 		bool bWasSettings = false;
 	};
@@ -66,6 +82,131 @@ namespace ArenaMidGameMenuLocal
 			}
 		}
 		return nullptr;
+	}
+
+	bool IsOnslaught(const AArenaPlayerController& PC)
+	{
+		const AArenaGameState* const GS = PC.GetWorld() ? PC.GetWorld()->GetGameState<AArenaGameState>() : nullptr;
+		return GS && GS->ModeId == TEXT("ONS");
+	}
+
+	bool ChooseNode(const AArenaPlayerController& PC, EArenaNodeChoice Choice)
+	{
+		if (FUE2NetScriptHUD* const Theirs = FUE2NetScriptHUD::Get())
+		{
+			return Theirs->ChooseNode(Choice);
+		}
+		UArenaScriptHUD* const Own = UArenaScriptHUD::Get(&PC);
+		return Own && Own->ChooseNode(Choice);
+	}
+
+	/** GUI2K4.UT2K4Tab_OnslaughtMap. */
+	void DrawMapTab(FGUI& G, const FRect& Panel, AHUD* HUD, UCanvas* Canvas, AArenaPlayerController& PC)
+	{
+		using EHint = FArenaNodeMap::EHint;
+		FState& S = State();
+		const TCHAR* const Page = TEXT("UT2K4Tab_OnslaughtMap");
+		const auto Say = [Page](const TCHAR* Key, const TCHAR* Text) { return Loc(TEXT("GUI2K4"), Page, Key, Text); };
+		// i_Background, PreDrawMap: the map is a square at its left (DrawMap draws it instead of the picture that i_Background has)
+		const FRect Back = Panel.Sub(0.029188f, 0.070134f, 0.634989f, 0.747156f);
+		FArenaNodeMap Map;
+		Map.Radius = FMath::Min(Back.W, Back.H) * 0.5;
+		Map.Centre = FVector2D(Back.X + Map.Radius, Back.Y + Back.H * 0.5);
+		Map.Mouse = G.Mouse();
+		const FRect Square(Back.X, Map.Centre.Y - Map.Radius, Map.Radius * 2.f, Map.Radius * 2.f);
+		const uint32 MapId = FGUI::Id(TEXT("OnsMap"));
+		G.CustomWidget(MapId, Square, true, FString());
+		FUE2NetScriptHUD* const Theirs = FUE2NetScriptHUD::Get();
+		UArenaScriptHUD* const Own = UArenaScriptHUD::Get(&PC);
+		const bool bDrawn = Theirs ? Theirs->DrawNodeMap(HUD, Canvas, Map) : Own && Own->DrawNodeMap(HUD, Canvas, Map);
+
+		const float Left = Map.Centre.X + Map.Radius + Panel.W * 0.05f;
+		const float Width = Panel.R() - Left;
+		const FStyle& Style = GetStyle(TEXT("TextLabel"));
+		const auto Write = [&](const FString& Text, const FRect& R, EAlign Align)
+		{
+			// ('|' is a line break in UT2004's menus)
+			const FFontRef Font = G.StyleFont(Style, EMenuState::Blurry, EFontScale::Small);
+			float Y = R.Y;
+			TArray<FString> Parts;
+			Text.ParseIntoArray(Parts, TEXT("|"), false);
+			for (const FString& Part : Parts)
+			{
+				for (const FString& Line : Part.IsEmpty() ? TArray<FString>{ FString() } : G.Wrap(Font, Part, R.W))
+				{
+					G.StyleText(Style, EMenuState::Blurry, EFontScale::Small, Line, FRect(R.X, Y, R.W, Font.Height), Align);
+					Y += Font.Height;
+				}
+			}
+		};
+		if (Map.Team == 0 || Map.Team == 1)
+		{
+			const FRect Sign(Map.Centre.X + Map.Radius, Map.Centre.Y - FMath::Min(Width, Back.H) * 0.5f, Width, FMath::Min(Width, Back.H));
+			G.Image(Map.TeamSymbol, Sign, EImgStyle::Justified, FArenaDraw::UTColor(Map.Team == 0 ? FColor(255, 100, 100, 128) : FColor(0, 128, 255, 128)));
+			if (Map.Hint == EHint::None)
+			{
+				Write(Say(TEXT("DefendMsg"), TEXT("Defend the %t core")).Replace(TEXT("%t"), Map.Team == 0 ? TEXT("Red") : TEXT("Blue")),
+					FRect(Map.Centre.X + Map.Radius, Back.Y, Width, Panel.H * 0.044f), EAlign::Center);
+			}
+		}
+		struct FAbout { const TCHAR* Key; const TCHAR* Text; int32 Title; FBox2f Picture; };
+		const auto Cut = [](float X, float Y, float W, float H) { return FBox2f(FVector2f(X, Y), FVector2f(X + W, Y + H)); };
+		const FAbout About[] = {
+			{ TEXT("UnderAttackHint"), TEXT("Node is currently under attack"), 0, Cut(0, 64, 64, 64) },
+			{ TEXT("SelectedHint"), TEXT("Preferred spawn location"), 1, Cut(64, 64, 64, 64) },
+			{ TEXT("CoreHint"), TEXT("Main power core"), 2, Cut(65, 0, 62, 64) },
+			{ TEXT("EnemyCoreHint"), TEXT("Enemy Core||Connect the nodes until you can reach this core"), INDEX_NONE, Cut(65, 0, 62, 64) },
+			{ TEXT("UnclaimedHint"), TEXT("Node is currently neutral and may be taken by a team with a link to it"), 3, Cut(0, 0, 31, 32) },
+			{ TEXT("LockedHint"), TEXT("Node is currently unlinked and may not be attacked by the enemy"), 4, Cut(0, 32, 31, 32) },
+			{ TEXT("NodeHint"), TEXT("Node is currently vulnerable to enemy attack"), 5, Cut(32, 0, 32, 31) },
+		};
+		static const TCHAR* const Titles[] = { TEXT("Core (Under Attack)"), TEXT("Preferred Node"), TEXT("Core"), TEXT("Node (Unclaimed)"), TEXT("Node (Locked)"), TEXT("Node (Attackable)") };
+		if (Map.Hint != EHint::None)
+		{
+			const FAbout& Its = About[int32(Map.Hint) - 1];
+			const FRect Icon(Left, Back.Y, Panel.W * 0.043667f, Panel.H * 0.049502f);
+			G.Image(TEXT("ONSInterface-TX.NewHUDicons"), Icon, EImgStyle::Justified, FLinearColor::White, &Its.Picture);
+			if (Its.Title != INDEX_NONE)
+			{
+				G.StyleText(Style, EMenuState::Blurry, EFontScale::Medium, LocArray(TEXT("GUI2K4"), Page, TEXT("Titles"), Its.Title, Titles[Its.Title]),
+					FRect(Icon.R() + G.L(8.f), Icon.Y, Width - Icon.W - G.L(8.f), Icon.H), EAlign::Left);
+			}
+			FString Text = Say(Its.Key, Its.Text);
+			const bool bNode = Map.Hint >= EHint::Unclaimed;
+			if (Map.Hint == EHint::Core || (bNode && Map.bOurs))
+			{
+				Text += S.bTravels ? Say(TEXT("NewTeleportHint"), TEXT("||Left-Click on this node to teleport to it")) : FString();
+				Text += !bNode || !Map.bAttackable ? Say(TEXT("NewSelectedHint"), TEXT("||Right-Click on this node to select it as the preferred spawn location.")) : FString();
+			}
+			Write(Text, FRect(Left, Icon.B() + G.L(8.f), Width, Back.H), EAlign::Left);
+		}
+
+		// co_MenuOptions
+		UArenaUserSettings* const Settings = UArenaUserSettings::Get();
+		static const TCHAR* const Times[] = { TEXT("Never"), TEXT("When Body is Still"), TEXT("Immediately") };
+		TArray<FString> Choices;
+		for (int32 i = 0; i < 3; ++i)
+		{
+			Choices.Add(LocArray(TEXT("GUI2K4"), Page, TEXT("MapPreferenceStrings"), i, Times[i]));
+		}
+		int32 When = FMath::Clamp(Settings->ShowMapOnDeath, 0, 2);
+		if (G.Combo(FGUI::Id(TEXT("OnsMapWhen")), Panel.Sub(0.032347f, 0.866668f, 0.628008f, 0.045f), Say(TEXT("MapComboBox.Caption"), TEXT("Show Map:")), When, Choices,
+			TEXT("When this map opens after you have died"), 0.3f))
+		{
+			Settings->ShowMapOnDeath = When;
+			Settings->SaveConfig();
+		}
+
+		if (bDrawn && Map.bCanBegin && G.RightClicked(Square))
+		{
+			ChooseNode(PC, EArenaNodeChoice::Prefer);
+		}
+		else if (bDrawn && G.WasClicked(MapId, Square) && Map.bCanBegin)
+		{
+			const EArenaNodeChoice Choice = S.bTravels ? EArenaNodeChoice::Travel : EArenaNodeChoice::Begin;
+			PC.SetPauseMenuOpen(false);
+			ChooseNode(PC, Choice);
+		}
 	}
 
 	/** -AutoMenuScript in a match: Pause (opens the menu), Settings (its Settings button), Tab=<n>, Resume; keys, clicks
@@ -93,6 +234,10 @@ namespace ArenaMidGameMenuLocal
 					if (Cmd.Key == TEXT("Pause"))
 					{
 						PC->SetPauseMenuOpen(true);
+					}
+					else if (Cmd.Key == TEXT("Exec")) // (a console command, + for spaces)
+					{
+						PC->ConsoleCommand(Cmd.Value.Replace(TEXT("+"), TEXT(" ")));
 					}
 					else if (Cmd.Key == TEXT("Resume"))
 					{
@@ -173,6 +318,73 @@ namespace ArenaMidGameMenuLocal
 			Rows.Add({ P->GetPlayerName(), FString::FromInt(FMath::RoundToInt(P->GetScore())) });
 		}
 		return Rows;
+	}
+
+	/** UT2K4Tab_PlayerLoginControls.PlayerListContextMenu: whom not to hear, a new buddy, and what an administrator can do */
+	void PlayerMenu(FGUI& G, const TCHAR* Name, const FRect& R, const AArenaGameState* GS, int32 Team, int32 Selected, AArenaPlayerController* PC)
+	{
+		const AArenaPlayerState* Whom = nullptr;
+		for (const AArenaPlayerState* const P : GS ? GS->GetSortedPlayers() : TArray<AArenaPlayerState*>())
+		{
+			if (P && (Team < 0 || P->Team == Team) && Selected-- == 0)
+			{
+				Whom = P;
+				break;
+			}
+		}
+		const bool bPerson = PC && Whom && Whom != PC->PlayerState && !Whom->IsABot();
+		TArray<FString> Items;
+		uint8 Bans = 0;
+		if (bPerson)
+		{
+			const TCHAR* const Sec = TEXT("UT2K4Tab_PlayerLoginControls");
+			static const TCHAR* const Off[] = { TEXT("Ignore text"), TEXT("Ignore speech"), TEXT("Ignore voice chat"), TEXT("Ban from voice chat") };
+			static const TCHAR* const On[] = { TEXT("Unignore text"), TEXT("Unignore speech"), TEXT("Unignore voice chat"), TEXT("Unban from voice chat") };
+			Bans = ArenaChatBans::Get(Whom);
+			for (int32 i = 0; i < 4; ++i)
+			{
+				const bool bOn = (Bans >> i) & 1;
+				Items.Add(LocArray(TEXT("GUI2K4"), Sec, bOn ? TEXT("ContextItems") : TEXT("DefaultItems"), i, bOn ? On[i] : Off[i]));
+			}
+			Items.Add(TEXT("-"));
+			Items.Add(Loc(TEXT("GUI2K4"), Sec, TEXT("BuddyText"), TEXT("Add To Buddy List")));
+			const AArenaPlayerState* const Own = PC->GetPlayerState<AArenaPlayerState>();
+			if (Own && (Own->bNetAdmin || ArenaAdmin::IsAdmin(Own)))
+			{
+				Items.Add(TEXT("-"));
+				Items.Add(Loc(TEXT("GUI2K4"), Sec, TEXT("KickPlayer"), TEXT("Kick ")) + TEXT("[") + Whom->GetPlayerName() + TEXT("]"));
+				Items.Add(Loc(TEXT("GUI2K4"), Sec, TEXT("BanPlayer"), TEXT("Ban ")) + TEXT("[") + Whom->GetPlayerName() + TEXT("]"));
+			}
+		}
+		const int32 Chosen = G.ContextMenu(FGUI::Id(Name), R, Items);
+		if (!Items.IsValidIndex(Chosen))
+		{
+			return;
+		}
+		if (Chosen < 4)
+		{
+			ArenaChatBans::Set(Whom, uint8(1 << Chosen), !((Bans >> Chosen) & 1));
+			FUE2ServerVoice* const Voice = FUE2ServerVoice::Get();
+			AArenaPlayerState* const Host = PC->GetPlayerState<AArenaPlayerState>();
+			if (const AArenaPlayerState* const Other = Cast<AArenaPlayerState>(Whom); Voice && Host && Other)
+			{
+				Voice->Restricted(*Host, *Other, ArenaChatBans::Get(Whom)); // (on our own server)
+			}
+		}
+		else if (Chosen == 5)
+		{
+			UArenaUserSettings* const U = UArenaUserSettings::Get();
+			const FString Buddy = ArenaServerBrowser::StripColours(Whom->GetPlayerName()).TrimStartAndEnd();
+			if (U && !U->Buddies.Contains(Buddy))
+			{
+				U->Buddies.Add(Buddy);
+				U->Save();
+			}
+		}
+		else
+		{
+			PC->RunAdmin(TEXT("Admin"), FString::Printf(TEXT("%s %d"), Chosen == 7 ? TEXT("kick") : TEXT("kickban"), Whom->GetPlayerId()));
+		}
 	}
 }
 
@@ -329,7 +541,12 @@ void ArenaMidGameMenu::DrawPauseMenu(AHUD* HUD, UCanvas* Canvas, AArenaPlayerCon
 		G.ResetInteraction();
 		G.SetFocus(FGUI::Id(TEXT("MidBtn"), 0)); // Resume
 		S.Tab = 0;
+		S.MapDueAt = 0.0;
+		S.bMapFirst = false;
+		// UT2K4OnslaughtLoginMenu.HandleParameters: who waits or is dead sees the map
+		S.bShowMapTab |= IsOnslaught(*PC) && PC->IsPawnDead();
 	}
+	S.bTravels &= bOpen;
 	if (bSettings != S.bWasSettings)
 	{
 		G.ResetInteraction();
@@ -423,6 +640,18 @@ void ArenaMidGameMenu::DrawPauseMenu(AHUD* HUD, UCanvas* Canvas, AArenaPlayerCon
 		VoteTab = Tabs.Add(MapVotingCaption);
 		Hints.Add(TEXT("Vote for the next map"));
 	}
+	// (UT2K4OnslaughtLoginMenu puts it before the others; here it follows them, so that the first tab stays the match's)
+	const bool bOnslaught = PC && IsOnslaught(*PC);
+	const int32 MapTab = bOnslaught ? Tabs.Add(Loc(TEXT("GUI2K4"), TEXT("UT2K4OnslaughtLoginMenu"), TEXT("OnslaughtMapPanel.Caption"), TEXT("Map"))) : INDEX_NONE;
+	if (bOnslaught)
+	{
+		Hints.Add(TEXT("Map of the area"));
+	}
+	if (S.bShowMapTab)
+	{
+		S.Tab = MapTab != INDEX_NONE ? MapTab : S.Tab;
+		S.bShowMapTab = false;
+	}
 	S.VoteTabIndex = VoteTab;
 	if (S.bShowVoteTab)
 	{
@@ -455,19 +684,22 @@ void ArenaMidGameMenu::DrawPauseMenu(AHUD* HUD, UCanvas* Canvas, AArenaPlayerCon
 			// team colour tint over the sections (JoinRedButton / JoinBlueButton images: (255,100,100,90) / (0,128,255,90))
 			G.Draw().Rect(Red.X, Red.Y, Red.W, Red.H, FArenaDraw::UTColor(FColor(255, 100, 100, 40)));
 			G.Draw().Rect(Blue.X, Blue.Y, Blue.W, Blue.H, FArenaDraw::UTColor(FColor(0, 128, 255, 40)));
-			int32 SelR = -1, SelB = -1;
+			static int32 SelR = -1, SelB = -1;
 			bool bAct = false;
 			G.List(FGUI::Id(TEXT("MidRed")), Red, PlayerRows(GS, 0), SelR, bAct, FString(), TEXT("UT2SmallHeaderFont"));
 			G.List(FGUI::Id(TEXT("MidBlue")), Blue, PlayerRows(GS, 1), SelB, bAct, FString(), TEXT("UT2SmallHeaderFont"));
+			PlayerMenu(G, TEXT("MidRedMenu"), Red, GS, 0, SelR, PC);
+			PlayerMenu(G, TEXT("MidBlueMenu"), Blue, GS, 1, SelB, PC);
 		}
 		else
 		{
 			// SBFFA "Players" (0.037154, 0.024639, 0.919753 x 0.701886)
 			const FRect All = G.Section(Panel.Sub(0.037154f, 0.024639f, 0.919753f, 0.701886f), Loc(TEXT("GUI2K4"), Sec, TEXT("SBFFA.Caption"), TEXT("Players")), true);
-			int32 Sel = -1;
+			static int32 Sel = -1;
 			bool bAct = false;
 			const FRect ListR = All.Inset(All.W * 0.2f, 0.f, All.W * 0.2f, 0.f);
 			G.List(FGUI::Id(TEXT("MidAll")), ListR, PlayerRows(GS, -1), Sel, bAct, FString(), TEXT("UT2SmallHeaderFont"));
+			PlayerMenu(G, TEXT("MidAllMenu"), ListR, GS, -1, Sel, PC);
 		}
 		// buttons on the UT2K4Tab_PlayerLoginControls grid (X 0.025 / 0.375 / 0.725, Y 0.675 / 0.75, 0.2 x 0.05)
 		struct FBtn { int32 Item; const TCHAR* LocKey; const TCHAR* Fallback; const TCHAR* Hint; float X, Y; };
@@ -481,6 +713,19 @@ void ArenaMidGameMenu::DrawPauseMenu(AHUD* HUD, UCanvas* Canvas, AArenaPlayerCon
 			S.VoteSel = -1;
 		}
 		// (UT2K4Tab_PlayerLoginControls' Spectate / Join: from playing to watching and back)
+		AArenaPlayerController* const Own = bOnServer || bCampaign ? nullptr : PC;
+		AArenaGameMode* const Mode = Own && Own->GetWorld() ? Own->GetWorld()->GetAuthGameMode<AArenaGameMode>() : nullptr;
+		if (Mode)
+		{
+			const bool bWatches = Own->OnlyWatches();
+			const FString Text = bWatches ? Loc(TEXT("GUI2K4"), Sec, TEXT("JoinGameButtonText"), TEXT("Join")) : Loc(TEXT("GUI2K4"), Sec, TEXT("SpectateButtonText"), TEXT("Spectate"));
+			if (G.Button(FGUI::Id(TEXT("MidSpectateBtn")), Panel.Sub(0.375f, 0.855f, 0.25f, 0.06f), TEXT("SquareMenuButton"), Text,
+				bWatches ? TEXT("Play in this match") : TEXT("Watch the others play")))
+			{
+				Own->SetPauseMenuOpen(false);
+				Mode->SetWatching(*Own, !bWatches);
+			}
+		}
 		if (FUE2NetPlay* const Play = bOnServer ? FUE2NetPlay::Get() : nullptr; Play)
 		{
 			const bool bWatches = Play->IsWatching();
@@ -517,6 +762,10 @@ void ArenaMidGameMenu::DrawPauseMenu(AHUD* HUD, UCanvas* Canvas, AArenaPlayerCon
 				PC->ClickPauseItem(B.Item);
 			}
 		}
+	}
+	else if (S.Tab == MapTab && PC)
+	{
+		DrawMapTab(G, Panel, HUD, Canvas, *PC);
 	}
 	else if (S.Tab == VoteTab && MapVote)
 	{
@@ -605,6 +854,67 @@ void ArenaMidGameMenu::DrawEndOfMatch(AHUD* HUD, UCanvas* Canvas, const AArenaGa
 	// under the scoreboard rows, just above the HUD's own "you won / lost" line at the bottom
 	G.Text(Big, Winner, W * 0.5f, H * 0.87f - Big.Height, FArenaDraw::UTColor(Color), EAlign::Center, true);
 	G.End();
+}
+
+AArenaPlayerController* ArenaMidGameMenu::GetPlayer()
+{
+	return FindLocalArenaPC();
+}
+
+void ArenaMidGameMenu::OpenMap(AArenaPlayerController* PC, bool bTravels)
+{
+	if (PC)
+	{
+		State().bShowMapTab = true;
+		PC->SetPauseMenuOpen(true);
+		State().bTravels = bTravels;
+	}
+}
+
+void ArenaMidGameMenu::ShowMapSoon()
+{
+	if (UArenaUserSettings::Get()->ShowMapOnDeath > 0)
+	{
+		State().MapDueAt = FPlatformTime::Seconds() + 0.75;
+	}
+	UE_LOG(LogOpenUT2k4, Verbose, TEXT("Onslaught: the map is to come (%d)"), UArenaUserSettings::Get()->ShowMapOnDeath);
+}
+
+void ArenaMidGameMenu::TickMap(AArenaPlayerController& PC)
+{
+	FState& S = State();
+	const double Now = FPlatformTime::Seconds();
+	if (S.MapDueAt <= 0.0 || Now < S.MapDueAt)
+	{
+		return;
+	}
+	const AActor* const Seen = PC.GetViewTarget();
+	UE_LOG(LogOpenUT2k4, Verbose, TEXT("Onslaught: the map after a death: menu %d, dead %d, sees %s at %.0f UU/s"), PC.IsPauseMenuOpen(), PC.IsPawnDead(), *GetNameSafe(Seen), Seen ? Seen->GetVelocity().Size() / ArenaUE2World::Scale : 0.0);
+	if (PC.IsPauseMenuOpen() || !IsOnslaught(PC) || !PC.IsPawnDead())
+	{
+		S.MapDueAt = 0.0; // (never while they play)
+	}
+	else if (UArenaUserSettings::Get()->ShowMapOnDeath == 2 || !Seen || Seen == &PC || Seen->GetVelocity().Size() < 100.0 * ArenaUE2World::Scale)
+	{
+		OpenMap(&PC, false);
+	}
+	else
+	{
+		S.bMapFirst = true;
+		S.MapDueAt = Now + 0.75;
+	}
+}
+
+bool ArenaMidGameMenu::ShowMapFirst(AArenaPlayerController& PC)
+{
+	FState& S = State();
+	if (!S.bMapFirst || !IsOnslaught(PC))
+	{
+		return false;
+	}
+	S.bMapFirst = false;
+	OpenMap(&PC, false);
+	return true;
 }
 
 void ArenaMidGameMenu::OpenMapVote(AArenaPlayerController* PC)

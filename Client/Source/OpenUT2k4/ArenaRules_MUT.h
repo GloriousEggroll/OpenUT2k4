@@ -4,14 +4,11 @@
 #include "ArenaGameRules.h"
 #include "ArenaRules_MUT.generated.h"
 
-class AArenaMUT_Aura;
-
 /**
- * Mutant: free-for-all where the first kill makes the killer the Mutant (full health and shield, double damage,
- * extra speed, regeneration, every weapon, a glowing aura, shown to everyone on the HUD). Killing the Mutant makes
- * you the Mutant. The Mutant scores a point per kill; everyone else only scores by killing the Mutant, except the
- * Bottom Feeder (lowest score) who may hit and score off anyone. Non-mutants can't hurt each other unless one of
- * them is the Bottom Feeder (AreOnSameTeam / ModifyDamage).
+ * Mutant (BonusPack.xMutantGame): the first kill makes the killer the Mutant. He is invisible but for his glow, berserk and half as fast
+ * again, is taken to a start far away with every weapon, 150 health and 100 more shield, loses a point of health each 0.8 s and gets 25
+ * for each kill; health, shields, adrenaline and double damage are not for him. Who kills him is the next one. The others can't hurt each
+ * other then (AreOnSameTeam), except the Bottom Feeder (lowest score), who may hit and score off anyone.
  *
  * PlayerState use: ModeFlags (FlagMutant / FlagBottomFeeder), ObjectiveScore = kills made as the Mutant.
  */
@@ -37,8 +34,12 @@ public:
 	virtual void OnPawnSpawned(AArenaCharacter* Character) override;
 	virtual void OnMatchEnd(const FString& WinnerText, int32 WinningTeam, APlayerState* WinningPlayer) override;
 
+	virtual bool CanPickUp(AArenaCharacter* Character, AArenaPickup* Pickup) const override;
+	virtual bool WantsPickups(const AController* Bot) const override { return Bot != Mutant.Get(); }
+	virtual bool AllowsCombo(EArenaCombo Combo) const override { return Combo != EArenaCombo::Invisible; }
+	virtual double RateStart(const APlayerStart& Start) const override;
+
 	// ---- combat / scoring ----
-	virtual float ModifyDamage(float Damage, AController* Instigator, AArenaCharacter* Victim) const override;
 	virtual bool AreOnSameTeam(const AController* A, const AController* B) const override;
 	virtual bool ScoreKill(AController* Killer, AController* Victim, bool bHeadshot) override;
 	virtual void OnKilled(AController* Killer, AController* Victim, AArenaCharacter* VictimPawn, const FString& WeaponName, bool bHeadshot) override;
@@ -66,11 +67,11 @@ protected:
 	void TellMutant() const;
 	/** Who does worst of those that aren't the Mutant (xMutantGame.UpdateBottomFeeder). */
 	void UpdateBottomFeeder();
-	void ApplyMutantBuffs(AArenaCharacter* Pawn, bool bInitial);
+	void Equip(AArenaCharacter& Pawn) const;
+	void Teleport(AController& Controller, AArenaCharacter& Pawn) const;
 
 	TWeakObjectPtr<AController> Mutant;
-	TWeakObjectPtr<AArenaMUT_Aura> Aura;
-	float RegenAccum = 0.f;
+	float DegenAccum = 0.f;
 	float FeederCheckAccum = 0.f;
 	/** When the match began: who was there before joined at the same time. */
 	int32 StartedAt = 0;

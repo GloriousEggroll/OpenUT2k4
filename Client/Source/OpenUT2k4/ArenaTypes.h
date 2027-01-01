@@ -137,11 +137,23 @@ struct FArenaProjectileParams
 	UPROPERTY(EditAnywhere) float TossZ = 0.f;
 	/** Never hits its instigator (UE2 bCanHitOwner false / ProcessTouch Other != Instigator). */
 	UPROPERTY(EditAnywhere) bool bIgnoreInstigator = true;
+	/** No TerminalVelocity slows its fall (Actor.bIgnoreTerminalVelocity). */
+	UPROPERTY(EditAnywhere) bool bNoTerminalVelocity = false;
 	/** Can be shot by instant hit weapons (UE2 bProjTarget, the shock core). */
 	UPROPERTY(EditAnywhere) bool bProjTarget = false;
 	/** UT2004 ammo cost of a shock combo, taken from the combo instigator's weapon. */
 	UPROPERTY(EditAnywhere) int32 ComboAmmoCost = 0;
 	UPROPERTY(EditAnywhere) float ComboMomentum = 0.f;
+	/** What damage a combo does, and which kind sets it off (empty: those of the shock rifle). */
+	UPROPERTY(EditAnywhere) FString ComboType;
+	UPROPERTY(EditAnywhere) FString ComboBy;
+	/** ONSSkyMine: it sets off the next mine of its gun so far away (cm), after that time (s). */
+	UPROPERTY(EditAnywhere) float ChainReach = 0.f;
+	UPROPERTY(EditAnywhere) float ChainDelay = 0.f;
+	/** Its blast begins where its last step would have ended, inside of what it hit (ONSAttackCraftMissle.BlowUp). */
+	UPROPERTY(EditAnywhere) bool bBlastInside = false;
+	/** How hard one with a target turns towards it. */
+	UPROPERTY(EditAnywhere) float SteerShare = 0.5f;
 	/** Bio: goop level (damage BaseDamage + Damage x level, radius and momentum x sqrt(level)). */
 	UPROPERTY(EditAnywhere) int32 GoopLevel = 1;
 	/** Its script set that level (a charged shot), so its light is that of the level. */

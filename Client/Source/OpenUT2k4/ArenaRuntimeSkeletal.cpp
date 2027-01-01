@@ -121,6 +121,26 @@ namespace ArenaRuntimeSkeletalPrivate
 	}
 }
 
+bool UArenaRuntimeAnimSequence::GetBoneAt(FName Bone, float Time, FTransform& InOut) const
+{
+	using namespace ArenaRuntimeSkeletalPrivate;
+	const FTrack* const Track = Tracks.FindByPredicate([Bone](const FTrack& T) { return T.Bone == Bone; });
+	if (!Track)
+	{
+		return false;
+	}
+	const float T = FMath::Clamp(Time, 0.f, Length);
+	if (FVector3f P; SampleLinear(Times.IsValidIndex(Track->PosTimes) ? &Times[Track->PosTimes] : nullptr, Track->Pos, T, P))
+	{
+		InOut.SetTranslation(FVector(P));
+	}
+	if (FQuat4f R; SampleRotation(Times.IsValidIndex(Track->RotTimes) ? &Times[Track->RotTimes] : nullptr, Track->Rot, T, R))
+	{
+		InOut.SetRotation(FQuat(R));
+	}
+	return true;
+}
+
 void UArenaRuntimeAnimSequence::GetAnimationPose(FAnimationPoseData& OutAnimationPoseData, const FAnimExtractContext& ExtractionContext) const
 {
 	using namespace ArenaRuntimeSkeletalPrivate;
@@ -465,6 +485,7 @@ namespace ArenaRuntimeSkeletalPrivate
 		TMap<const USkinnedAsset*, FVector> RenderCenter;        // of Meshes, cm
 		TMap<const USkinnedAsset*, double> MeshScale;            // of Meshes
 		TMap<const USkinnedAsset*, FQuat> OwnRotation;           // of those of them that have one
+		TMap<const USkinnedAsset*, TPair<FVector, FVector>> RawSpace; // of Meshes: MeshScale, MeshOrigin
 		TMap<const USkinnedAsset*, TArray<ArenaRuntimeSkeletal::FHitBox>> HitBoxes; // of Meshes
 		TMap<const USkinnedAsset*, TArray<FBox3f>> BoneParts; // of Meshes: what each bone moves, in its frame
 		TMap<FString, TStrongObjectPtr<USkeleton>> Skeletons;    // group key
@@ -1019,6 +1040,10 @@ namespace ArenaRuntimeSkeletalPrivate
 			if (Meta.IsValid() && Meta->TryGetObjectField(TEXT("mesh_transform"), Transform) && (*Transform)->TryGetNumberField(TEXT("bone_scale"), BoneScale) && BoneScale > 0.0)
 			{
 				S.MeshScale.Add(Mesh, BoneScale / ArenaUE2World::Scale);
+				if (const TArray<double> Size = Numbers(*Transform, TEXT("mesh_scale")), Middle = Numbers(*Transform, TEXT("mesh_origin")); Size.Num() == 3 && Middle.Num() == 3)
+				{
+					S.RawSpace.Add(Mesh, { FVector(Size[0], Size[1], Size[2]), FVector(Middle[0], Middle[1], Middle[2]) });
+				}
 				const TArray<double> Turn = Numbers(*Transform, TEXT("rot_origin"));
 				if (Turn.Num() == 3 && (Turn[0] != 0.0 || Turn[1] != 0.0 || Turn[2] != 0.0))
 				{
@@ -1035,7 +1060,7 @@ namespace ArenaRuntimeSkeletalPrivate
 					if (Offset.Num() == 3 && Radii.Num() == 3)
 					{
 						S.HitBoxes.FindOrAdd(Mesh).Add({ BoneName(StrField(Hit, TEXT("bone"))), FVector(Offset[0], Offset[1], Offset[2]), FVector(Radii[0], Radii[1], Radii[2]),
-							IntField(Hit, TEXT("block_zero_extent"), 1) != 0, IntField(Hit, TEXT("block_nonzero_extent"), 1) != 0 });
+							IntField(Hit, TEXT("block_zero_extent"), 1) != 0, IntField(Hit, TEXT("block_nonzero_extent"), 1) != 0, IntField(Hit, TEXT("block_karma"), 1) != 0 });
 					}
 				}
 			}
@@ -1538,6 +1563,14 @@ FQuat ArenaRuntimeSkeletal::GetOwnRotation(const USkinnedAsset* Mesh)
 	return Found ? *Found : FQuat::Identity;
 }
 
+FVector ArenaRuntimeSkeletal::ToRawSpace(const USkinnedAsset* Mesh, const FVector& Place)
+{
+	// (actor = RotOrigin * (MeshScale * (raw - MeshOrigin)))
+	const TPair<FVector, FVector>* Its = ArenaRuntimeSkeletalPrivate::State().RawSpace.Find(Mesh);
+	const FVector Flat = GetOwnRotation(Mesh).UnrotateVector(Place) / ArenaUE2World::Scale;
+	return Its && !Its->Key.IsNearlyZero() ? Flat / Its->Key + Its->Value : Flat;
+}
+
 FVector ArenaRuntimeSkeletal::GetAttachOffset(const FVector& RelativeLocation, const USceneComponent& Carrier, bool bOnBone)
 {
 	const USkinnedMeshComponent* Skinned = bOnBone ? Cast<USkinnedMeshComponent>(&Carrier) : nullptr;
@@ -1606,6 +1639,10 @@ UAnimSequence* ArenaRuntimeSkeletal::LoadAnimationByObjectPath(const FString& Se
 	using namespace ArenaRuntimeSkeletalPrivate;
 	FState& S = Index();
 	const int32* Set = S.SetByObject.Find(SetObjectPath.ToLower());
+	if (const FMeshInfo* const Mesh = Set ? nullptr : S.MeshByObject.Find(SetObjectPath.ToLower()))
+	{
+		Set = S.SetByObject.Find(Mesh->Animation); // (a mesh: the set it names)
+	}
 	return Set ? GetSequence(S, *Set, Sequence.ToLower()) : nullptr;
 }
 

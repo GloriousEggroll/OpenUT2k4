@@ -24,6 +24,16 @@ namespace ArenaMidGameMenu
 	OPENUT2K4_API void OpenMapVote(AArenaPlayerController* PC);
 	/** The server closed map voting: closes the menu when it shows the vote. */
 	OPENUT2K4_API void CloseMapVote(AArenaPlayerController* PC);
+	/** The local player (null: not in a match). */
+	OPENUT2K4_API AArenaPlayerController* GetPlayer();
+	/** Onslaught's menu (UT2K4OnslaughtLoginMenu) with its map. bTravels: to go from this node to another one. */
+	OPENUT2K4_API void OpenMap(AArenaPlayerController* PC, bool bTravels);
+	/** ONSPlayerReplicationInfo.ClientShowMap: the player has died; the map follows as they have set it. */
+	OPENUT2K4_API void ShowMapSoon();
+	/** That (its Timer). Each frame. */
+	OPENUT2K4_API void TickMap(AArenaPlayerController& PC);
+	/** PlayerController.bMenuBeforeRespawn: Fire opens the map that is still to come, and nobody begins again yet. */
+	OPENUT2K4_API bool ShowMapFirst(AArenaPlayerController& PC);
 	/** The end-of-match banner. */
 	OPENUT2K4_API void DrawEndOfMatch(AHUD* HUD, UCanvas* Canvas, const AArenaGameState* GS);
 }

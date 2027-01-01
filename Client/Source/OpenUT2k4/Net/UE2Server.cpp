@@ -2,13 +2,23 @@
 
 #if OPENUT2K4_UE2SERVER_BUILD
 
+#include "UE2DemoRecorder.h"
 #include "UE2ServerConnection.h"
 #include "UE2ServerUplink.h"
 #include "UE2ServerValidator.h"
 #include "UE2ServerWorld.h"
+#include "../ScriptServer/ArenaScriptReplication.h"
+#include "../ScriptServer/ArenaScriptServer.h"
+#include "UE2ServerVoice.h"
+#include "../ScriptServer/ArenaScriptVoice.h"
+#include "UE2NetDownload.h"
 #include "UE2NetLog.h"
+#include "../ArenaAdmin.h"
+#include "UE2NetCDKey.h"
 #include "../ArenaContent.h"
 #include "../ArenaGameMode.h"
+#include "../ArenaGameSession.h"
+#include "../ArenaGameState.h"
 #include "../ArenaLevelBuilder.h"
 #include "../ArenaUserSettings.h"
 #include "../Convert/ArenaConvPackage.h"
@@ -162,8 +172,68 @@ void FUE2Server::Stop(const FString& Reason)
 	{
 		C->Close(Reason.IsEmpty() ? TEXT("server shut down") : Reason);
 	}
+	S->DemoConnection.Reset();
 	S->LogSummary();
 	UE_LOG(LogUE2Net, Log, TEXT("UE2Server: stopped%s%s"), Reason.IsEmpty() ? TEXT("") : TEXT(": "), *Reason);
+}
+
+bool FUE2Server::RecordDemo(UWorld* World, const FString& File, const FString& Recorder, FString& OutError)
+{
+	StopDemo();
+	if (!GServer)
+	{
+		FUE2ServerSettings Settings;
+		Settings.bOnlyDemo = true;
+		if (!Start(World, Settings, OutError))
+		{
+			return false;
+		}
+	}
+	FUE2Server& S = *GServer;
+	UE2Demo::FHeader Header;
+	Header.Map = S.MapName;
+	Header.GameClass = S.GameClass;
+	Header.Client = 0;
+	Header.Recorder = Recorder;
+	Header.Date = UE2Demo::MakeDate();
+	const AArenaGameState* const GS = World ? World->GetGameState<AArenaGameState>() : nullptr;
+	Header.GoalScore = GS ? GS->GoalScore : 0;
+	Header.TimeLimit = GS ? GS->TimeLimit / 60 : 0;
+	for (const FUE2PackageInfo& P : S.MasterMap.GetList())
+	{
+		Header.Packages.Add({ P.Name, P.Guid, FMath::Max(1, P.RemoteGeneration) });
+	}
+	TUniquePtr<FUE2DemoStream> Stream = MakeUnique<FUE2DemoStream>();
+	if (!Stream->Open(File, Header))
+	{
+		OutError = FString::Printf(TEXT("%s cannot be written"), *File);
+		StopDemo();
+		return false;
+	}
+	S.DemoConnection = MakeUnique<FUE2ServerConnection>(S, ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)->CreateInternetAddr(), S.NextConnId++);
+	S.DemoConnection->Record(MoveTemp(Stream));
+	S.ServerWorld->BeginDemo(*S.DemoConnection);
+	UE_LOG(LogUE2Net, Log, TEXT("Recording a demo: %s (%d packages)"), *File, Header.Packages.Num());
+	return true;
+}
+
+bool FUE2Server::StopDemo()
+{
+	if (!GServer)
+	{
+		return false;
+	}
+	const bool bWas = GServer->DemoConnection.IsValid();
+	if (bWas && GServer->ServerWorld)
+	{
+		GServer->ServerWorld->EndDemo();
+	}
+	GServer->DemoConnection.Reset();
+	if (GServer->Settings.bOnlyDemo)
+	{
+		Stop(TEXT("the demo is over"));
+	}
+	return bWas;
 }
 
 FUE2Server::FUE2Server()
@@ -177,7 +247,10 @@ FUE2Server::~FUE2Server()
 	FWorldDelegates::OnWorldPostActorTick.Remove(PostTickHandle);
 	// the world layer first: it destroys our remote players' controllers
 	ServerWorld.Reset();
+	ScriptNet.Reset();
+	Script.Reset();
 	Connections.Reset();
+	DemoConnection.Reset();
 	Uplink.Reset();
 	if (Socket)
 	{
@@ -216,7 +289,7 @@ bool FUE2Server::Init(UWorld* InWorld, const FUE2ServerSettings& InSettings, FSt
 		OutError = FString::Printf(TEXT("the layout %s is not a UT2004 map (UT2004 clients need the stock map)"), *GM->GetLayoutId());
 		return false;
 	}
-	GameClass = USGameClassOf(GM->GetModeId());
+	GameClass = Settings.ScriptGame.IsEmpty() ? USGameClassOf(GM->GetModeId()) : Settings.ScriptGame;
 	FString Err;
 	if (!ArenaUScript::EnsureRuntime(&Err))
 	{
@@ -228,6 +301,16 @@ bool FUE2Server::Init(UWorld* InWorld, const FUE2ServerSettings& InSettings, FSt
 	{
 		OutError = FString::Printf(TEXT("the map package %s is not in the UT2004 install"), *MapName);
 		return false;
+	}
+
+	if (Settings.bOnlyDemo)
+	{
+		FinishPackageList();
+		ServerWorld = MakeUnique<FUE2ServerWorld>(*this, InWorld);
+		PostTickHandle = FWorldDelegates::OnWorldPostActorTick.AddRaw(this, &FUE2Server::PostActorTick);
+		StartTime = GetTime();
+		NextSummary = StartTime + 30.0;
+		return true;
 	}
 
 	ISocketSubsystem* SS = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
@@ -258,7 +341,27 @@ bool FUE2Server::Init(UWorld* InWorld, const FUE2ServerSettings& InSettings, FSt
 		OutError = FString::Printf(TEXT("cannot bind UDP port %d (in use?)"), Settings.Port);
 		return false;
 	}
-	ServerWorld = MakeUnique<FUE2ServerWorld>(*this, InWorld);
+	if (Settings.ScriptGame.IsEmpty())
+	{
+		FinishPackageList();
+		ServerWorld = MakeUnique<FUE2ServerWorld>(*this, InWorld);
+	}
+	else
+	{
+		Script = MakeUnique<FUSServerGame>(*InWorld);
+		if (!Script->Start(MapName, GameClass, Settings.ScriptOptions, OutError))
+		{
+			return false;
+		}
+		Script->SetPasswords(Settings.Password, Settings.AdminPassword);
+		// (the mods in it that clients need: Mutator.PreBeginPlay names them with bAddToServerPackages)
+		for (const FString& Wanted : Script->GetPackagesToSend())
+		{
+			AddPackage(Wanted, 0);
+		}
+		FinishPackageList();
+		ScriptNet = MakeUnique<FArenaScriptReplication>(*this, *Script);
+	}
 	PreTickHandle = FWorldDelegates::OnWorldPreActorTick.AddRaw(this, &FUE2Server::PreActorTick);
 	PostTickHandle = FWorldDelegates::OnWorldPostActorTick.AddRaw(this, &FUE2Server::PostActorTick);
 	StartTime = GetTime();
@@ -294,6 +397,20 @@ void FUE2Server::BuildPackageList()
 			}
 		}
 		Files->AddPackageFiles(Extra);
+		if (Files->FindFile(MapName).IsEmpty())
+		{
+			// a map that a server of others once sent us, with what belongs to it: the latest of each name, for those that nothing else has
+			TArray<FString> Sent;
+			IFileManager::Get().FindFilesRecursive(Sent, *(UE2NetDownload::GetNetCacheDir() / TEXT("packages")), TEXT("*.*"), true, false);
+			TMap<FString, FDateTime> Times;
+			for (const FString& Its : Sent)
+			{
+				Times.Add(Its, IFileManager::Get().GetTimeStamp(*Its));
+			}
+			Sent.Sort([&Times](const FString& A, const FString& B) { return Times[A] > Times[B]; });
+			Files->AddPackageFiles(Sent);
+			FUSRuntime::Get().AddPackageFiles(Sent);
+		}
 	}
 	AddPackage(MapName, 0);
 	// ?ServerPackages=A,B,C (a dedicated server's own list) replaces the install's [Engine.GameEngine] ServerPackages
@@ -316,6 +433,10 @@ void FUE2Server::BuildPackageList()
 	{
 		AddPackage(GamePackage, 0);
 	}
+}
+
+void FUE2Server::FinishPackageList()
+{
 	for (const FString& Line : UsesLines)
 	{
 		MasterMap.AddUses(Line.Mid(5));
@@ -323,7 +444,7 @@ void FUE2Server::BuildPackageList()
 	MasterMap.MatchLocalPackages();
 	MasterMap.Compute();
 	UE_LOG(LogUE2Net, Log, TEXT("UE2Server: package map %d packages, %d objects, %d names (install %s)"), UsesLines.Num(), MasterMap.GetMaxObjectIndex(),
-		MasterMap.GetMaxNameIndex(), Install.IsEmpty() ? TEXT("not found") : *Install);
+		MasterMap.GetMaxNameIndex(), *ArenaContent::FindUT2004Install());
 }
 
 void FUE2Server::AddPackage(const FString& Name, int32 Depth)
@@ -490,6 +611,11 @@ void FUE2Server::DestroyActor(int32 Id)
 		C->CloseActorChannel(Id);
 		C->FinishedActors.Remove(Id);
 	}
+	if (DemoConnection)
+	{
+		DemoConnection->CloseActorChannel(Id);
+		DemoConnection->FinishedActors.Remove(Id);
+	}
 	Actors.Remove(Id);
 }
 
@@ -591,7 +717,7 @@ FUE2ServerConnection* FUE2Server::FindConnection(int32 ConnId) const
 			return C.Get();
 		}
 	}
-	return nullptr;
+	return DemoConnection && DemoConnection->GetId() == ConnId ? DemoConnection.Get() : nullptr;
 }
 
 bool FUE2Server::CallClient(int32 ConnId, int32 ActorId, FName Function, const TArray<FUE2NetValue>& Params, bool bForceUnreliable)
@@ -672,6 +798,35 @@ void FUE2Server::ConnectionLogin(FUE2ServerConnection& Conn, const FString& Url,
 			}
 		}
 	}
+	if (!ArenaAdmin::IsAddressAllowed(Conn.GetAddrString()))
+	{
+		UE_LOG(LogUE2Net, Log, TEXT("UE2Server: %s may not join from there (IPPolicies)"), *Name);
+		OutFailCode = TEXT("LOCALBAN");
+		OutFailText = TEXT("Your IP address has been banned on this server."); // (AccessControl.IPBanned)
+		return;
+	}
+	if (ArenaAdmin::IsSessionBanned(Conn.PlayerHashId))
+	{
+		OutFailCode = TEXT("SESSIONBAN");
+		OutFailText = TEXT("Your IP address has been banned from the current game session."); // (AccessControl.SessionBanned)
+		return;
+	}
+	if (ScriptNet)
+	{
+		// (the password, the room there is and whatever else it wants are the game's own matter)
+		ScriptNet->PreLogin(Conn, Url, OutFailCode, OutFailText);
+		if (OutFailCode.IsEmpty())
+		{
+			UE2ServerValidator::CheckLogin(Conn, Url, OutFailCode, OutFailText);
+		}
+		return;
+	}
+	// (AccessControl.CheckOptionsAdmin: an administrator needs neither the game's password nor a free place)
+	if (ArenaAdmin::CheckLogin(DecodeOption(UrlOption(Url, TEXT("AdminName"))), DecodeOption(UrlOption(Url, TEXT("Password")))))
+	{
+		UE2ServerValidator::CheckLogin(Conn, Url, OutFailCode, OutFailText);
+		return;
+	}
 	if (!Settings.Password.IsEmpty())
 	{
 		const FString Given = DecodeOption(UrlOption(Url, TEXT("Password")));
@@ -704,6 +859,10 @@ void FUE2Server::ConnectionJoined(FUE2ServerConnection& Conn)
 	{
 		ServerWorld->PlayerJoined(Conn);
 	}
+	if (ScriptNet)
+	{
+		ScriptNet->Joined(Conn);
+	}
 	UE2ServerValidator::PlayerJoined(Conn);
 }
 
@@ -714,10 +873,43 @@ void FUE2Server::ConnectionClosed(FUE2ServerConnection& Conn, const FString& Rea
 	{
 		ServerWorld->PlayerLeft(Conn);
 	}
+	if (ScriptNet)
+	{
+		ScriptNet->Left(Conn);
+	}
 	if (Uplink)
 	{
 		Uplink->ConnectionClosed(Conn.GetId());
 	}
+}
+
+void FUE2Server::VoiceAsked(FUE2ServerConnection& Conn, int32 Codec)
+{
+	if (ServerWorld)
+	{
+		ServerWorld->GetVoice().Open(Conn, Codec);
+	}
+	else if (ScriptNet)
+	{
+		ScriptNet->GetVoice().Open(Conn, Codec);
+	}
+}
+
+void FUE2Server::VoiceReceived(FUE2ServerConnection& Conn, TConstArrayView<uint8> Data, bool bControl)
+{
+	if (ServerWorld)
+	{
+		ServerWorld->GetVoice().Received(Conn, Data, bControl);
+	}
+	else if (ScriptNet)
+	{
+		ScriptNet->GetVoice().Received(Conn, Data, bControl);
+	}
+}
+
+int32 FUE2Server::GetConnOf(const AController* Controller) const
+{
+	return ServerWorld ? ServerWorld->GetConnOf(Controller) : 0;
 }
 
 void FUE2Server::ClientFunction(FUE2ServerConnection& Conn, int32 ActorId, FUSFunction* Function, const TArray<TPair<FName, FUE2NetValue>>& Params)
@@ -725,6 +917,10 @@ void FUE2Server::ClientFunction(FUE2ServerConnection& Conn, int32 ActorId, FUSFu
 	if (ServerWorld)
 	{
 		ServerWorld->ClientFunction(Conn, ActorId, Function, Params);
+	}
+	if (ScriptNet)
+	{
+		ScriptNet->Called(Conn, ActorId, Function, Params);
 	}
 }
 
@@ -756,10 +952,24 @@ void FUE2Server::PostActorTick(UWorld* InWorld, ELevelTick TickType, float Delta
 		ServerWorld->Refresh(DeltaSeconds);
 		ServerWorld->SendAdjustments();
 	}
+	if (Script)
+	{
+		Script->Tick(float(FApp::GetDeltaTime()));
+		ScriptNet->Refresh(Now);
+	}
 	Replicate(Now);
 	for (TUniquePtr<FUE2ServerConnection>& C : Connections)
 	{
 		C->Tick(Now);
+	}
+	if (Script && !Script->GetNextURL().IsEmpty() && !bTravels)
+	{
+		bTravels = true;
+		TravelScript(Script->GetNextURL());
+	}
+	if (DemoConnection)
+	{
+		DemoConnection->Tick(Now);
 	}
 	Connections.RemoveAll([](const TUniquePtr<FUE2ServerConnection>& C) { return C->IsClosed(); });
 	if (Uplink)
@@ -771,6 +981,55 @@ void FUE2Server::PostActorTick(UWorld* InWorld, ELevelTick TickType, float Delta
 		NextSummary = Now + 30.0;
 		LogSummary();
 	}
+}
+
+void FUE2Server::TravelScript(const FString& Url)
+{
+	AGameModeBase* const Mode = World.IsValid() ? World->GetAuthGameMode() : nullptr;
+	if (!Mode)
+	{
+		return;
+	}
+	// "Map.ut2?option=value?flag": what it doesn't name stays as it was (the script told the clients already: GameInfo.ProcessServerTravel)
+	TArray<FString> New, Parts;
+	Url.ParseIntoArray(New, TEXT("?"), false);
+	Settings.ScriptOptions.ParseIntoArray(Parts, TEXT("?"));
+	const auto Key = [](const FString& Option) { FString Its = Option; Option.Split(TEXT("="), &Its, nullptr); return Its; };
+	const auto Set = [&Parts, &Key](const FString& Option)
+	{
+		Parts.RemoveAll([&](const FString& Its) { return Key(Its).Equals(Key(Option), ESearchCase::IgnoreCase); });
+		Parts.Add(Option);
+	};
+	const FString NextMap = New.IsEmpty() || New[0].IsEmpty() ? MapName : FPaths::GetBaseFilename(New[0]);
+	const FString Layout = AArenaLevelBuilder::MakeLayoutId(NextMap);
+	FArenaLayoutInfo Known;
+	if (!AArenaLevelBuilder::FindLayout(Layout, Known))
+	{
+		// (the original goes on with its entry level then, and nobody can join it)
+		UE_LOG(LogUE2Net, Warning, TEXT("UE2Server: there is no map %s, playing %s again"), *NextMap, *MapName);
+	}
+	else
+	{
+		Set(TEXT("Layout=") + Layout);
+	}
+	for (int32 i = 1; i < New.Num(); ++i)
+	{
+		if (Key(New[i]).Equals(TEXT("game"), ESearchCase::IgnoreCase))
+		{
+			Set(TEXT("UE2Script=") + New[i].RightChop(5));
+		}
+		else if (!New[i].IsEmpty() && !New[i].Equals(TEXT("Restart"), ESearchCase::IgnoreCase))
+		{
+			Set(New[i]);
+		}
+	}
+	for (const TUniquePtr<FUE2ServerConnection>& C : Connections)
+	{
+		C->Flush(GetTime());
+	}
+	const FString Options = FString::Join(Parts, TEXT("?"));
+	UE_LOG(LogUE2Net, Log, TEXT("UE2Server: next level %s (%s)"), *Url, *Options);
+	UGameplayStatics::OpenLevel(Mode, FName(*AArenaLevelBuilder::GetLevelForLayout(Layout)), true, Options);
 }
 
 void FUE2Server::ReceivePackets(double Now)
@@ -827,6 +1086,10 @@ bool FUE2Server::LineOfSight(const FVector3f& From, const FVector3f& To) const
 bool FUE2Server::IsRelevant(const FUE2SvActor& Actor, FUE2ServerConnection& Conn, const FVector3f& ViewLoc, double Now)
 {
 	const bool bOwner = Actor.OwnerConn != 0 && Actor.OwnerConn == Conn.GetId();
+	if (Conn.IsDemo())
+	{
+		return bOwner || Actor.bForDemos || (!Actor.bOnlyRelevantToOwner && (!Actor.RelevancyParent || Conn.ChannelOfActor(Actor.RelevancyParent) != 0));
+	}
 	if (Actor.bOnlyRelevantToOwner)
 	{
 		return bOwner;
@@ -847,6 +1110,11 @@ bool FUE2Server::IsRelevant(const FUE2SvActor& Actor, FUE2ServerConnection& Conn
 	{
 		return true;
 	}
+	return IsSeen(Actor, Conn, ViewLoc, Now);
+}
+
+bool FUE2Server::IsSeen(const FUE2SvActor& Actor, FUE2ServerConnection& Conn, const FVector3f& ViewLoc, double Now)
+{
 	// UE2 ServerTickClients: visible from the viewer (to the actor or a little above it), kept relevant 5 s after that
 	FUE2ServerConnection::FVisibility& V = Conn.Visibility.FindOrAdd(Actor.Id);
 	if (Now - V.LastCheck > 0.2)
@@ -864,7 +1132,16 @@ bool FUE2Server::IsRelevant(const FUE2SvActor& Actor, FUE2ServerConnection& Conn
 void FUE2Server::Replicate(double Now)
 {
 	struct FCandidate { FUE2SvActor* Actor; double Score; bool bEssential; };
-	for (TUniquePtr<FUE2ServerConnection>& C : Connections)
+	TArray<FUE2ServerConnection*> All;
+	for (const TUniquePtr<FUE2ServerConnection>& C : Connections)
+	{
+		All.Add(C.Get());
+	}
+	if (DemoConnection && DemoConnection->IsFrameDue(Now))
+	{
+		All.Add(DemoConnection.Get());
+	}
+	for (FUE2ServerConnection* const C : All)
 	{
 		if (!C->IsJoined())
 		{
@@ -875,6 +1152,10 @@ void FUE2Server::Replicate(double Now)
 		if (ServerWorld)
 		{
 			ServerWorld->GetViewLocation(ConnId, View);
+		}
+		if (ScriptNet)
+		{
+			ScriptNet->GetView(ConnId, View);
 		}
 		// the client's NETSPEED: refill the budget, charge it with everything queued since (calls included)
 		const double Rate = FMath::Max(1800.0, double(C->NetSpeed));
@@ -903,7 +1184,7 @@ void FUE2Server::Replicate(double Now)
 				}
 				FUE2ServerConnection::FActorChannel* AC = C->FindChannelOfActor(A->Id);
 				const bool bOwner = A->OwnerConn != 0 && A->OwnerConn == ConnId;
-				if (!IsRelevant(*A, *C, View, Now))
+				if (!(A->bByScript ? ScriptNet && ScriptNet->IsRelevant(*A, *C, View, Now) : IsRelevant(*A, *C, View, Now)))
 				{
 					if (AC && (A->bOnlyRelevantToOwner || A->RelevancyParent || Now - AC->LastRelevant > 5.0))
 					{
@@ -916,7 +1197,7 @@ void FUE2Server::Replicate(double Now)
 					AC->LastRelevant = Now;
 				}
 				const double Since = AC ? Now - AC->LastUpdate : 10.0;
-				if (AC && Since < A->UpdateInterval)
+				if (AC && (A->bByScript ? AC->LastUpdate >= A->DueAt : Since < A->UpdateInterval))
 				{
 					continue;
 				}
@@ -1007,7 +1288,38 @@ void ArenaHost::UE2ServerSay(const FString& Text)
 
 bool ArenaHost::IsUE2Hosting()
 {
-	return FUE2Server::Get() != nullptr;
+	return FUE2Server::IsRunning();
+}
+
+bool ArenaHost::GetScriptMatch(FScriptMatch& Out)
+{
+	const FUE2Server* const S = FUE2Server::Get();
+	const FUSServerGame* const Script = S ? S->GetScript() : nullptr;
+	const FUSObject* const Game = Script ? Script->GetGame() : nullptr;
+	if (!Game)
+	{
+		return false;
+	}
+	Out.GameClass = Game->Class->GetPathName();
+	Out.GameName = USValues::ReadText(Game, TEXT("GameName"));
+	Out.GoalScore = USValues::Read<int32>(Game, TEXT("GoalScore"));
+	Out.TimeLimit = USValues::Read<int32>(Game, TEXT("TimeLimit"));
+	for (const FUSObject* const Info : USValues::ReadObjects(USValues::Read<FUSObject*>(Game, TEXT("GameReplicationInfo")), TEXT("PRIArray")))
+	{
+		if (!Info || USValues::Read<uint32>(Info, TEXT("bOnlySpectator")))
+		{
+			continue;
+		}
+		FScriptPlayer& Its = Out.Players.AddDefaulted_GetRef();
+		Its.Name = USValues::ReadText(Info, TEXT("PlayerName"));
+		Its.bBot = USValues::Read<uint32>(Info, TEXT("bBot")) != 0;
+		// (PlayerReplicationInfo.Ping is in units of 4 ms)
+		Its.Ping = Its.bBot ? 0 : 4 * USValues::Read<uint8>(Info, TEXT("Ping"));
+		Its.Score = int32(USValues::Read<float>(Info, TEXT("Score")));
+		const FUSObject* const Team = USValues::Read<FUSObject*>(Info, TEXT("Team"));
+		Its.Team = Team ? USValues::Read<int32>(Team, TEXT("TeamIndex")) : -1;
+	}
+	return true;
 }
 
 TArray<ArenaHost::FUE2HostPlayer> ArenaHost::GetUE2Players()
@@ -1031,6 +1343,24 @@ TArray<ArenaHost::FUE2HostPlayer> ArenaHost::GetUE2Players()
 		}
 	}
 	return Out;
+}
+
+FString ArenaHost::GetUE2PlayerId(int32 ConnId)
+{
+	const FUE2ServerConnection* const C = FUE2Server::Get() ? FUE2Server::Get()->FindConnection(ConnId) : nullptr;
+	return C ? C->PlayerHashId : FString();
+}
+
+FString ArenaHost::GetOwnPlayerId()
+{
+	static const FString Own = FUE2ServerConnection::MakePlayerId(UE2NetCDKey::ComputeAuthHash());
+	return Own;
+}
+
+FString ArenaHost::GetUE2PlayerAddress(int32 ConnId)
+{
+	const FUE2ServerConnection* const C = FUE2Server::Get() ? FUE2Server::Get()->FindConnection(ConnId) : nullptr;
+	return C ? C->GetAddrString() : FString();
 }
 
 bool ArenaHost::KickUE2Player(int32 ConnId, bool bBan)
@@ -1100,7 +1430,11 @@ bool ArenaHost::IsUE2Hosting()
 }
 
 TArray<ArenaHost::FUE2HostPlayer> ArenaHost::GetUE2Players() { return {}; }
+bool ArenaHost::GetScriptMatch(FScriptMatch&) { return false; }
 bool ArenaHost::KickUE2Player(int32, bool) { return false; }
+FString ArenaHost::GetUE2PlayerId(int32) { return FString(); }
+FString ArenaHost::GetOwnPlayerId() { return FString(); }
+FString ArenaHost::GetUE2PlayerAddress(int32) { return FString(); }
 bool ArenaHost::IsUE2IdBanned(const FString&) { return false; }
 TArray<FString> ArenaHost::GetUE2BanList() { return {}; }
 void ArenaHost::UnbanUE2(int32) {}

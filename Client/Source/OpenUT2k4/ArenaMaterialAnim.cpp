@@ -156,6 +156,8 @@ namespace ArenaMaterialAnimLocal
 	{
 		TWeakObjectPtr<UMaterialInstanceDynamic> Material;
 		TSharedPtr<const FArenaMaterialAnim> Anim;
+		/** World time at which its items begin; below 0: now. */
+		double Start = 0.0;
 	};
 	TArray<FEntry> Entries;
 
@@ -167,7 +169,7 @@ namespace ArenaMaterialAnimLocal
 		Material.SetVectorParameterValue(Offset, FLinearColor(float(T[4]), float(T[5]), 0.f, 0.f));
 	}
 
-	void Apply(UMaterialInstanceDynamic& Material, const FArenaMaterialAnim& Anim, double Time)
+	void Apply(UMaterialInstanceDynamic& Material, const FArenaMaterialAnim& Anim, double Time, double ItemTime)
 	{
 		if (Anim.Steps.Num() > 0)
 		{
@@ -204,7 +206,7 @@ namespace ArenaMaterialAnimLocal
 			{
 				Total += Item.Time;
 			}
-			double At = Total <= 0.0 ? 0.0 : Anim.bLoop ? FMath::Fmod(Time, Total) : FMath::Min(Time, Total);
+			double At = Total <= 0.0 ? 0.0 : Anim.bLoop ? FMath::Fmod(ItemTime, Total) : FMath::Min(ItemTime, Total);
 			int32 I = 0;
 			while (I < Num - 1 && At >= Anim.Items[I].Time)
 			{
@@ -229,7 +231,12 @@ namespace ArenaMaterialAnimLocal
 		{
 			if (UMaterialInstanceDynamic* Material = Entries[i].Material.Get())
 			{
-				Apply(*Material, *Entries[i].Anim, Time);
+				double& Start = Entries[i].Start;
+				if (Start < 0.0 || Start > Time) // (new, or of a world before this one)
+				{
+					Start = Start < 0.0 ? Time : 0.0;
+				}
+				Apply(*Material, *Entries[i].Anim, Time, Time - Start);
 			}
 			else
 			{
@@ -250,7 +257,16 @@ void ArenaMaterialAnim::Register(UMaterialInstanceDynamic* Material, const TShar
 	static const FDelegateHandle Handle = FWorldDelegates::OnWorldTickStart.AddStatic(&ArenaMaterialAnimLocal::Tick);
 	FEntry* Entry = Entries.FindByPredicate([Material](const FEntry& E) { return E.Material == Material; });
 	(Entry ? *Entry : Entries.AddDefaulted_GetRef()) = { Material, Anim };
-	Apply(*Material, *Anim, 0.0);
+	Apply(*Material, *Anim, 0.0, 0.0);
+}
+
+void ArenaMaterialAnim::Restart(const UMaterialInstanceDynamic* Material)
+{
+	using namespace ArenaMaterialAnimLocal;
+	if (FEntry* Entry = Entries.FindByPredicate([Material](const FEntry& E) { return E.Material == Material; }))
+	{
+		Entry->Start = -1.0;
+	}
 }
 
 TSharedPtr<const FArenaMaterialAnim> ArenaMaterialAnim::Find(const UMaterialInstanceDynamic* Material)

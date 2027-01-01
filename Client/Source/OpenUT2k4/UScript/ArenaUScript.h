@@ -33,6 +33,15 @@ namespace ArenaUScript
 	 */
 	OPENUT2K4_API bool CanRun(const FString& PackageOrClass, FString* OutReason = nullptr);
 
+	/** The first of those classes that ClassPath is, or descends from. Empty: none of them, or it can't be loaded (OutReason). */
+	OPENUT2K4_API FString FindBase(const FString& ClassPath, const TArray<FString>& Bases, FString* OutReason = nullptr);
+
+	/** A package brings actors that our own game can't run: weapons, projectiles, monsters, vehicles, HUDs ... (their kind is what CanRun calls unsupported). */
+	OPENUT2K4_API bool HasOwnKinds(const FString& Package);
+
+	/** The classes of a package that descend from Base and can be made ("Package.Class"). */
+	OPENUT2K4_API TArray<FString> ListClasses(const FString& Package, const FString& Base);
+
 	/** Empty when CanRun() is true. */
 	OPENUT2K4_API FString GetUnsupportedReason(const FString& PackageOrClass);
 
@@ -53,6 +62,8 @@ namespace ArenaUScript
  * Game hooks of the script runtime: UT2004 mutators and game rules run at the same points as in UT2004.
  * All are no-ops (zero cost) unless the match uses script (?Mutator=Package.Class[,Package.Class]).
  */
+class AArenaScriptActor;
+
 namespace ArenaUScriptHooks
 {
 	/** AArenaGameMode::InitGame, before the level is built: creates the script world and adds ?Mutator= mutators. */
@@ -70,6 +81,8 @@ namespace ArenaUScriptHooks
 	/** A kill was scored: GameRules.ScoreKill and Mutator.ScoreKill. */
 	OPENUT2K4_API void Killed(AController* Killer, AController* Victim, AArenaCharacter* VictimPawn);
 	/** Events of a map script actor's game body: 0 Trigger, 1 UnTrigger, 2 Touch, 3 UnTouch. */
+	/** Each frame: its body looks like the script says, and what it plays goes on (AnimEnd, AnimNotify). */
+	OPENUT2K4_API void ShowScriptActor(AArenaScriptActor& Body);
 	OPENUT2K4_API void ScriptActorEvent(AActor* Body, AActor* Other, APawn* EventInstigator, int32 Kind);
 	/** Weapon damage on a map script actor's game body (UE2 TakeDamage). */
 	OPENUT2K4_API void ScriptActorDamage(AActor* Body, float Damage, AController* EventInstigator, AActor* DamageCauser);

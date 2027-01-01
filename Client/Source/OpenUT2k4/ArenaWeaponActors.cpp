@@ -1,4 +1,5 @@
 #include "ArenaWeaponActors.h"
+#include "ArenaVehicleShots.h"
 #include "ArenaSounds.h"
 #include "ArenaUE2Effects.h"
 #include "ArenaViewShake.h"
@@ -928,24 +929,25 @@ void AArenaIonBlast::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
 	UWorld* World = GetWorld();
-	const double T = World->GetTimeSeconds() - StartTime;
+	const double T = World->GetTimeSeconds() - StartTime - Beam.First + 0.5;
 	// FireSequence: Sleep(0.5) HurtRadius(150, 2000 UU x 0.125), Sleep(0.5) x 0.3, then every 0.2 s x 0.475 .. 1 (MomentumTransfer 150000)
 	constexpr double StageTimes[] = { 0.5, 1.0, 1.2, 1.4, 1.6, 1.8 };
 	constexpr float Fracs[] = { 0.125f, 0.3f, 0.475f, 0.65f, 0.825f, 1.f };
-	constexpr float Reach = 2000.f * UU;
+	const float Reach = Beam.Reach;
 	for (; Stage < UE_ARRAY_COUNT(StageTimes) && T >= StageTimes[Stage]; ++Stage)
 	{
-		if (Stage == 0)
+		if (Stage == 0 && Beam.bShakes)
 		{
 			// ShakeView (players standing on something within DamageRadius x 2 of DamageLocation), then the first HurtRadius
 			ArenaViewShake::ShakeViewersNear(World, Beam.At, Reach, 2.f, ArenaViewShake::Blast(), true);
 		}
-		ArenaDamage::ApplyRadialDamage(World, Beam.At, 150.f, Reach * Fracs[Stage], 150000.f / 100.f * UU, Beam.Instigator.Get(), this, Beam.WeaponName, 1.f, Beam.Spared.Get(), Beam.DamageType);
+		ArenaDamage::ApplyRadialDamage(World, Beam.At, Beam.Damage, Reach * Fracs[Stage], Beam.Momentum, Beam.Instigator.Get(), this, Beam.WeaponName, 1.f, Beam.Spared.Get(), Beam.DamageType, 1.f,
+			Beam.SparedTeam, Beam.Lift);
 		if (!Beam.bShown)
 		{
 			ArenaFX::SpawnExplosion(World, Beam.At, FLinearColor(0.55f, 0.75f, 1.f), Reach * Fracs[Stage] * 0.6f);
 		}
-		if (Stage == 1)
+		if (Stage == 1 && Beam.bShakes)
 		{
 			constexpr const TCHAR* Sound = TEXT("Sounds/WeaponSounds/Misc_redeemer_explosionsound");
 			if (Beam.SoundRadius > 0.f)
@@ -1077,9 +1079,35 @@ void AArenaSeekerRocket::Tick(float DeltaSeconds)
 void AArenaSeekerRocket::Home()
 {
 	AWeap_SeekerLauncher* L = Launcher.Get();
-	AActor* Target = L && L->IsLockedOn() ? L->GetHomingTarget() : nullptr;
+	if (!Lure.IsValid())
+	{
+		Homing = L && L->IsLockedOn() ? L->GetHomingTarget() : nullptr;
+	}
+	if (AArenaONS_Vehicle* const Vehicle = Cast<AArenaONS_Vehicle>(Homing.Get()))
+	{
+		// Vehicle.VerifyLock, IncomingMissile, ShouldTargetMissile
+		Lure = Vehicle->GetLure(*this);
+		if (!Lure.IsValid())
+		{
+			Vehicle->WarnOfMissile(*this);
+		}
+	}
+	AActor* const Target = Lure.IsValid() ? Lure.Get() : Homing.Get();
 	if (!Target)
 	{
+		return;
+	}
+	if (Lure.IsValid() && FVector::Dist(Target->GetActorLocation(), GetActorLocation()) < 256.0 * UU)
+	{
+		if (AArenaMortarCamera* const Camera = Cast<AArenaMortarCamera>(Target))
+		{
+			Camera->AirBurst();
+		}
+		else
+		{
+			Target->Destroy();
+		}
+		Explode(GetActorLocation());
 		return;
 	}
 	const FVector Loc = GetActorLocation() / UU;
@@ -1125,7 +1153,12 @@ void AArenaSeekerRocket::Explode(const FVector& At, const FHitResult* Hit)
 	bExploded = true;
 	SetActorEnableCollision(false);
 	// Damage 125, DamageRadius 150 UU, MomentumTransfer 50000
-	ArenaDamage::ApplyRadialDamage(GetWorld(), At, 125.f, 150.f * UU, 50000.f / 100.f * UU, InstigatorController.Get(), this, WeaponName, 1.f, nullptr, RocketDamage);
+	AActor* const Wall = Hit && ArenaHitBoxes::IsWall(Hit->GetActor()) ? Hit->GetActor() : nullptr;
+	if (Wall)
+	{
+		ArenaDamage::StrikeWall(*Wall, 125.f, 150.f * UU, 50000.f / 100.f * UU, GetVelocityCm(), InstigatorController.Get(), *this, WeaponName, RocketDamage);
+	}
+	ArenaDamage::ApplyRadialDamage(GetWorld(), At, 125.f, 150.f * UU, 50000.f / 100.f * UU, InstigatorController.Get(), this, WeaponName, 1.f, Wall, RocketDamage, 1.f, -1, 1.f, Hit && !Wall ? Hit->GetActor() : nullptr);
 	using EHappens = UArenaScriptEffects::EHappens;
 	const AActor* Other = Hit ? Hit->GetActor() : nullptr;
 	const bool bTouch = ArenaHits::IsPawn(Other) || Cast<AArenaONS_PowerNode>(Other);
@@ -1335,7 +1368,7 @@ void AArenaStickyGrenade::Explode()
 	const FVector At = GetActorLocation();
 	SetActorEnableCollision(false);
 	// Damage 100, DamageRadius 175 UU, MomentumTransfer 50000
-	ArenaDamage::ApplyRadialDamage(GetWorld(), At, 100.f, 175.f * UU, 50000.f / 100.f * UU, InstigatorController.Get(), this, WeaponName, 1.f, nullptr, GrenadeDamage);
+	ArenaDamage::ApplyRadialDamage(GetWorld(), At, 100.f, 175.f * UU, 50000.f / 100.f * UU, InstigatorController.Get(), this, WeaponName, 1.f, nullptr, GrenadeDamage, 1.f, -1, 1.f, StuckTo.Get());
 	if (!Happen(UArenaScriptEffects::EHappens::Explode, FVector::UpVector, nullptr, false))
 	{
 		ArenaFX::SpawnExplosion(GetWorld(), At, FLinearColor(1.f, 0.6f, 0.3f), 350.f, TEXT("Explosion.Grenade"));

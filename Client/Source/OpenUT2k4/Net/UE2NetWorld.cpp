@@ -1,4 +1,5 @@
 #include "UE2NetWorld.h"
+#include "../ArenaMidGameMenu.h"
 #include "../ArenaSPData.h"
 #include "../ArenaEmitters.h"
 #include "../ArenaHitchLog.h"
@@ -8,6 +9,7 @@
 #include "../ArenaAS_Info.h"
 #include "../ArenaAS_Objective.h"
 #include "../ArenaBR_Ball.h"
+#include "../ArenaBR_Goal.h"
 #include "../ArenaDOM_ControlPoint.h"
 #include "../ArenaFlag.h"
 #include "../ArenaFX.h"
@@ -16,6 +18,7 @@
 #include "../ArenaHits.h"
 #include "../ArenaLocalMessages.h"
 #include "../ArenaBeams.h"
+#include "../ArenaBreakable.h"
 #include "../ArenaMover.h"
 #include "../ArenaONS_PowerNode.h"
 #include "../ArenaPickup.h"
@@ -54,6 +57,7 @@
 #include "UE2NetConnection.h"
 #include "UE2NetLog.h"
 #include "UE2NetModContent.h"
+#include "../UScript/UScriptBridge.h"
 #include "UE2NetPlay.h"
 #include "UE2NetScriptHUD.h"
 #include "UE2NetScriptVisuals.h"
@@ -66,7 +70,7 @@ namespace UE2NetWorldLocal
 	const TCHAR* KindName(FUE2NetWorld::EKind K)
 	{
 		static const TCHAR* Names[] = { TEXT("unknown"), TEXT("ignored"), TEXT("controller"), TEXT("pri"), TEXT("gri"), TEXT("team"), TEXT("pawn"),
-			TEXT("vehicle"), TEXT("attachment"), TEXT("projectile"), TEXT("pickup"), TEXT("mover"), TEXT("flag"), TEXT("dompoint"), TEXT("objective"),
+			TEXT("vehicle"), TEXT("attachment"), TEXT("projectile"), TEXT("pickup"), TEXT("mover"), TEXT("breakable"), TEXT("flag"), TEXT("dompoint"), TEXT("objective"),
 			TEXT("beam"), TEXT("gameobject"), TEXT("weaponpawn"), TEXT("vehicleweapon"), TEXT("heldbeam"), TEXT("shield"), TEXT("effect"), TEXT("mapemitter"), TEXT("lastingeffect") };
 		static_assert(UE_ARRAY_COUNT(Names) == int32(FUE2NetWorld::EKind::Num), "kind names");
 		return Names[int32(K)];
@@ -572,6 +576,10 @@ FUE2NetWorld::EKind FUE2NetWorld::Classify(const FEntity& E)
 	{
 		return EKind::Pickup;
 	}
+	if (Has(E, TEXT("deco_smashable")) || Has(E, TEXT("deco_explodingbarrel")))
+	{
+		return EKind::Breakable;
+	}
 	if (Has(E, TEXT("mover")))
 	{
 		return EKind::Mover;
@@ -871,6 +879,16 @@ void FUE2NetWorld::Apply(FEntity& E, const FUE2NetActor& A, const TArray<FString
 	case EKind::Projectile: ApplyProjectile(E, A, Changed, bInitial); break;
 	case EKind::Pickup: ApplyPickup(E, A, Changed, bInitial); break;
 	case EKind::Mover: ApplyMover(E, A, Changed, bInitial); break;
+	case EKind::Breakable:
+		if (!E.Native.IsValid() && A.bStatic)
+		{
+			E.Native = ArenaUE2World::FindActorByName(World.Get(), FPaths::GetExtension(Connection->GetPackageMap().GetObjectPath(A.Archetype)));
+		}
+		if (AArenaBreakable* const Thing = Cast<AArenaBreakable>(E.Native.Get()); Thing && Changed.Contains(TEXT("bHidden")))
+		{
+			Thing->SetNetBroken(GetBool(A, TEXT("bHidden")));
+		}
+		break;
 	case EKind::MapEmitter: ApplyMapEmitter(E, A); break;
 	case EKind::Flag: ApplyFlag(E, A, Changed, bInitial); break;
 	case EKind::DomPoint: ApplyDomPoint(E, A, Changed, bInitial); break;
@@ -940,6 +958,7 @@ void FUE2NetWorld::ApplyPRI(FEntity& E, const FUE2NetActor& A, const TArray<FStr
 		return;
 	}
 	auto Changes = [&](const TCHAR* Key) { return bInitial || Changed.Contains(Key); };
+	PS->bNetAdmin = GetBool(A, TEXT("bAdmin"));
 	if (A.Channel != OwnPRIChannel)
 	{
 		if (Changes(TEXT("PlayerName")))
@@ -1268,6 +1287,7 @@ void FUE2NetWorld::ApplyPawn(FEntity& E, const FUE2NetActor& A, const TArray<FSt
 		}
 		return; // our own pawn: predicted locally (Net/UE2NetPlay.h)
 	}
+	bool bOwnLook = false;
 	AUE2NetPawn* Pawn = Cast<AUE2NetPawn>(E.Native.Get());
 	const FUE2NetValue* PawnPos = Find(A, TEXT("PawnPosition"));
 	auto MemberVec = [](const FUE2NetValue* V, const TCHAR* Name, FVector& Out, FIntVector* OutRot = nullptr)
@@ -1313,6 +1333,47 @@ void FUE2NetWorld::ApplyPawn(FEntity& E, const FUE2NetActor& A, const TArray<FSt
 		Pawn->bNetMonster = Has(E, TEXT("monster")); // Invasion's monsters (SkaarjPack.Monster): the HUD radar's dots
 		Pawn->UE2Class = E.ClassPath;
 		Pawn->SetNetStopped(bGameEnded);
+		// Whoever is no player looks as his class says: an animal of a map, Invasion's monsters, and those of a player's kind that are sent
+		// with a mesh and belong to nobody (Outback's spectators)
+		const bool bPlayers = Has(E, TEXT("xpawn")) && !Pawn->bNetMonster;
+		FUSObject* const Defaults = A.Class ? A.Class->GetDefaultObject() : nullptr;
+		FString Mesh = GetObjPath(A, TEXT("Mesh"));
+		if (Mesh.IsEmpty() && !bPlayers)
+		{
+			Mesh = DefaultText(A.Class, TEXT("Mesh"));
+		}
+		if (Defaults && !Mesh.IsEmpty() && (!bPlayers || GetRef(A, TEXT("PlayerReplicationInfo")) == 0))
+		{
+			AUE2NetPawn::FKindLook Look;
+			Look.Class = bPlayers ? FString() : E.ClassPath;
+			Look.Mesh = Mesh;
+			Look.Skins = FUE2NetScriptVisuals::GetSkins(Defaults);
+			Look.Glow = uint8(GetInt(A, TEXT("AmbientGlow"), USValues::Read<uint8>(Defaults, TEXT("AmbientGlow"))));
+			Pawn->SetKind(Look);
+			bOwnLook = true;
+		}
+	}
+	if (FUSObject* const Defaults = A.Class && Pawn->HasKind() ? A.Class->GetDefaultObject() : nullptr;
+		Defaults && (bOwnLook || Changed.Contains(TEXT("PrePivot")) || Changed.Contains(TEXT("DrawScale")) || Changed.Contains(TEXT("DrawScale3D"))))
+	{
+		const auto Vec = [&](const TCHAR* Key) { return GetVec(A, Key, USValues::Read<FUSVector>(Defaults, Key).ToFVector()); };
+		Pawn->SetKindPlace(Vec(TEXT("PrePivot")), Vec(TEXT("DrawScale3D")) * GetFloat(A, TEXT("DrawScale"), USValues::Read<float>(Defaults, TEXT("DrawScale"), 1.f)));
+	}
+	if (const FUE2NetValue* const Shown = bInitial || Changed.Contains(TEXT("SimAnim")) ? Find(A, TEXT("SimAnim")) : nullptr)
+	{
+		AUE2NetPawn::FSimAnim Anim;
+		for (const TPair<FName, FUE2NetValue>& M : Shown->Members)
+		{
+			Anim.Sequence = M.Key == TEXT("AnimSequence") ? M.Value.N : Anim.Sequence;
+			Anim.bLoop = M.Key == TEXT("bAnimLoop") ? M.Value.I != 0 : Anim.bLoop;
+			Anim.Rate = M.Key == TEXT("AnimRate") ? uint8(M.Value.I) : Anim.Rate;
+			Anim.Frame = M.Key == TEXT("AnimFrame") ? uint8(M.Value.I) : Anim.Frame;
+			Anim.TweenRate = M.Key == TEXT("TweenRate") ? uint8(M.Value.I) : Anim.TweenRate;
+		}
+		if (!Anim.Sequence.IsNone())
+		{
+			Pawn->SetNetAnim(Anim);
+		}
 	}
 	auto Changes = [&](const TCHAR* Key) { return bInitial || Changed.Contains(Key); };
 	if (Changes(TEXT("PlayerReplicationInfo")))
@@ -1348,6 +1409,10 @@ void FUE2NetWorld::ApplyPawn(FEntity& E, const FUE2NetActor& A, const TArray<FSt
 	if (Changes(TEXT("bHidden")))
 	{
 		Pawn->SetNetHidden(GetBool(A, TEXT("bHidden")));
+	}
+	if (Changes(TEXT("bInvis")))
+	{
+		Pawn->bNetInvisible = GetBool(A, TEXT("bInvis"));
 	}
 	if (Changes(TEXT("bIsTyping")))
 	{
@@ -2868,6 +2933,31 @@ void FUE2NetWorld::ApplyVehicle(FEntity& E, const FUE2NetActor& A, const TArray<
 		E.PawnChannel = Driver;
 		LinkSeat(E, A);
 	}
+	if (Has(E, TEXT("onsrv")))
+	{
+		if (const FUE2NetValue* const Shown = Changes(TEXT("SimAnim")) ? Find(A, TEXT("SimAnim")) : nullptr)
+		{
+			FName Sequence;
+			int32 Frame = 127;
+			for (const TPair<FName, FUE2NetValue>& M : Shown->Members)
+			{
+				Sequence = M.Key == TEXT("AnimSequence") ? M.Value.N : Sequence;
+				Frame = M.Key == TEXT("AnimFrame") ? M.Value.I : Frame;
+			}
+			if (!Sequence.IsNone())
+			{
+				V->SetArms(Sequence == TEXT("RVarmEXTEND"), FMath::Clamp((Frame - 127) / 127.f, 0.f, 1.f));
+			}
+		}
+		if (Changes(TEXT("bClientRightArmBroke")) && GetBool(A, TEXT("bClientRightArmBroke")))
+		{
+			V->LoseArm(0, !bInitial);
+		}
+		if (Changes(TEXT("bClientLeftArmBroke")) && GetBool(A, TEXT("bClientLeftArmBroke")))
+		{
+			V->LoseArm(1, !bInitial);
+		}
+	}
 	if (Changes(TEXT("OverlayMaterial")) || Changes(TEXT("OverlayTimer")))
 	{
 		V->SetOverlay(0, GetObjPath(A, TEXT("OverlayMaterial")), GetFloat(A, TEXT("OverlayTimer")));
@@ -2900,8 +2990,7 @@ void FUE2NetWorld::ApplyVehicle(FEntity& E, const FUE2NetActor& A, const TArray<
 		V->SetActorEnableCollision(false);
 	}
 	// the KRigidBody state struct (HoverState, CarState, CopState, TreadState ...: ChassisPosition, ChassisQuaternion,
-	// ChassisLinVel). ONSVehicle packs ChassisLinVel as 10 x the velocity (KUpdateState unpacks it with 0.1): checked
-	// against successive positions in captures (the ratio is 0.08 .. 0.11)
+	// ChassisLinVel). ChassisLinVel is 10 x Karma's velocity, and Karma's time runs at 0.9 of the level's (as measured)
 	TArray<FString> Keys;
 	if (bInitial)
 	{
@@ -2930,7 +3019,7 @@ void FUE2NetWorld::ApplyVehicle(FEntity& E, const FUE2NetActor& A, const TArray<
 			else if (M.Key == TEXT("ServerGear")) EngineOf().Gear = M.Value.I;
 			else if (M.Key == TEXT("ServerSteering")) V->NetSteering = Pedal;
 			else if (M.Key == TEXT("ServerThrust")) Drive.Thrust = Pedal;
-			else if (M.Key == TEXT("ServerStrafe")) Drive.Strafe = Pedal;
+			else if (M.Key == TEXT("ServerStrafe") || M.Key == TEXT("ServerTurn")) Drive.Strafe = Pedal;
 			else if (M.Key == TEXT("ServerRise")) Drive.Rise = Pedal;
 		}
 		if (Drive.Engine)
@@ -2941,7 +3030,7 @@ void FUE2NetWorld::ApplyVehicle(FEntity& E, const FUE2NetActor& A, const TArray<
 		if (Pos && Quat && Quat->Members.Num() == 4)
 		{
 			const FQuat Q(Quat->Members[0].Value.F, Quat->Members[1].Value.F, Quat->Members[2].Value.F, Quat->Members[3].Value.F);
-			V->SetNetRigidBody(ToVec(Pos->V), Q.GetNormalized(), LinVel ? ToVec(LinVel->V) * 0.1f : FVector::ZeroVector);
+			V->SetNetRigidBody(ToVec(Pos->V), Q.GetNormalized(), LinVel ? ToVec(LinVel->V) * 0.09f : FVector::ZeroVector);
 			return;
 		}
 	}
@@ -3141,6 +3230,20 @@ FString FUE2NetWorld::MapActorName(const FUE2NetActor& A) const
 
 void FUE2NetWorld::ApplyObjective(FEntity& E, const FUE2NetActor& A, const TArray<FString>& Changed, bool bInitial)
 {
+	if (Changed.Contains(TEXT("ExplodeNow")))
+	{
+		// xBombDelivery.PostNetReceive: somebody scored there
+		const FVector At = GetVec(A, TEXT("Location"), UE2NetWorldLocal::ToVec(A.SpawnLocation)) * UE2NetWorldLocal::S;
+		const FString Name = A.bStatic ? FPaths::GetExtension(Connection->GetPackageMap().GetObjectPath(A.Archetype)) : FString();
+		for (TActorIterator<AArenaBR_Goal> It(World.Get()); It; ++It)
+		{
+			if (It->GetUE2Name() == Name || (!At.IsNearlyZero() && It->GetHoopCenter().Equals(At, 50.0)))
+			{
+				It->SetNetScored(GetInt(A, TEXT("ExplodeNow")));
+			}
+		}
+		return;
+	}
 	if (Has(E, TEXT("onspowercore")))
 	{
 		ApplyPowerNode(E, A, Changed, bInitial);
@@ -3377,11 +3480,16 @@ void FUE2NetWorld::ApplyGameObject(FEntity& E, const FUE2NetActor& A, const TArr
 	}
 	else if (GetInt(A, TEXT("Physics")) == 2 && Vel.SizeSquared() > FMath::Square(60.f))
 	{
-		Ball->SetNetState(EArenaCarryState::InFlight, nullptr, Loc, Vel);
+		// (what comes with something else that has changed is where it was a while ago)
+		const bool bNew = bInitial || Changed.Contains(TEXT("Location")) || Changed.Contains(TEXT("Velocity")) || Ball->GetCarryState() != EArenaCarryState::InFlight;
+		if (bNew)
+		{
+			Ball->SetNetState(EArenaCarryState::InFlight, nullptr, Loc, Vel);
+		}
 	}
 	else if (!Loc.IsNearlyZero())
 	{
-		Ball->SetNetState(EArenaCarryState::Dropped, nullptr, Loc - FVector(0.f, 0.f, GetFloat(A, TEXT("CollisionHeight"), 20.f) * S), FVector::ZeroVector);
+		Ball->SetNetState(EArenaCarryState::Dropped, nullptr, Loc, FVector::ZeroVector);
 	}
 	// its look as the server has it: loose, its own StaticMesh (E_Pickups.BombBall.FullBomb) at its DrawScale; carried,
 	// our ball model on the carrier (UE2 draws BombEffectMesh on the holder's spine)
@@ -3711,6 +3819,43 @@ void FUE2NetWorld::FunctionCall(const FUE2NetActor& A, FUSFunction* Function, co
 	if (Function && ApplyPowerLinkCall(A, Function->Name.ToString(), Params))
 	{
 		return; // calls to our ONSPlayerReplicationInfo
+	}
+	if (Function && Function->Name == TEXT("ClientShowMap"))
+	{
+		ArenaMidGameMenu::ShowMapSoon(); // (only the owner of an ONSPlayerReplicationInfo is told that)
+		return;
+	}
+	if (Function && Function->Name == TEXT("DemoPlaySound"))
+	{
+		// Actor.DemoPlaySound: in a demo that is how every sound is told that isn't a player's own (ClientHearSound)
+		TArray<TPair<FName, FUE2NetValue>> Heard;
+		FVector Parameters(300.0, 300.0, 1000.0);
+		int32 Id = A.Channel << 4;
+		for (const TPair<FName, FUE2NetValue>& P : Params)
+		{
+			if (P.Key == TEXT("Sound")) Heard.Emplace(TEXT("S"), P.Value);
+			else if (P.Key == TEXT("Volume") && P.Value.F > 0.f) Parameters.X = P.Value.F * 1000.f;
+			else if (P.Key == TEXT("Radius") && P.Value.F > 0.f) Parameters.Y = P.Value.F;
+			else if (P.Key == TEXT("Pitch") && P.Value.F > 0.f) Parameters.Z = P.Value.F * 1000.f;
+			else if (P.Key == TEXT("Attenuate")) Heard.Emplace(P);
+			else if (P.Key == TEXT("Slot")) Id |= (P.Value.I & 7) << 1;
+			else if (P.Key == TEXT("bNoOverride")) Id |= P.Value.I ? 1 : 0;
+		}
+		FUE2NetValue V;
+		V.Kind = FUE2NetValue::EKind::Vector;
+		V.V = decltype(V.V)(Parameters);
+		Heard.Emplace(TEXT("Parameters"), V);
+		const FUE2NetValue* const At = A.Properties.Find(TEXT("Location"));
+		V.V = At ? At->V : A.SpawnLocation;
+		Heard.Emplace(TEXT("SoundLocation"), V);
+		V.Kind = FUE2NetValue::EKind::Int;
+		V.I = Id;
+		Heard.Emplace(TEXT("Id"), V);
+		V.I = 0;
+		V.Obj.Channel = A.Channel;
+		Heard.Emplace(TEXT("Actor"), V);
+		HearSound(Heard, false);
+		return;
 	}
 	if (!Function || A.Channel != Connection->FindPlayerControllerChannel())
 	{
@@ -4230,12 +4375,153 @@ void FUE2NetWorld::LookFreely(const FVector* From)
 	PC->SetViewTarget(Camera ? static_cast<AActor*>(Camera) : static_cast<AActor*>(PC));
 }
 
+TArray<int32> FUE2NetWorld::GetDemoControllers() const
+{
+	const int32 Own = Connection->FindPlayerControllerChannel();
+	TArray<int32> Found;
+	for (const TPair<int32, FUE2NetActor>& KV : Connection->GetActors())
+	{
+		bool bPlayer = false;
+		for (const FUSClass* C = KV.Value.Class; C && !bPlayer; C = C->GetSuperClass())
+		{
+			bPlayer = C->Name == TEXT("Controller");
+		}
+		const FUE2NetActor* const PRI = bPlayer && KV.Key != Own ? Connection->GetActors().Find(GetRef(KV.Value, TEXT("PlayerReplicationInfo"))) : nullptr;
+		if (bPlayer && KV.Key != Own && !(PRI && GetBool(*PRI, TEXT("bOnlySpectator"), false)))
+		{
+			Found.Add(KV.Key);
+		}
+	}
+	Found.Sort();
+	if (Own)
+	{
+		Found.Add(Own);
+	}
+	return Found;
+}
+
+void FUE2NetWorld::WatchNextInDemo()
+{
+	const TArray<int32> All = GetDemoControllers();
+	if (All.Num() > 1)
+	{
+		DemoController = All[(All.IndexOfByKey(DemoController) + 1) % All.Num()];
+		DemoPawn = 0;
+		FollowPRI = FollowPawn = 0;
+		bDemoFromBehind = false;
+	}
+}
+
+void FUE2NetWorld::TickDemo()
+{
+	AArenaPlayerController* const PC = GetPC();
+	const int32 Own = Connection->FindPlayerControllerChannel();
+	if (!PC || !Own)
+	{
+		return;
+	}
+	// its playback bar and the arrow keys change the Level of the scripts: how fast it runs, and whether it stands
+	if (const FUE2NetScriptHUD* const Scripts = FUE2NetScriptHUD::Get())
+	{
+		float Dilation = 0.f;
+		bool bPaused = false;
+		if (Scripts->GetLevelSpeed(Dilation, bPaused) && Dilation > 0.f)
+		{
+			AWorldSettings* const Settings = World->GetWorldSettings();
+			if (const FUE2NetPlay* const Play = FUE2NetPlay::Get())
+			{
+				Play->SetTimeDilation(Dilation);
+			}
+			Connection->SetDemoSpeed(bPaused ? 0.f : Dilation / 1.1f); // (LevelInfo.TimeDilation as every game has it)
+			if (bPaused != bDemoPaused)
+			{
+				bDemoPaused = bPaused;
+				Settings->SetPauserPlayerState(bPaused ? PC->PlayerState.Get() : nullptr);
+			}
+		}
+	}
+	const TMap<int32, FUE2NetActor>& All = Connection->GetActors();
+	if (!DemoController || !All.Contains(DemoController))
+	{
+		const TArray<int32> Players = GetDemoControllers();
+		DemoController = Players.Num() ? Players[0] : 0;
+		DemoPawn = 0;
+		if (const FUE2NetValue* const Its = All.FindChecked(Own).Properties.Find(TEXT("Rotation")))
+		{
+			PC->SetControlRotation(FRotator(Its->R.X, Its->R.Y, Its->R.Z) * (360.0 / 65536.0)); // (that is how he looks from behind)
+		}
+	}
+	else if (DemoController == Own && DemoPawn == 0 && !FollowPRI && !bFreeCamera)
+	{
+		bWantFreeCamera = true;
+	}
+	const FUE2NetActor* const A = All.Find(DemoController);
+	if (!A)
+	{
+		return;
+	}
+	const FUE2NetValue* const Turned = A->Properties.Find(TEXT("Rotation"));
+	const FRotator Look = Turned ? FRotator(Turned->R.X, Turned->R.Y, Turned->R.Z) * (360.0 / 65536.0) : FRotator::ZeroRotator;
+	const int32 Pawn = GetRef(*A, TEXT("Pawn"));
+	const bool bThere = Pawn && All.Contains(Pawn);
+	if (bThere && Pawn != DemoPawn && Follow(Pawn))
+	{
+		DemoPawn = Pawn;
+		if (bDemoFromBehind)
+		{
+			bDemoFromBehind = AUE2NetPawn::bBehindView = false;
+		}
+	}
+	else if (!bThere && DemoPawn)
+	{
+		DemoPawn = 0;
+		if (!AUE2NetPawn::bBehindView)
+		{
+			bDemoFromBehind = AUE2NetPawn::bBehindView = true;
+		}
+	}
+	else if (!bThere && !DemoPawn && !FollowPRI)
+	{
+		// the recorder's own view, or a player who has no pawn yet: from where the controller is
+		const FUE2NetValue* const At = A->Properties.Find(TEXT("Location"));
+		if (!bFreeCamera || bWantFreeCamera)
+		{
+			const FVector Place = At ? FVector(At->V) * UE2NetWorldLocal::S : FVector::ZeroVector;
+			bWantFreeCamera = false;
+			LookFreely(At ? &Place : nullptr);
+			PC->SetControlRotation(Look);
+		}
+	}
+	if (AUE2NetPawn* const Body = DemoPawn ? PawnForChannel(DemoPawn) : nullptr)
+	{
+		DemoBody = Body;
+	}
+	if (AUE2NetPawn* const Body = bFreeCamera ? nullptr : DemoBody.Get())
+	{
+		Body->DemoLook = Look;
+		if (AUE2NetPawn::bBehindView && PC->GetViewTarget() == Body)
+		{
+			PC->SetControlRotation(Look);
+		}
+	}
+}
+
 bool FUE2NetWorld::SpectatorFire(APlayerController* InPC, bool bAltFire)
 {
 	AArenaPlayerController* PC = Cast<AArenaPlayerController>(InPC);
 	if (!PC || PC->GetWorld() != World.Get() || PC->IsPauseMenuOpen())
 	{
 		return false;
+	}
+	if (Connection->GetDemo())
+	{
+		AUE2NetPawn::bBehindView = bAltFire && !AUE2NetPawn::bBehindView;
+		bDemoFromBehind = false;
+		if (!bAltFire)
+		{
+			WatchNextInDemo();
+		}
+		return true;
 	}
 	const int32 Channel = Connection->FindPlayerControllerChannel();
 	if (!Channel)
@@ -4273,7 +4559,29 @@ void FUE2NetWorld::Tick(float DeltaSeconds)
 	{
 		return;
 	}
+	if (Connection->GetDemo())
+	{
+		TickDemo();
+	}
 	RequestPowerLinks();
+	{
+		// (xMutantPawn.TickFX)
+		const FUE2NetActor* const Info = Connection && GRIChannel ? Connection->GetActors().Find(GRIChannel) : nullptr;
+		const int32 MutantPRI = Info ? GetRef(*Info, TEXT("MutantPRI")) : 0;
+		AArenaCharacter* const Its = MutantPRI ? CharacterOfPRI(MutantPRI) : nullptr;
+		if (Its != NetMutant.Get())
+		{
+			if (AArenaCharacter* const Last = NetMutant.Get())
+			{
+				Last->bNetMutant = false;
+			}
+			NetMutant = Its;
+			if (Its)
+			{
+				Its->bNetMutant = true;
+			}
+		}
+	}
 	for (auto It = PrePivoted.CreateIterator(); It; ++It)
 	{
 		USceneComponent* C = It.Value().Comp.Get();

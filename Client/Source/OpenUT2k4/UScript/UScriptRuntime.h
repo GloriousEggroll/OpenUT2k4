@@ -111,6 +111,8 @@ public:
 
 	/** Loads a package by name (no extension). Null when missing/unreadable (error in OutError). */
 	FUSLinker* LoadPackage(FName PackageName, FString* OutError = nullptr);
+	/** A package as it is on disk, for whoever reads the content in it (meshes). Null: there is none. */
+	class FConvPackage* OpenContent(const FString& Package) const;
 	/** Opens a package from a file path (maps, user packages). */
 	FUSLinker* LoadPackageFile(const FString& Path, FString* OutError = nullptr);
 	/** Mount the install's optional System/Packages.md5 as a UE2 package at game startup. */
@@ -200,6 +202,7 @@ public:
 	/** Snapshot the mounted game package names for Object.AllPackageFiles. */
 	TArray<FString> GetPackageNames(const FString& FileExt, const FString& Prefix) const { return GameFiles.Names(FileExt, Prefix); }
 
+	void NoteConfigFile(const FUSClass& Class);
 	enum class EConfigSource { Combined, System, User, Defaults };
 	/**
 	 * Combined lookups check script overrides and both game ini files. ini: and usr: select a single source. Defaults: the files
@@ -276,5 +279,7 @@ private:
 	FUSLinker* ValidationPackage = nullptr;
 	TSet<FString> MissingNatives;
 	TMap<FString, FIniFile> IniFiles;
+	/** Sections ("mymod.mymutator") of classes whose settings are in a file of their own, and that file's name. */
+	TMap<FString, FName> OwnConfigFiles;
 	friend class FUSLinker;
 };

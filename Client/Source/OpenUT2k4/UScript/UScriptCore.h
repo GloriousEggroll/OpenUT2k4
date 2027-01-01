@@ -40,6 +40,8 @@ namespace USFlags
 	// Property flags
 	constexpr uint32 CPF_Edit = 0x00000001;
 	constexpr uint32 CPF_Const = 0x00000002;
+	/** Written "export": what its class says about that object stands in the class, and every object made of it gets a copy of its own. */
+	constexpr uint32 CPF_ExportObject = 0x00000008;
 	constexpr uint32 CPF_OptionalParm = 0x00000010;
 	constexpr uint32 CPF_Net = 0x00000020;
 	constexpr uint32 CPF_Parm = 0x00000080;
@@ -93,8 +95,10 @@ namespace USFlags
 	constexpr uint32 RF_NeedLoad = 0x00000200;
 	constexpr uint32 RF_Transient = 0x00004000;
 	constexpr uint32 RF_LoadForClient = 0x00010000;
+	constexpr uint32 RF_LoadForServer = 0x00020000;
 	constexpr uint32 RF_Standalone = 0x00080000;
 	constexpr uint32 RF_NotForClient = 0x00100000;
+	constexpr uint32 RF_NotForServer = 0x00200000;
 	constexpr uint32 RF_NeedPostLoad = 0x01000000;
 	constexpr uint32 RF_HasStack = 0x02000000;
 	constexpr uint32 RF_Native = 0x04000000;
@@ -220,8 +224,8 @@ struct FUSStateFrame
 	FUSObject* LatentObject = nullptr;
 	/** The frame currently executing this state code (GotoState/GotoLabel update it too). */
 	FUSFrame* ActiveFrame = nullptr;
-	/** Events disabled with Disable('Name'). */
-	TArray<FName> DisabledProbes;
+	/** Events that Disable('Name') has switched off, by USVM::GetProbe: until it goes to another state. */
+	uint64 Disabled = 0;
 };
 
 namespace USLatent
@@ -298,6 +302,8 @@ struct FUSProperty : FUSField
 	/** Size of one element in our layout. */
 	int32 ElementSize = 0;
 	uint32 PropertyFlags = 0;
+	/** CPF_Net: where in the declaring class's Script the condition is under which it is sent (UE2 RepOffset). */
+	uint16 RepOffset = 0xFFFF;
 	/** Offset in the owner's memory. */
 	int32 Offset = 0;
 	FName Category;
@@ -416,7 +422,7 @@ struct FUSFunction : FUSStruct
 struct FUSState : FUSStruct
 {
 	uint64 ProbeMask = 0;
-	uint64 IgnoreMask = 0;
+	uint64 IgnoreMask = ~0ull;
 	uint16 LabelTableOffset = 0xFFFF;
 	uint32 StateFlags = 0;
 	/** Functions visible in this scope (own + super states; for classes: own + super classes). */
@@ -557,6 +563,8 @@ namespace USVM
 	 * not hold or the function is not replicated / has no condition.
 	 */
 	bool EvalNetCondition(FUSObject* Self, const FUSFunction* Function);
+	/** One of the conditions in a class's replication block (FUSFunction, FUSProperty: RepOffset), as things stand with Self. */
+	bool EvalCondition(FUSObject* Self, FUSClass* Owner, uint16 RepOffset);
 	/** Calls a function with a parameter block laid out like Function's locals (C++ -> script). */
 	void ProcessEvent(FUSObject* Self, FUSFunction* Function, void* Parms);
 	/** Runs Self's state code until it blocks on a latent action or ends (called by the world tick). */
@@ -567,7 +575,12 @@ namespace USVM
 	void PutState(FUSObject* Self, FName State);
 	/** Finds a function in Self's current state then class ("virtual"). */
 	FUSFunction* FindFunction(const FUSObject* Self, FName Name, bool bGlobal = false);
-	/** Probe check (state ignores / disabled events). */
+	/**
+	 * The events of the engine that a state may ignore as such ("ignores Bump, Timer;", FUSState::IgnoreMask) and Disable() switch off: the bit
+	 * that stands for it, 0: it is none of them. (Read from what UT2004's compiler makes of a state that ignores it.)
+	 */
+	uint64 GetProbe(FName Event);
+	/** Whether that event comes to its object, and may be called at all: Disable, and what the state ignores. A state based on it doesn't inherit that. */
 	bool IsProbing(const FUSObject* Self, FName FuncName);
 	/** Reports a script warning with the script position (rate limited per message). */
 	void ScriptWarn(const FUSFrame* Stack, const FString& Message);
@@ -631,6 +644,8 @@ public:
 	FUSProperty* ParmProp(int32 Index) const;
 	int32 GetInt(int32 Index) const;
 	float GetFloat(int32 Index) const;
+	FUSVector GetVector(int32 Index) const;
+	FUSRotator GetRotator(int32 Index) const;
 	bool GetBool(int32 Index) const;
 	uint8 GetByte(int32 Index) const;
 	FUSObject* GetObject(int32 Index) const;
@@ -725,8 +740,13 @@ struct FUSNativeEntry
 namespace USNatives
 {
 	/** Registers a table of natives (call from a static initializer or Init()). */
-	void Register(const FUSNativeEntry* Entries, int32 Count);
+	void Register(const FUSNativeEntry* Entries, int32 Count, bool bOnlyOnServers = false);
 	FUSNativeFunc Find(FName ClassName, FName FuncName);
+	/** It does something in the script game server (ScriptServer/) and is missing everywhere else. */
+	bool IsOnlyOnServers(FUSNativeFunc Func);
+	/** Such a function called elsewhere: as any that is missing. */
+	void Declare(FUSNativeFunc Func, FUSFunction* Declaration);
+	void CallMissing(FUSNativeFunc Func, FUSObject* Self, FUSFrame& Stack, void* Result);
 	void RegisterCore();
 	void RegisterEngine();
 	/** Canvas, HUD widget and material natives (UScriptNativesCanvas.cpp, UScriptCanvas.h). */

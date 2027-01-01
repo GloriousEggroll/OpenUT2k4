@@ -87,7 +87,8 @@ Layers, later ones win:
 | `[IpDrv.TcpNetDriver]` | `NetServerMaxTickRate` (server frames per second, default 30) |
 | `[IpDrv.MasterServerUplink]` | `DoUplink` (register with the OldUnreal master servers; default False) |
 | `[Engine.GameReplicationInfo]` | `ServerName`, `ShortName`, `AdminName`, `AdminEmail`, `MessageOfTheDay` or `MOTDLine1..4` (sent as the GRI's `MessageOfTheDay`) |
-| `[Engine.AccessControl]` | `AdminPassword`, `GamePassword`, `BannedIDs=<id> <name>` (repeated) |
+| `[Engine.AccessControl]` | `AdminPassword`, `GamePassword`, `BannedIDs=<id> <name>` (repeated), `IPPolicies=ACCEPT;*` / `DENY;10.0.0.*` (repeated; the last one that fits an address counts) |
+| `[UWeb.WebServer]` | the web page for administrators: `bEnabled` (default False), `ListenAddress` (empty: every one of the computer), `ListenPort` (default 80, which programs of ordinary users do not get on Linux). See "Web page" |
 | `[Engine.GameInfo]`, `[UnrealGame.DeathMatch]`, `[UnrealGame.TeamGame]`, `[<game class>]` | `MaxPlayers`, `MaxSpectators`, `TimeLimit`, `GoalScore`, `MinPlayers`, `GameDifficulty` (later sections win: the game class's own section last) |
 | `[Engine.GameEngine]` | `ServerPackages` (informational unless `UseServerPackages=True`, then they replace the install's list in the clients' package list), `ServerActors` (the stock uplink, beacon, query and web server actors have native equivalents; others are reported as unsupported) |
 | `[OpenUT2k4.AdminConsole]` | `bEnabled`, `ListenAddress` (default 127.0.0.1), `Port` (default 7780) |
@@ -100,14 +101,19 @@ Layers, later ones win:
   follow.
 - **Bots** follow UT2004's `MinPlayers`: while players are connected, bots fill the match up to `MinPlayers` (one per
   second, added or removed); an empty server has none unless `BotsWhenEmpty=True`.
-- **Game types**: the stock classes map to our modes (DM, TDM, CTF, BR, DOM, LMS, MUT, ONS, AS, INV). Vehicle CTF
-  (`xVehicleCTFGame`) is played with the CTF rules; the UE2 server does not replicate vehicles, Assault objectives or
-  Invasion monsters yet (`Docs/UE2Net.md` "Gaps").
+- **Game types**: the stock classes map to our modes (DM, TDM, CTF, BR, DOM, LMS, MUT, ONS, AS, INV) and are run by our own game.
+- **UT2004's own game code** runs the match instead (`Client/Docs/UnrealScript.md`, "Script game server") for Vehicle CTF, game types of mods
+  and mutators that our game can't run. `ScriptGame=True` (ini or URL) does it for the stock game types too, `False` forbids it for
+  mutators. `GamePassword` and `AdminPassword` hold there as well; `admin` takes UT2004's commands then (`kick list`, `addbots 2`,
+  `servertravel <map>`, `set <class> <property> <value>`).
 - **Tick rate**: `t.MaxFPS` is kept at `TickRate` (the game user settings would otherwise reset it to unlimited).
 - **State** (`-ServerStateDir`, default `<Saved>/Server`): `Bans.ini`, the bans made with the admin commands
   (`[Engine.AccessControl] BannedIDs=`), merged at start with the ini's `BannedIDs`. Player ids are the stock server's
   CD key hash ids (`Docs/UE2Net.md` "AUTH"); a banned id gets `FAILCODE LOCALBAN`. With the validator on, also
   `ValidatorKeys.ini` (keys, combined bans, whitelist) and `ValidatorShared.ini` (imported signed ban lists).
+  Also `Admins.ini` (administrators and groups, in the format of UT2004's `xAdmin.ini`) and `AccessLists.ini` (address
+  rules and map lists), both written once somebody changes them in the game or on the web page. A map list chosen there
+  comes before the ini's `Maps=`; `?MapList=` on the command line comes before both.
 - **Exit codes**: 0 normal (143 / 130 after SIGTERM / SIGINT), 2 bad configuration, 3 no content cache or UT2004 install,
   4 the match could not be hosted (3 failed matches in a row, or the UE2 server did not start: port in use). The
   service files do not restart on 2 and 3.
@@ -129,9 +135,35 @@ On stdin (an interactive server) and on the TCP admin console (`[OpenUT2k4.Admin
 | `validator [status \| ban \| unban \| whitelist \| unwhitelist \| export \| import]` | the OpenUT2k4 Validator when it is on ([`Validator.md`](Validator.md)) |
 | `quit` / `exit` / `shutdown` | stop the server (on the TCP console: `shutdown`; `logout` leaves) |
 
-The TCP console sends the password in clear text: keep it on 127.0.0.1 or behind an SSH tunnel. Not done yet (future
-work): a WebAdmin like UT2004's `xWebAdmin`, admin login for players in the game (`adminlogin`, `admin kick ...`
-from UT2004 clients; `?AdminPassword=` would carry it), vote handling.
+The TCP console sends the password in clear text: keep it on 127.0.0.1 or behind an SSH tunnel. Not there: `pause`, votes.
+
+## Administrators in the game
+
+As in UT2004 (`AccessControlIni`, `AdminIni`; ours: `ArenaAdmin.*`): a player says `adminlogin [name] <password>` in the
+console, then `admin <command>`; `admin help` lists them (`kick`, `kickban`, `restartmap`, `nextmap`, `map`, `maplist`,
+`user`, `game`, `mutators`, `bots` ...). It works from UT2004 and from OpenUT2k4, on a dedicated server and in a game that a player hosts.
+
+- `AdminName` (default `Admin`) with `AdminPassword` may do everything. The password can also come by the environment
+  (`OPENUT2K4_ADMIN_PASSWORD`), where other users of the computer do not see it. Without a password nobody gets in; UT2004's
+  user `Admin` with the password `Admin` does not exist here.
+- Further administrators are in `Admins.ini`: `AdminUsers=(AdminName=,Password=,Privileges="Kp|Kb",Groups=(..),ManagedGroups=(..))`
+  and `AdminGroups=(GroupName=,Privileges=,GameSecLevel=)`. A password written there by hand is hashed when the file is next saved.
+
+## Web page
+
+UT2004's `xWebAdmin` (ours: `WebAdmin/`): `http://<server>:<port>/ServerAdmin/`. Switched on with `[UWeb.WebServer]
+bEnabled=True`, with `-WebAdminPort=<n>`, or for a hosted game with "Enable WebAdmin" on the Host Game page (default port 8080).
+
+- **Pages**: Current (game, players with kick and ban, console, mutators, bots, restart), Defaults (map lists, settings for
+  each kind of game, address rules), Admins & Groups. Each asks for the same privileges as in UT2004.
+- **Look**: filled from the templates and skins in the `Web` folder of the server's UT2004 install; without that folder from
+  plain pages of ours. Nothing of UT2004's pages is shipped.
+- **Different from UT2004**: no Voting GameConfig (there is no map voting), only the settings that our server has, passwords are
+  never shown, "Restart Map" asks first, who is no master cannot change a master or give away rights that they lack.
+- **Safety**: five wrong passwords from one address block it for a minute. Only forms sent from the page itself change
+  something, so another web site cannot use an administrator's browser. No scripts, no files outside the `Web` folder.
+- **HTTP is not encrypted**, as in UT2004: anyone on the way can read the password. Outside your own network listen on 127.0.0.1
+  and use an SSH tunnel or an HTTPS proxy that passes on the `Host` header.
 
 ## Services
 
@@ -243,7 +275,7 @@ builds kept the machine's load average near 27, so the CPU figures are on the hi
 - **Server target**: `OpenUT2k4Server` as Type=Server needs a source-built engine; it was not built here. The code is
   guarded for it (`UE_SERVER`, `OPENUT2K4_SERVER_BINARY`, `ARENA_WITH_UPSCALING`, `ARENA_WITH_VULKAN`), but expect
   small fixes on the first source-engine build (e.g. modules the game uses that a server build does not provide).
-- WebAdmin, in-game admin login, map voting, `ServerActors` beyond the stock ones, downloads (the server offers none),
+- Map voting, server pause, `ServerActors` beyond the stock ones, downloads (the server offers none),
   vehicles / Assault objectives / Invasion monsters for UT2004 clients.
 - Smaller packages: a Server target cook drops the shaders; the ONNX runtime belongs to an engine plugin the server
   does not use but cannot leave out with an installed engine.

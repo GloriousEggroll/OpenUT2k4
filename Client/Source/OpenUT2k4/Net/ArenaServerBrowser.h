@@ -114,6 +114,13 @@ namespace ArenaServerBrowser
 
 		/** Asks the master servers for the servers of a game type ("" = all), then pings each. Replaces the list. */
 		void RefreshInternet(const FString& GameType);
+		/**
+		 * The servers of the internet where one of these names plays. (UT2004 asked its master server for "buddy=<name>". Today's
+		 * return their whole list for that, so the servers with players are asked who they are.)
+		 */
+		void RefreshBuddies(const TArray<FString>& Names);
+		/** Who of the names is there */
+		bool HasBuddy(const FServer& S) const;
 		/** Broadcasts the LAN query (UDP 10777, also 127.0.0.1) and lists the servers that answer. Replaces the list. */
 		void RefreshLAN();
 		/** Lists and pings these addresses ("host:port"); names are resolved on a worker thread. Replaces the list. */
@@ -123,6 +130,8 @@ namespace ArenaServerBrowser
 
 		/** Queries rules and players of a server now and then every DetailsInterval while called each frame. */
 		void WantDetails(int32 Index);
+		/** Asks a server for its info (ping) again. */
+		void Query(int32 Index) { SendQuery(Index, 0); }
 
 		/** Game thread, every frame: receive replies, send queued queries, merge worker results. */
 		void Tick();
@@ -159,6 +168,8 @@ namespace ArenaServerBrowser
 		void MergeJob();
 
 		EMode Mode = EMode::None;
+		/** RefreshBuddies: plain names; every info query also asks for the players */
+		TArray<FString> Buddies;
 		TArray<FServer> Servers;
 		/** "ip:queryport" -> index */
 		TMap<FString, int32> ByQueryAddress;

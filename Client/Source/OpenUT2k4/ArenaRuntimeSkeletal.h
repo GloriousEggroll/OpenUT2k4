@@ -71,6 +71,8 @@ public:
 	void InitRuntime(USkeleton* InSkeleton, float InLength, float InFrameRate, int32 InNumFrames, TArray<TArray<float>>&& InTimes, TArray<FTrack>&& InTracks);
 
 	int32 GetNumTracks() const { return Tracks.Num(); }
+	/** Where a bone is at that time, in the frame of its parent. False: the sequence does not move it. */
+	bool GetBoneAt(FName Bone, float Time, FTransform& InOut) const;
 	/** A loop takes as long as all of its frames, for after the last one it goes back to the first in the time of one. */
 	int32 GetNumFrames() const { return NumFrames; }
 	float GetFrameRate() const { return FrameRate; }
@@ -113,6 +115,8 @@ namespace ArenaRuntimeSkeletal
 	OPENUT2K4_API double GetMeshScale(const USkinnedAsset* Mesh);
 	/** The rotation that a mesh has of its own (SkeletalMesh.RotOrigin): the converted one contains it. */
 	OPENUT2K4_API FQuat GetOwnRotation(const USkinnedAsset* Mesh);
+	/** A place in the space of the component (cm, without its scale) in that of the UE2 mesh as it is stored: without its MeshScale, MeshOrigin and RotOrigin. */
+	OPENUT2K4_API FVector ToRawSpace(const USkinnedAsset* Mesh, const FVector& Place);
 	/** A box on a bone that shots meet (USkeletalMesh's collision boxes): in cm, in the frame of the bone. */
 	struct FHitBox
 	{
@@ -120,6 +124,8 @@ namespace ArenaRuntimeSkeletal
 		FVector Center = FVector::ZeroVector, Half = FVector::ZeroVector;
 		/** It stops lines (bBlockZeroExtent), and what has a size (bBlockNonZeroExtent). */
 		bool bShots = true, bMovers = true;
+		/** What moves by Karma is that shape itself (bBlockKarma). */
+		bool bKarma = true;
 	};
 	OPENUT2K4_API TConstArrayView<FHitBox> GetHitBoxes(const USkinnedAsset* Mesh);
 	/**

@@ -130,6 +130,22 @@ protected:
 	int32 Remaining = 2;
 };
 
+/** UE2 BlockedPath: a point on the bots' ways that is closed until, or from when, the map says so. */
+UCLASS()
+class OPENUT2K4_API AArenaBlockedPath : public AArenaUE2EventActor
+{
+	GENERATED_BODY()
+
+public:
+	virtual void InitFromUE2(const FArenaUE2ActorDesc& Desc) override;
+	virtual void Trigger(AActor* Other, APawn* EventInstigator) override { bBlocked = !bBlocked; }
+	virtual void ResetUE2() override { bBlocked = bStartBlocked; }
+	bool IsBlocked() const { return bBlocked; }
+
+private:
+	bool bBlocked = false, bStartBlocked = false;
+};
+
 /** UE2 Trigger_ASMessageTrigger (Assault): the announcer says a word to one side or to all. */
 UCLASS()
 class OPENUT2K4_API AArenaAnnouncerTrigger : public AArenaUE2EventActor
@@ -213,12 +229,28 @@ struct FArenaScriptedAction
 	UPROPERTY() TObjectPtr<USoundBase> Sound;
 	UPROPERTY() float Volume = 1.f;
 	UPROPERTY() FString Text;
+	/** What it is about: a sound, a class of messages, weapons or damage, a material. */
+	UPROPERTY() FString Object;
+	/** Its first and its second switch (bPressFire, bPressAltFire; bPlaySpawnEffect). */
+	UPROPERTY() bool bFirst = false;
+	UPROPERTY() bool bSecond = false;
+	/** Its amount, where that is no whole number (a radius, a loudness), and another two. */
+	UPROPERTY() float Amount = 0.f;
+	UPROPERTY() float Reach = 1.f;
+	UPROPERTY() float Pitch = 1.f;
+	/** ScriptedAction.bValidForTrigger: one who has no body can do it. */
+	UPROPERTY() bool bForTrigger = true;
+	/** Action_DrawHUDMaterial: where on the screen, and how large. */
+	FVector4f Rect = FVector4f(0.f, 0.f, 0.f, 0.f);
+
+	bool Is(const TCHAR* Name) const { return Class.Equals(Name, ESearchCase::IgnoreCase); }
+	/** The actions of a ScriptedSequence. JumpIndex is the number of each, whatever it counts (a message, a team, an amount of damage). */
+	static void Read(const FArenaUE2ActorDesc& Sequence, TArray<FArenaScriptedAction>& Out);
 };
 
 /**
- * UE2 ScriptedTrigger (basics): runs its Actions in order. Supported: ACTION_TriggerEvent, ACTION_UnTriggerEvent,
- * ACTION_WaitForEvent, ACTION_WaitForTimer, ACTION_PlaySound / PlayLocalSound / PlayAmbientSound,
- * ACTION_GotoAction, ACTION_DisplayMessage, ACTION_DestroyActor (by tag); others are skipped (logged once).
+ * UE2 ScriptedTrigger: runs its Actions in order. ACTION_WaitForEvent, ACTION_WaitForTimer, ACTION_PlaySound, ACTION_PlayAmbientSound,
+ * ACTION_GotoAction, ACTION_DrawHUDMaterial and what UArenaScenes::Do does; others are skipped (logged once).
  */
 UCLASS()
 class OPENUT2K4_API AArenaScriptedTrigger : public AArenaUE2EventActor
@@ -236,9 +268,17 @@ protected:
 	virtual void Tick(float DeltaSeconds) override;
 	void OnAnyEvent(FName Name, AActor* Other, APawn* EventInstigator, bool bTrigger);
 	void Run();
+	/** ScriptedAction.ProceedToSectionEnd */
+	void SkipSection();
+	/** ACTION_PlayExplosionSound: one that it has not had yet. */
+	void PlayExplosion(const FArenaScriptedAction& Action);
 	int32 Current = 0;
 	float WaitUntil = -1.f;
 	FName WaitEvent;
+	/** ScriptedTriggerController.Instigator: who has brought about the event it waited for. */
+	TWeakObjectPtr<APawn> Cause;
+	/** The explosions that each of its actions has played. */
+	TMap<int32, int32> Exploded;
 	bool bDone = false;
 	int32 Steps = 0;
 	FDelegateHandle EventHandle;

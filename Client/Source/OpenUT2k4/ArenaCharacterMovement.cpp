@@ -1,4 +1,5 @@
 #include "ArenaCharacterMovement.h"
+#include "ArenaBreakable.h"
 #include "ArenaCharacter.h"
 #include "ArenaDamage.h"
 #include "ArenaGameMode.h"
@@ -172,6 +173,10 @@ bool UArenaCharacterMovement::MeetsExactly(FHitResult& OutHit, const FVector& St
 	const double Along = Delta.SizeSquared2D();
 	for (const UArenaWorldZoneSubsystem::FCylinder& Its : Zones->GetCylinders())
 	{
+		if (const UPrimitiveComponent* const Shape = Its.Its.Get(); Shape && !Shape->IsCollisionEnabled())
+		{
+			continue; // (it broke)
+		}
 		// (the pawn's middle against a cylinder that is larger by the pawn's own)
 		const FVector Off = Start - Its.Middle;
 		const double Reach = Its.Radius + Radius, High = Its.HalfHeight + HalfHeight, Out = Off.SizeSquared2D() - Reach * Reach, Toward = Off.X * Delta.X + Off.Y * Delta.Y;
@@ -882,6 +887,8 @@ bool UArenaCharacterMovement::StepUp(const FVector& GravDir, const FVector& Delt
 	}
 	if (Hit.IsValidBlockingHit())
 	{
+		// (the engine's own StepUp says nothing about what it does not try to step onto, e.g. the side of a parked vehicle)
+		CharacterOwner->MoveBlockedBy(Hit);
 		// UE2: "Hit.Normal.Z = 0; treat barrier as vertical", then slide along it
 		const FVector N = (Hit.Normal - (-GravDir) * FVector::DotProduct(Hit.Normal, -GravDir)).GetSafeNormal();
 		FVector Slide = (Delta - N * FVector::DotProduct(Delta, N)) * (1.f - Hit.Time);
@@ -1150,6 +1157,10 @@ FVector UArenaCharacterMovement::GetAirControl(float DeltaTime, float TickAirCon
 void UArenaCharacterMovement::HandleImpact(const FHitResult& Hit, float TimeSlice, const FVector& MoveDelta)
 {
 	Super::HandleImpact(Hit, TimeSlice, MoveDelta);
+	if (AArenaBreakable* const Thing = AArenaBreakable::Of(Hit.GetActor()); Thing && CharacterOwner && CharacterOwner->HasAuthority())
+	{
+		Thing->Bump(*CharacterOwner, Velocity);
+	}
 #if !UE_BUILD_SHIPPING
 	static const bool bLog = FParse::Param(FCommandLine::Get(), TEXT("UE2LogImpacts"));
 	if (bLog && IsFalling() && Velocity.Size() > 1500.f && CharacterOwner)

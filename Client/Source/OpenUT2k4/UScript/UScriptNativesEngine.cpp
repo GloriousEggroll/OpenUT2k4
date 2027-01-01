@@ -271,6 +271,11 @@ namespace
 		// (one that ends right on a surface has not met it)
 		const bool bMet = (bActors ? ArenaDamage::TraceShot(World, From, To, Params, Hit) : ArenaDamage::TraceLevel(World, From, To, Params, Hit))
 			&& (Hit.bStartPenetrating || FVector::DistSquared(Hit.ImpactPoint, To) > FMath::Square(0.01));
+		if (bMet)
+		{
+			// (PlaceOf takes half a unit off)
+			Hit.ImpactPoint = FVector(Hit.ImpactPoint) - (To - From).GetSafeNormal() * (ArenaDamage::GetLineGap(Hit) - 0.5 * ArenaUE2World::Scale);
+		}
 		return bActors ? MeetPlayers(Self, From, To, FVector::ZeroVector, bMet, Hit) : bMet;
 	}
 
@@ -289,10 +294,9 @@ namespace
 		FVector Normal = FVector::ZeroVector;
 		AActor* InWay = !GW(Self) && Self->World ? Self->World->FindInWay(Self, From, To, Half, Known, Time, Normal) : nullptr;
 		Params.AddIgnoredActors(Known);
-		static const FName Vehicle(TEXT("Vehicle"));
 		// (HitLocation is the middle of the box; PlaceOf takes half a unit off)
 		const FVector More = (To - From).GetSafeNormal() * 0.5 * ArenaUE2World::Scale;
-		bool bMet = ArenaDamage::TraceBox(World, From, To, Half, Params, Hit, bActors, Self->IsA(Vehicle));
+		bool bMet = ArenaDamage::TraceBox(World, From, To, Half, Params, Hit, bActors, Self->Class ? Self->Class->GetPathName() : FString());
 		Hit.ImpactPoint = Hit.Location + More;
 		if (bActors && InWay && (!bMet || Time < Hit.Time))
 		{
@@ -895,7 +899,17 @@ namespace USEngineNatives
 	{
 		USP_GET_INT_OPTX(Channel, 0);
 		USP_FINISH;
-		if (Self && Self->StateFrame)
+		if (USPresentation::IBody* const Body = Self && Self->World && Self->StateFrame ? Self->World->GetAnimBody(Self) : nullptr)
+		{
+			if (Body->AwaitEnd(Channel))
+			{
+				Self->StateFrame->LatentAction = USLatent::FinishAnim;
+				Self->StateFrame->LatentFloat = float(Channel);
+			}
+			return;
+		}
+		// (measured in UT2004: with nothing playing the script goes on at once)
+		if (const USPresentation::FAnim* const Anim = Self && Self->StateFrame ? USPresentation::FindAnim(Self) : nullptr; Anim && Anim->bPlaying && !Anim->bLoop)
 		{
 			Self->StateFrame->LatentAction = USLatent::FinishAnim;
 			Self->StateFrame->LatentFloat = 0.f;
@@ -1242,14 +1256,16 @@ namespace USEngineNatives
 	{
 		USP_GET_OBJECT(BaseClass);
 		USP_GET_OBJECT_REF(Out);
-		USP_GET_FLOAT_OPTX(Radius, 1000.f);
+		USP_GET_FLOAT_OPTX(Radius, 0.f);
 		USP_GET_VECTOR_OPTX(Center, Loc(Self));
 		USP_GET_UBOOL_OPTX(bIgnoreHidden, false);
 		USP_FINISH;
-		const float R2 = Radius * Radius;
+		// (as on our script server, where it is measured: Around in ArenaScriptServerNatives.cpp)
+		const bool bAll = Radius == 0.f && bVisible && !bColliding;
 		IterateActors(Self, Stack, Out, IsClass(BaseClass) ? static_cast<FUSClass*>(BaseClass) : nullptr, [&](FUSObject* A)
 		{
-			if ((Loc(A) - Center).SizeSquared() > R2)
+			const float Reach = Radius + (bColliding ? 0.f : USProps().CollisionRadius.Get<float>(A));
+			if (!bAll && (Loc(A) - Center).SizeSquared() >= Reach * Reach)
 			{
 				return false;
 			}
@@ -2085,6 +2101,32 @@ namespace USEngineNatives
 		}
 		US_RESULT(uint32) = bHas ? 1u : 0u;
 	}
+	US_NATIVE(PlayMusic)
+	{
+		USP_GET_STR(Song);
+		USP_GET_FLOAT_OPTX(Fade, 0.f);
+		USP_FINISH;
+		US_RESULT(int32) = Self && Self->World ? Self->World->PlayMusic(Song, Fade) : 0;
+	}
+	US_NATIVE(StopMusic)
+	{
+		USP_GET_INT(Song);
+		USP_GET_FLOAT_OPTX(Fade, 0.f);
+		USP_FINISH;
+		if (Self && Self->World && Song != 0)
+		{
+			Self->World->StopMusic(Song, Fade);
+		}
+	}
+	US_NATIVE(StopAllMusic)
+	{
+		USP_GET_FLOAT_OPTX(Fade, 0.f);
+		USP_FINISH;
+		if (Self && Self->World)
+		{
+			Self->World->StopMusic(0, Fade);
+		}
+	}
 	US_NATIVE(PlayAnim)
 	{
 		USP_GET_NAME(Sequence);
@@ -2187,6 +2229,32 @@ namespace USEngineNatives
 		USP_FINISH;
 		const USPresentation::IBody* Body = USPresentation::FindBody(Self);
 		US_RESULT(uint32) = (Body ? Body->IsPlaying(Channel) : Channel == 0 && USPresentation::IsAnimating(Self)) ? 1u : 0u;
+	}
+	US_NATIVE(IsTweening)
+	{
+		USP_GET_INT(Channel);
+		USP_FINISH;
+		const USPresentation::IBody* const Body = USPresentation::FindBody(Self);
+		US_RESULT(uint32) = Body && Body->IsTweening(Channel) ? 1u : 0u;
+	}
+	US_NATIVE(FreezeAnimAt)
+	{
+		USP_GET_FLOAT(Time);
+		USP_GET_INT_OPTX(Channel, 0);
+		USP_FINISH;
+		if (USPresentation::IBody* const Body = USPresentation::FindBody(Self))
+		{
+			Body->Freeze(Channel, Time);
+		}
+	}
+	US_NATIVE(AnimStopLooping)
+	{
+		USP_GET_INT_OPTX(Channel, 0);
+		USP_FINISH;
+		if (USPresentation::IBody* const Body = USPresentation::FindBody(Self))
+		{
+			Body->StopLooping(Channel);
+		}
 	}
 	/** So long the actions of a filmed scene take. */
 	US_NATIVE(GetTotalSceneTime)
@@ -2409,11 +2477,12 @@ void USNatives::RegisterEngine()
 		{ TEXT("Actor"), TEXT("SetAnimFrame"), &SetAnimFrame },
 		{ TEXT("Actor"), TEXT("StopAnimating"), &StopAnimating }, { TEXT("Actor"), TEXT("AnimBlendParams"), &AnimBlendParams }, { TEXT("Actor"), TEXT("AnimBlendToAlpha"), &AnimBlendToAlpha },
 		{ TEXT("Actor"), TEXT("SetDrawType"), &SetDrawType }, { TEXT("Actor"), TEXT("SetStaticMesh"), &SetStaticMesh }, { TEXT("Actor"), TEXT("LinkMesh"), &LinkMesh },
-		{ TEXT("Actor"), TEXT("LinkSkelAnim"), &Quiet }, { TEXT("Actor"), TEXT("SetDrawScale3D"), &SetDrawScale3D }, { TEXT("Actor"), TEXT("SetBoneRotation"), &SetBoneRotation },
+		{ TEXT("Actor"), TEXT("LinkSkelAnim"), &Quiet }, { TEXT("Actor"), TEXT("IsTweening"), &IsTweening }, { TEXT("Actor"), TEXT("FreezeAnimAt"), &FreezeAnimAt }, { TEXT("Actor"), TEXT("AnimStopLooping"), &AnimStopLooping }, { TEXT("Actor"), TEXT("SetDrawScale3D"), &SetDrawScale3D }, { TEXT("Actor"), TEXT("SetBoneRotation"), &SetBoneRotation },
 		{ TEXT("Actor"), TEXT("SetBoneDirection"), &Quiet }, { TEXT("Actor"), TEXT("SetBoneLocation"), &Quiet }, { TEXT("Actor"), TEXT("Clock"), &Quiet },
 		{ TEXT("Actor"), TEXT("UnClock"), &Quiet }, { TEXT("Actor"), TEXT("DrawDebugLine"), &Quiet }, { TEXT("Actor"), TEXT("DrawDebugSphere"), &Quiet },
 		{ TEXT("Actor"), TEXT("DrawStayingDebugLine"), &Quiet }, { TEXT("Actor"), TEXT("ClearStayingDebugLines"), &Quiet },
-		{ TEXT("Actor"), TEXT("KAddImpulse"), &Quiet }, { TEXT("Actor"), TEXT("KWake"), &Quiet }, { TEXT("Actor"), TEXT("StopAllMusic"), &Quiet },
+		{ TEXT("Actor"), TEXT("KAddImpulse"), &Quiet }, { TEXT("Actor"), TEXT("KWake"), &Quiet },
+		{ TEXT("Actor"), TEXT("PlayMusic"), &PlayMusic }, { TEXT("Actor"), TEXT("StopMusic"), &StopMusic }, { TEXT("Actor"), TEXT("StopAllMusic"), &StopAllMusic },
 		{ TEXT("Actor"), TEXT("PlayFeedbackEffect"), &Quiet }, { TEXT("Actor"), TEXT("StopFeedbackEffect"), &Quiet },
 		{ TEXT("Actor"), TEXT("PlayerCanSeeMe"), &PlayerCanSeeMe }, { TEXT("Actor"), TEXT("AttachToBone"), &AttachToBone },
 		{ TEXT("Actor"), TEXT("DetachFromBone"), &DetachFromBone }, { TEXT("Actor"), TEXT("AutonomousPhysics"), &Quiet }, { TEXT("Actor"), TEXT("MoveSmooth"), &ReturnFalse },
@@ -2515,7 +2584,7 @@ USPresentation::IBody* USPresentation::FindBody(FUSObject* Actor)
 {
 	static const FName Pawn(TEXT("Pawn"));
 	const AArenaCharacter* Native = Actor && Actor->World && Actor->IsA(Pawn) ? Cast<AArenaCharacter>(Actor->World->GetPresentationActor(Actor)) : nullptr;
-	return Native ? Native->GetBodyAnim() : nullptr;
+	return Native ? Native->GetBodyAnim() : Actor && Actor->World ? Actor->World->GetAnimBody(Actor) : nullptr;
 }
 
 void USPresentation::AddCall(const FUSObject* Emitter, const FEmitterCall& Call)

@@ -83,7 +83,8 @@ bool FArenaPawnAnim::SetAnims(const FString& InPrefix, const USkeleton* InSkelet
 	Torso = FTorso();
 	NamesOf = Its;
 	ReadNames();
-	if (!Find(Names.Run[0]) || (!bOwnKind && (!Find(Names.IdleRifle) || !Find(Names.Run[1]) || !Find(Names.Run[2]) || !Find(Names.Run[3]))))
+	// (what is of a class of its own and moves by its script or the server alone needs none for running)
+	if ((bMoves && !Find(Names.Run[0])) || (!bOwnKind && (!Find(Names.IdleRifle) || !Find(Names.Run[1]) || !Find(Names.Run[2]) || !Find(Names.Run[3]))))
 	{
 		Prefix.Reset();
 		return false;
@@ -223,10 +224,6 @@ bool FArenaPawnAnim::Start(int32 Channel, FName Sequence, float Rate, float Twee
 	C.bPlaying = true;
 	C.Told = -1.f;
 	++C.Serial;
-	if (Channel == 1)
-	{
-		UpperTime = 0.f;
-	}
 	return true;
 }
 
@@ -238,6 +235,10 @@ bool FArenaPawnAnim::Advance(FChannel& C, float Seconds, TArray<const FArenaAnim
 	}
 	if (C.Frame < 0.f)
 	{
+		if (C.TweenRate <= 0.f)
+		{
+			return false; // (a server's: it stays on its way there)
+		}
 		const float Left = -C.Frame / C.TweenRate;
 		if (Seconds < Left)
 		{
@@ -456,7 +457,6 @@ void FArenaPawnAnim::Tick(AArenaCharacter& Pawn, float DeltaSeconds)
 	{
 		bAtLast[i] = Advance(Channels[i], Seconds, Events);
 	}
-	UpperTime += Seconds;
 	Alpha = AlphaRate > 0.f ? FMath::FInterpConstantTo(Alpha, AlphaGoal, Seconds, AlphaRate) : Alpha;
 
 	const double Now = Pawn.GetWorld()->GetTimeSeconds();
@@ -566,6 +566,21 @@ bool FArenaPawnAnim::Act(const AArenaCharacter& Pawn, FName Sequence)
 	return true;
 }
 
+void FArenaPawnAnim::Take(FName Sequence, bool bLoop, uint8 Rate, uint8 Frame, uint8 TweenRate)
+{
+	if (!Start(0, Sequence, float(int32(Rate) - 124) / 31.f, 0.f, bLoop))
+	{
+		return;
+	}
+	// (measured: rates of 0.5, 0.7, 1, 1.2, 2 and 2.5 are 139, 145, 155, 161, 186 and 201. The way there the server writes as four times
+	// what it does of the sequence in a second, but the client takes it for four times what it does of a frame: it goes over more slowly)
+	FChannel& C = Channels[0];
+	C.Frame = float(int32(Frame) - 127) / 127.f;
+	C.TweenRate = TweenRate / 4.f / C.NumFrames;
+	C.bPlaying = C.Frame < 0.f ? C.TweenRate > 0.f : C.Rate > 0.f;
+	C.Told = C.Frame;
+}
+
 void FArenaPawnAnim::Relearn(const AArenaCharacter& Pawn)
 {
 	const TGuardValue<FUSObject*> Known(Script, FindScript(Pawn));
@@ -590,13 +605,10 @@ float FArenaPawnAnim::GetUpperAlpha() const
 {
 	const FChannel& C = Channels[1];
 	float Share = C.Sequence ? Alpha : 0.f;
+	// (measured: over that share of the sequence, each time a loop begins, too)
 	if (FadeIn > 0.f)
 	{
-		Share *= FMath::Clamp(UpperTime / FadeIn, 0.f, 1.f);
-	}
-	if (FadeOut > 0.f && !C.bLoop && C.Rate > 0.f)
-	{
-		Share *= FMath::Clamp((1.f - 1.f / C.NumFrames - C.Frame) / C.Rate / FadeOut, 0.f, 1.f);
+		Share *= FMath::Clamp(C.Frame / FadeIn, 0.f, 1.f);
 	}
 	return Share;
 }
@@ -626,14 +638,13 @@ void FArenaPawnAnim::Stop(bool bAllButBase)
 	}
 }
 
-void FArenaPawnAnim::Blend(int32 Channel, float InAlpha, float InSeconds, float OutSeconds, FName Bone)
+void FArenaPawnAnim::Blend(int32 Channel, float InAlpha, float In, float Out, FName Bone)
 {
 	if (Channel == 1)
 	{
 		Alpha = AlphaGoal = InAlpha;
 		AlphaRate = 0.f;
-		FadeIn = InSeconds;
-		FadeOut = OutSeconds;
+		FadeIn = In;
 		UpperBone = Bone.IsNone() ? UpperBone : Bone;
 	}
 }

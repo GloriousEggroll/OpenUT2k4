@@ -20,18 +20,20 @@ class FArenaCinematicScene;
  *    down to the console command "disconnect" that ends it and leads to the main menu.
  *  - The camera's way and the fades are native code of UT2004 (SceneManager), whose rules are measured there, frame by frame:
  *     - The scene's seconds are the level's, which run in real time (CinematicGame.SetGameSpeed: 1.0 instead of 1.1).
- *     - Its actions follow one another. An ActionMoveCamera leads from where the camera is to its InterpolationPoint, place and
- *       angles (as they are saved, with their full turns) evenly over its Duration, without one at once. ActionPause: it stays.
+ *     - Its actions follow one another. An ActionMoveCamera leads from the point before to its InterpolationPoint, straight or on a
+ *       curve (ArenaSceneWay.h), over its Duration, without one at once. ActionPause: it stays.
+ *     - SubActionOrientation says how it looks: with the angles of the points (as they are saved, with their full turns), along its
+ *       way, at an actor, or that while it goes along with another actor. EaseIntime leads over to it.
  *     - A sub-action begins Delay seconds after its action began, and goes on after that is over.
  *     - SubActionFade: PlayerController.FlashScale goes evenly from 0 to 1, or back with bFadeOut. The picture's values, as the
  *       screen shows them, are multiplied by it, without any gamma.
  *     - SubActionCameraShake: for its Duration, each frame another random value of Shake's X, Y and Z is added to the pitch, the
  *       yaw and the roll.
  *     - SubActionTrigger: sends its event once.
- *  - The field of view is the player's own setting. All sounds are heard as if they came from the listener's place.
+ *     - SubActionFOV, SubActionSceneSpeed, SubActionGameSpeed: the field of view, the film's and the level's speed.
+ *     - A film may lead an actor instead of the camera (Affect), and several may run at once. NextSceneTag names the one after it.
+ *  - Without a SubActionFOV the field of view is the player's own setting. All sounds are heard as if they came from the listener's place.
  *  - Fire, alternative fire and Escape end it (CinematicPlayer).
- *
- * A scene that needs more than that (curved paths, a camera that looks at something) is not shown.
  */
 namespace ArenaCinematic
 {
@@ -71,6 +73,14 @@ public:
 	bool GetView(FVector& OutLocation, FRotator& OutRotation) const;
 	/** What covers the picture (its alpha: how much). */
 	FLinearColor GetFade() const;
+	/** The field of view on a 4:3 screen that the scene says. 0: the player's own. */
+	float GetFOV() const;
+	/** The camera has jumped since this was last asked. */
+	bool TakeCut();
+	/** The picture is shown as a film. */
+	bool IsWide() const;
+	/** What the scene's own HUD writes on it. */
+	void DrawSceneHUD(class UCanvas* Canvas, APlayerController* Viewer);
 	/** On to the main menu. */
 	void Leave();
 

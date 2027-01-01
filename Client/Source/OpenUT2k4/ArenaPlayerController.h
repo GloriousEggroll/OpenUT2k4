@@ -121,6 +121,10 @@ public:
 	// ---- what one sees without a body (states Dead, GameEnded and RoundEnded) ----
 	/** PlayerController.bBehindView in our own games: one's own pawn is seen from behind, too. */
 	bool IsBehindView() const { return bBehindView; }
+	/** PlayerReplicationInfo.bOnlySpectator in a game of our own. */
+	bool OnlyWatches() const;
+	/** PlayerController.ServerViewSelf: on from here with a camera of one's own. */
+	void LookFreely();
 	/** FindGoodView: down from above, the way that one looked; one can turn only after so many seconds (bFrozen). */
 	void LookDown(float HoldSeconds);
 	bool IsViewHeld() const;
@@ -172,16 +176,40 @@ public:
 	void ClickPauseSetting(int32 Row, int32 Dir);
 	/** True if we have no living pawn (dead / waiting to respawn). */
 	bool IsPawnDead() const;
+	/** SceneManager.SceneStarted, SceneEnded: a filmed scene of the map shows itself to them, and their pawn waits for its end. */
+	void BeginScene(class AArenaSceneManager& Scene);
+	void EndScene();
+	class AArenaSceneManager* GetScene() const;
+	/** Their pawn, or the one that waits. */
+	APawn* GetPawnOrOld() const { return OldPawn.IsValid() ? OldPawn.Get() : GetPawn().Get(); }
+	TWeakObjectPtr<APawn> OldPawn;
 
 	// ---- chat (ArenaChat.h): PlayerController.Say / TeamSay, Console.Talk / TeamTalk ----
 	UFUNCTION(Exec)
 	void Say(const FString& Msg);
+	/** Console: plays a demo of UT2004, by its name (Net/UE2Demo.h). */
+	UFUNCTION(Exec) void DemoPlay(const FString& Name);
+	/** "demoplay", "demorec" and "stopdemo" are UT2004's here, not those of the engine. */
+	virtual FString ConsoleCommand(const FString& Command, bool bWriteToLog = true) override;
+	UFUNCTION(Exec) void AdminLogin(const FString& NameAndPassword);
+	UFUNCTION(Exec) void AdminLogout();
+	UFUNCTION(Exec) void Admin(const FString& Command);
+	/** "AdminLogin", "AdminLogout" or "Admin" as typed: on a server of others it is asked, in our own game ArenaAdmin does it. False: another word. */
+	bool RunAdmin(const FString& Word, const FString& Line);
 	UFUNCTION(Exec)
 	void TeamSay(const FString& Msg);
 	UFUNCTION(Exec)
 	void Talk();
 	UFUNCTION(Exec)
 	void TeamTalk();
+	/** The keys of voice chat ("Speak Team|Button bVoiceTalk|OnRelease SpeakLast"). Channel: null for the one that is spoken on. */
+	void StartVoice(const TCHAR* Channel);
+	void StopVoice();
+	/** "Speak Team", "Join <name> <password>", "SpeakLast" ... False: it is none of voice chat's commands. */
+	bool RunVoiceCommand(const FString& Command);
+	/** A channel left and spoken on again when the key is let go; how many of the keys are down. */
+	bool bVoiceBack = false;
+	int32 VoiceKeys = 0;
 
 	virtual void SetupInputComponent() override;
 	virtual void PlayerTick(float DeltaTime) override;
@@ -231,6 +259,8 @@ protected:
 	void OnThrowWeapon();
 	void OnDropFlag();
 	void OnHorn();
+	/** UnrealPlayer.BasePath */
+	void OnBasePath(int32 TeamNum);
 	void OnSuicide();
 	void OnUse();
 	void OnCrouchPressed();

@@ -104,6 +104,8 @@ namespace ArenaMaterialAnim
 	void TurnCube(UMaterialInstanceDynamic& Material, const TArray<FArenaMaterialAnim::FStep>& Steps, double Time);
 	/** Animates the instance for as long as it lives. */
 	void Register(UMaterialInstanceDynamic* Material, const TSharedRef<const FArenaMaterialAnim>& Anim);
+	/** The items of a MaterialSequence begin anew: it is seen for the first time. */
+	void Restart(const UMaterialInstanceDynamic* Material);
 	/** Null for a material that does not move. */
 	TSharedPtr<const FArenaMaterialAnim> Find(const UMaterialInstanceDynamic* Material);
 	/** Number of animated instances. */

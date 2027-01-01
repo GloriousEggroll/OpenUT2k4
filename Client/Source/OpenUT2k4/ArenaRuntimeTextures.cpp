@@ -4,7 +4,7 @@
 // sRGB, world LOD group, the texture's own wrap / clamp addressing, mipmapped, no normal-map detection.
 // UT2004 ships most textures block compressed (DXT1/3/5). They stay in that format: the smaller mips are used as they are
 // stored, and the largest one, a PNG in the cache, gets back the very blocks it was decoded from (RecoverColorBlock). Textures
-// stored without compression keep all their bits like in the original.
+// stored without compression keep all their bits like in the original. Textures without smaller mips get none.
 // arena.RuntimeTextureCompression 0 keeps everything uncompressed (4-8x the memory).
 
 #include "ArenaRuntimeContentPrivate.h"
@@ -580,7 +580,10 @@ namespace ArenaRuntimeTextures
 			}
 		}
 		const int32 NumStored = Out->Mips.Num() - 1;
-		while (Out->Mips.Last().W > 1 || Out->Mips.Last().H > 1)
+		double Levels = 0.0;
+		// (what has a single size in its package is drawn from that at every distance: smoke_a, the snow; most flashes of weapons)
+		const bool bSingle = NumStored == 0 && Meta->TryGetNumberField(TEXT("mip_count"), Levels) && Levels == 1.0;
+		while (!bSingle && (Out->Mips.Last().W > 1 || Out->Mips.Last().H > 1))
 		{
 			FMip Next = Downsample(Out->Mips.Last());
 			Out->Mips.Add(MoveTemp(Next));

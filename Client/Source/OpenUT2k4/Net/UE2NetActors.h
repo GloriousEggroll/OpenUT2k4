@@ -103,6 +103,31 @@ public:
 	void NetFired(uint8 FiringMode, int32 Links = 0, bool bOwnEffects = false);
 	/** Its trigger is let go (FlashCount 0). */
 	void NetFiresNoMore() { StopShooting(); }
+	/** What a pawn looks like by its class and what the server says of it, if it is no player whose character has a name (units of UE2). */
+	struct FKindLook
+	{
+		/** Its class, if that is none of the players' (a monster, an animal): it gives the names of the animations as well. */
+		FString Class;
+		FString Mesh;
+		TArray<FString> Skins;
+		uint8 Glow = 0;
+	};
+	void SetKind(const FKindLook& InLook);
+	bool HasKind() const { return !Kind.Mesh.IsEmpty(); }
+	bool IsOfOwnKind() const { return !Kind.Class.IsEmpty(); }
+	uint8 GetKindGlow() const { return Kind.Glow; }
+	/** Actor.PrePivot, DrawScale and DrawScale3D, of one with a look of its own. */
+	void SetKindPlace(const FVector& PrePivot, const FVector& Scale);
+	/** Actor.SimAnim (FArenaPawnAnim::Take). */
+	struct FSimAnim
+	{
+		FName Sequence;
+		bool bLoop = false;
+		uint8 Rate = 124, Frame = 127, TweenRate = 0;
+	};
+	void SetNetAnim(const FSimAnim& Anim);
+	virtual FString GetGibGroup() const override;
+	virtual double GetMeshHeight() const override;
 	/** Pawn.AnimAction ("Weapon_Switch", taunts ...). */
 	void NetAnimAction(FName Action);
 	/** Pawn.bIsWalking. */
@@ -143,6 +168,8 @@ public:
 	FVector GetMuzzleLocation() const;
 	/** Camera: behind the pawn (the server's ClientSetBehindView), turned by whoever watches, or first person. */
 	static bool bBehindView;
+	/** In a demo: where the one looks whose pawn it is (his controller's rotation), as exactly as it was. */
+	TOptional<FRotator> DemoLook;
 	virtual bool IsSeenFromBehind(const APlayerController& Viewer) const override { return bBehindView; }
 	/** Which way the server last said that he is turned (65536 units). */
 	int32 GetNetYaw() const;
@@ -167,6 +194,13 @@ protected:
 	/** The same as soon as it has to be shown: a pawn whose player nobody has named looks as xPawn's class says. */
 	void WearModel();
 	void ApplyCharacterSkin();
+	FKindLook Kind;
+	FVector KindPivot = FVector::ZeroVector, KindScale = FVector::OneVector;
+	TOptional<FSimAnim> FirstAnim;
+	bool ApplyKind();
+	/** The animation it dies with, for who has no body that could fall by itself: by the code of its class. */
+	bool PlayKindDeath(const FString& DamageType, const FVector& Place, const FVector& Velocity);
+	bool bFalls = false;
 	const ArenaArt::FCharacterModel* Model = nullptr;
 	const ArenaArt::FCharacterModel* AppliedModel = nullptr;
 	int32 ModelPlayerId = 0;
@@ -554,6 +588,8 @@ public:
 	void SetWeaponLimits(int32 Key, float PitchMin, float PitchMax, bool bLimitYaw, float YawMin, float YawMax, float TurnRate);
 	/** CurrentHitLocation of the weapon (UE2 units): its turret turns towards it. */
 	void SetWeaponAim(int32 Key, const FVector& TargetUU);
+	/** Where that gun's barrel ends (without WeaponFireOffset) and where it points (ONSWeapon.WeaponFireLocation, WeaponFireRotation), in cm. False: there is no such gun. */
+	bool GetMuzzle(int32 Key, FVector& Place, FVector& Way) const;
 	/** Which way the barrel points now, and what it is to be aimed at (straight ahead if we weren't told). */
 	void GetWeaponAim(int32 Key, FVector& OutDirection, FVector& OutTarget) const;
 	/** Its barrel points exactly there (ONSWeapon.bCorrectAim): it neither turns there still nor has come to one of its limits. */
@@ -564,6 +600,10 @@ public:
 	void WeaponHit(int32 Key, const FVector& HitUU);
 	/** Actor.SetOverlayMaterial: what glows on the vehicle (Key 0) or a weapon for a while (ArenaOverlay.h). */
 	void SetOverlay(int32 Key, const FString& Material, float Seconds);
+	/** Actor.SimAnim of a Scorpion: its arms come out or go in, and how far they are (0 to 1). */
+	void SetArms(bool bOut, float Share);
+	/** ONSRV.bClientRightArmBroke (0), bClientLeftArmBroke (1). */
+	void LoseArm(int32 Side, bool bShow);
 	/** How much of its health is left (1: all). */
 	void SetHealth(float Share);
 
@@ -614,7 +654,6 @@ protected:
 		TWeakObjectPtr<UPoseableMeshComponent> Comp;
 		/** Our art rig's gun this weapon drives (its yaw / pitch slot), else INDEX_NONE (Comp is ours). */
 		int32 RigGun = INDEX_NONE;
-		int32 RigAim = 0;
 		int32 YawBone = INDEX_NONE;
 		int32 PitchBone = INDEX_NONE;
 		FName FireBone;
@@ -729,6 +768,10 @@ protected:
 		FVector Velocity;
 	};
 	TArray<FFlightWord, TInlineAllocator<2>> FlightWords;
+	/** The arms of a Scorpion: which way they move, and since when. */
+	const TCHAR* BodyAnim = nullptr;
+	double BodyAnimSince = 0.0;
+	bool bArmLost[2] = { false, false };
 	float WheelSpin = 0.f;
 	float LastYaw = 0.f;
 	float YawRate = 0.f;

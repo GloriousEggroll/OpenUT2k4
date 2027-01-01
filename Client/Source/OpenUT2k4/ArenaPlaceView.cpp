@@ -1,6 +1,7 @@
 #include "ArenaPlaceView.h"
 
 #include "ArenaDamage.h"
+#include "ArenaScriptEffects.h"
 #include "ArenaCharacter.h"
 #include "ArenaUE2World.h"
 #include "ArenaViewShake.h"
@@ -78,7 +79,7 @@ void AArenaPlaceView::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
 		Wreck->Distance = FMath::FInterpConstantTo(Wreck->Distance, Wreck->Goal, double(DeltaTime), Speed);
 		const FVector At = Its->GetActorLocation() + Its->GetActorQuat().RotateVector(Wreck->LookAt) + Wreck->Above;
 		FHitResult Hit;
-		const bool bInWay = ArenaDamage::TraceBox(GetWorld(), At, At - View.Vector() * Wreck->Distance, FVector(Wide), FCollisionQueryParams(SCENE_QUERY_STAT(ArenaWreckView), false, Its), Hit, false, true);
+		const bool bInWay = ArenaDamage::TraceBox(GetWorld(), At, At - View.Vector() * Wreck->Distance, FVector(Wide), FCollisionQueryParams(SCENE_QUERY_STAT(ArenaWreckView), false, Its), Hit, false, UArenaScriptEffects::GetClassOf(*Its));
 		SetActorLocation(At - View.Vector() * (bInWay ? double(Hit.Distance) : Wreck->Distance));
 		ArenaViewShake::SeesVehicle(GetWorld());
 	}

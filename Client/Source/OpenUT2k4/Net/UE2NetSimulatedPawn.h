@@ -34,8 +34,8 @@ public:
 	uint8 Physics = PHYS_Walking;
 	/** Pawn.bSimulateGravity: the server says that it neither swims nor flies. */
 	bool bGravity = true;
-	/** Volumes that keep back nothing but vehicles keep it back. */
-	bool bVehicle = false;
+	/** What it is: some volumes keep back only certain classes. */
+	FString Class = TEXT("XGame.xPawn");
 
 	void Move(const UWorld& World, float DeltaSeconds, FOthers Others);
 	/** Where the server has it and how it moves; null: it doesn't say. bFirst: it is put there, however far that is. */

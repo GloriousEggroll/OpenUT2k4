@@ -1,4 +1,5 @@
 #include "ArenaRules_BR.h"
+#include "ArenaDefense.h"
 #include "OpenUT2k4.h"
 #include "ArenaAssets.h"
 #include "ArenaGameMode.h"
@@ -16,6 +17,14 @@
 #include "ArenaBR_Goal.h"
 #include "ArenaBR_BallLauncher.h"
 #include "ArenaJumpPad.h"
+#include "ArenaDamage.h"
+#include "ArenaProjectile.h"
+#include "ArenaRoads.h"
+#include "ArenaTranslocator.h"
+#include "ArenaUE2World.h"
+#include "ArenaWeaponActors.h"
+#include "GameFramework/CharacterMovementComponent.h"
+#include "Algo/MinElement.h"
 #include "Engine/World.h"
 #include "Engine/Canvas.h"
 #include "EngineUtils.h"
@@ -330,9 +339,21 @@ bool UArenaRules_BR::FindPositions(AArenaLevelBuilder* Builder, FVector& OutCent
 			UE_LOG(LogOpenUT2k4, Log, TEXT("BR: no goal marker for %s, using its spawn area %s"), *ArenaTeam::Name(Team), *Floor.ToString());
 		}
 	}
-	if (!bHaveGoal[0] || !bHaveGoal[1])
+	if (!bHaveGoal[0] && !bHaveGoal[1])
 	{
 		return false;
+	}
+	for (int32 Team = 0; Team < 2; ++Team)
+	{
+		if (!bHaveGoal[Team])
+		{
+			// (TUT-BR has one goal only)
+			if (!bHaveCenter)
+			{
+				return false;
+			}
+			OutFloor[Team] = OutHoop[Team] = FVector(UE_BIG_NUMBER);
+		}
 	}
 	if (!bHaveCenter)
 	{
@@ -388,6 +409,8 @@ bool UArenaRules_BR::OnLevelBuilt(AArenaLevelBuilder* Builder)
 	FVector Center = FVector::ZeroVector;
 	FVector Floor[2], Hoop[2];
 	TOptional<FTransform> Spawn;
+	ResetCountDown = 0;
+	NearHoles.Reset();
 	if (!FindPositions(Builder, Center, Floor, Hoop, Spawn))
 	{
 		UE_LOG(LogOpenUT2k4, Warning, TEXT("BR: %s has no usable goal positions, playing Team Deathmatch instead"), *Builder->GetBuiltLayoutId());
@@ -396,12 +419,28 @@ bool UArenaRules_BR::OnLevelBuilt(AArenaLevelBuilder* Builder)
 
 	for (int32 Team = 0; Team < 2; ++Team)
 	{
+		if (Floor[Team].X >= UE_BIG_NUMBER)
+		{
+			continue;
+		}
 		const float Yaw = (Center - Floor[Team]).Rotation().Yaw;
 		const FTransform T(FRotator(0.f, Yaw, 0.f), Floor[Team]);
 		AArenaBR_Goal* Goal = World->SpawnActorDeferred<AArenaBR_Goal>(AArenaBR_Goal::StaticClass(), T, Builder, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
 		if (Goal)
 		{
 			Goal->Setup(Team, Floor[Team], Hoop[Team], Yaw);
+			for (const FArenaRawMarker& M : ArenaBR::GetMarkers(Builder, { TEXT("bomb_deliveries"), TEXT("bomb_goals"), TEXT("ball_goals") }))
+			{
+				if (Builder->IsImportedMap() && M.Location.Equals(Hoop[Team], 1.0) && M.Json.IsValid())
+				{
+					FString Event, Name;
+					double Difficulty = 0.5;
+					M.Json->TryGetStringField(TEXT("event"), Event);
+					M.Json->TryGetStringField(TEXT("actor"), Name);
+					M.Json->TryGetNumberField(TEXT("touchdown_difficulty"), Difficulty);
+					Goal->SetMapPlace(M.Rotation, FName(*Event), Name, float(Difficulty));
+				}
+			}
 			Goal->FinishSpawning(T);
 			Goals[Team] = Goal;
 		}
@@ -416,7 +455,7 @@ bool UArenaRules_BR::OnLevelBuilt(AArenaLevelBuilder* Builder)
 		}
 		Ball->FinishSpawning(BT);
 	}
-	if (!Ball || !Goals[0] || !Goals[1])
+	if (!Ball || !(Goals[0] || Goals[1]))
 	{
 		UE_LOG(LogOpenUT2k4, Warning, TEXT("BR: failed to spawn the ball / goals"));
 		return false;
@@ -450,6 +489,15 @@ void UArenaRules_BR::OnMatchStart()
 	}
 	// -BotDebug=<sec>: can bots path between the ball and both goals?
 	AArenaNavGraph* Nav = GameMode ? GameMode->GetNavGraph() : nullptr;
+	for (int32 Team = 0; Nav && Team < 2; ++Team)
+	{
+		// no bot's way leads through its own goal
+		Nav->SetForbidden(Team, [Goal = TWeakObjectPtr<const AArenaBR_Goal>(Goals[Team])](const FVector& From, const FVector& To)
+		{
+			return Goal.IsValid() && FMath::PointDistToSegmentSquared(Goal->GetHoopCenter(), From, To) < FMath::Square(600.0)
+				&& Goal->Touches(From, To, FVector(60.0, 60.0, 88.0));
+		});
+	}
 	if (Nav && Ball && Goals[0] && Goals[1] && FCString::Strifind(FCommandLine::Get(), TEXT("-BotDebug=")))
 	{
 		UpdateGoalSpots();
@@ -482,15 +530,74 @@ void UArenaRules_BR::Tick(float DeltaSeconds)
 	{
 		return;
 	}
-	// Carry-in: the carrier entered the enemy hoop
-	AArenaCharacter* Carrier = Ball->GetCarrier();
-	if (Ball->IsCarried() && Carrier && Carrier->IsAlive())
+	if (ResetCountDown > 0)
 	{
-		const int32 Team = Carrier->GetTeam();
-		const AArenaBR_Goal* EnemyGoal = GetGoal(1 - Team);
-		if ((Team == 0 || Team == 1) && EnemyGoal && EnemyGoal->IsCharacterInside(Carrier->GetActorLocation()))
+		SecondsOfReset += DeltaSeconds / FMath::Max(GetSecond(), UE_KINDA_SMALL_NUMBER);
+		if (SecondsOfReset >= 1.f)
 		{
-			ScoreGoal(Team, Carrier->GetController(), ArenaBR::CarryPoints, true);
+			SecondsOfReset -= 1.f;
+			CountReset();
+		}
+	}
+	// xBombDeliveryHole.Touch: whoever begins to touch it
+	for (TActorIterator<AArenaCharacter> It(GetWorld()); It; ++It)
+	{
+		AArenaCharacter* const Its = *It;
+		if (!Its->IsAlive() || !Its->GetController() || (Its->GetTeam() != 0 && Its->GetTeam() != 1))
+		{
+			continue;
+		}
+		FNearHole& Known = NearHoles.FindOrAdd(Its);
+		const FVector Here = Its->GetPlace(), Before = Known.Place.Get(Here);
+		// (one who was put somewhere else has not gone there)
+		const FVector From = FVector::Dist(Here, Before) > (Its->GetVelocity().Size() + 2000.0) * DeltaSeconds * 2.0 + 50.0 ? Here : Before;
+		const FVector Half(Its->GetHalfWidth(), Its->GetHalfWidth(), Its->GetHalfHeight());
+		Known.Place = Here;
+		for (int32 Team = 0; Team < 2; ++Team)
+		{
+			AArenaBR_Goal* const Goal = Goals[Team];
+			const bool bIn = Goal && Goal->Touches(From, Here, Half);
+			const bool bNew = bIn && !Known.bIn[Team];
+			Known.bIn[Team] = bIn && Goal->Touches(Here, Here, Half);
+			if (bNew)
+			{
+				TouchHole(*Goal, *Its);
+			}
+			if (!Its->IsAlive() || !GameMode->IsPlaying())
+			{
+				break;
+			}
+		}
+	}
+	for (auto It = NearHoles.CreateIterator(); It; ++It)
+	{
+		if (!It->Key.IsValid() || !It->Key->IsAlive())
+		{
+			It.RemoveCurrent();
+		}
+	}
+}
+
+void UArenaRules_BR::TouchHole(AArenaBR_Goal& Goal, AArenaCharacter& Who)
+{
+	AController* const By = Who.GetController();
+	if (Who.GetTeam() == Goal.GetTeam())
+	{
+		// xBombDeliveryHole.CheckScorer: one's own goal kills
+		UE_LOG(LogOpenUT2k4, Log, TEXT("BR: %s went into their own goal"), *ArenaBR::NameOf(By));
+
+		FVector Push = Who.GetVelocity().GetSafeNormal() * (300.0 * ArenaUE2World::Scale);
+		Push.Z = 100.0 * ArenaUE2World::Scale;
+		Who.LaunchCharacter(Push, false, false);
+		Who.Suicide();
+		return;
+	}
+	if (Who.GetCarriedObject() == Ball)
+	{
+		ScoreGoal(Who.GetTeam(), By, true);
+		if (UArenaEventSubsystem* const Events = UArenaEventSubsystem::Get(this))
+		{
+			Events->TriggerEvent(Goal.GetEvent(), &Goal, &Who);
 		}
 	}
 }
@@ -498,79 +605,206 @@ void UArenaRules_BR::Tick(float DeltaSeconds)
 void UArenaRules_BR::OnBallFlightSegment(AArenaBR_Ball* InBall, const FVector& From, const FVector& To)
 {
 	const AArenaGameState* GS = GetGameState();
-	if (!GS || !GS->IsPlaying() || !InBall)
+	const int32 Team = InBall ? InBall->GetLastThrowerTeam() : -1;
+	if (!GS || !GS->IsPlaying() || !InBall->IsThrown() || (Team != 0 && Team != 1))
 	{
 		return;
 	}
-	const int32 Team = InBall->GetLastThrowerTeam();
-	const AArenaBR_Goal* EnemyGoal = GetGoal(1 - Team);
-	if ((Team == 0 || Team == 1) && EnemyGoal && EnemyGoal->SegmentPassesThrough(From, To))
+	// xBombDeliveryHole.TryThrowScore
+	const FVector Half(InBall->Radius, InBall->Radius, InBall->HalfHeight);
+	if (const AArenaBR_Goal* const Goal = GetGoal(1 - Team); Goal && Goal->Touches(From, To, Half) && !Goal->Touches(From, From, Half))
 	{
-		ScoreGoal(Team, InBall->GetLastThrower(), ArenaBR::ThrowPoints, false);
+		ScoreGoal(Team, InBall->GetLastThrower(), false);
 	}
 }
 
-void UArenaRules_BR::ScoreGoal(int32 ScoringTeam, AController* Scorer, int32 Points, bool bCarried)
+void UArenaRules_BR::ScoreGoal(int32 ScoringTeam, AController* Scorer, bool bCarried)
 {
-	const float Now = GetWorld()->GetTimeSeconds();
-	if (Now < ScoreLockUntil || !GameMode)
+	// xBombingRun.ScoreBomb
+	if (!GameMode || !Ball)
 	{
 		return;
 	}
-	ScoreLockUntil = Now + 1.f;
-	AArenaCharacter* Carrier = Ball ? Ball->GetCarrier() : nullptr;
+	if (ResetCountDown > 0)
+	{
+		Ball->SendHome(true);
+		return;
+	}
+	if (!Scorer)
+	{
+		return; // (who threw it has left)
+	}
+	DetonateWarheads();
+	const int32 Points = bCarried ? ArenaBR::CarryPoints : ArenaBR::ThrowPoints;
+	AArenaCharacter* const Carrier = bCarried ? Ball->GetCarrier() : nullptr;
 
 	GameMode->AddTeamScore(ScoringTeam, Points, Scorer);
-	if (AArenaPlayerState* PS = Scorer ? Scorer->GetPlayerState<AArenaPlayerState>() : nullptr)
+	if (AArenaPlayerState* PS = Scorer->GetPlayerState<AArenaPlayerState>())
 	{
 		PS->Captures++;
 		PS->ObjectiveScore += Points;
-		PS->AddScore(bCarried ? 5.f : 3.f);
+		PS->AddScore(bCarried ? 5.f : 2.f);
+		if (PS->Captures == 3)
+		{
+			// TeamGame.IncrementGoalsScored
+			using ArenaMessages::FValue;
+			ArenaMessages::Call(GetWorld(), ArenaMessages::FTo::One(Scorer), TEXT("ClientDelayedAnnouncementNamed"), { FValue::Name(TEXT("HatTrick")), FValue::Byte(30) });
+		}
+	}
+	// those of the team who had it since it left its base share 20 points (10), each gets one at least and no more than 5 (2)
+	TArray<AArenaPlayerState*> Helpers;
+	for (const TWeakObjectPtr<AController>& Its : Ball->GetAssists())
+	{
+		AArenaPlayerState* const PS = Its.IsValid() ? Its->GetPlayerState<AArenaPlayerState>() : nullptr;
+		if (PS && PS->Team == ScoringTeam)
+		{
+			Helpers.Add(PS);
+		}
+	}
+	for (AArenaPlayerState* const PS : Helpers)
+	{
+		PS->AddScore(FMath::FloorToFloat(FMath::Clamp((bCarried ? 20.f : 10.f) / Helpers.Num(), 1.f, bCarried ? 5.f : 2.f)));
 	}
 	if (AArenaBR_Goal* Goal = GetGoal(1 - ScoringTeam))
 	{
 		Goal->PlayScoreEffect();
 	}
 	const AArenaGameState* GS = GetGameState();
-	UE_LOG(LogOpenUT2k4, Log, TEXT("BR: %s scored %d (%s) by %s - Red %d / Blue %d"), *ArenaTeam::Name(ScoringTeam), Points,
-		bCarried ? TEXT("carried in") : TEXT("thrown through"), *ArenaBR::NameOf(Scorer), GS ? GS->TeamScores[0] : 0, GS ? GS->TeamScores[1] : 0);
+	UE_LOG(LogOpenUT2k4, Log, TEXT("BR: %s scored %d (%s) by %s, %d shared it - Red %d / Blue %d"), *ArenaTeam::Name(ScoringTeam), Points,
+		bCarried ? TEXT("carried in") : TEXT("thrown through"), *ArenaBR::NameOf(Scorer), Helpers.Num(), GS ? GS->TeamScores[0] : 0, GS ? GS->TeamScores[1] : 0);
 	GameMode->BroadcastCenterMessage(bCarried
-		? FString::Printf(TEXT("%s dives through the hoop! +%d %s"), *ArenaBR::NameOf(Scorer), Points, *ArenaTeam::Name(ScoringTeam).ToUpper())
+		? FString::Printf(TEXT("%s jumps through the hoop! +%d %s"), *ArenaBR::NameOf(Scorer), Points, *ArenaTeam::Name(ScoringTeam).ToUpper())
 		: FString::Printf(TEXT("%s sinks a long shot! +%d %s"), *ArenaBR::NameOf(Scorer), Points, *ArenaTeam::Name(ScoringTeam).ToUpper()),
 		ArenaTeam::Color(ScoringTeam), 3.f, TEXT("S_Flag_Captured"));
 
-	ArenaMessages::Send(GetWorld(), TEXT("XGame.xBombMessage"), 0, Scorer ? Scorer->PlayerState : nullptr);
 	AArenaCharacter::AwardAdrenaline(Scorer, 25.f);
+	ArenaMessages::Send(GetWorld(), TEXT("XGame.xBombMessage"), 0, Scorer->PlayerState);
 	ArenaMessages::AnnounceScore(GetWorld(), ScoringTeam, Points);
 
-	if (Ball)
-	{
-		Ball->SendHome();
-		Ball->ClearThrowInfo();
-	}
-	if (bCarried && Carrier && Carrier->IsAlive())
-	{
-		// Self-sacrifice: the carrier goes up with the goal (no suicide penalty, see ScoreKill)
-		AArenaBR_BallLauncher::RemoveFrom(Carrier);
-		SacrificeController = Carrier->GetController();
-		ArenaAssets::PlaySoundAt(Carrier, TEXT("S_Explosion"), Carrier->GetActorLocation());
-		Carrier->Suicide();
-		SacrificeController.Reset();
-	}
 	GameMode->CheckEndConditions();
+	const bool bOver = !GameMode->IsPlaying();
+	Ball->SendHome(!bOver);
+	Ball->ClearThrowInfo();
+	if (Carrier && Carrier->IsAlive())
+	{
+		AArenaBR_BallLauncher::RemoveFrom(Carrier);
+		Carrier->SwitchToBestWeapon();
+	}
+	// the next round: ResetTimeDelay 11
+	ResetCountDown = bOver ? 0 : 12;
+	SecondsOfReset = 0.f;
+	for (AController* const Bot : GameMode->GetBots())
+	{
+		if (AArenaBotController* const B = Cast<AArenaBotController>(Bot))
+		{
+			B->ForceGoalUpdate();
+		}
+	}
 }
 
-bool UArenaRules_BR::ScoreKill(AController* Killer, AController* Victim, bool bHeadshot)
+void UArenaRules_BR::DetonateWarheads() const
 {
-	if (Victim && SacrificeController.Get() == Victim)
+	for (TActorIterator<AArenaGuidedWarhead> It(GetWorld()); It; ++It)
 	{
-		if (AArenaPlayerState* PS = Victim->GetPlayerState<AArenaPlayerState>())
-		{
-			PS->Deaths++;
-		}
-		return true;
+		It->BlowUp(It->GetActorLocation());
 	}
-	return false;
+}
+
+void UArenaRules_BR::CountReset()
+{
+	// xBombingRun.MatchInProgress.Timer
+	--ResetCountDown;
+	if (ResetCountDown < 3)
+	{
+		DetonateWarheads();
+	}
+	if (ResetCountDown == 8)
+	{
+		ArenaMessages::Announce(GetWorld(), TEXT("NewRoundIn"));
+	}
+	else if (ResetCountDown > 1 && ResetCountDown < 7)
+	{
+		ArenaMessages::CountDown(GetWorld(), ResetCountDown - 1);
+	}
+	else if (ResetCountDown == 1)
+	{
+		ResetCountDown = 0;
+		StartNewRound();
+	}
+}
+
+void UArenaRules_BR::StartNewRound()
+{
+	UE_LOG(LogOpenUT2k4, Log, TEXT("BR: new round"));
+	TArray<AArenaCharacter*> Those;
+	for (TActorIterator<AArenaCharacter> It(GetWorld()); It; ++It)
+	{
+		if (It->IsAlive() && It->GetController() && (It->GetTeam() == 0 || It->GetTeam() == 1))
+		{
+			Those.Add(*It);
+		}
+	}
+	for (AArenaCharacter* const Its : Those)
+	{
+		AController* const Who = Its->GetController();
+		if (Its->GetActiveCombo() != EArenaCombo::None)
+		{
+			Its->Adrenaline = 0.f;
+			Its->ActivateCombo(EArenaCombo::None);
+		}
+		if (Its->HasDoubleDamage())
+		{
+			Its->SetDoubleDamage(0.f);
+		}
+		Its->Health = FMath::Max(Its->Health, ArenaTuning::MaxHealth);
+		bool bGone = false;
+		for (int32 Try = 0; Try < 4 && !bGone; ++Try)
+		{
+			if (const AActor* const Start = GameMode->ChoosePlayerStart(Who))
+			{
+				const FRotator Look(0.0, Start->GetActorRotation().Yaw, 0.0);
+				for (double Up = 0.0; Up <= 40.0 && !bGone; Up += 8.0)
+				{
+					bGone = Its->TeleportTo(Start->GetActorLocation() + FVector(0.0, 0.0, Up * ArenaUE2World::Scale), Look);
+				}
+				if (bGone)
+				{
+					Who->SetControlRotation(Look);
+				}
+			}
+		}
+		UE_CLOG(!bGone, LogOpenUT2k4, Log, TEXT("BR: no room at the start for %s"), *ArenaBR::NameOf(Who));
+		Its->GetCharacterMovement()->StopMovementImmediately();
+		Its->ShowArrival(false);
+		// GameInfo.SetPlayerDefaults, and a full translocator
+		TArray<TSubclassOf<AArenaWeapon>> Defaults;
+		GameMode->GetDefaultInventory(Who, Defaults);
+		for (const TSubclassOf<AArenaWeapon>& Weapon : Defaults)
+		{
+			if (!Its->FindWeapon(Weapon))
+			{
+				Its->GiveWeapon(Weapon);
+			}
+		}
+		if (AWeap_Translocator* const Disc = Cast<AWeap_Translocator>(Its->FindWeapon(AWeap_Translocator::StaticClass())))
+		{
+			Disc->FillCharges();
+		}
+	}
+	for (TActorIterator<AArenaProjectile> It(GetWorld()); It; ++It)
+	{
+		It->Destroy();
+	}
+	Ball->SendHome(); // (nobody is told: LogReturned)
+	Ball->ClearThrowInfo();
+	for (AController* const Bot : GameMode->GetBots())
+	{
+		if (AArenaBotController* const B = Cast<AArenaBotController>(Bot))
+		{
+			B->ForgetEnemy();
+			B->ForceGoalUpdate();
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -585,16 +819,12 @@ void UArenaRules_BR::OnBallPickedUp(AArenaBR_Ball* InBall, AArenaCharacter* By)
 	}
 	AController* C = By->GetController();
 	const int32 Team = By->GetTeam();
-	CarrierSince = GetWorld()->GetTimeSeconds();
 	CarrierScoringRand = FMath::FRand();
+	NextCarrierOrders = 0.f;
 	const bool bPass = InBall && InBall->GetLastThrowerTeam() == Team && InBall->GetCarryState() == EArenaCarryState::Carried && InBall->GetLastThrower() && InBall->GetLastThrower() != C;
 	UE_LOG(LogOpenUT2k4, Log, TEXT("BR: ball %s by %s (%s)"), bPass ? TEXT("caught") : TEXT("taken"), *ArenaBR::NameOf(C), *ArenaTeam::Name(Team));
 	if (bPass)
 	{
-		if (AArenaPlayerState* PS = InBall->GetLastThrower()->GetPlayerState<AArenaPlayerState>())
-		{
-			PS->AddScore(1.f);
-		}
 		GameMode->BroadcastTeamMessage(Team, FString::Printf(TEXT("%s caught the pass"), *ArenaBR::NameOf(C)), ArenaTeam::Color(Team), 1.5f);
 	}
 	else
@@ -632,8 +862,10 @@ void UArenaRules_BR::OnBallDropped(AArenaBR_Ball* InBall, AController* By, bool 
 	{
 		UE_LOG(LogOpenUT2k4, Log, TEXT("BR: ball dropped (%s)"), *ArenaBR::NameOf(By));
 		GameMode->BroadcastCenterMessage(TEXT("The ball is loose!"), FLinearColor(1.f, 0.8f, 0.3f), 1.5f);
-		// xBombFlag.LogDropped (By is his killer)
-		if (const AController* const Carrier = InBall ? InBall->GetLastCarrier() : nullptr)
+		// xBombFlag.LogDropped (By is his killer): only of one who died
+		const AController* const Carrier = InBall ? InBall->GetLastCarrier() : nullptr;
+		const AArenaCharacter* const Body = Carrier ? Cast<AArenaCharacter>(Carrier->GetPawn()) : nullptr;
+		if (Carrier && !(Body && Body->IsAlive()))
 		{
 			const int32 Team = GetTeamOf(Carrier);
 			const AArenaBR_Goal* const Goal = GetGoal(1 - Team);
@@ -680,6 +912,17 @@ void UArenaRules_BR::UpdateGoalSpots()
 		return;
 	}
 	bGoalSpotsDone = true;
+	// (RedShootSpot, BlueShootSpot: near the goal of that team)
+	if (const FArenaRoads* const Roads = FArenaRoads::Get(GetWorld()))
+	{
+		for (const FArenaRoads::FPoint& Point : Roads->GetPoints())
+		{
+			if (Point.Class.EndsWith(TEXT("ShootSpot")) && Goals[0] && Goals[1])
+			{
+				ShootSpots[Point.Class.StartsWith(TEXT("Blue")) ? 1 : 0].Add(Point.Location);
+			}
+		}
+	}
 	const TArray<FArenaNavNode>& Nodes = Nav->GetNodes();
 	for (int32 Team = 0; Team < 2; ++Team)
 	{
@@ -852,7 +1095,11 @@ void UArenaRules_BR::GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBot
 		const FVector BallLoc = Ball->GetObjectLocation();
 		const float Dist = FVector::Dist(MyLoc, BallLoc);
 		const bool bSeeBall = Dist < 6000.f && Bot->LineOfSightTo(Ball, P->GetPawnViewLocation());
-		if (!bDefender)
+		if (Ball->IsDisabled())
+		{
+			bDefend = true; // (the round is over: xBombFlag.HomeDisabled)
+		}
+		else if (!bDefender && Ball->IsWorthGoing(*P))
 		{
 			Add(BallLoc, Ball, 2.5f, Tag_Ball, EArenaBotAction::Collect, false, false);
 		}
@@ -867,6 +1114,12 @@ void UArenaRules_BR::GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBot
 	{
 		FVector Spot;
 		const FArenaBotObjective* Current = Bot->GetCurrentObjective();
+		FArenaDefense* const Defense = FArenaDefense::Get(GetWorld());
+		if (FArenaBotObjective Place(FVector::ZeroVector, OwnGoal, 0.85f, EArenaBotAction::Defend, Tag_Defend); Defense && Defense->Choose(*Bot, OwnGoal->GetHoopCenter(), Place))
+		{
+			OutGoals.Add(Place);
+			return;
+		}
 		if (Current && Current->Tag == Tag_Defend && !Bot->HasReachedGoal())
 		{
 			Spot = Bot->GetGoalLocation();
@@ -895,13 +1148,23 @@ bool UArenaRules_BR::UpdateBotObjective(AArenaBotController* Bot, FArenaBotObjec
 		{
 			return false;
 		}
+	{
 		BotCarrierThink(Bot, P);
+		const int32 Theirs = 1 - MyTeam;
+		Objective.Location = ApproachSpot[Theirs];
+		if (bToShootSpot && ShootSpots[Theirs].Num() > 0)
+		{
+			const FVector Here = P->GetPlace();
+			Objective.Location = *Algo::MinElementBy(ShootSpots[Theirs], [&Here](const FVector& Spot) { return FVector::DistSquared(Spot, Here); });
+		}
 		return P->GetCarriedObject() == Ball;
+	}
 	case Tag_Ball:
-		if (Ball->IsCarried())
+		if (Ball->IsCarried() || Ball->IsDisabled() || !Ball->IsWorthGoing(*P))
 		{
 			return false;
 		}
+		Ball->TouchAgain(*P); // (GoPickupBomb)
 		Objective.Location = Ball->GetObjectLocation();
 		return true;
 	case Tag_Escort:
@@ -942,33 +1205,24 @@ void UArenaRules_BR::BotCarrierThink(AArenaBotController* Bot, AArenaCharacter* 
 	AArenaBR_BallLauncher* Launcher = Cast<AArenaBR_BallLauncher>(P->FindWeapon(AArenaBR_BallLauncher::StaticClass()));
 	const int32 MyTeam = P->GetTeam();
 	const AArenaBR_Goal* EnemyGoal = GetGoal(1 - MyTeam);
-	if (!Launcher || !EnemyGoal || (MyTeam != 0 && MyTeam != 1))
+	const AArenaBR_Goal* OwnGoal = GetGoal(MyTeam);
+	if (!Launcher || !EnemyGoal || !OwnGoal || (MyTeam != 0 && MyTeam != 1))
 	{
 		return;
 	}
-	const FVector Loc = P->GetActorLocation();
-	const FVector Eye = P->GetPawnViewLocation();
+	constexpr double Scale = ArenaUE2World::Scale;
+	const FVector Loc = P->GetPlace();
 	const FVector Hoop = EnemyGoal->GetHoopCenter();
-	const float HoopDist = FVector::Dist(Eye, Hoop);
+	const double HoopDist = FVector::Dist(Loc, Hoop);
 	const FVector Approach = ApproachSpot[1 - MyTeam];
 	const bool bDive = bDiveGoal[1 - MyTeam];
-	auto ClearLine = [this, P](const FVector& From, const FVector& To, const AActor* Ignore2)
-	{
-		FHitResult Hit;
-		FCollisionQueryParams Query(SCENE_QUERY_STAT(ArenaBRBotLine), false, P);
-		if (Ignore2)
-		{
-			Query.AddIgnoredActor(Ignore2);
-		}
-		return !GetWorld()->LineTraceSingleByObjectType(Hit, From, To, FCollisionObjectQueryParams(ECC_WorldStatic), Query);
-	};
-	const FVector HoopFront = Hoop - (Hoop - Eye).GetSafeNormal() * 60.f;
+	const FCollisionQueryParams Query(SCENE_QUERY_STAT(ArenaBRBotLine), false, P);
 
 	// 1. At the jump-in spot (or close to the ring at its height with a clear run): jump through the ring (7 points)
 	if (bDive)
 	{
 		const bool bAtSpot = FVector::Dist2D(Loc, Approach) < 220.f && FMath::Abs(Loc.Z - Approach.Z) < 150.f;
-		const bool bClose = FVector::Dist2D(Loc, Hoop) < ArenaBR::DiveMaxDist && Loc.Z - Hoop.Z > -280.f && Loc.Z - Hoop.Z < 150.f && ClearLine(Loc, HoopFront, nullptr);
+		const bool bClose = FVector::Dist2D(Loc, Hoop) < ArenaBR::DiveMaxDist && Loc.Z - Hoop.Z > -280.f && Loc.Z - Hoop.Z < 150.f && ArenaDamage::IsFree(GetWorld(), Loc, Hoop - (Hoop - Loc).GetSafeNormal() * 60.0, Query);
 		if (bPadGoal[1 - MyTeam] && FVector::Dist2D(Loc, Approach) < 600.f && P->GetVelocity().Z > 300.f)
 		{
 			// on the pad: steer through the ring while it throws us
@@ -978,89 +1232,124 @@ void UArenaRules_BR::BotCarrierThink(AArenaBotController* Bot, AArenaCharacter* 
 		}
 		if ((bAtSpot && !bPadGoal[1 - MyTeam]) || bClose)
 		{
-			const float Time = FMath::Clamp(FVector::Dist(Loc, Hoop) / 700.f + 0.6f, 0.8f, 2.5f);
-			Bot->SetDirectMove(Hoop, Time, FVector::Dist2D(Loc, Hoop) > 150.f);
-			UE_LOG(LogOpenUT2k4, Log, TEXT("BR: %s jumps for the hoop from %.0f"), *ArenaBR::NameOf(Bot), FVector::Dist(Loc, Hoop));
+			const float Time = FMath::Clamp(HoopDist / 700.f + 0.6f, 0.8f, 2.5f);
+			Bot->SetDirectMove(Hoop + (Hoop - Loc).GetSafeNormal2D() * 150.0, Time, FVector::Dist2D(Loc, Hoop) > 150.f);
+			UE_LOG(LogOpenUT2k4, Log, TEXT("BR: %s jumps for the hoop from %.0f"), *ArenaBR::NameOf(Bot), HoopDist);
 			return;
 		}
 	}
 
-	const AArenaCharacter* Enemy = Bot->GetEnemy();
-	const bool bEnemyClose = Enemy && Bot->IsEnemyVisible() && FVector::Dist(Enemy->GetActorLocation(), Loc) < 1600.f;
-	const bool bHurtRecently = Now - P->LastHitTime < 1.5f;
-	const bool bThreatened = (bEnemyClose && P->Health < 60.f) || (bHurtRecently && P->Health < 40.f);
-
-	// 2. Shot at the ring (3 points): when it can't be walked or jumped into, when this carrier prefers shooting
-	//    (UT2004 PreferShootScore: a random pick per possession), or when about to lose the ball
-	const bool bPreferShoot = !bDive && EnemyGoal->IsElevated();
-	if (HoopDist < 2600.f && HoopDist > 350.f && (bPreferShoot || CarrierScoringRand < 0.3f || (bThreatened && HoopDist < 2000.f)) && ClearLine(Eye, HoopFront, nullptr))
+	// BombingRunSquadAI.OrdersForBombCarrier is asked whenever a bot has got to the next point of its way
+	const TArray<FVector>& Way = Bot->GetPathPoints();
+	const FVector Coming = Way.Num() > 0 ? Way[0] : FVector::ZeroVector;
+	if (Coming.Equals(CarrierPoint, 1.0) && Now < NextCarrierOrders)
 	{
+		return;
+	}
+	CarrierPoint = Coming;
+	NextCarrierOrders = Now + 1.5f;
+
+	const bool bCanPass = HoopDist > 3000.0 * Scale && FVector::Dist(Loc, OwnGoal->GetHoopCenter()) > 3000.0 * Scale && P->GetActiveCombo() == EArenaCombo::None;
+	const FVector Facing = P->GetActorForwardVector();
+	if (bCanPass)
+	{
+		// (players first, then bots)
+		for (int32 Kind = 0; Kind < 2; ++Kind)
+		{
+			for (TActorIterator<AArenaCharacter> It(GetWorld()); It; ++It)
+			{
+				AArenaCharacter* const C = *It;
+				const AController* const Its = C->GetController();
+				const AArenaBotController* const Mate = Cast<AArenaBotController>(Its);
+				if (C == P || !Its || !C->IsAlive() || C->GetTeam() != MyTeam || C->GetCarriedObject() || (Mate != nullptr) != (Kind == 1)
+					|| (Mate && (Mate->IsDefender() || C->GetCharacterMovement()->IsFalling())))
+				{
+					continue;
+				}
+				// TryPassTo
+				const FVector To = C->GetPlace() - Loc;
+				const bool bFit = C->Health + C->Shield >= FMath::Min(60.f, P->Health) || C->GetActiveCombo() != EArenaCombo::None || C->Adrenaline >= ArenaTuning::MaxAdrenaline;
+				if (bFit && To.Size() < 3500.0 * Scale && (Facing | To.GetSafeNormal()) > 0.5 && (!Mate || !Bot->IsEnemyVisible() || SharesWay(*Bot, *Mate))
+					&& ArenaDamage::IsFree(GetWorld(), P->GetPawnViewLocation(), C->GetPlace(), Query) && Launcher->PassTo(C))
+				{
+					UE_LOG(LogOpenUT2k4, Log, TEXT("BR: %s passes to %s"), *ArenaBR::NameOf(Bot), *ArenaBR::NameOf(Its));
+					if (AArenaBotController* const Receiver = Cast<AArenaBotController>(C->GetController()))
+					{
+						Receiver->ForceGoalUpdate();
+					}
+					return;
+				}
+			}
+		}
+	}
+
+	// a shot at the ring (3 points): from the map's own spots for it, if this one prefers that
+	bToShootSpot = PrefersShot(*Bot, *P, MyTeam);
+	if (bToShootSpot)
+	{
+		for (const FVector& Spot : ShootSpots[1 - MyTeam])
+		{
+			if (FVector::Dist2D(Loc, Spot) < P->GetHalfWidth() + 80.0 && FMath::Abs(Loc.Z - Spot.Z) < 170.0 && Launcher->ThrowAt(Hoop))
+			{
+				UE_LOG(LogOpenUT2k4, Log, TEXT("BR: %s shoots at the hoop from %.0f (at %s)"), *ArenaBR::NameOf(Bot), HoopDist, *Loc.ToCompactString());
+				return;
+			}
+		}
+	}
+	else if (!bDive && EnemyGoal->IsElevated() && HoopDist < 2600.0 && HoopDist > 350.0 && ArenaDamage::IsFree(GetWorld(), Loc, Hoop - (Hoop - Loc).GetSafeNormal() * 60.0, Query))
+	{
+		// a ring that our bots find no way through
 		if (Launcher->ThrowAt(Hoop))
 		{
-			UE_LOG(LogOpenUT2k4, Log, TEXT("BR: %s shoots at the hoop from %.0f (at %s)"), *ArenaBR::NameOf(Bot), HoopDist, *Loc.ToCompactString());
+			UE_LOG(LogOpenUT2k4, Log, TEXT("BR: %s can only throw at the hoop, from %.0f"), *ArenaBR::NameOf(Bot), HoopDist);
 			return;
 		}
 	}
 
-	// 3. Pass (TryPassTo): away from both bases, to a healthy teammate ahead on our way and in sight; anywhere when
-	//    threatened
-	const float MyGoalDist = FVector::Dist(Loc, Approach);
-	const bool bAwayFromBases = MyGoalDist > 3500.f && FVector::Dist(Loc, ApproachSpot[MyTeam]) > 3500.f;
-	if ((bAwayFromBases || bThreatened) && Now - CarrierSince > 1.5f && Now >= NextPassTime[MyTeam])
+	// PassToSelf: xBombFlag.CanBeThrownBy with bBallDrainsTransloc says only to those who are nearly dead
+	const bool bSelf = bCanPass && P->Health < 45.f && Bot->GetSkill() + Bot->GetTactics() > 3.f + 4.f * FMath::FRand()
+		&& (!Bot->GetEnemy() || FVector::Dist(Loc, OwnGoal->GetHoopCenter()) > 5000.0 * Scale);
+	if (bSelf && Way.Num() > 0)
 	{
-		const TArray<FVector>& Route = Bot->GetPathPoints();
-		FVector Ahead = Route.Num() > 0 ? Route[FMath::Min(2, Route.Num() - 1)] - Loc : Approach - Loc;
-		Ahead = Ahead.GetSafeNormal2D();
-		AArenaCharacter* Best = nullptr;
-		float BestScore = BIG_NUMBER;
-		for (TActorIterator<AArenaCharacter> It(GetWorld()); It; ++It)
+		const FVector To = Way[0] - Loc;
+		if (To.Z <= P->GetHalfHeight() + 35.0 * Scale && To.Size() > 500.0 * Scale && (Facing | To.GetSafeNormal()) > 0.7 && Launcher->ThrowAt(Way[0] - FVector(0.0, 0.0, To.Z <= 0.0 ? P->GetHalfHeight() : 0.0)))
 		{
-			AArenaCharacter* C = *It;
-			if (C == P || !C->IsAlive() || C->GetTeam() != MyTeam || C->GetCarriedObject())
-			{
-				continue;
-			}
-			const FVector To = C->GetActorLocation() - Loc;
-			const float Dist = To.Size();
-			if (Dist < 500.f || Dist > 6000.f || C->Health + C->Shield < FMath::Min(60.f, P->Health))
-			{
-				continue;
-			}
-			const float GoalDist = FVector::Dist(C->GetActorLocation(), Approach);
-			const bool bAhead = FVector::DotProduct(To.GetSafeNormal2D(), Ahead) > 0.5f && GoalDist < MyGoalDist - 600.f;
-			const bool bRescue = bThreatened && Dist < 3500.f && GoalDist < MyGoalDist + 1500.f;
-			if (!(bAhead || bRescue) || !ClearLine(Eye, C->GetActorLocation(), C))
-			{
-				continue;
-			}
-			// no enemy close to the ball's way (it would catch it)
-			bool bCovered = false;
-			for (TActorIterator<AArenaCharacter> E(GetWorld()); E && !bCovered; ++E)
-			{
-				bCovered = E->IsAlive() && E->GetTeam() != MyTeam
-					&& FMath::PointDistToSegment(E->GetActorLocation(), Eye, C->GetActorLocation()) < 400.f;
-			}
-			if (bCovered)
-			{
-				continue;
-			}
-			const float Score = GoalDist + Dist * 0.3f;
-			if (Score < BestScore)
-			{
-				BestScore = Score;
-				Best = C;
-			}
-		}
-		if (Best && Launcher->PassTo(Best))
-		{
-			NextPassTime[MyTeam] = Now + 2.5f;
-			UE_LOG(LogOpenUT2k4, Log, TEXT("BR: %s passes to %s"), *ArenaBR::NameOf(Bot), *ArenaBR::NameOf(Best->GetController()));
-			if (AArenaBotController* Receiver = Cast<AArenaBotController>(Best->GetController()))
-			{
-				Receiver->ForceGoalUpdate();
-			}
+			UE_LOG(LogOpenUT2k4, Log, TEXT("BR: %s throws the ball ahead"), *ArenaBR::NameOf(Bot));
 		}
 	}
+}
+
+bool UArenaRules_BR::SharesWay(const AArenaBotController& Carrier, const AArenaBotController& Mate)
+{
+	const TArray<FVector>& Its = Mate.GetPathPoints();
+	const TArray<FVector>& Way = Carrier.GetPathPoints();
+	for (int32 i = 0; Its.Num() > 0 && i < FMath::Min(3, Way.Num()); ++i)
+	{
+		if (Way[i].Equals(Its[0], 50.0))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+bool UArenaRules_BR::PrefersShot(const AArenaBotController& Bot, const AArenaCharacter& P, int32 Team) const
+{
+	// BombingRunSquadAI.PreferShootScore
+	const AArenaGameState* const GS = GetGameState();
+	const float Now = GetWorld()->GetTimeSeconds();
+	if (!GS || ShootSpots[1 - Team].Num() == 0 || !Bot.GetEnemy() || Now - Bot.GetLastSeenEnemyTime() > 4.f)
+	{
+		return false;
+	}
+	const float Difficulty = Goals[1 - Team]->GetDifficulty();
+	const int32 Ours = GS->TeamScores[Team], Theirs = GS->TeamScores[1 - Team], Goal = GS->GoalScore;
+	const bool bNeedsAll = (Goal > 0 && Ours > Goal - 7 && Ours < Goal - 3) || (Ours > Theirs ? Ours < Theirs + 3 : Theirs > Ours + 3);
+	if (bNeedsAll)
+	{
+		return !(GS->TimeLimit > 0 && GS->RemainingTime < 90) && Difficulty < CarrierScoringRand + 0.3f;
+	}
+	return Difficulty < CarrierScoringRand - (P.Health < 30.f ? 0.3f : 0.f);
 }
 
 float UArenaRules_BR::GetBotEnemyWeight(AArenaBotController* Bot, AArenaCharacter* Candidate) const
@@ -1249,4 +1538,15 @@ void UArenaRules_BR::DrawHUD(AArenaHUD* HUD, UCanvas* Canvas)
 		Col = TeamTextColor(Carrier->GetTeam());
 	}
 	ArenaBR::DrawMarker(HUD, Canvas, TheBall->GetObjectLocation() + FVector(0.f, 0.f, Carrier ? 120.f : 40.f), Label, Col);
+}
+
+TOptional<UArenaGameRules::FWayGoal> UArenaRules_BR::GetWayGoal(const AController& Player, int32 Team) const
+{
+	// xBombSpawn.BetterObjectiveThan: the ball is the way to the others, as long as it lies there
+	if (const AArenaBR_Ball* const Its = GetBall(); Its && Its->IsHome() && GetTeamOf(&Player) != Team)
+	{
+		return FWayGoal{ Its->GetHomeLocation(), Team };
+	}
+	const AArenaBR_Goal* const Goal = GetGoal(Team);
+	return Goal ? FWayGoal{ Goal->GetActorLocation(), Team } : TOptional<FWayGoal>();
 }

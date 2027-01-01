@@ -830,6 +830,14 @@ void FUE2NetScriptVisuals::Play(FUSObject* O, TWeakObjectPtr<AArenaAmbientSound>
 	}
 }
 
+FArenaActorLook FUE2NetScriptVisuals::GetLook(FUSObject* Obj)
+{
+	FArenaActorLook Look;
+	FArenaUE2Light Light;
+	ReadLighting(Obj, Look, Light);
+	return Look;
+}
+
 FArenaActorLook FUE2NetScriptVisuals::GetLight(FUSClass* Class)
 {
 	FArenaActorLook Look;

@@ -826,6 +826,7 @@ void FBrowser::Reset(EMode NewMode)
 		Job.Reset();
 	}
 	Mode = NewMode;
+	Buddies.Reset();
 	Servers.Reset();
 	ByQueryAddress.Reset();
 	Queue.Reset();
@@ -858,6 +859,25 @@ void FBrowser::RefreshInternet(const FString& GameType)
 	TSharedPtr<FJob, ESPMode::ThreadSafe> J = Job;
 	TArray<FMasterServer> Masters = GetMasterServers();
 	Async(EAsyncExecution::Thread, [J, Masters, GameType]() { RunInternetJob(J, Masters, GameType); });
+}
+
+void FBrowser::RefreshBuddies(const TArray<FString>& Names)
+{
+	if (Names.Num() == 0)
+	{
+		Reset(EMode::None);
+		return;
+	}
+	RefreshInternet(FString());
+	Buddies = Names;
+}
+
+bool FBrowser::HasBuddy(const FServer& S) const
+{
+	return S.Players.ContainsByPredicate([this](const FPlayer& P)
+	{
+		return Buddies.Contains(StripColours(P.Name).TrimStartAndEnd()); // (whatever the case)
+	});
 }
 
 void FBrowser::RefreshAddresses(const TArray<FString>& Addresses)
@@ -954,6 +974,11 @@ void FBrowser::SendQuery(int32 Index, uint8 Type)
 	FServer& S = Servers[Index];
 	const uint8 Query[5] = { QueryHeader[0], QueryHeader[1], QueryHeader[2], QueryHeader[3], Type };
 	SendTo(S.Ip, S.QueryPort, Query, 5);
+	if (Type == 0 && Buddies.Num() > 0 && Index != DetailsIndex)
+	{
+		const uint8 Who[5] = { QueryHeader[0], QueryHeader[1], QueryHeader[2], QueryHeader[3], 2 };
+		SendTo(S.Ip, S.QueryPort, Who, 5);
+	}
 	if (Type == 0)
 	{
 		FPending* P = InFlight.FindByPredicate([Index](const FPending& X) { return X.Server == Index && X.Type == 0; });
@@ -998,6 +1023,10 @@ void FBrowser::MergeJob()
 	Job.Reset();
 	for (FServer& S : Results)
 	{
+		if (Buddies.Num() > 0 && S.NumPlayers == 0)
+		{
+			continue;
+		}
 		const int32 Index = Servers.Add(MoveTemp(S));
 		const FServer& Added = Servers[Index];
 		if (!Added.Ip.IsEmpty())
@@ -1120,6 +1149,8 @@ void FBrowser::HandlePacket(const uint8* Data, int32 Num, uint32 FromIp, int32 F
 			}
 			// 3369: the team is in the stats id (1 << 29 red, 1 << 30 blue)
 			P.Team = (Stats & (1u << 29)) ? 0 : ((Stats & (1u << 30)) ? 1 : -1);
+			// (an answer can come twice)
+			S.Players.RemoveAll([&P](const FPlayer& Old) { return Old.Id == P.Id && Old.Name == P.Name; });
 			S.Players.Add(MoveTemp(P));
 		}
 		S.DetailsAt = Now;

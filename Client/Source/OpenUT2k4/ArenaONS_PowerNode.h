@@ -129,6 +129,8 @@ public:
 	bool IsNetDriven() const { return bNetDriven; }
 	/** (for tests) */
 	void SetHealth(float NewHealth) { Health = FMath::Clamp(NewHealth, 1.f, MaxHealth); }
+	/** A script of the map hurts it (Action_DamageActor): that goes by no rule of the links. */
+	void HurtByMap(float Amount);
 	/** It looks as it does on a map of UT2004. */
 	bool ShowsMapModel() const { return bMapModel; }
 	/** The UT2004 map actor this node was made from ("ONSPowerNodeNeutral12"; empty for generated nodes). */

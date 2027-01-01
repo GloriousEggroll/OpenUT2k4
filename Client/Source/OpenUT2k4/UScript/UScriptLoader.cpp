@@ -775,7 +775,7 @@ bool FUSLinker::LoadProperty(FUSProperty* P)
 	P->Category = NameAt(R.Index());
 	if (P->PropertyFlags & USFlags::CPF_Net)
 	{
-		R.U16();
+		P->RepOffset = R.U16();
 	}
 	switch (P->Type)
 	{
@@ -1372,7 +1372,7 @@ namespace
 				}
 				const int64 Start = R.Pos;
 				if (Size < 0 || (Type != 3 && Size > R.Remaining())) return false;
-				const int64 ValueEnd = Type == 3 ? Start : Start + Size;
+				int64 ValueEnd = Type == 3 ? Start : Start + Size;
 				FUSProperty* P = Owner->FindPropertyByName(PName);
 				if (P && ArrayIndex >= 0 && ArrayIndex < P->ArrayDim)
 				{
@@ -1386,15 +1386,22 @@ namespace
 					}
 					else
 					{
-						FConvReader Sub(R.Buf, Start, FMath::Min<int64>(ValueEnd, R.End));
+						// (a list of structs can be longer than what is written as its size: 106 bytes where 102 are stated, for the links of
+						// ONS-Torlan's cores. So its content says where it ends)
+						const bool bByContent = P->Type == EUSType::Array && P->Inner && P->Inner->Type == EUSType::Struct;
+						FConvReader Sub(R.Buf, Start, bByContent ? R.End : FMath::Min<int64>(ValueEnd, R.End));
 						FDefaultsReader SubReader{ L, Sub, WorldExports };
 						bool bOk = true;
 						switch (P->Type)
 						{
 						case EUSType::Struct: bOk = SubReader.ReadStruct(P->Struct, Addr, Size); break;
-						case EUSType::Array: bOk = SubReader.ReadArray(P, Addr, ValueEnd); break;
+						case EUSType::Array: bOk = SubReader.ReadArray(P, Addr, bByContent ? R.End : ValueEnd); break;
 						case EUSType::Bool: if (Size == 4) { Sub.Raw(Addr, 4); } break;
 						default: bOk = SubReader.ReadItemBinary(P, Addr); break;
+						}
+						if (bByContent && bOk && !Sub.bError)
+						{
+							ValueEnd = FMath::Max<int64>(ValueEnd, Sub.Pos);
 						}
 						if (!bOk || Sub.bError)
 						{
@@ -1531,6 +1538,7 @@ bool FUSLinker::LoadClassBody(FUSClass* C)
 	}
 	C->ClassWithin = static_cast<FUSClass*>(IndexToObject(R.Index()));
 	C->ConfigName = NameAt(R.Index());
+	FUSRuntime::Get().NoteConfigFile(*C);
 	const int32 NumHide = R.Index();
 	for (int32 i = 0; i < NumHide && !R.bError; ++i)
 	{
@@ -1667,7 +1675,12 @@ bool FUSLinker::LoadClassBody(FUSClass* C)
 					USVM::GNatives[Fn->iNative] = Fn->Func;
 				}
 			}
-			if (!Fn->Func)
+			if (USNatives::IsOnlyOnServers(Fn->Func))
+			{
+				USNatives::Declare(Fn->Func, Fn);
+				Runtime->NoteMissingNative(Fn);
+			}
+			else if (!Fn->Func)
 			{
 				Runtime->NoteMissingNative(Fn);
 			}
@@ -2267,6 +2280,11 @@ bool FUSRuntime::HasMetadataName(const FUSObject* Outer, FName Name) const
 	return false;
 }
 
+FConvPackage* FUSRuntime::OpenContent(const FString& Package) const
+{
+	return Packages ? Packages->LoadPackage(Package) : nullptr;
+}
+
 FUSLinker* FUSRuntime::LoadPackage(FName PackageName, FString* OutError)
 {
 	if (FUSLinker** Hit = Linkers.Find(PackageName))
@@ -2709,6 +2727,15 @@ FUSRuntime::FIniFile* FUSRuntime::LoadIni(const FString& Path)
 	return &F;
 }
 
+void FUSRuntime::NoteConfigFile(const FUSClass& Class)
+{
+	static const FName System(TEXT("System")), User(TEXT("User"));
+	if (!Class.ConfigName.IsNone() && Class.ConfigName != System && Class.ConfigName != User)
+	{
+		OwnConfigFiles.Add(Class.GetPathName().ToLower(), Class.ConfigName);
+	}
+}
+
 FString FUSRuntime::UserConfigFile()
 {
 	return FPaths::ProjectSavedDir() / TEXT("UE2Config") / TEXT("User.ini");
@@ -3052,6 +3079,22 @@ bool FUSRuntime::GetConfigValue(const FString& Section, const FString& Key, TArr
 	if (Source == EConfigSource::Defaults)
 	{
 		return Read(System / TEXT("Default.ini")) || Read(System / TEXT("DefUser.ini"));
+	}
+	// a mod's class with settings in a file of its own ("config(MyMod)": MyMod.ini); what has been changed in the game comes first
+	if (const FName* const Own = OwnConfigFiles.Find(Section.ToLower()))
+	{
+		const FString Leaf = Own->ToString() + TEXT(".ini");
+		if (Read(UserConfigFile()) || Read(System / Leaf))
+		{
+			return true;
+		}
+		for (const FString& Folder : ExtraFolders)
+		{
+			if (Read(Folder / TEXT("System") / Leaf))
+			{
+				return true;
+			}
+		}
 	}
 	return (Source != EConfigSource::System && Read(UserConfigFile()))
 		|| (Source != EConfigSource::User && (Read(System / TEXT("UT2004.ini")) || Read(System / TEXT("Default.ini"))))

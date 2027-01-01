@@ -5,7 +5,10 @@
 #if !UE_BUILD_SHIPPING
 
 #include "OpenUT2k4.h"
+#include "ArenaRagdoll.h"
 #include "ArenaAS_Turret.h"
+#include "ArenaArtVehicles.h"
+#include "ArenaAssets.h"
 #include "ArenaCharacter.h"
 #include "ArenaINV_Monster.h"
 #include "ArenaINV_MonsterController.h"
@@ -38,7 +41,11 @@
 #include "ArenaUE2Effects.h"
 #include "ArenaUE2Looks.h"
 #include "ArenaUE2World.h"
+#include "Camera/CameraComponent.h"
+#include "GameFramework/SpringArmComponent.h"
 #include "ArenaWeaponPrefs.h"
+#include "ArenaWorldZones.h"
+#include "Components/PoseableMeshComponent.h"
 #include "Components/BoxComponent.h"
 #include "Engine/DamageEvents.h"
 #include "ArenaUserSettings.h"
@@ -392,12 +399,19 @@ static FAutoConsoleCommandWithWorldAndArgs GArenaUE2Kill(TEXT("arena.UE2Kill"),
 static int32 GArenaHeldGun = INDEX_NONE;
 static void HoldGun(AArenaONS_Vehicle& Vehicle, int32 Gun)
 {
-	if (GArenaHeldGun != Gun)
+	const FArenaVehicleGunState* const State = Vehicle.GetGunState(Gun);
+	if (!State)
 	{
-		Vehicle.CeaseFire(Gun);
 		return;
 	}
-	if (Vehicle.TryFireGun(Gun, Vehicle.GetController(), Vehicle.GetActorLocation() + Vehicle.GetActorForwardVector() * 1.0e6))
+	const int32 Shots = State->Shots;
+	const bool bHeld = GArenaHeldGun == Gun;
+	Vehicle.RunSeat(Vehicle.GetArms().Guns[Gun].Seat, Vehicle.GetWorld()->GetFirstPlayerController(), bHeld, false, Vehicle.GetActorLocation() + Vehicle.GetActorForwardVector() * 1.0e6, Vehicle.GetWorld()->GetDeltaSeconds());
+	if (!bHeld)
+	{
+		return;
+	}
+	if (State->Shots != Shots)
 	{
 		const UArenaScriptEffects* Effects = UArenaScriptEffects::Get(Vehicle.GetWorld());
 		UE_LOG(LogOpenUT2k4, Display, TEXT("UE2Gun: shot of %d t=%.6f: %s"), Gun, Vehicle.GetWorld()->GetTimeSeconds(), Effects ? *Effects->Describe() : TEXT("none"));
@@ -433,6 +447,265 @@ static void DriveMadeVehicle(AArenaONS_Vehicle& Vehicle, const TArray<FString>& 
 	}
 }
 
+/**
+ * Drives vehicles of ours as UE2LookRig/phy has those of UT2004 driven, on a plane high above the map, and writes down how they move as it does there.
+ * A line of the list: <name> <class> <height> <yaw,pitch,roll> <seconds>:<command>;... with in, out, d,<throttle>,<left>,<up>, look,<pitch>,<yaw>, push,<x>,<y>,<z>, end.
+ */
+struct FArenaDrivenTest
+{
+	FString Name;
+	TArray<TPair<float, TArray<FString>>> Orders;
+	int32 Next = 0;
+	FArenaONS_VehicleInput Input;
+	TWeakObjectPtr<AArenaCharacter> Driver;
+	bool bLook = false;
+	/** Which of its seats he is in, and what he shoots at. */
+	int32 Seat = 0;
+	TWeakObjectPtr<AArenaONS_Vehicle> Foe;
+	float FoeHealth = 0.f;
+	TWeakObjectPtr<AArenaCharacter> Man;
+	int32 Lane = 0;
+};
+static TMap<TWeakObjectPtr<AArenaONS_Vehicle>, FArenaDrivenTest> GArenaDrivenTests;
+
+static FAutoConsoleCommandWithWorldAndArgs GArenaDriveList(TEXT("arena.DriveList"),
+	TEXT("arena.DriveList <file>: drives vehicles as UE2LookRig/phy does in UT2004, and logs how they move (development)"),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		TArray<FString> Lines;
+		if (Args.IsEmpty() || !FFileHelper::LoadFileToStringArray(Lines, *Args[0]))
+		{
+			return;
+		}
+		const FVector Base(0.0, 0.0, 60000.0);
+		if (UArenaWorldZoneSubsystem* const Zones = UArenaWorldZoneSubsystem::Get(World))
+		{
+			Zones->StallZ = 1.0e6f; // (that is where the plane is)
+		}
+		constexpr double Lane = 4800.0;
+		FActorSpawnParameters Params;
+		Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		AStaticMeshActor* const Floor = World->SpawnActor<AStaticMeshActor>(Base - FVector(0.0, 0.0, 100.0 + 26.0 * ArenaUE2World::Scale), FRotator::ZeroRotator, Params);
+		Floor->SetMobility(EComponentMobility::Movable);
+		Floor->GetStaticMeshComponent()->SetStaticMesh(ArenaAssets::Cube());
+		Floor->SetActorScale3D(FVector(6000.0, 6000.0, 2.0));
+		int32 Row = 0;
+		for (const FString& Line : Lines)
+		{
+			TArray<FString> Parts, Orders;
+			if (Line.StartsWith(TEXT("#")) || Line.ParseIntoArrayWS(Parts) < 5)
+			{
+				continue;
+			}
+			FArenaDrivenTest Test;
+			Test.Name = Parts[0];
+			Parts[4].ParseIntoArray(Orders, TEXT(";"));
+			for (const FString& Order : Orders)
+			{
+				FString At, What;
+				Order.Split(TEXT(":"), &At, &What);
+				TArray<FString> Words;
+				What.ParseIntoArray(Words, TEXT(","));
+				Test.Orders.Emplace(FCString::Atof(*At), Words);
+			}
+			const TOptional<EArenaONS_VehicleType> Type = ArenaArtVehicles::FindType(Parts[1]);
+			const int32 At = Row++;
+			Test.Lane = At;
+			if (!Type.IsSet())
+			{
+				UE_LOG(LogOpenUT2k4, Warning, TEXT("DRV: there is no %s"), *Parts[1]);
+				continue;
+			}
+			FVector Turned(FVector::ZeroVector);
+			TArray<FString> Turn;
+			Parts[3].ParseIntoArray(Turn, TEXT(","));
+			FRotator Rotation(Turn.Num() > 1 ? FCString::Atof(*Turn[1]) : 0.f, Turn.Num() > 0 ? FCString::Atof(*Turn[0]) : 0.f, Turn.Num() > 2 ? FCString::Atof(*Turn[2]) : 0.f);
+			FVector Place = Base + FVector(0.0, At * Lane, FCString::Atod(*Parts[2]) * ArenaUE2World::Scale);
+			// x:y:z:yaw instead of a height: there, on the ground of the map
+			if (TArray<FString> There; Parts[2].ParseIntoArray(There, TEXT(":")) == 4)
+			{
+				Place = FVector(FCString::Atod(*There[0]), FCString::Atod(*There[1]), FCString::Atod(*There[2])) * ArenaUE2World::Scale;
+				Rotation.Yaw = FCString::Atod(*There[3]);
+			}
+			const ArenaArtVehicles::FVehicleArt* const Art = ArenaArtVehicles::Find(*Type);
+			const FTransform Transform(Rotation, Place - Rotation.RotateVector(Art->MeshOffset));
+			AArenaONS_Vehicle* const Vehicle = World->SpawnActorDeferred<AArenaONS_Vehicle>(AArenaONS_Vehicle::StaticClass(), Transform, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+			Vehicle->InitVehicle(*Type, 0, nullptr);
+			Vehicle->FinishSpawning(Transform);
+			GArenaDrivenTests.Add(Vehicle, Test);
+		}
+		GArenaONSExternalInput = [](const APawn* Seat, AController* Controller, FArenaONS_VehicleInput& Out)
+		{
+			const AArenaONS_VehicleSeat* const Other = Cast<AArenaONS_VehicleSeat>(Seat);
+			const FArenaDrivenTest* const Test = GArenaDrivenTests.Find(const_cast<AArenaONS_Vehicle*>(Other ? ToRawPtr(Other->GetVehicle()) : Cast<AArenaONS_Vehicle>(Seat)));
+			if (!Test)
+			{
+				return false;
+			}
+			Out = Test->Input;
+			return true;
+		};
+		FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateWeakLambda(World, [World, Params, Start = World->GetTimeSeconds(), Base](float)
+		{
+			const double Now = World->GetTimeSeconds() - Start;
+			for (auto It = GArenaDrivenTests.CreateIterator(); It; ++It)
+			{
+				AArenaONS_Vehicle* const Vehicle = It.Key().Get();
+				FArenaDrivenTest& Test = It.Value();
+				if (!Vehicle)
+				{
+					UE_LOG(LogOpenUT2k4, Display, TEXT("DRVGONE %s t=%.3f"), *Test.Name, Now);
+					It.RemoveCurrent();
+					continue;
+				}
+				for (; Test.Next < Test.Orders.Num() && Test.Orders[Test.Next].Key <= Now; ++Test.Next)
+				{
+					const TArray<FString>& W = Test.Orders[Test.Next].Value;
+					const auto Num = [&W](int32 i) { return W.IsValidIndex(i) ? FCString::Atod(*W[i]) : 0.0; };
+					if (W[0] == TEXT("in"))
+					{
+						AArenaCharacter* const Driver = World->SpawnActor<AArenaCharacter>(AArenaCharacter::StaticClass(), Vehicle->GetActorTransform(), Params);
+						World->SpawnActor<AAIController>(Params)->Possess(Driver);
+						Test.Driver = Driver;
+						const bool bIn = Vehicle->EnterSeat(Driver, 0);
+						UE_LOG(LogOpenUT2k4, Display, TEXT("DRVIN %s %d"), *Test.Name, bIn ? 1 : 0);
+					}
+					else if (W[0] == TEXT("out"))
+					{
+						Vehicle->LeaveSeat(0, true);
+					}
+					else if (W[0] == TEXT("d"))
+					{
+						Test.Input.Throttle = float(Num(1));
+						Test.Input.Steer = -float(Num(2));
+						Test.Input.Rise = float(Num(3));
+					}
+					else if (W[0] == TEXT("look"))
+					{
+						Test.Input.bHasDesiredYaw = Test.bLook = true;
+						Test.Input.DesiredYaw = float(Num(2) * 360.0 / 65536.0);
+						Test.Input.AimRotation = FRotator(Num(1) * 360.0 / 65536.0, Num(2) * 360.0 / 65536.0, 0.0).GetNormalized();
+					}
+					else if (W[0] == TEXT("fire"))
+					{
+						(Num(1) > 0.0 ? Test.Input.bAltFire : Test.Input.bFire) = Num(2) > 0.0;
+					}
+					else if (W[0] == TEXT("seat"))
+					{
+						const bool bIn = Vehicle->ChangeSeat(Test.Seat, int32(Num(1)) - 1);
+						Test.Seat = bIn ? int32(Num(1)) - 1 : Test.Seat;
+						UE_LOG(LogOpenUT2k4, Display, TEXT("DRVSEAT %s %d"), *Test.Name, bIn ? 1 : 0);
+					}
+					else if (W[0] == TEXT("foe"))
+					{
+						const EArenaONS_VehicleType FoeType = ArenaArtVehicles::FindType(W[1]).Get(EArenaONS_VehicleType::Wisp);
+						const ArenaArtVehicles::FVehicleArt* const Its = ArenaArtVehicles::Find(FoeType);
+						const FTransform Place(Base + FVector(0.0, Test.Lane * Lane, 0.0) + FVector(Num(2), Num(3), Num(4)) * ArenaUE2World::Scale - Its->MeshOffset);
+						AArenaONS_Vehicle* const Foe = World->SpawnActorDeferred<AArenaONS_Vehicle>(AArenaONS_Vehicle::StaticClass(), Place, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+						Foe->InitVehicle(FoeType, 1, nullptr);
+						Foe->FinishSpawning(Place);
+						Foe->Body->SetSimulatePhysics(false);
+						Foe->SetActorTickEnabled(false);
+						Test.Foe = Foe;
+						Test.FoeHealth = Foe->GetHealth();
+					}
+					else if (W[0] == TEXT("man"))
+					{
+						// (somebody who stands there)
+						FActorSpawnParameters Way;
+						Way.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+						const FTransform Place(Base + FVector(0.0, Test.Lane * Lane, 0.0) + FVector(Num(1), Num(2), Num(3)) * ArenaUE2World::Scale);
+						AArenaCharacter* const Man = World->SpawnActor<AArenaCharacter>(AArenaCharacter::StaticClass(), Place, Way);
+						if (AAIController* const Its = Man ? World->SpawnActor<AAIController>(Way) : nullptr)
+						{
+							Its->Possess(Man);
+						}
+						Test.Man = Man;
+					}
+					else if (W[0] == TEXT("strike"))
+					{
+						// (strike,<damage>,<type>,<momentum>,<place from its middle>)
+						FArenaHitInfo Info;
+						Info.DamageType = W[2];
+						Info.HitLocation = Vehicle->GetActorLocation() + FVector(Num(6), Num(7), Num(8)) * ArenaUE2World::Scale;
+						Info.Momentum = FVector(Num(3), Num(4), Num(5)) / 100.0 * ArenaUE2World::Scale;
+						ArenaDamage::ApplyDamage(Vehicle, float(Num(1)), nullptr, nullptr, Info);
+					}
+					else if (W[0] == TEXT("push"))
+					{
+						Vehicle->Push(FVector(Num(1), Num(2), Num(3)), FVector::ZeroVector);
+					}
+					else if (W[0] == TEXT("end"))
+					{
+						UE_LOG(LogOpenUT2k4, Display, TEXT("DRVEND %s"), *Test.Name);
+						Vehicle->Destroy();
+						if (Test.Foe.IsValid())
+						{
+							Test.Foe->Destroy();
+						}
+						break;
+					}
+				}
+				if (!IsValid(Vehicle) || Vehicle->IsActorBeingDestroyed())
+				{
+					It.RemoveCurrent();
+					continue;
+				}
+				if (AController* const Pilot = Vehicle->GetSeatController(Test.Seat); Pilot && Test.bLook)
+				{
+					Pilot->SetControlRotation(Test.Input.AimRotation);
+				}
+				const ArenaArtVehicles::FVehicleArt* const Art = ArenaArtVehicles::Find(Vehicle->GetVehicleType());
+				const FVector At = (Vehicle->GetActorTransform().TransformPosition(Art->MeshOffset) - Base) / ArenaUE2World::Scale;
+				const FQuat Q = Vehicle->GetActorQuat();
+				const FVector V = Vehicle->Body->GetPhysicsLinearVelocity() / (ArenaUE2World::Scale * 0.9), S = Vehicle->Body->GetPhysicsAngularVelocityInRadians() / 0.9;
+				UE_LOG(LogOpenUT2k4, Display, TEXT("DRV %s t=%.4f at %.2f,%.2f,%.2f q %.5f,%.5f,%.5f,%.5f v %.3f,%.3f,%.3f w %.4f,%.4f,%.4f hp %d lev 0 ka 0,0,0 kp 0,0,0"), *Test.Name, Now, At.X, At.Y, At.Z,
+					Q.X, Q.Y, Q.Z, Q.W, V.X, V.Y, V.Z, S.X, S.Y, S.Z, int32(Vehicle->GetHealth()));
+				const FVector Spot = Base + FVector(0.0, Test.Lane * Lane, 0.0);
+				const auto Text = [](const FVector& X) { return FString::Printf(TEXT("%.2f,%.2f,%.2f"), X.X / ArenaUE2World::Scale, X.Y / ArenaUE2World::Scale, X.Z / ArenaUE2World::Scale); };
+				for (int32 g = 0; const FArenaVehicleGunState* const G = Vehicle->GetGunState(g); ++g)
+				{
+					UE_LOG(LogOpenUT2k4, Display, TEXT("GUN %s t=%.4f %d %d %d %.4f %d %d %d %d %s %s"), *Test.Name, Now, g, FRotator::CompressAxisToShort(G->Pitch), FRotator::CompressAxisToShort(G->Yaw), G->Ready - World->GetTimeSeconds(),
+						G->Shots, G->Hits, G->bOnTarget ? 1 : 0, G->bHeld ? 1 : 0, *Text(Vehicle->GetFirePlace(g) - Spot), *Text(G->LastHit - Spot));
+				}
+				if (Vehicle->Camera && Vehicle->SpringArm)
+				{
+					UE_LOG(LogOpenUT2k4, Display, TEXT("EYE %s t=%.4f %s arm %s %.1f looks %s aims at %s"), *Test.Name, Now, *Text(Vehicle->Camera->GetComponentLocation() - Spot), *Text(Vehicle->SpringArm->GetComponentLocation() - Spot),
+						Vehicle->SpringArm->TargetArmLength / ArenaUE2World::Scale, *Vehicle->Camera->GetComponentRotation().ToCompactString(), *Text(Vehicle->GetDriverInput().AimPoint - Spot));
+				}
+				if (Test.Foe.IsValid() && Test.Foe->GetHealth() != Test.FoeHealth)
+				{
+					Test.FoeHealth = Test.Foe->GetHealth();
+					UE_LOG(LogOpenUT2k4, Display, TEXT("FOE %s t=%.4f %d"), *Test.Name, Now, int32(Test.FoeHealth));
+				}
+				if (Test.Man.IsValid())
+				{
+					UE_LOG(LogOpenUT2k4, Display, TEXT("MAN %s t=%.4f %d %s %s"), *Test.Name, Now, int32(Test.Man->Health), *Text(Test.Man->GetActorLocation() - Spot), *Text(Test.Man->GetVelocity()));
+				}
+				if (const FArenaVehicleArtRig& Rig = Vehicle->GetArtRig(); Rig.IsValid() && Rig.Chassis->GetBoneIndex(TEXT("CarRShoulder")) != INDEX_NONE)
+				{
+					const auto Bone = [&](const TCHAR* Name) { return Text(Vehicle->GetArtRig().Chassis->GetSocketLocation(Name) - Vehicle->GetArtRig().Chassis->GetComponentLocation()); };
+					UE_LOG(LogOpenUT2k4, Display, TEXT("BLADE %s t=%.4f %s %s %s %s %d %d"), *Test.Name, Now, *Bone(TEXT("CarRShoulder")), *Bone(TEXT("RightBladeDummy")), *Bone(TEXT("CarLShoulder")), *Bone(TEXT("LeftBladeDummy")),
+						Vehicle->IsBladeBroken(0) ? 1 : 0, Vehicle->IsBladeBroken(1) ? 1 : 0);
+				}
+				for (TActorIterator<AArenaProjectile> Shot(World); Shot; ++Shot)
+				{
+					if (Shot->GetOwner() == Vehicle)
+					{
+						UE_LOG(LogOpenUT2k4, Display, TEXT("SHOT %s t=%.4f %d %s %s %s"), *Test.Name, Now, Shot->GetUniqueID(), *Shot->GetUE2Class(), *Text(Shot->GetActorLocation() - Spot), *Text(Shot->GetVelocity()));
+					}
+				}
+			}
+			if (GArenaDrivenTests.IsEmpty())
+			{
+				UE_LOG(LogOpenUT2k4, Display, TEXT("DRVDONE"));
+				FPlatformMisc::RequestExit(false);
+				return false;
+			}
+			return true;
+		}));
+	}));
+
 static FAutoConsoleCommandWithWorldAndArgs GArenaUE2Gun(TEXT("arena.UE2Gun"),
 	TEXT("The vehicle of arena.UE2Make: <index of its gun> <1 pressed | 0 released>: fires it straight ahead, hit <damage>, push <x,y,z>: with that speed, drive <throttle> <steer> <rise> <jump>, chase <x,y,z> [pitch] [yaw]: the camera of arena.UE2View goes along there, wreck: the end of it (development)"),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
@@ -459,6 +732,27 @@ static FAutoConsoleCommandWithWorldAndArgs GArenaUE2Gun(TEXT("arena.UE2Gun"),
 			if (TArray<FString> Way; Args[0] == TEXT("push") && Args.Num() > 1 && Args[1].ParseIntoArray(Way, TEXT(",")) == 3)
 			{
 				It->Body->SetPhysicsLinearVelocity(FVector(FCString::Atod(*Way[0]), FCString::Atod(*Way[1]), FCString::Atod(*Way[2])) * ArenaUE2World::Scale, true);
+				return;
+			}
+			if (Args[0] == TEXT("seat") && Args.Num() > 3)
+			{
+				// (who sits there holds these buttons)
+				static bool bHeld[8][2] = {};
+				const int32 Seat = FMath::Clamp(FCString::Atoi(*Args[1]), 0, 7);
+				static TWeakObjectPtr<AArenaONS_Vehicle> Runs[8];
+				const bool bGoesOn = Runs[Seat] == *It;
+				Runs[Seat] = *It;
+				bHeld[Seat][0] = Args[2] == TEXT("1");
+				bHeld[Seat][1] = Args[3] == TEXT("1");
+				if (!bGoesOn)
+				{
+					FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateWeakLambda(*It, [Vehicle = *It, Seat](float Delta)
+					{
+						Vehicle->RunSeat(Seat, Vehicle->GetWorld()->GetFirstPlayerController(), bHeld[Seat][0], bHeld[Seat][1], Vehicle->GetActorLocation() + Vehicle->GetActorForwardVector() * 1.0e6, Delta);
+						Vehicle->UpdateVisuals(Delta); // (its own ticks are off)
+						return true;
+					}));
+				}
 				return;
 			}
 			if (Args[0] == TEXT("drive"))
@@ -544,7 +838,7 @@ static FAutoConsoleCommandWithWorldAndArgs GArenaUE2Turret(TEXT("arena.UE2Turret
 	}));
 
 static FAutoConsoleCommandWithWorldAndArgs GArenaUE2Glow(TEXT("arena.UE2Glow"),
-	TEXT("Actor.SetOverlayMaterial on the player model of arena.UE2Make: <material> <seconds> [<skin for all of it>], udamage <seconds>: double damage, own: on the own player (development)"),
+	TEXT("Actor.SetOverlayMaterial on the player model of arena.UE2Make: <material> <seconds> [<skin for all of it>], udamage <seconds>: double damage, mutant <0|1>, combo <1 to 4>, own: on the own player (development)"),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
 	{
 		const APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
@@ -559,6 +853,17 @@ static FAutoConsoleCommandWithWorldAndArgs GArenaUE2Glow(TEXT("arena.UE2Glow"),
 					It->GiveDoubleDamage(FCString::Atof(*Args[1]));
 					continue;
 				}
+				if (Args[0] == TEXT("mutant"))
+				{
+					It->SetMutated(FCString::Atoi(*Args[1]) != 0);
+					continue;
+				}
+				if (Args[0] == TEXT("combo"))
+				{
+					It->Adrenaline = ArenaTuning::MaxAdrenaline;
+					It->ActivateCombo(static_cast<EArenaCombo>(FMath::Clamp(FCString::Atoi(*Args[1]), 1, 4)));
+					continue;
+				}
 				if (Args.Num() > 2 && !bOwn)
 				{
 					It->SetOverlay(FString(), 0.f, true);
@@ -571,6 +876,50 @@ static FAutoConsoleCommandWithWorldAndArgs GArenaUE2Glow(TEXT("arena.UE2Glow"),
 				It->SetOverlay(Args[0], FCString::Atof(*Args[1]), true);
 				It->UpdateOverlay();
 				UE_LOG(LogOpenUT2k4, Display, TEXT("UE2Glow: %s for %s s t=%.6f, %.3f ms"), *Args[0], *Args[1], World->GetTimeSeconds(), (FPlatformTime::Seconds() - Begin) * 1000.0);
+			}
+		}
+	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GArenaUE2Limp(TEXT("arena.UE2Limp"),
+	TEXT("What lines from above meet of each dead body, 5 units apart, to the log; <damage type>: such a shot from above instead (development)"),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+	{
+		for (TActorIterator<AArenaCharacter> It(World); It; ++It)
+		{
+			if (!It->IsDead())
+			{
+				continue;
+			}
+			const FVector Middle = It->GetPlace();
+			UE_LOG(LogOpenUT2k4, Display, TEXT("UE2Limp: %s at %s limp %d speed %s"), *It->GetName(), *(Middle / ArenaUE2World::Scale).ToCompactString(), ArenaRagdoll::IsLimp(*It->GetMesh()),
+				*(It->GetMesh()->GetPhysicsLinearVelocity() / ArenaUE2World::Scale).ToCompactString());
+			for (int32 i = 0; i < 40 && Args.Num() > 0; ++i)
+			{
+				const FVector Down = Middle + FVector(FMath::FRandRange(-20.0, 20.0), FMath::FRandRange(-20.0, 20.0), -30.0) * ArenaUE2World::Scale, Up = Down + FVector(60.0, 0.0, 160.0) * ArenaUE2World::Scale;
+				FHitResult Hit;
+				if (ArenaDamage::TraceShot(World, Up, Down, FCollisionQueryParams(), Hit) && Hit.GetActor() == *It)
+				{
+					FArenaHitInfo Info;
+					Info.DamageType = Args[0];
+					Info.HitLocation = Hit.ImpactPoint;
+					Info.Momentum = Down - Up;
+					ArenaDamage::ApplyDamage(*It, 10.f, World->GetFirstPlayerController(), nullptr, Info);
+					UE_LOG(LogOpenUT2k4, Display, TEXT("UE2Limp: shot at %s, bone %s, speed then %s"), *(Hit.ImpactPoint / ArenaUE2World::Scale).ToCompactString(), *Hit.BoneName.ToString(),
+						*(It->GetMesh()->GetPhysicsLinearVelocity(Hit.BoneName) / ArenaUE2World::Scale).ToCompactString());
+					break;
+				}
+			}
+			for (int32 X = -12; X <= 12 && Args.Num() == 0; ++X)
+			{
+				FString Row;
+				for (int32 Y = -12; Y <= 12; ++Y)
+				{
+					const FVector Down = Middle + FVector(X * 5.0, Y * 5.0, -60.0) * ArenaUE2World::Scale;
+					FHitResult Hit;
+					const bool bHit = ArenaDamage::TraceShot(World, Down + FVector(0.0, 0.0, 160.0 * ArenaUE2World::Scale), Down, FCollisionQueryParams(), Hit);
+					Row += Hit.GetActor() == *It ? TEXT("#") : bHit ? TEXT(".") : TEXT("-");
+				}
+				UE_LOG(LogOpenUT2k4, Display, TEXT("UE2Limp: %s"), *Row);
 			}
 		}
 	}));
@@ -1035,6 +1384,51 @@ static FAutoConsoleCommandWithWorldAndArgs GArenaUE2ViewEffects(TEXT("arena.UE2V
 		const AArenaWeapon* Weapon = Own ? Own->GetCurrentWeapon() : nullptr;
 		UE_LOG(LogOpenUT2k4, Display, TEXT("UE2ViewEffects: %s"), Weapon && Weapon->GetViewEffects() ? *Weapon->GetViewEffects()->Describe() : TEXT("none"));
 	}));
+
+static FAutoConsoleCommandWithWorldAndArgs GArenaUE2Ride(TEXT("arena.UE2Ride"),
+	TEXT("Makes a vehicle of a class of UT2004 beside the player, who gets in: <class, such as OnslaughtBP.ONSShockTank> [<x> <y> <z> <yaw>, in UT2004 units], or log [<bone> ...]: where its guns point and its bones are (development)"),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+{
+	const APlayerController* const PC = World ? World->GetFirstPlayerController() : nullptr;
+	if (const AArenaONS_Vehicle* const Its = PC && Args.Num() && Args[0] == TEXT("log") ? Cast<AArenaONS_Vehicle>(PC->GetPawn()) : nullptr)
+	{
+		for (UPoseableMeshComponent* const Mesh : TInlineComponentArray<UPoseableMeshComponent*>(Its))
+		{
+			for (int32 i = 1; i < Args.Num(); ++i)
+			{
+				if (Mesh->GetBoneIndex(FName(*Args[i])) != INDEX_NONE)
+				{
+					// (as GetBoneCoords has it, in the vehicle's frame: phy/n/su.txt)
+					const FVector At = Its->GetActorTransform().InverseTransformPositionNoScale(Mesh->GetBoneLocationByName(FName(*Args[i]), EBoneSpaces::WorldSpace)) / ArenaUE2World::Scale;
+					const FRotationMatrix Turn(Mesh->GetBoneRotationByName(FName(*Args[i]), EBoneSpaces::WorldSpace));
+					UE_LOG(LogOpenUT2k4, Display, TEXT("UE2Ride: %s at %s x %s y %s"), *Args[i], *At.ToCompactString(), *Its->GetActorTransform().InverseTransformVectorNoScale(Turn.GetUnitAxis(EAxis::X)).ToCompactString(),
+						*Its->GetActorTransform().InverseTransformVectorNoScale(Turn.GetUnitAxis(EAxis::Y)).ToCompactString());
+				}
+			}
+		}
+		for (int32 g = 0; g < Its->GetArms().Guns.Num(); ++g)
+		{
+			const FArenaVehicleGunState* const G = Its->GetGunState(g);
+			const FTransform At = Its->GetGunFrame(g);
+			UE_LOG(LogOpenUT2k4, Display, TEXT("UE2Ride: gun %d: at %s, shoots from %s, frame %s, yaw %.2f, pitch %.2f, aims %s, on target %d, view %s"), g, *(Its->GetActorLocation() / ArenaUE2World::Scale).ToCompactString(),
+				*(Its->GetFirePlace(g) / ArenaUE2World::Scale).ToCompactString(), *At.Rotator().ToCompactString(), G->Yaw, G->Pitch, *Its->GetGunAim(g).Rotation().ToCompactString(), G->bOnTarget ? 1 : 0, *PC->GetControlRotation().ToCompactString());
+		}
+		return;
+	}
+	AArenaCharacter* const Rider = PC ? Cast<AArenaCharacter>(PC->GetPawn()) : nullptr;
+	const TOptional<EArenaONS_VehicleType> Type = Args.Num() ? ArenaArtVehicles::FindType(Args[0]) : TOptional<EArenaONS_VehicleType>();
+	if (!Rider || !Type)
+	{
+		UE_LOG(LogOpenUT2k4, Warning, TEXT("UE2Ride: %s"), Rider ? TEXT("no such vehicle") : TEXT("no player"));
+		return;
+	}
+	const FTransform Place = Args.Num() < 5 ? FTransform(Rider->GetActorRotation(), Rider->GetActorLocation() + Rider->GetActorForwardVector() * 700.0 + FVector(0.0, 0.0, 250.0))
+		: FTransform(FRotator(0.0, FCString::Atod(*Args[4]) * 360.0 / 65536.0, 0.0), FVector(FCString::Atod(*Args[1]), FCString::Atod(*Args[2]), FCString::Atod(*Args[3])) * ArenaUE2World::Scale);
+	AArenaONS_Vehicle* const Vehicle = World->SpawnActorDeferred<AArenaONS_Vehicle>(AArenaONS_Vehicle::StaticClass(), Place, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+	Vehicle->InitVehicle(*Type, Rider->GetTeam(), nullptr);
+	Vehicle->FinishSpawning(Place);
+	UE_LOG(LogOpenUT2k4, Display, TEXT("UE2Ride: %s: %s"), *Args[0], Vehicle->EnterSeat(Rider, 0) ? TEXT("entered") : TEXT("refused"));
+}));
 
 static FAutoConsoleCommandWithWorldAndArgs GArenaUE2Key(TEXT("arena.UE2Key"), TEXT("Presses a key of the keyboard, mouse or gamepad and lets it go, or only one of the two: <key> [down|up], such as Escape (development)"),
 	FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)

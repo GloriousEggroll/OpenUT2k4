@@ -1,8 +1,36 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "ArenaKarmaDrive.h"
 
 struct FUSObject;
+
+/** How a class of UT2004's vehicles moves, and what else its engine does by its numbers. Lengths in its units. */
+struct FArenaVehicleRules
+{
+	ArenaKarma::FParams Karma;
+	/** Its wheels, in the order of the class: the bone of each, and how far from that its middle is (BoneOffset). */
+	TArray<FName> WheelBones;
+	TArray<FVector> WheelOffsets;
+	/** What each hangs on, if anything (SupportBoneName, SupportBoneAxis): it turns about that axis of its own as the wheel goes up and down. */
+	TArray<TPair<FName, FVector>> Struts;
+	/** How far they are shown to come up (WheelSuspensionMaxRenderTravel). */
+	float RenderTravel = 15.f;
+	/** KActorGravScale, KFriction, KMaxAngularSpeed (radians), LevelInfo.KarmaTimeScale. */
+	float GravityScale = 1.f, Friction = 0.5f, MaxSpin = 10.f, TimeScale = 0.9f;
+	/** What it hits this fast (KImpactThreshold) damages it, in each of the next ImpactTicks frames that slows it down by more than ImpactSlowing. */
+	float ImpactSpeed = 1000000.f, ImpactSlowing = 5000.f, ImpactDamage = 0.0003f;
+	int32 ImpactTicks = 10;
+	/** MomentumMult: how much of what hits it pushes it. */
+	float Pushed = 4.f;
+	/** One that lies on its back is turned over by who wants to get in (Flip). */
+	bool bCanFlip = false;
+	float FlipTorque = 300.f, FlipTime = 2.f;
+	/** Its thrusters find water, too (bTraceWater). */
+	bool bOnWater = false;
+	/** ONSHoverBike: it jumps for JumpTime seconds, and not again before JumpDelay is over, and ducks. */
+	float JumpForce = 0.f, JumpTime = 0.f, JumpDelay = 0.f, DuckForce = 0.f;
+};
 
 /** How a vehicle is driven at the moment. */
 struct FArenaDrive
@@ -22,6 +50,8 @@ struct FArenaDrive
 		int32 Gear = 1;
 	};
 	TOptional<FEngine> Engine;
+	/** One of our own games: that knows all of it. (Its vehicle must be there.) */
+	const ArenaKarma::FVehicle* Solved = nullptr;
 	/** ONSHoverBike.DoBikeJump of a server's: it changes with every jump. */
 	bool bJumpFlag = false;
 	/** One of ours jumps now, whatever its code thinks of that. */
@@ -74,6 +104,8 @@ private:
 	float Reach = 0.f;
 
 	void Start(FUSObject& Vehicle);
+	/** What it does in one of our own games. */
+	void TellWheels(FUSObject& Vehicle, const ArenaKarma::FVehicle& Its);
 	void TurnWheels(FUSObject& Vehicle, const FArenaDrive& Now, const AActor& Native, float DeltaSeconds);
 	void FeelGround(FUSObject& Vehicle, const FArenaDrive& Now, const AActor& Native);
 };
@@ -82,4 +114,6 @@ namespace ArenaVehicleDrive
 {
 	/** How far the wheels of a class turn at most (degrees) at that speed (UE2 units), and how fast (degrees a second): ONSWheeledCraft. */
 	float GetMaxSteering(const FUSObject& ClassDefaults, float Speed, float& OutTurnRate);
+	/** The rules of a vehicle's class. False: it is of none that moves by itself. */
+	bool ReadRules(const FUSObject& Vehicle, FArenaVehicleRules& Out);
 }

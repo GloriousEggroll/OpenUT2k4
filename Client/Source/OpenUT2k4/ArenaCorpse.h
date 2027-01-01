@@ -17,6 +17,14 @@ struct FArenaCorpse
 	/** In every frame of a dead one. False: nothing is left of it. */
 	bool Tick(AArenaCharacter& Body, float DeltaSeconds);
 	bool IsDissolving() const { return bDissolves; }
+	/** A bullet has struck it: it stays a little longer. */
+	void Prolong()
+	{
+		if (!bDissolves && Life > 0.f && Life < DissolveTime + 2.f)
+		{
+			Life += 0.2f;
+		}
+	}
 	/** What it glows with while it dissolves (Actor.AmbientGlow). */
 	uint8 GetGlow() const { return Glow; }
 	/** The player at this screen was that. */

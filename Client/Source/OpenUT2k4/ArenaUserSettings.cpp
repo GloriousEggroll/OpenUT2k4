@@ -95,6 +95,11 @@ void UArenaUserSettings::SetFPSLimit(FName Id, int32 Limit)
 	Save();
 }
 
+float UArenaUserSettings::GetVoiceGain() const
+{
+	return FMath::Clamp(VoiceChatVolume, 1.f, 10.f) * 0.148f; // (measured: the original plays them at 0.59 of what was said, whatever its own setting says)
+}
+
 const TArray<FArenaBindingDefinition>& UArenaUserSettings::GetBindingDefinitions()
 {
 	static const TArray<FArenaBindingDefinition> Bindings = []()
@@ -118,9 +123,15 @@ const TArray<FArenaBindingDefinition>& UArenaUserSettings::GetBindingDefinitions
 			{ TEXT("Talk"), TEXT("Chat"), { EKeys::T, {} } },
 			{ TEXT("TeamTalk"), TEXT("Team chat"), { EKeys::R, EKeys::Y } },
 			{ TEXT("SpeechMenu"), TEXT("Speech menu"), { EKeys::B, {} } },
+			{ TEXT("VoiceTalk"), TEXT("Voice chat"), { EKeys::F, {} } },
+			{ TEXT("VoicePublic"), TEXT("Voice chat: public"), { EKeys::P, {} } },
+			{ TEXT("VoiceTeam"), TEXT("Voice chat: team"), { EKeys::I, {} } },
+			{ TEXT("VoiceLocal"), TEXT("Voice chat: local"), { EKeys::O, {} } },
 			{ TEXT("ThrowWeapon"), TEXT("Throw weapon"), { EKeys::Backslash, {} } },
 			{ TEXT("DropFlag"), TEXT("Drop flag or ball"), { EKeys::G, {} } },
 			{ TEXT("Horn"), TEXT("Point / vehicle horn"), { EKeys::Semicolon, {} } },
+			{ TEXT("BasePath0"), TEXT("Find Red Base"), { EKeys::M, {} } },
+			{ TEXT("BasePath1"), TEXT("Find Blue Base"), { EKeys::N, {} } },
 			{ TEXT("Suicide"), TEXT("Suicide"), { EKeys::K, {} } },
 			{ TEXT("SensitivityDown"), TEXT("Decrease sensitivity"), { EKeys::LeftBracket, {} } },
 			{ TEXT("SensitivityUp"), TEXT("Increase sensitivity"), { EKeys::RightBracket, {} } }

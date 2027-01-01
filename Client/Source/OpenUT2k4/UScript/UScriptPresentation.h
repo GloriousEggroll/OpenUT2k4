@@ -54,8 +54,8 @@ namespace USPresentation
 		virtual bool Play(int32 Channel, FName Sequence, float Rate, float Tween, bool bLoop) = 0;
 		/** Actor.StopAnimating. */
 		virtual void Stop(bool bAllButBase) = 0;
-		/** Actor.AnimBlendParams, AnimBlendToAlpha. */
-		virtual void Blend(int32 Channel, float Alpha, float InSeconds, float OutSeconds, FName Bone) = 0;
+		/** Actor.AnimBlendParams, AnimBlendToAlpha. In: the share of the sequence over which it fades in. Out does nothing in UT2004. */
+		virtual void Blend(int32 Channel, float Alpha, float In, float Out, FName Bone) = 0;
 		virtual void BlendTo(int32 Channel, float Alpha, float Seconds) = 0;
 		/** Actor.SetAnimFrame. */
 		virtual void SetFrame(int32 Channel, float Frame, bool bIsNumber) = 0;
@@ -63,8 +63,14 @@ namespace USPresentation
 		/** Actor.IsAnimating, GetAnimParams. */
 		virtual bool IsPlaying(int32 Channel) const = 0;
 		virtual void GetParams(int32 Channel, FName& OutSequence, float& OutFrame, float& OutRate) const = 0;
+		/** Actor.IsTweening, FreezeAnimAt (the number of a frame), AnimStopLooping. */
+		virtual bool IsTweening(int32 Channel) const { return false; }
+		virtual void Freeze(int32 Channel, float Frame) {}
+		virtual void StopLooping(int32 Channel) {}
+		/** Actor.FinishAnim. False: there is nothing to wait for. */
+		virtual bool AwaitEnd(int32 Channel) { return false; }
 	};
-	/** That of a pawn which one of the game's characters stands for (FUSWorld::GetPresentationActor). */
+	/** That of a pawn which one of the game's characters stands for (FUSWorld::GetPresentationActor), or what the world has for it (GetAnimBody). */
 	IBody* FindBody(FUSObject* Actor);
 
 	struct FEmitterCall

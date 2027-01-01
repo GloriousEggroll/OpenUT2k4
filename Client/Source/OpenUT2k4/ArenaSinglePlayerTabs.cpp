@@ -288,9 +288,11 @@ void FArenaSinglePlayerPage::DrawNewProfileTab(const FRect& P)
 
 void FArenaSinglePlayerPage::DrawTutorialsTab(const FRect& P)
 {
-	// UT2K4SPTab_Tutorials.Tutorials (class defaults): GameClass, Preview, PreviewLocked, Map. The tutorial maps are
-	// scripted (voice overs, scripted sequences, a guided match) and need gameplay we do not run yet, so they are shown
-	// locked with a note instead of starting a plain match.
+	// UT2K4SPTab_Tutorials.Tutorials (class defaults): GameClass, Preview, PreviewLocked, Map. All can be played; one that
+	// the tournament has not come to yet (unlockButton, in this order) only shows its dark picture.
+	static const TCHAR* const Tags[] = { TEXT("TDM"), TEXT("CTF"), TEXT("DOM"), TEXT("BR") };
+	const UArenaUserSettings* const Settings = UArenaUserSettings::Get();
+	const FString Unlocked = TEXT(";") + (Settings ? Settings->UnlockedTutorials : FString()) + TEXT(";");
 	static TArray<FString> Tutorials = GetStockArray(TEXT("GUI2K4.UT2K4SPTab_Tutorials"), TEXT("Tutorials"));
 	const int32 Num = Tutorials.Num();
 	if (Num == 0)
@@ -314,14 +316,19 @@ void FArenaSinglePlayerPage::DrawTutorialsTab(const FRect& P)
 		}
 		const FRect R(X, Y, Cell, Cell);
 		const FRect Inner = G->Section(R, GameTypeName(GameClass), true);
-		const FString Pic = !Locked.IsEmpty() ? Locked : StructField(Tutorials[i], TEXT("Preview"));
+		const bool bBright = Locked.IsEmpty() || (i < UE_ARRAY_COUNT(Tags) && Unlocked.Contains(TEXT(";") + FString(Tags[i]) + TEXT(";")));
+		const FString Pic = bBright ? StructField(Tutorials[i], TEXT("Preview")) : Locked;
 		const FBox2f Sub(FVector2f(0.f, 0.f), FVector2f(1023.f, 767.f));
-		G->Image(Pic, Inner, EImgStyle::Scaled, FLinearColor(0.6f, 0.6f, 0.6f, 1.f), &Sub);
-		G->CustomWidget(FGUI::Id(TEXT("SPTut"), i), R, false, Caption(TEXT("UT2K4SPTab_Tutorials"), TEXT("StartTutorial"), TEXT("Click to play tutorial for"))
+		G->Image(Pic, Inner, EImgStyle::Scaled, FLinearColor::White, &Sub);
+		const uint32 Id = FGUI::Id(TEXT("SPTut"), i);
+		G->CustomWidget(Id, R, true, Caption(TEXT("UT2K4SPTab_Tutorials"), TEXT("StartTutorial"), TEXT("Click to play tutorial for"))
 			+ TEXT(" ") + GameTypeName(GameClass));
+		if (G->WasClicked(Id, R))
+		{
+			StartTutorial(StructField(Tutorials[i], TEXT("Map")), GameClass);
+			return;
+		}
 	}
-	G->TextIn(G->Font(TEXT("UT2MenuFont")), TEXT("The scripted tutorials are not supported yet."), FRect(P.X, P.B() - P.H * 0.08f, P.W, P.H * 0.06f),
-		C(255, 200, 0), EAlign::Center, true);
 }
 
 // =================================================================================================

@@ -22,6 +22,7 @@
 #include "ArenaLocalMessages.h"
 #include "ArenaMidGameMenu.h"
 #include "ArenaRuntimeContent.h"
+#include "ArenaScenes.h"
 #include "Net/UE2NetModMenus.h"
 #include "Net/UE2NetJoin.h"
 #include "Net/UE2NetScriptHUD.h"
@@ -661,6 +662,45 @@ void AArenaHUD::DrawZoomFade()
 	}
 }
 
+void AArenaHUD::DrawScene()
+{
+	const UArenaScenes* const Scenes = UArenaScenes::Get(this);
+	if (Scenes && Scenes->Bright < 1.f)
+	{
+		FLinearColor Color = Scenes->FadeColor;
+		Color.A = 1.f - FMath::Max(Scenes->Bright, 0.f);
+		D.Rect(0.f, 0.f, D.W(), D.H(), Color);
+	}
+	if (const AArenaSceneManager* const Scene = Scenes ? Scenes->GetShown() : nullptr; Scene && Scene->IsWide())
+	{
+		// (the picture is as large as ever: a fifth of it is covered above, and one below)
+		const float Bar = FMath::RoundToFloat(D.H() * 0.2f);
+		D.Rect(0.f, 0.f, D.W(), Bar, FLinearColor::Black);
+		D.Rect(0.f, D.H() - Bar, D.W(), Bar, FLinearColor::Black);
+	}
+}
+
+void AArenaHUD::DrawScenePictures()
+{
+	UArenaScenes* const Scenes = UArenaScenes::Get(this);
+	const double Now = GetWorld()->GetTimeSeconds();
+	for (int32 i = 0; Scenes && i < Scenes->Pictures.Num(); ++i)
+	{
+		const UArenaScenes::FPicture& It = Scenes->Pictures[i];
+		if (Now >= It.Until)
+		{
+			Scenes->Pictures.RemoveAt(i--);
+			continue;
+		}
+		const auto On = [](float Value, float Size) { return Value <= 1.f ? Value * Size : Value; };
+		if (UTexture2D* const Texture = ArenaRuntimeContent::LoadTextureByObjectPath(It.Material))
+		{
+			ArenaHudUT::DrawTileTexture(D, Texture, On(It.Place.X, D.W()), On(It.Place.Y, D.H()), On(It.Place.Z, D.W()), On(It.Place.W, D.H()),
+				0.f, 0.f, float(Texture->GetSizeX()), float(Texture->GetSizeY()), FLinearColor::White);
+		}
+	}
+}
+
 void AArenaHUD::DrawHUD()
 {
 	Super::DrawHUD();
@@ -733,11 +773,14 @@ void AArenaHUD::DrawHUD()
 		}
 	}
 
+	DrawScene();
+
 	// UT2004's HUD (ArenaHUDUT.cpp) when its art is in the content; the procedural HUD below otherwise
 	bUTHud = ArenaHudUT::HasArt();
 	if (bUTHud)
 	{
 		DrawUTHud(Char, bAlive, bEnded, bScoreboard);
+		DrawScenePictures();
 		if (bEnded && !bScriptDrewHud)
 		{
 			DrawEndBanner();

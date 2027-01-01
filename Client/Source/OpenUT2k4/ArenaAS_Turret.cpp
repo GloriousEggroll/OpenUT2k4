@@ -658,6 +658,14 @@ void AArenaAS_Turret::SetOrders(const FVector* AimPoint, bool bFire, bool bAltFi
 	OrderedAim = AimPoint ? *AimPoint : OrderedAim.IsZero() ? GetActorLocation() + AimRotation.Vector() * 1000.f : OrderedAim;
 }
 
+void AArenaAS_Turret::AwakeSentinel()
+{
+	if (Desc.bDeploys && DeployState == 0 && !IsDestroyedTurret())
+	{
+		SetDeployState(1);
+	}
+}
+
 void AArenaAS_Turret::Wake(bool bAwake)
 {
 	bOrdered = true;
@@ -1420,7 +1428,7 @@ void AArenaAS_Turret::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
 	const FVector Desired = Focus + FRotator(Way.Pitch, Way.Yaw, 0.0).RotateVector(Value(TEXT("CamDistance")));
 	constexpr double Room = 10.0 * ArenaUE2World::Scale;
 	FHitResult Hit;
-	const bool bInWay = ArenaDamage::TraceBox(GetWorld(), Focus, Desired, FVector(Room), FCollisionQueryParams(SCENE_QUERY_STAT(ArenaASTurretCam), false, this), Hit, false, true);
+	const bool bInWay = ArenaDamage::TraceBox(GetWorld(), Focus, Desired, FVector(Room), FCollisionQueryParams(SCENE_QUERY_STAT(ArenaASTurretCam), false, this), Hit, false, TEXT("Engine.Vehicle"));
 	OutResult.Location = bInWay ? Hit.Location + Hit.Normal * Room : Desired;
 	OutResult.Rotation = FRotator(Way.Pitch, Way.Yaw, 0.0);
 	const APlayerController* const Viewer = Cast<APlayerController>(GetController());

@@ -77,6 +77,7 @@ public:
 	/** It dies as the server says (Pawn.TornOff, xPawn.PlayDying): what glows on it, the push, the place of the last hit. */
 	static void LetDie(AUE2NetPawn& Body, const FUE2NetActor& Pawn);
 	/** The server has given us a pawn or a vehicle: we look from there, whatever it wanted us to look at before. */
+	bool IsFreeCamera() const { return bFreeCamera; }
 	void KeepOwnView() { PendingViewChannel = FollowPRI = FollowPawn = 0; }
 	/** A spectator's free camera: from there, or from where the view is now. */
 	void LookFreely(const FVector* From = nullptr);
@@ -103,7 +104,7 @@ public:
 	/** Replicated actor kinds the layer knows. */
 	enum class EKind : uint8
 	{
-		Unknown, Ignored, Controller, PRI, GRI, Team, Pawn, Vehicle, Attachment, Projectile, Pickup, Mover, Flag, DomPoint,
+		Unknown, Ignored, Controller, PRI, GRI, Team, Pawn, Vehicle, Attachment, Projectile, Pickup, Mover, Breakable, Flag, DomPoint,
 		Objective, Beam, GameObject, WeaponPawn, VehicleWeapon, HeldBeam, Shield, Effect, MapEmitter, LastingEffect, Num
 	};
 	/** An effect, or nothing we know: no actor of ours stands for one of that class. */
@@ -279,6 +280,8 @@ private:
 
 	int32 OwnPRIChannel = 0;
 	int32 GRIChannel = 0;
+	/** Whose body glows (MutantGameReplicationInfo.MutantPRI). */
+	TWeakObjectPtr<AArenaCharacter> NetMutant;
 	FString ServerName;
 	// GameReplicationInfo time keeping (UE2 GRI.Timer on clients)
 	int32 RemainingTime = 0;
@@ -301,6 +304,19 @@ private:
 	int32 FollowPawn = 0;
 	/** What he looks at when that is no player on foot. */
 	TWeakObjectPtr<class AUE2NetSeatView> SeatView;
+	// a demo (UnrealGame.DemoRecSpectator): Fire goes from player to player and to the recorder's own view, AltFire looks from behind
+	void TickDemo();
+	void WatchNextInDemo();
+	/** All whose view the demo has, the recorder's own last. */
+	TArray<int32> GetDemoControllers() const;
+	/** The controller whose view we have, and its pawn as we last knew it. */
+	int32 DemoController = 0;
+	int32 DemoPawn = 0;
+	/** What we saw of it, which he goes on looking at when he is dead. */
+	TWeakObjectPtr<class AUE2NetPawn> DemoBody;
+	/** He is dead: from behind until he has a pawn again. */
+	bool bDemoFromBehind = false;
+	bool bDemoPaused = false;
 	/** ClientSetViewTarget named a pawn whose channel is not open yet. */
 	int32 PendingViewChannel = 0;
 	/** What of the map the server shows, seen from behind, from so far away (0: nothing), and whether we cannot turn the view. */

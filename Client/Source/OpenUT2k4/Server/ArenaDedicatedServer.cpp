@@ -3,6 +3,7 @@
 #include "../ArenaBotController.h"
 #include "../ArenaBranding.h"
 #include "../ArenaContent.h"
+#include "../ArenaAdmin.h"
 #include "../ArenaGameMode.h"
 #include "../ArenaGameState.h"
 #include "../ArenaLevelBuilder.h"
@@ -197,22 +198,15 @@ namespace Local
 		}
 		// the newest bot leaves first
 		AController* Bot = GM->GetBots().Last();
-		if (!Bot)
-		{
-			return false;
-		}
-		GM->RemovePawn(Bot);
-		GM->Logout(Bot);
-		Bot->Destroy();
-		return true;
+		return Bot && GM->RemoveBot(*Bot);
 	}
 
 	void BalanceBots(AArenaGameMode* GM)
 	{
 		const AArenaGameState* GS = GM ? GM->GetArenaGameState() : nullptr;
-		if (!GS || GS->Phase != EArenaMatchPhase::Playing)
+		if (!GS || GS->Phase != EArenaMatchPhase::Playing || ServerCfg.ScriptGame.Get(false))
 		{
-			return;
+			return; // (a script game has its own)
 		}
 		const int32 Humans = CountHumans();
 		const int32 Wanted = (Humans > 0 || ServerCfg.bBotsWhenEmpty) ? FMath::Max(0, ServerCfg.MinPlayers - Humans) : 0;
@@ -913,6 +907,12 @@ bool PrepareFirstMatch(FString& OutUrl, FString& OutError)
 	}
 	UE_LOG(LogArenaServer, Display, TEXT("Server: content cache %s, UT2004 install %s, state %s"), *ArenaContent::GetCacheDir(), *Install, *StateDir);
 
+	// the list that an administrator has chosen on the web page in an earlier run
+	if (FString Title; ServerCfg.MapsSource != TEXT("command line") && ArenaAdmin::GetSavedRotation(ServerCfg.ModeId, ServerCfg.Maps, Title))
+	{
+		ServerCfg.MapsSource = FString::Printf(TEXT("AccessLists.ini \"%s\""), *Title);
+	}
+	ServerCfg.ResolveGame();
 	ServerCfg.ResolveMaps();
 	for (const FString& W : ServerCfg.Warnings)
 	{
@@ -1082,6 +1082,11 @@ FString ExecCommand(const FString& InLine)
 	}
 	if (Cmd == TEXT("nextmap"))
 	{
+		// (administrators in the game may have changed the rotation: ArenaAdmin)
+		if (GM && ArenaAdmin::TravelNext(*GM))
+		{
+			return TEXT("changing map");
+		}
 		const FString Next = NextRotationMap();
 		return TravelTo(Next, Error) ? TEXT("changing map to ") + Next : Error;
 	}
@@ -1101,7 +1106,7 @@ FString ExecCommand(const FString& InLine)
 	if (Cmd == TEXT("addbot") || Cmd == TEXT("addbots") || Cmd == TEXT("removebot") || Cmd == TEXT("removebots") || Cmd == TEXT("killbots"))
 	{
 		const bool bAdd = Cmd.StartsWith(TEXT("add"));
-		const int32 N = Cmd == TEXT("killbots") ? 32 : (Arg.IsNumeric() ? FMath::Clamp(FCString::Atoi(*Arg), 1, 32) : 1);
+		const int32 N = Cmd == TEXT("killbots") ? 32 : (Arg.IsNumeric() ? FMath::Clamp(FCString::Atoi(*Arg), 0, 32) : 1);
 		int32 Done = 0;
 		for (int32 i = 0; i < N; ++i)
 		{

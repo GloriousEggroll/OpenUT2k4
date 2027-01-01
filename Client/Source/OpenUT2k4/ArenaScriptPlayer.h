@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "ArenaNodeMap.h"
 #include "ArenaPawnMarks.h"
 #include "ArenaScriptCanvas.h"
 
@@ -50,6 +51,19 @@ protected:
 	/** Weapon.InitWeaponFires, which is native: a weapon's fire modes, and its ammo classes by them. */
 	void InitWeaponFires(FUSObject* Weapon);
 
+	// ---- voice chat ----
+	/**
+	 * The channels of voice chat as UT2004's scripts know them (VoiceChatReplicationInfo with a VoiceChatRoom for each), from which the HUD
+	 * and the menus tell who is where; and what the HUD shows of who speaks. Every frame, with what the game has said about its players.
+	 * bJoined: on a server, whose channels are entered as the player's settings have it (xPlayer.RegisterVoiceChat).
+	 */
+	void TickVoice(FUSObject* PC, FUSObject* Hud, FUSObject* Info, FUSObject* GRI, TConstArrayView<FUSObject*> PRIs, bool bJoined);
+	/** A player's info goes. */
+	void ForgetVoice(FUSObject* PRI);
+	FUSObject* VoiceInfo = nullptr;
+	TSet<FUSObject*> VoiceOf;
+	FUSObject* VoicePlayer = nullptr;
+
 	// ---- the viewport ----
 	/** Makes canvas, viewport, client and interactions, and the engine that they belong to, which it returns. */
 	FUSObject* MakeViewport(FUSWorld& World, FUSObject* EntryLevel);
@@ -68,6 +82,17 @@ protected:
 	void ProcessInteractions(const TCHAR* Event, FUSObject* CanvasArg, float DeltaSeconds, bool bGlobal = false);
 
 public:
+	/** The channel that the player speaks on; empty: none. */
+	static FString GetVoiceChannel(FUSObject* PC);
+
+	// ---- Onslaught's map in the menu ----
+	/** UT2K4Tab_OnslaughtMap.DrawMap and InternalOnPreDraw, with the HUD of an Onslaught game. False: there is none. */
+	bool DrawNodeMap(FUSObject* PC, FUSObject* ScriptHud, UCanvas* Canvas, APlayerController* Native, FArenaNodeMap& Map);
+	/** The node that was under the mouse then, if the player can begin there. */
+	FUSObject* NodeUnderMouse = nullptr;
+	/** The page's clicks on it (SelectClick, SpawnClick) as calls of the player's info, for a server. */
+	bool AskForNode(FUSObject* PC, EArenaNodeChoice Choice);
+
 	// ---- its speech menu ----
 	/** ExtendedConsole.SpeechMenuToggle: opens it, or closes it. The voice and the gestures in it are those of the player's character. */
 	void ToggleSpeechMenu();

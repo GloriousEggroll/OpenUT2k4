@@ -4,17 +4,26 @@
 #include "ArenaCharacter.h"
 #include "ArenaGameMode.h"
 #include "ArenaBR_Ball.h"
+#include "ArenaDamage.h"
+#include "ArenaMessages.h"
+#include "ArenaUE2World.h"
 #include "ArenaTranslocator.h"
+#include "Net/UE2ServerPlayer.h"
+#include "Net/UE2ServerWorld.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/Controller.h"
+#include "AIController.h"
 #include "GameFramework/PlayerState.h"
 
 namespace ArenaBR
 {
-	constexpr float LockRange = 5000.f;
-	constexpr float LockMinDot = 0.8f;
+	constexpr double Scale = ArenaUE2World::Scale;
+	/** BallTarget.MaxDist, AimCone; how far the one who is locked may get (BallLauncher.Tick). */
+	constexpr double LockRange = 4000.0 * Scale, LockCone = 20.0, LoseRange = 6000.0 * Scale;
+	/** BallShoot.FireRate, BallTarget.FireRate */
+	constexpr float FireRate = 0.25f;
 }
 
 AArenaBR_BallLauncher::AArenaBR_BallLauncher()
@@ -34,11 +43,11 @@ AArenaBR_BallLauncher::AArenaBR_BallLauncher()
 	FArenaFireMode& P = FireModes[0];
 	P.FireType = EArenaFireType::Projectile;
 	P.Damage = 0.f;
-	P.RefireTime = 0.5f;
+	P.RefireTime = ArenaBR::FireRate;
 	P.AmmoPerShot = 0;
 	P.Color = FLinearColor(1.f, 0.8f, 0.3f);
-	P.Projectile.Speed = PassSpeed;
-	P.Projectile.MaxSpeed = PassSpeed;
+	P.Projectile.Speed = AArenaBR_Ball::ThrowSpeed;
+	P.Projectile.MaxSpeed = AArenaBR_Ball::ThrowSpeed;
 	FArenaFireMode& A = FireModes[1];
 	A.FireType = EArenaFireType::Zoom;
 	A.AmmoPerShot = 0;
@@ -52,7 +61,7 @@ AArenaBR_Ball* AArenaBR_BallLauncher::GetCarriedBall() const
 
 bool AArenaBR_BallLauncher::HasAmmo() const
 {
-	return GetCarriedBall() != nullptr;
+	return !bRemoving && GetCarriedBall() != nullptr;
 }
 
 bool AArenaBR_BallLauncher::HasAmmoFor(uint8 Mode) const
@@ -68,58 +77,60 @@ void AArenaBR_BallLauncher::StartFire(uint8 Mode)
 	}
 	// Bots never throw by holding fire at enemies: UArenaRules_BR decides their passes and shots.
 	const AController* C = GetOwnerController();
-	if (!C || !C->IsPlayerController())
+	if (!C || C->IsA<AAIController>())
 	{
 		return;
 	}
-	if (Mode == 0)
+	if (Mode == 1)
+	{
+		bLocking = true;
+	}
+	else if (!bWaitsForRelease)
 	{
 		ThrowPass();
 	}
-	else
-	{
-		TryLock();
-	}
 }
 
-FVector AArenaBR_BallLauncher::GetThrowStart() const
+void AArenaBR_BallLauncher::StopFire(uint8 Mode)
 {
-	FVector Eye, Dir;
-	GetAim(Eye, Dir);
-	const FVector Wanted = Eye + Dir * 60.f - FVector(0.f, 0.f, 15.f);
-	// Don't start the flight inside a wall right in front of the face
-	FHitResult Hit;
-	FCollisionQueryParams Query(SCENE_QUERY_STAT(ArenaBRThrowStart), false, ArenaOwner);
-	if (GetWorld()->SweepSingleByObjectType(Hit, ArenaOwner->GetActorLocation(), Wanted, FQuat::Identity, FCollisionObjectQueryParams(ECC_WorldStatic), FCollisionShape::MakeSphere(24.f), Query))
+	if (Mode == 1 && bLocking)
 	{
-		return Hit.Location;
+		// BallTarget.bFireOnRelease
+		bLocking = false;
+		if (bEquipped && ArenaOwner && ArenaOwner->IsAlive() && HasAuthority() && GetWorldTime() >= NextLockTime)
+		{
+			NextLockTime = GetWorldTime() + ArenaBR::FireRate;
+			TryLock();
+		}
 	}
-	return Wanted;
+	else if (Mode == 0)
+	{
+		bWaitsForRelease = false;
+	}
+	Super::StopFire(Mode);
 }
 
-bool AArenaBR_BallLauncher::Launch(const FVector& Velocity, AArenaCharacter* HomingTarget)
+bool AArenaBR_BallLauncher::Launch(const FVector& Velocity, AArenaCharacter* HomingTarget, bool bDrains)
 {
 	AArenaBR_Ball* Ball = GetCarriedBall();
 	const float Now = GetWorldTime();
-	if (!Ball || Now < NextActionTime)
+	if (!Ball || !ArenaOwner || Now < NextActionTime)
 	{
 		return false;
 	}
-	NextActionTime = Now + 0.4f;
-	AddRecoil(6.f);
+	NextActionTime = Now + ArenaBR::FireRate;
 	// BallShoot.ModeDoFire with xBombingRun.bBallDrainsTransloc (on by default): the thrower's translocator is drained
-	if (ArenaOwner)
+	for (AArenaWeapon* W : ArenaOwner->GetWeapons())
 	{
-		for (AArenaWeapon* W : ArenaOwner->GetWeapons())
+		if (AWeap_Translocator* T = bDrains ? Cast<AWeap_Translocator>(W) : nullptr)
 		{
-			if (AWeap_Translocator* T = Cast<AWeap_Translocator>(W))
-			{
-				T->DrainCharges();
-			}
+			T->DrainCharges();
 		}
 	}
-	Ball->LaunchFrom(ArenaOwner, GetThrowStart(), Velocity, HomingTarget);
+	PlayFireEffects(0, 1.f);
 	LockedTarget.Reset();
+	// (xBombFlag.Throw: whatever the start of the shot is, Drop puts the ball where its holder is)
+	Ball->LaunchFrom(ArenaOwner, ArenaOwner->GetPlace(), Velocity, HomingTarget);
 	// The launcher removes itself on the next tick (the ball is gone)
 	return true;
 }
@@ -128,22 +139,33 @@ bool AArenaBR_BallLauncher::ThrowPass()
 {
 	FVector Eye, Dir;
 	GetAim(Eye, Dir);
-	AArenaCharacter* Target = LockedTarget.Get();
-	if (Target && (!Target->IsAlive() || FVector::Dist(Target->GetActorLocation(), ArenaOwner->GetActorLocation()) > ArenaBR::LockRange * 1.3f))
+	AArenaCharacter* const Target = LockedTarget.Get();
+	return Launch(Dir * AArenaBR_Ball::ThrowSpeed, Target && Target->IsAlive() ? Target : nullptr, true);
+}
+
+void AArenaBR_BallLauncher::SetLockedTarget(AArenaCharacter* Target)
+{
+	// BallLauncher.SetPassTarget
+	static const TCHAR* const Locked = TEXT("WeaponSounds.BaseGunTech.BLockOn1");
+	static const TCHAR* const Lost = TEXT("WeaponSounds.BaseGunTech.BSeekLost1");
+	const auto Tell = [this](const AController* To, const TCHAR* Sound)
 	{
-		Target = nullptr;
+		if (To && !To->IsA<AAIController>())
+		{
+			ArenaMessages::PlaySound(GetWorld(), Sound, ArenaMessages::FTo::One(To));
+		}
+	};
+	AArenaCharacter* const Before = LockedTarget.Get();
+	if (Before && Before != Target)
+	{
+		Tell(Before->GetController(), Lost);
 	}
-	FVector Velocity;
+	LockedTarget = Target;
+	Tell(GetOwnerController(), Target ? Locked : Lost);
 	if (Target)
 	{
-		const FVector ToTarget = (Target->GetActorLocation() - Eye).GetSafeNormal();
-		Velocity = (ToTarget + FVector(0.f, 0.f, 0.12f)).GetSafeNormal() * PassSpeed;
+		Tell(Target->GetController(), Locked);
 	}
-	else
-	{
-		Velocity = Dir * PassSpeed + FVector(0.f, 0.f, 180.f) + ArenaOwner->GetVelocity() * 0.3f;
-	}
-	return Launch(Velocity, Target);
 }
 
 AArenaCharacter* AArenaBR_BallLauncher::TryLock()
@@ -152,60 +174,70 @@ AArenaCharacter* AArenaBR_BallLauncher::TryLock()
 	{
 		return nullptr;
 	}
+	// BallTarget.DoFireEffect
 	FVector Eye, Dir;
 	GetAim(Eye, Dir);
-	const int32 MyTeam = ArenaOwner->GetTeam();
+	const FVector Here = ArenaOwner->GetPlace();
+	const double Cone = FMath::Cos(FMath::DegreesToRadians(ArenaBR::LockCone));
 	AArenaCharacter* Best = nullptr;
-	float BestDot = ArenaBR::LockMinDot;
+	double BestWeight = 0.0;
 	for (TActorIterator<AArenaCharacter> It(GetWorld()); It; ++It)
 	{
-		AArenaCharacter* C = *It;
-		if (C == ArenaOwner || !C->IsAlive() || C->GetTeam() != MyTeam)
+		AArenaCharacter* const C = *It;
+		if (C == ArenaOwner || !C->IsAlive() || !C->GetPlayerState() || C->GetTeam() != ArenaOwner->GetTeam())
 		{
 			continue;
 		}
-		const FVector To = C->GetActorLocation() - Eye;
-		const float Dist = To.Size();
-		if (Dist > ArenaBR::LockRange || Dist < 1.f)
-		{
-			continue;
-		}
-		const float Dot = FVector::DotProduct(To / Dist, Dir);
-		if (Dot <= BestDot)
-		{
-			continue;
-		}
-		FHitResult Hit;
+		const FVector To = C->GetPlace() - Here;
+		const double Dist = To.Size(), Dot = To.GetSafeNormal() | Dir, Weight = (1.0 - Dist / ArenaBR::LockRange) * Dot;
 		FCollisionQueryParams Query(SCENE_QUERY_STAT(ArenaBRLock), false, ArenaOwner);
 		Query.AddIgnoredActor(C);
-		if (GetWorld()->LineTraceSingleByObjectType(Hit, Eye, C->GetActorLocation(), FCollisionObjectQueryParams(ECC_WorldStatic), Query))
+		if (Dot >= Cone && Dist <= ArenaBR::LockRange && Weight > BestWeight && ArenaDamage::IsFree(GetWorld(), Here, C->GetPlace(), Query))
 		{
-			continue;
-		}
-		Best = C;
-		BestDot = Dot;
-	}
-	LockedTarget = Best;
-
-	AController* MyController = GetOwnerController();
-	AArenaGameMode* GM = GetWorld()->GetAuthGameMode<AArenaGameMode>();
-	if (GM && MyController && MyController->IsPlayerController())
-	{
-		if (Best)
-		{
-			const APlayerState* PS = Best->GetPlayerState();
-			GM->SendCenterMessage(MyController, FString::Printf(TEXT("Pass locked on %s"), PS ? *PS->GetPlayerName() : TEXT("teammate")), FLinearColor(0.4f, 1.f, 0.5f), 1.5f);
-		}
-		else
-		{
-			GM->SendCenterMessage(MyController, TEXT("No teammate in sight"), FLinearColor(1.f, 0.6f, 0.3f), 1.2f);
+			BestWeight = Weight;
+			Best = C;
 		}
 	}
-	if (Best)
-	{
-		ArenaAssets::PlaySound2D(this, TEXT("S_MenuSelect"), 0.6f, 1.3f);
-	}
+	SetLockedTarget(Best);
 	return Best;
+}
+
+FVector AArenaBR_BallLauncher::AdjustToss(double Speed, const FVector& Start, const FVector& End)
+{
+	// What Controller.SuggestFallVelocity answers, measured: sideways at that speed, and up as far as full gravity wants it for that
+	// time, 50 more to something higher; no faster up than that speed, all of it slowed down if it is
+	const auto Suggest = [](const FVector& To, const FVector& From, double Most)
+	{
+		const FVector Way = To - From;
+		const double Dist = Way.Size2D(), Time = FMath::Max(Dist, 1.0) / Most;
+		FVector V = FVector(Way.X, Way.Y, 0.0).GetSafeNormal() * Most;
+		V.Z = 0.5 * 950.0 * Time + Way.Z / Time + (Way.Z > 0.0 ? 50.0 : 0.0);
+		return V.Z > Most ? V * (Most / V.Z) : V;
+	};
+	// Controller.AdjustToss
+	FVector Out;
+	if (Start.Z > End.Z + 64.0)
+	{
+		const FVector Flat(End.X, End.Y, Start.Z);
+		const double Dist = FVector::Dist(Flat, Start);
+		if (Dist < 1.0)
+		{
+			return FVector(0.0, 0.0, -Speed);
+		}
+		Speed *= Dist / FVector::Dist(End, Start);
+		Out = Suggest(Flat, Start, Speed);
+		Out.Z += (End.Z - Start.Z) * Out.Size2D() / Dist;
+	}
+	else
+	{
+		Out = Suggest(End, Start, Speed);
+	}
+	return Out.GetSafeNormal() * Speed;
+}
+
+bool AArenaBR_BallLauncher::ThrowAt(const FVector& TargetPoint)
+{
+	return ArenaOwner && Launch(AdjustToss(AArenaBR_Ball::ThrowSpeed / ArenaBR::Scale, ArenaOwner->GetPlace() / ArenaBR::Scale, TargetPoint / ArenaBR::Scale) * ArenaBR::Scale, nullptr, false);
 }
 
 bool AArenaBR_BallLauncher::PassTo(AArenaCharacter* Teammate)
@@ -214,44 +246,10 @@ bool AArenaBR_BallLauncher::PassTo(AArenaCharacter* Teammate)
 	{
 		return false;
 	}
-	LockedTarget = Teammate;
-	const FVector Start = GetThrowStart();
-	const FVector ToTarget = (Teammate->GetActorLocation() - Start).GetSafeNormal();
-	return Launch((ToTarget + FVector(0.f, 0.f, 0.15f)).GetSafeNormal() * PassSpeed, Teammate);
-}
-
-bool AArenaBR_BallLauncher::ThrowAt(const FVector& TargetPoint)
-{
-	AArenaBR_Ball* Ball = GetCarriedBall();
-	if (!Ball || !ArenaOwner)
-	{
-		return false;
-	}
-	const FVector Start = GetThrowStart();
-	const FVector Delta = TargetPoint - Start;
-	const FVector Flat(Delta.X, Delta.Y, 0.f);
-	const float D = Flat.Size();
-	const float H = Delta.Z;
-	const float G = FMath::Abs(GetWorld()->GetGravityZ() * Ball->FlightGravityScale);
-	if (D < 1.f || G < 1.f)
-	{
-		return Launch(Delta.GetSafeNormal() * PassSpeed, nullptr);
-	}
-	const FVector FlatDir = Flat / D;
-	for (float V = 1400.f; V <= 3400.f; V += 200.f)
-	{
-		const float V2 = V * V;
-		const float Disc = V2 * V2 - G * (G * D * D + 2.f * H * V2);
-		if (Disc < 0.f)
-		{
-			continue;
-		}
-		const float Angle = FMath::Atan((V2 - FMath::Sqrt(Disc)) / (G * D)); // low arc
-		const FVector Velocity = FlatDir * (V * FMath::Cos(Angle)) + FVector(0.f, 0.f, V * FMath::Sin(Angle));
-		return Launch(Velocity, nullptr);
-	}
-	// Out of range: throw as far as possible towards it
-	return Launch((FlatDir + FVector(0.f, 0.f, 1.f)).GetSafeNormal() * 3400.f, nullptr);
+	// BallLauncher.BotFire: half as far ahead as he goes until then
+	const FVector Here = ArenaOwner->GetPlace(), There = Teammate->GetPlace();
+	const FVector Ahead = There + Teammate->GetVelocity() * (0.5 * FVector::Dist(There, Here) / AArenaBR_Ball::ThrowSpeed);
+	return Launch(AdjustToss(AArenaBR_Ball::ThrowSpeed / ArenaBR::Scale, Here / ArenaBR::Scale, Ahead / ArenaBR::Scale) * ArenaBR::Scale, Teammate, false);
 }
 
 AArenaBR_BallLauncher* AArenaBR_BallLauncher::GiveTo_BR(AArenaCharacter* Character)
@@ -274,9 +272,24 @@ AArenaBR_BallLauncher* AArenaBR_BallLauncher::GiveTo_BR(AArenaCharacter* Charact
 	{
 		Launcher->bRemoving = false;
 		Launcher->LockedTarget.Reset();
+		Launcher->bLocking = false;
+		// BallLauncher.BringUp: "prevent shooting ball until button is released"
+		Launcher->bWaitsForRelease = Character->IsFireButtonDown(0);
 		Character->SwitchToWeapon(Launcher);
+		Launcher->bInHands = false;
+		Launcher->TellToTake();
 	}
 	return Launcher;
+}
+
+void AArenaBR_BallLauncher::TellToTake() const
+{
+	// xBombFlag.SetHolder, BallLauncher.Tick (nothing happens for those who play here)
+	const AController* const By = ArenaOwner ? ArenaOwner->GetController() : nullptr;
+	if (By && !bInHands)
+	{
+		UE2ServerHooks::Call(*By, TEXT("ClientSetWeapon"), { ArenaMessages::FValue::Asset(TEXT("XWeapons.BallLauncher")) });
+	}
 }
 
 void AArenaBR_BallLauncher::RemoveFrom(AArenaCharacter* Character)
@@ -295,6 +308,24 @@ void AArenaBR_BallLauncher::RemoveFrom(AArenaCharacter* Character)
 	}
 	for (AArenaBR_BallLauncher* Launcher : Launchers)
 	{
+		if (const AUE2RemoteController* const By = Character->IsAlive() ? Cast<AUE2RemoteController>(Character->GetController()) : nullptr)
+		{
+			if (!Launcher->bRemoving)
+			{
+				// xBombFlag.ClearHolder
+				Launcher->bRemoving = true;
+				Launcher->GoneAt = Launcher->GetWorldTime() + 1.0;
+				UE2ServerHooks::Call(*By, TEXT("ClientSwitchToBestWeapon"), {});
+				if (Character->GetCurrentWeapon() == Launcher)
+				{
+					Character->SwitchToBestWeapon();
+				}
+			}
+			if (Launcher->GetWorldTime() < Launcher->GoneAt)
+			{
+				continue;
+			}
+		}
 		Launcher->bRemoving = true;
 		Character->RemoveWeapon(Launcher);
 		Launcher->Destroy();
@@ -304,6 +335,11 @@ void AArenaBR_BallLauncher::RemoveFrom(AArenaCharacter* Character)
 void AArenaBR_BallLauncher::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+	if (bRemoving && GoneAt > 0.0 && ArenaOwner && HasAuthority())
+	{
+		RemoveFrom(ArenaOwner);
+		return;
+	}
 	if (!ArenaOwner || bRemoving || !HasAuthority())
 	{
 		return;
@@ -318,11 +354,26 @@ void AArenaBR_BallLauncher::Tick(float DeltaSeconds)
 	{
 		ArenaOwner->SwitchToWeapon(this);
 	}
-	if (AArenaCharacter* Target = LockedTarget.Get())
+	bWaitsForRelease = bWaitsForRelease && ArenaOwner->IsFireButtonDown(0);
+	if (GetWorldTime() >= NextTestTime)
 	{
-		if (!Target->IsAlive() || FVector::Dist(Target->GetActorLocation(), ArenaOwner->GetActorLocation()) > ArenaBR::LockRange * 1.3f)
+		NextTestTime = GetWorldTime() + 0.5f;
+		TellToTake();
+		if (const AArenaCharacter* const Target = LockedTarget.Get(); LockedTarget.IsStale() || (Target && (!Target->IsAlive() || !Target->GetController()
+			|| FVector::Dist(Target->GetPlace(), ArenaOwner->GetPlace()) > ArenaBR::LoseRange)))
 		{
-			LockedTarget.Reset();
+			SetLockedTarget(nullptr);
+		}
+	}
+	// BallLauncher.ModifyPawn: HealRate 5
+	constexpr float HealthMax = 100.f;
+	if (ArenaOwner->IsAlive() && ArenaOwner->Health < HealthMax && ArenaOwner->GetCurrentWeapon() == this)
+	{
+		HealAccum += 5.f * DeltaSeconds;
+		if (HealAccum > 1.f)
+		{
+			ArenaOwner->Health = FMath::Min(HealthMax, FMath::FloorToFloat(ArenaOwner->Health + HealAccum));
+			HealAccum -= FMath::FloorToFloat(HealAccum);
 		}
 	}
 	if (LockGlow)

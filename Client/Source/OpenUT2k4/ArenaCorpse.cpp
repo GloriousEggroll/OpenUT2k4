@@ -89,6 +89,7 @@ void FArenaCorpse::Dissolve(AArenaCharacter& Body)
 		return;
 	}
 	bDissolves = true;
+	Body.GetMesh()->SetCollisionResponseToChannel(ECC_Weapon, ECR_Ignore); // (StartDeRes: SetCollision(false))
 	UE_LOG(LogOpenUT2k4, Verbose, TEXT("%s dissolves, %.2f s left (%s)"), *Body.GetName(), Life, ArenaRagdoll::IsLimp(*Body.GetMesh()) ? TEXT("limp") : TEXT("it lies"));
 	Glow = Effects->Fade(Body, Life, 0.f, Hum);
 	Body.SetOverlay(FString(), 0.f, true);

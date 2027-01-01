@@ -1,4 +1,6 @@
 #include "ArenaMenuScreens.h"
+#include "ArenaAdmin.h"
+#include "ArenaCommunityPage.h"
 #include "ArenaPlayerSettingsTab.h"
 #include "OpenUT2k4.h"
 #include "ArenaArtHUD.h"
@@ -9,10 +11,13 @@
 #include "ArenaMenuGameMode.h"
 #include "ArenaUserSettings.h"
 #include "Net/ArenaServerBrowserPage.h"
+#include "ScriptServer/ArenaScriptHost.h"
+#include "Server/ArenaServerConfig.h"
 #if ARENA_HAS_SINGLEPLAYER
 #include "ArenaSinglePlayer.h"
 #endif
 
+#include "Algo/AnyOf.h"
 #include "Engine/Canvas.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
@@ -45,8 +50,8 @@ namespace ArenaMenuScreensLocal
 		{ TEXT("JoinGame"), TEXT("MultiplayerButton"), TEXT("Join Game"), TEXT("Find a server on your LAN or the internet and join it"), 0.363246f, 0.449282f, 0.659899f, 1.15f, 0.40f },
 		{ TEXT("HostGame"), TEXT("HostButton"), TEXT("Host Game"), TEXT("Start a server for other players to join"), 0.395097f, 0.534027f, 0.627131f, 1.3f, 0.45f },
 		{ TEXT("InstantAction"), TEXT("InstantActionButton"), TEXT("Instant Action"), TEXT("Play a quick match against bots"), 0.423640f, 0.618619f, 0.593666f, 1.45f, 0.5f },
-		// ModsAndDemosButton: our community page is the UT2004 Content screen (install, downloads, custom content)
-		{ TEXT("Community"), TEXT("ModsAndDemosButton"), TEXT("Community"), TEXT("Your UT2004 install and custom maps, models and mods"), 0.433406f, 0.705859f, 0.574135f, 1.6f, 0.55f },
+		// ModsAndDemosButton: the community page, and from it the UT2004 Content screen (install, downloads, custom content)
+		{ TEXT("Community"), TEXT("ModsAndDemosButton"), TEXT("Community"), TEXT("Demos, movies, and your UT2004 install with custom maps, models and mods"), 0.433406f, 0.705859f, 0.574135f, 1.6f, 0.55f },
 		{ TEXT("Settings"), TEXT("SettingsButton"), TEXT("Settings"), TEXT("Change your display, sound and control settings"), 0.434477f, 0.800327f, 0.580478f, 1.75f, 0.6f },
 		{ TEXT("Quit"), TEXT("QuitButton"), TEXT("Exit"), TEXT("Leave the game"), 0.424711f, 0.887567f, 0.526767f, 1.9f, 0.65f },
 	};
@@ -162,7 +167,49 @@ const UArenaGameRules* FArenaMenuScreens::GetModeDefaults() const
 FString FArenaMenuScreens::GetModeKey() const
 {
 	const FArenaRulesEntry* Entry = GetModeEntry();
-	return Entry ? FString(Entry->ModeId) : FString(TEXT("DM"));
+	return !OwnGame.IsEmpty() ? OwnGame : Entry ? FString(Entry->ModeId) : FString(TEXT("DM"));
+}
+
+void FArenaMenuScreens::SetGameType(const FString& ModeId)
+{
+	const FGameTypeInfo* const Info = FindGameType(ModeId);
+	OwnGame = Info ? Info->GameClass : FString();
+	SetMode(FindModeIndex(OwnGame.IsEmpty() ? ModeId : Info->BaseMode));
+}
+
+bool FArenaMenuScreens::FitsGameType(const FArenaLayoutInfo& Layout) const
+{
+	if (bOfficialMapsOnly && Layout.bCustom)
+	{
+		return false;
+	}
+	if (const FGameTypeInfo* const Info = OwnGame.IsEmpty() ? nullptr : FindGameType(OwnGame))
+	{
+		TArray<FString> Prefixes;
+		Info->MapPrefix.ParseIntoArray(Prefixes, TEXT(","));
+		return Prefixes.ContainsByPredicate([&Layout](const FString& Its) { return Layout.GameTypePrefix.Equals(Its, ESearchCase::IgnoreCase); });
+	}
+	const FArenaRulesEntry* const Entry = GetModeEntry();
+	return Entry ? Entry->SupportsLayout(Layout) : Layout.bSupportsDM;
+}
+
+FString FArenaMenuScreens::NeedsOwnCode() const
+{
+	if (!OwnGame.IsEmpty())
+	{
+		const FGameTypeInfo* const Info = FindGameType(OwnGame);
+		return Info ? Info->Name : OwnGame;
+	}
+	for (const FString& M : Mutators)
+	{
+		const FMutatorInfo* const Info = GetMutators().FindByPredicate([&M](const FMutatorInfo& I) { return I.ClassName.Equals(M, ESearchCase::IgnoreCase); });
+		if (Info && Info->bOnServer)
+		{
+			return Info->FriendlyName;
+		}
+	}
+	const FString Map = AArenaLevelBuilder::GetMapNameFromLayoutId(LayoutId);
+	return ArenaScriptHost::HasCreatures(Map) ? Map : FString();
 }
 
 int32 FArenaMenuScreens::FindModeIndex(const FString& ModeId)
@@ -181,7 +228,9 @@ int32 FArenaMenuScreens::FindModeIndex(const FString& ModeId)
 void FArenaMenuScreens::LoadFromSettings()
 {
 	const UArenaUserSettings* S = UArenaUserSettings::Get();
-	ModeIndex = FindModeIndex(S->LastMode);
+	const FGameTypeInfo* const LastType = FindGameType(S->LastMode);
+	OwnGame = LastType ? LastType->GameClass : FString();
+	ModeIndex = FindModeIndex(OwnGame.IsEmpty() ? S->LastMode : LastType->BaseMode);
 	LayoutId = S->LastLayout;
 	NumBots = FMath::Clamp(S->LastBots, 0, 15);
 	BotSkill = FMath::Clamp(S->LastSkill, 0, 7);
@@ -245,11 +294,10 @@ void FArenaMenuScreens::SaveToSettings() const
 TArray<int32> FArenaMenuScreens::GetValidLayoutIndices() const
 {
 	const TArray<FArenaLayoutInfo> Layouts = AArenaLevelBuilder::GetLayouts();
-	const FArenaRulesEntry* Entry = GetModeEntry();
 	TArray<int32> Result;
 	for (int32 i = 0; i < Layouts.Num(); ++i)
 	{
-		if ((Entry ? Entry->SupportsLayout(Layouts[i]) : Layouts[i].bSupportsDM) && !(bOfficialMapsOnly && Layouts[i].bCustom))
+		if (FitsGameType(Layouts[i]))
 		{
 			Result.Add(i);
 		}
@@ -264,11 +312,9 @@ bool FArenaMenuScreens::HasMaps() const
 
 void FArenaMenuScreens::ValidateLayout()
 {
-	const FArenaRulesEntry* Entry = GetModeEntry();
 	const UArenaGameRules* Defaults = GetModeDefaults();
-	const bool bOfficial = bOfficialMapsOnly;
 	LayoutId = AArenaLevelBuilder::ChooseLayout(LayoutId, Defaults ? Defaults->GetDefaultLayout() : FString(),
-		[Entry, bOfficial](const FArenaLayoutInfo& L) { return (Entry ? Entry->SupportsLayout(L) : L.bSupportsDM) && !(bOfficial && L.bCustom); });
+		[this](const FArenaLayoutInfo& L) { return FitsGameType(L); });
 }
 
 void FArenaMenuScreens::SetMode(int32 NewModeIndex)
@@ -313,6 +359,10 @@ void FArenaMenuScreens::SetPage(EPage NewPage)
 		ValidateLayout();
 		HostMessage.Reset();
 	}
+	else if (ArenaScriptHost::IsStarting())
+	{
+		ArenaScriptHost::Stop();
+	}
 	if (NewPage == EPage::SinglePlayer)
 	{
 #if ARENA_HAS_SINGLEPLAYER
@@ -324,6 +374,11 @@ void FArenaMenuScreens::SetPage(EPage NewPage)
 #else
 		Page = EPage::Main;
 #endif
+	}
+	if (NewPage == EPage::Community)
+	{
+		Community = Community ? MoveTemp(Community) : MakeUnique<FArenaCommunityPage>();
+		Community->OnOpened();
 	}
 	if (NewPage == EPage::ServerBrowser)
 	{
@@ -346,6 +401,48 @@ void FArenaMenuScreens::StartMatch(EStart How)
 		return;
 	}
 	const UArenaUserSettings* S = UArenaUserSettings::Get();
+	if (const FString Why = NeedsOwnCode(); !Why.IsEmpty() || S->bUT2004GameCode)
+	{
+		const FArenaRulesEntry* const Entry = GetModeEntry();
+		ArenaScriptHost::FMatch Match;
+		Match.Mode = Entry ? Entry->ModeId : TEXT("DM");
+		Match.GameClass = OwnGame.IsEmpty() ? FArenaServerConfig::GameClassFromModeId(Match.Mode) : OwnGame;
+		Match.Map = AArenaLevelBuilder::GetMapNameFromLayoutId(LayoutId);
+		if (OwnGame.IsEmpty() && Match.Mode == TEXT("CTF") && Match.Map.StartsWith(TEXT("VCTF-"), ESearchCase::IgnoreCase))
+		{
+			Match.GameClass = TEXT("XGame.xVehicleCTFGame");
+		}
+		Match.Bots = NumBots;
+		Match.Skill = BotSkill;
+		Match.GoalScore = GoalScore;
+		Match.TimeLimit = TimeLimit;
+		Match.bInstagib = bInstagib;
+		Match.Translocator = GetTranslocatorSetting();
+		Match.Team = Team;
+		Match.bWatch = How == EStart::Watch;
+		Match.bPublic = How == EStart::Listen;
+		for (const FString& M : Mutators)
+		{
+			Match.Mutators.Add(SanitizeOption(M, 128));
+		}
+		UE_LOG(LogOpenUT2k4, Log, TEXT("%s in %s is run by UT2004's own code (%s)"), *Match.GameClass, *Match.Map, Why.IsEmpty() ? TEXT("chosen in the rules") : *Why);
+		if (How == EStart::Dedicated)
+		{
+			FString Url = FString::Printf(TEXT("Arena?UE2Script=%s?Layout=%s?Bots=%d?Skill=%d?Goal=%d?Time=%d?Translocator=%d"), *Match.GameClass, *SanitizeOption(LayoutId, 128), NumBots, BotSkill, GoalScore,
+				TimeLimit, GetTranslocatorSetting() ? 1 : 0);
+			Url += bInstagib ? TEXT("?Instagib=1") : TEXT("");
+			Url += Match.Mutators.IsEmpty() ? FString() : TEXT("?Mutator=") + FString::Join(Match.Mutators, TEXT(","));
+			FString Error;
+			HostMessage = ArenaHost::LaunchDedicated(Url + ArenaHost::BuildServerOptions(false), Error)
+				? FString::Printf(TEXT("Dedicated server starting on port %d: join it from Join Game > LAN."), S->HostPort) : Error;
+		}
+		else if (!ArenaScriptHost::IsStarting())
+		{
+			FString Error;
+			HostMessage = ArenaScriptHost::Start(Match, Error) ? FString() : Error;
+		}
+		return;
+	}
 	FString Options = FString::Printf(TEXT("Mode=%s?Layout=%s?Bots=%d?Skill=%d?Goal=%d?Time=%d?Instagib=%d?Team=%d?Name=%s"),
 		*GetModeKey(), *SanitizeOption(LayoutId, 128), NumBots, BotSkill, GoalScore, TimeLimit, bInstagib ? 1 : 0, Team, *SanitizeOption(S->PlayerName));
 	Options += FString::Printf(TEXT("?Translocator=%d"), GetTranslocatorSetting() ? 1 : 0);
@@ -374,6 +471,10 @@ void FArenaMenuScreens::StartMatch(EStart How)
 			? FString::Printf(TEXT("Dedicated server starting on port %d: join it from Join Game > LAN."), UArenaUserSettings::Get()->HostPort)
 			: Error;
 		return;
+	}
+	if (How == EStart::Watch)
+	{
+		Options += TEXT("?SpectatorOnly=1"); // (UT2K4GamePageSP.StartGame)
 	}
 	if (How == EStart::Listen)
 	{
@@ -457,6 +558,19 @@ void FArenaMenuScreens::Draw(UCanvas* Canvas)
 			SetPage(EPage::Main);
 		}
 		break;
+	case EPage::Community:
+	{
+		const FArenaCommunityPage::EResult Result = Community ? Community->Draw(G, HUD) : FArenaCommunityPage::EResult::Back;
+		if (Result != FArenaCommunityPage::EResult::Stay)
+		{
+			SetPage(EPage::Main);
+			if (Result == FArenaCommunityPage::EResult::Content)
+			{
+				OpenContentSetup();
+			}
+		}
+		break;
+	}
 	case EPage::Main:
 	default:
 		DrawMainPage();
@@ -471,6 +585,15 @@ void FArenaMenuScreens::Draw(UCanvas* Canvas)
 	G.End();
 }
 
+void FArenaMenuScreens::OpenContentSetup()
+{
+	PageOpenedAt = G.Time() - 0.5;
+	if (AArenaMenuHUD::OnOpenContentSetup())
+	{
+		AArenaMenuHUD::OnOpenContentSetup()(Cast<AArenaMenuHUD>(Owner.Get()));
+	}
+}
+
 void FArenaMenuScreens::ApplyTestCommand(const FString& Name, const FString& Value)
 {
 	if (Name == TEXT("Page"))
@@ -482,6 +605,7 @@ void FArenaMenuScreens::ApplyTestCommand(const FString& Name, const FString& Val
 		else if (Value == TEXT("ServerBrowser")) To = EPage::ServerBrowser;
 		else if (Value == TEXT("HostGame")) To = EPage::HostGame;
 		else if (Value == TEXT("SinglePlayer")) To = EPage::SinglePlayer;
+		else if (Value == TEXT("Community")) To = EPage::Community;
 		SetPage(To);
 		if (Value == TEXT("Quit"))
 		{
@@ -501,6 +625,10 @@ void FArenaMenuScreens::ApplyTestCommand(const FString& Name, const FString& Val
 		{
 			Browser->ApplyTestCommand(TEXT("BrowserTab"), Value);
 		}
+		else if (Page == EPage::Community && Community)
+		{
+			Community->Tab = FCString::Atoi(*Value);
+		}
 		else if (Page == EPage::HostGame)
 		{
 			HostTab = FCString::Atoi(*Value);
@@ -513,7 +641,7 @@ void FArenaMenuScreens::ApplyTestCommand(const FString& Name, const FString& Val
 	}
 	else if (Name == TEXT("Mode"))
 	{
-		SetMode(FindModeIndex(Value));
+		SetGameType(Value);
 	}
 	else if (Name == TEXT("Layout"))
 	{
@@ -526,8 +654,16 @@ void FArenaMenuScreens::ApplyTestCommand(const FString& Name, const FString& Val
 	}
 	else if (Name == TEXT("HostStart"))
 	{
-		// test hook: LISTEN (1) / DEDICATED (2) from the Host Game page
-		StartMatch(Value == TEXT("2") ? EStart::Dedicated : EStart::Listen);
+		// test hook: LISTEN (1) / DEDICATED (2) from the Host Game page, WATCH (3)
+		StartMatch(Value == TEXT("2") ? EStart::Dedicated : Value == TEXT("3") ? EStart::Watch : EStart::Listen);
+	}
+	else if (Name == TEXT("Time"))
+	{
+		TimeLimit = FCString::Atoi(*Value);
+	}
+	else if (Name == TEXT("Goal"))
+	{
+		GoalScore = FCString::Atoi(*Value);
 	}
 	else if (Name == TEXT("HostPort") || Name == TEXT("HostName") || Name == TEXT("HostPassword"))
 	{
@@ -582,7 +718,7 @@ void FArenaMenuScreens::RunLegacyTestHooks()
 		FString V2;
 		if (FParse::Value(Cmd, TEXT("AutoMenuMode="), V2))
 		{
-			ModeIndex = FindModeIndex(V2);
+			SetGameType(V2);
 		}
 		if (FParse::Value(Cmd, TEXT("AutoMenuLayout="), V2, false))
 		{
@@ -628,7 +764,11 @@ void FArenaMenuScreens::RunLegacyTestHooks()
 		bAutoStarted = true;
 		if (FParse::Value(Cmd, TEXT("AutoMenuMode="), Value))
 		{
-			ModeIndex = FindModeIndex(Value);
+			SetGameType(Value);
+		}
+		if (FParse::Value(Cmd, TEXT("AutoMenuMutators="), Value, false))
+		{
+			Value.ParseIntoArray(Mutators, TEXT(","));
 		}
 		if (FParse::Value(Cmd, TEXT("AutoMenuLayout="), Value, false))
 		{
@@ -838,10 +978,13 @@ void FArenaMenuScreens::DrawMainPage()
 		}
 		else if (Action == TEXT("Community"))
 		{
-			PageOpenedAt = G.Time() - 0.5;
-			if (AArenaMenuHUD::OnOpenContentSetup())
+			if (HasMaps())
 			{
-				AArenaMenuHUD::OnOpenContentSetup()(Cast<AArenaMenuHUD>(Owner.Get()));
+				SetPage(EPage::Community);
+			}
+			else
+			{
+				OpenContentSetup();
 			}
 			return;
 		}
@@ -962,11 +1105,7 @@ void FArenaMenuScreens::DrawInstantActionPage()
 			Loc(TEXT("GUI2K4"), TEXT("UT2K4GamePageMP"), TEXT("MPFooter.SecondaryHint"), TEXT("Run the server as a separate program")),
 			TEXT("Return to the main menu") };
 		const int32 Clicked = FooterButtons(G, Frame.Footer, Btns, BtnHints, { !LayoutId.IsEmpty(), !LayoutId.IsEmpty(), true });
-		if (!HostMessage.IsEmpty())
-		{
-			G.TextIn(G.Font(TEXT("UT2SmallFont")), HostMessage, FRect(G.Page().X + G.L(8.f), Frame.Footer.Y - G.L(22.f), G.Page().W * 0.9f, G.L(20.f)),
-				FArenaDraw::UTColor(FColor(255, 210, 0)), EAlign::Left, true);
-		}
+		DrawHostMessage(Frame.Footer);
 		if (Clicked == 0)
 		{
 			StartMatch(EStart::Listen);
@@ -981,21 +1120,35 @@ void FArenaMenuScreens::DrawInstantActionPage()
 		}
 		return;
 	}
-	// UT2K4GameFooter: PLAY, SPECTATE (not available: disabled like its default MenuState), BACK
+	DrawHostMessage(Frame.Footer);
+	// UT2K4GameFooter: PLAY, SPECTATE, BACK
 	const TArray<FString> Btns = {
 		Loc(TEXT("GUI2K4"), TEXT("UT2K4GamePageSP"), TEXT("SPFooter.PrimaryCaption"), TEXT("PLAY")),
 		Loc(TEXT("GUI2K4"), TEXT("UT2K4GamePageSP"), TEXT("SPFooter.SecondaryCaption"), TEXT("SPECTATE")),
 		Loc(TEXT("GUI2K4"), TEXT("UT2K4GameFooter"), TEXT("GameBackButton.Caption"), TEXT("BACK")) };
-	const TArray<FString> BtnHints = { TEXT("Start the match with these settings"), TEXT("Watching a match is not available yet"),
+	const TArray<FString> BtnHints = { TEXT("Start the match with these settings"), Loc(TEXT("GUI2K4"), TEXT("UT2K4GamePageSP"), TEXT("SPFooter.SecondaryHint"), TEXT("Watch a match with these settings")),
 		TEXT("Return to the main menu") };
-	const int32 Clicked = FooterButtons(G, Frame.Footer, Btns, BtnHints, { !LayoutId.IsEmpty(), false, true });
+	const int32 Clicked = FooterButtons(G, Frame.Footer, Btns, BtnHints, { !LayoutId.IsEmpty(), !LayoutId.IsEmpty(), true });
 	if (Clicked == 0)
 	{
 		StartMatch();
 	}
+	else if (Clicked == 1)
+	{
+		StartMatch(EStart::Watch);
+	}
 	else if (Clicked == 2 || G.BackPressed())
 	{
 		SetPage(EPage::Main);
+	}
+}
+
+void FArenaMenuScreens::DrawHostMessage(const FRect& Footer)
+{
+	const FString Message = HostMessage.IsEmpty() ? ArenaScriptHost::GetStatus() : HostMessage;
+	if (!Message.IsEmpty())
+	{
+		G.TextIn(G.Font(TEXT("UT2SmallFont")), Message, FRect(G.Page().X + G.L(8.f), Footer.Y - G.L(22.f), G.Page().W * 0.9f, G.L(20.f)), FArenaDraw::UTColor(FColor(255, 210, 0)), EAlign::Left, true);
 	}
 }
 
@@ -1036,11 +1189,35 @@ void FArenaMenuScreens::DrawServerRulesTab(const FRect& Panel)
 		S->HostPassword = Password.TrimStartAndEnd();
 		bChanged = true;
 	}
+	FString AdminPassword = S->HostAdminPassword;
+	if (G.EditBox(FGUI::Id(TEXT("HostAdminPassword")), Row(), LocArray(TEXT("Engine"), TEXT("AccessControl"), TEXT("ACDisplayText"), 2, TEXT("Admin Password")), AdminPassword,
+		LocArray(TEXT("Engine"), TEXT("AccessControl"), TEXT("ACDescText"), 2, TEXT("Password required to login with administrator privileges on this server.")), 0.4f, 24))
+	{
+		S->HostAdminPassword = AdminPassword.TrimStartAndEnd();
+		bChanged = true;
+	}
 	if (const int32 Step = G.Spinner(FGUI::Id(TEXT("HostPort")), Row(), TEXT("Port"), FString::FromInt(S->HostPort),
 		TEXT("UDP game port; server queries use the next port"), 0.4f))
 	{
 		S->HostPort = FMath::Clamp(S->HostPort + Step, 1024, 65000);
 		bChanged = true;
+	}
+	bool bWeb = S->bHostWebAdmin;
+	if (G.CheckBox(FGUI::Id(TEXT("HostWebAdmin")), Row(), Loc(TEXT("GUI2K4"), Sec, TEXT("EnableWebadmin.Caption"), TEXT("Enable WebAdmin")), bWeb,
+		Loc(TEXT("GUI2K4"), Sec, TEXT("EnableWebadmin.Hint"), TEXT("Enables remote web-based administration of the server")), 0.8f))
+	{
+		S->bHostWebAdmin = bWeb;
+		bChanged = true;
+	}
+	if (S->bHostWebAdmin)
+	{
+		FString Port = FString::FromInt(S->HostWebAdminPort);
+		if (G.EditBox(FGUI::Id(TEXT("HostWebAdminPort")), Row(), Loc(TEXT("GUI2K4"), Sec, TEXT("WebadminPort.Caption"), TEXT("WebAdmin Port")), Port,
+			Loc(TEXT("GUI2K4"), Sec, TEXT("WebadminPort.Hint"), TEXT("Select which port should be used to connect to the remote web-based administration")), 0.4f, 5))
+		{
+			S->HostWebAdminPort = FMath::Clamp(FCString::Atoi(*Port), 1, 65535);
+			bChanged = true;
+		}
 	}
 	bool bLAN = S->bHostLANServer;
 	if (G.CheckBox(FGUI::Id(TEXT("HostLAN")), Row(), Loc(TEXT("GUI2K4"), Sec, TEXT("LANServer.Caption"), TEXT("LAN Server")), bLAN,
@@ -1061,8 +1238,13 @@ void FArenaMenuScreens::DrawServerRulesTab(const FRect& Panel)
 		S->Save();
 	}
 	// what the players need to join
-	const FString Note = FString::Printf(TEXT("Players join with %s: Join Game > LAN, or Open IP <your address>:%d. Only %s players can join, not UT2004."),
-		ArenaBranding::GameTitle(), S->HostPort, ArenaBranding::GameTitle());
+	FString Note = FString::Printf(TEXT("Players join with %s or UT2004: Join Game > LAN, or Open IP <your address>:%d."),
+		ArenaBranding::GameTitle(), S->HostPort);
+	if (S->bHostWebAdmin)
+	{
+		Note += S->HostAdminPassword.IsEmpty() && ArenaAdmin::GetUsers().Num() == 0 ? FString(TEXT("|WebAdmin lets nobody in without an Admin Password."))
+			: FString::Printf(TEXT("|WebAdmin: http://<your address>:%d/ServerAdmin/"), S->HostWebAdminPort);
+	}
 	G.ScrollText(FGUI::Id(TEXT("HostNote")), FRect(C.X + G.L(16.f), Y + G.L(8.f), C.W - G.L(32.f), C.B() - Y - G.L(12.f)), Note);
 }
 
@@ -1081,19 +1263,32 @@ void FArenaMenuScreens::DrawGameTypeTab(const FRect& Panel)
 	Items.Add({ Loc(TEXT("GUI2K4"), TEXT("UT2K4Tab_GameTypeBase"), TEXT("EpicGameCaption"), TEXT("Game Types")), FString(), true });
 	int32 Sel = 0;
 	const FString Current = GetModeKey();
-	for (int32 i = 0; i < Types.Num(); ++i)
+	const TArray<FArenaLayoutInfo> Layouts = AArenaLevelBuilder::GetLayouts();
+	TArray<FString> Ids = { FString() };
+	for (const FGameTypeInfo& Type : Types)
 	{
-		Items.Add({ Types[i].Name });
-		if (Types[i].ModeId.Equals(Current, ESearchCase::IgnoreCase))
+		// (HasMaps: one that has none isn't listed)
+		if (!Type.GameClass.IsEmpty() && !Algo::AnyOf(Layouts, [&Type](const FArenaLayoutInfo& L) { return FString(TEXT(",") + Type.MapPrefix + TEXT(",")).Contains(TEXT(",") + L.GameTypePrefix + TEXT(",")); }))
 		{
-			Sel = i + 1;
+			continue;
 		}
+		if (Type.bCustom && !Ids.Contains(TEXT("custom")))
+		{
+			Items.Add({ Loc(TEXT("GUI2K4"), TEXT("UT2K4Tab_GameTypeBase"), TEXT("CustomGameCaption"), TEXT("Custom Game Types")), FString(), true });
+			Ids.Add(TEXT("custom"));
+		}
+		Items.Add({ Type.Name });
+		if (Type.ModeId.Equals(Current, ESearchCase::IgnoreCase))
+		{
+			Sel = Ids.Num();
+		}
+		Ids.Add(Type.ModeId);
 	}
 	bool bActivated = false;
 	if (G.List(FGUI::Id(TEXT("GameTypes")), GTC.Inset(0.f, GTC.H * 0.025f, 0.f, GTC.H * 0.025f) , Items, Sel, bActivated,
-		TEXT("Choose the game type to play"), TEXT("UT2HeaderFont"), true) && Types.IsValidIndex(Sel - 1))
+		TEXT("Choose the game type to play"), TEXT("UT2HeaderFont"), true) && Ids.IsValidIndex(Sel) && Ids[Sel].Len() > 0 && Ids[Sel] != TEXT("custom"))
 	{
-		SetMode(FindModeIndex(Types[Sel - 1].ModeId));
+		SetGameType(Ids[Sel]);
 	}
 	if (bActivated)
 	{
@@ -1261,6 +1456,20 @@ void FArenaMenuScreens::DrawRulesTab(const FRect& Panel)
 			UArenaUserSettings::Get()->Save();
 		}
 	}
+	{
+		// ours: who runs the match. What our own game can't do needs UT2004's own code anyway
+		UArenaUserSettings* const U = UArenaUserSettings::Get();
+		const FString Why = NeedsOwnCode();
+		bool bOwn = U->bUT2004GameCode || !Why.IsEmpty();
+		const bool bWas = bOwn;
+		G.CheckBox(FGUI::Id(TEXT("RuleOwnCode")), Row(), TEXT("UT2004 Game Code"), bOwn,
+			Why.IsEmpty() ? FString(TEXT("UT2004's own scripts run the match and its bots, in a server that starts with it")) : FString::Printf(TEXT("%s needs it"), *Why), 0.8f);
+		if (bOwn != bWas && Why.IsEmpty())
+		{
+			U->bUT2004GameCode = bOwn;
+			U->Save();
+		}
+	}
 	if (Defaults && Defaults->IsTeamGame())
 	{
 		TArray<FString> Teams = { TEXT("Red"), TEXT("Blue") };
@@ -1289,7 +1498,7 @@ void FArenaMenuScreens::DrawMutatorTab(const FRect& Panel)
 		(Mutators.Contains(M.ClassName) ? Active : Avail).Add(&M);
 	}
 	TArray<FListItem> AvailItems, ActiveItems;
-	for (const FMutatorInfo* M : Avail) AvailItems.Add({ M->FriendlyName, FString(), false, !M->bCanRun });
+	for (const FMutatorInfo* M : Avail) AvailItems.Add({ M->FriendlyName, FString(), false, !M->bCanRun && !M->bOnServer });
 	for (const FMutatorInfo* M : Active) ActiveItems.Add({ M->FriendlyName });
 
 	bool bAct = false;
@@ -1300,7 +1509,7 @@ void FArenaMenuScreens::DrawMutatorTab(const FRect& Panel)
 			return;
 		}
 		const FMutatorInfo* M = Avail[AvailSel];
-		if (!M->bCanRun)
+		if (!M->bCanRun && !M->bOnServer)
 		{
 			MutatorMessage = M->Reason.IsEmpty() ? FString(TEXT("This mutator cannot run in this game yet.")) : M->Reason;
 			return;
@@ -1346,7 +1555,7 @@ void FArenaMenuScreens::DrawMutatorTab(const FRect& Panel)
 				const FMutatorInfo* A = Find(C);
 				return A && A->GroupName.Equals(M->GroupName, ESearchCase::IgnoreCase);
 			});
-			if (M->bCanRun && !bConflict)
+			if ((M->bCanRun || M->bOnServer) && !bConflict)
 			{
 				Mutators.Add(M->ClassName);
 			}
@@ -1372,7 +1581,11 @@ void FArenaMenuScreens::DrawMutatorTab(const FRect& Panel)
 	else if (Shown)
 	{
 		Desc = Shown->Description;
-		if (!Shown->bCanRun)
+		if (Shown->bOnServer)
+		{
+			Desc += TEXT("\n\nThe match is run by UT2004's own game code with it.");
+		}
+		else if (!Shown->bCanRun)
 		{
 			Desc += TEXT("\n\nNot available: ") + (Shown->Reason.IsEmpty() ? FString(TEXT("this mutator cannot run in this game yet.")) : Shown->Reason);
 		}

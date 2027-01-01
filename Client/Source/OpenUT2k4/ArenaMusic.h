@@ -47,6 +47,10 @@ public:
 	/** The music volume the component plays at (MusicVolume setting, 0..1). */
 	static float GetMusicVolume();
 
+	/** PlayerController.ClientSetMusic: a map's script changes the music. */
+	void PlaySong(const FString& Song, TOptional<float> FadeSeconds = {});
+	void StopSong(float FadeSeconds);
+
 private:
 	/** Decide which track the current world wants. Empty = silence. */
 	FString ChooseTrackFor(UWorld* World);
@@ -71,6 +75,8 @@ private:
 	FString PlayingPath;    // track of Current
 	bool bEndFaded = false; // faded out for the end of the match
 	float AppliedVolume = -1.f;
+	/** How long the next track takes to come, if somebody has said so. */
+	TOptional<float> NextFade;
 
 	UPROPERTY() TObjectPtr<UAudioComponent> Current;
 	/** Previous tracks still fading out (destroyed when done). */

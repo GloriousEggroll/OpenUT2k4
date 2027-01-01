@@ -56,7 +56,7 @@ float AArenaBotController::AdjustAimErrorUE2(float InAimError, float TargetDist,
 	}
 	const float Now = GetWorld()->GetTimeSeconds();
 	float AimErr = InAimError;
-	if (T->IsInvisible())
+	if (T->IsHardToSee())
 	{
 		AimErr *= 2.5f;
 	}

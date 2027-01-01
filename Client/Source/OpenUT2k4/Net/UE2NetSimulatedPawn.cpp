@@ -35,7 +35,7 @@ bool FUE2NetSimulatedPawn::Feel(const UWorld& World, FOthers Others, const FVect
 {
 	constexpr double S = ArenaUE2World::Scale;
 	FHitResult Hit;
-	bool bMet = ArenaDamage::TraceBox(&World, From * S, To * S, Half * S, FCollisionQueryParams(SCENE_QUERY_STAT(UE2NetSimulatedPawn), false), Hit, false, bVehicle);
+	bool bMet = ArenaDamage::TraceBox(&World, From * S, To * S, Half * S, FCollisionQueryParams(SCENE_QUERY_STAT(UE2NetSimulatedPawn), false), Hit, false, Class);
 	if (bMet)
 	{
 		OutFree = Hit.Distance / S;
@@ -171,7 +171,7 @@ void FUE2NetSimulatedPawn::Take(const UWorld& World, const FVector* Told, const 
 	Base = nullptr;
 	const FVector Goal = *Told + Lift;
 	bResting = Velocity.SizeSquared() <= FMath::Square(RestSpeed) + UE_KINDA_SMALL_NUMBER
-		|| (!bFirst && !ArenaDamage::FitsBox(&World, Goal * ArenaUE2World::Scale, Half * ArenaUE2World::Scale, bVehicle));
+		|| (!bFirst && !ArenaDamage::FitsBox(&World, Goal * ArenaUE2World::Scale, Half * ArenaUE2World::Scale, Class));
 	if (bFirst || bResting)
 	{
 		Place = *Told;

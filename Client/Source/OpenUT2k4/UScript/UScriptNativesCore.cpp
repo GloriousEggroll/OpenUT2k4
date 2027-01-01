@@ -71,8 +71,42 @@ namespace
 	}
 }
 
-void USNatives::Register(const FUSNativeEntry* Entries, int32 Count)
+void USCallMissingNative(FUSFunction* Decl, FUSObject* Self, FUSFrame& Stack, void* Result);
+
+namespace
 {
+	/** Those that only the script game server has, and what script declares them as. */
+	TMap<UPTRINT, FUSFunction*>& OnlyOnServers()
+	{
+		static TMap<UPTRINT, FUSFunction*> Map;
+		return Map;
+	}
+}
+
+bool USNatives::IsOnlyOnServers(FUSNativeFunc Func)
+{
+	return Func && OnlyOnServers().Contains(UPTRINT(Func));
+}
+
+void USNatives::Declare(FUSNativeFunc Func, FUSFunction* Declaration)
+{
+	if (FUSFunction** const Its = OnlyOnServers().Find(UPTRINT(Func)))
+	{
+		*Its = Declaration;
+	}
+}
+
+void USNatives::CallMissing(FUSNativeFunc Func, FUSObject* Self, FUSFrame& Stack, void* Result)
+{
+	::USCallMissingNative(OnlyOnServers().FindRef(UPTRINT(Func)), Self, Stack, Result);
+}
+
+void USNatives::Register(const FUSNativeEntry* Entries, int32 Count, bool bOnlyOnServers)
+{
+	for (int32 i = 0; bOnlyOnServers && i < Count; ++i)
+	{
+		OnlyOnServers().Add(UPTRINT(Entries[i].Func), nullptr);
+	}
 	for (int32 i = 0; i < Count; ++i)
 	{
 		NativeMap().Add(TPair<FName, FName>(FName(Entries[i].ClassName), FName(Entries[i].FuncName)), Entries[i].Func);
@@ -606,7 +640,7 @@ namespace USCoreNatives
 		USP_GET_NAME(N); USP_FINISH;
 		if (Self && Self->StateFrame)
 		{
-			Self->StateFrame->DisabledProbes.Remove(N);
+			Self->StateFrame->Disabled &= ~USVM::GetProbe(N);
 		}
 	}
 	US_NATIVE(Disable)
@@ -614,7 +648,7 @@ namespace USCoreNatives
 		USP_GET_NAME(N); USP_FINISH;
 		if (Self && Self->StateFrame)
 		{
-			Self->StateFrame->DisabledProbes.AddUnique(N);
+			Self->StateFrame->Disabled |= USVM::GetProbe(N);
 		}
 	}
 

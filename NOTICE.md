@@ -32,3 +32,5 @@ Terms of Service (https://legal.epicgames.com/en-US/epicgames/tos) apply to that
   licence (`Plugins/ArenaUpscaling/Shaders/Private/FidelityFX/LICENSE.txt`; modifications listed in
   `Plugins/ArenaUpscaling/NOTICE.md`). AMD FidelityFX and FSR are trademarks of Advanced Micro Devices, Inc.; OpenUT2k4
   is not affiliated with or endorsed by AMD. No AMD binaries are included.
+- The voice chat packs speech with Speex 1.1.2 (https://www.speex.org), Copyright (C) 2002-2003 Jean-Marc Valin and the
+  Xiph.org Foundation, BSD licence (`Source/OpenUT2k4/ThirdParty/Speex/COPYING`).

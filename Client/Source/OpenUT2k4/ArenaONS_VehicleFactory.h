@@ -23,6 +23,9 @@ public:
 	AArenaONS_VehicleFactory();
 
 	void InitFactory(EArenaONS_VehicleType InType, AArenaONS_PowerNode* InOwnerNode, float InRespawnTime);
+	/** The factory's own class of UT2004, if it is known (its build effects), and whether what it builds for the blue side looks the other way. */
+	FString Class;
+	bool bTurnsForBlue = false;
 	EArenaONS_VehicleType GetVehicleType() const { return VehicleType; }
 	AArenaONS_PowerNode* GetOwnerNode() const { return OwnerNode.Get(); }
 	AArenaONS_Vehicle* GetVehicle() const { return Vehicle.Get(); }
@@ -41,10 +44,9 @@ public:
 protected:
 	virtual void BeginPlay() override;
 	void UpdateLook();
-	/** Find a clear floor spot near the factory for the vehicle's box. */
-	bool FindSpawnTransform(FTransform& Out) const;
 
 	EArenaONS_VehicleType VehicleType = EArenaONS_VehicleType::Dustrunner;
+
 	TWeakObjectPtr<AArenaONS_PowerNode> OwnerNode;
 	TWeakObjectPtr<AArenaONS_Vehicle> Vehicle;
 	float RespawnTime = 15.f;
@@ -54,13 +56,8 @@ protected:
 	/** Shows how the vehicle is built up. False: UT2004's effect cannot be run. */
 	bool ShowBuild(int32 Team) const;
 	int32 LookTeam = -2;
-	int32 SpawnFailures = 0;
 
 	UPROPERTY() TObjectPtr<UStaticMeshComponent> Pad;
 	UPROPERTY() TObjectPtr<UStaticMeshComponent> Ring;
 	UPROPERTY() TObjectPtr<UMaterialInstanceDynamic> RingMat;
-	/** Hologram of the vehicle model shown on the bay while it is being rebuilt (art models only). */
-	UPROPERTY() TObjectPtr<class USkeletalMeshComponent> Hologram;
-	UPROPERTY() TObjectPtr<UMaterialInstanceDynamic> HologramMat;
-	void UpdateHologram();
 };

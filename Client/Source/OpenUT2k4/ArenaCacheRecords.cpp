@@ -124,3 +124,122 @@ TArray<ArenaCacheRecords::FRecord> ArenaCacheRecords::Read(const TCHAR* Kind)
 	}
 	return Records;
 }
+
+const TArray<ArenaCacheRecords::FPublic>& ArenaCacheRecords::GetPublic()
+{
+	static const TArray<FPublic> All = []
+	{
+		// by the files' names, as the game has them; the player's own content last
+		TMap<FString, FString> Files;
+		const FString Install = ArenaContent::FindUT2004Install(), User = ArenaContent::GetUserContentDir();
+		for (const FString& Dir : { ArenaContent::GetCacheDir() / TEXT("localization"), Install.IsEmpty() ? FString() : Install / TEXT("System"), User })
+		{
+			if (Dir.IsEmpty() || !IFileManager::Get().DirectoryExists(*Dir))
+			{
+				continue;
+			}
+			TArray<FString> Names;
+			IFileManager::Get().FindFilesRecursive(Names, *Dir, TEXT("*.int"), true, false);
+			Names.Sort();
+			for (const FString& Name : Names)
+			{
+				const FString Key = FPaths::GetBaseFilename(Name).ToLower();
+				if (!Files.Contains(Key))
+				{
+					Files.Add(Key, Name);
+				}
+			}
+		}
+		TArray<FPublic> Out;
+		for (const TPair<FString, FString>& File : Files)
+		{
+			TArray<FString> Lines;
+			FFileHelper::LoadFileToStringArray(Lines, *File.Value);
+			bool bPublic = false;
+			for (const FString& Line : Lines)
+			{
+				if (Line.StartsWith(TEXT("[")))
+				{
+					bPublic = Line.StartsWith(TEXT("[Public]"));
+				}
+				else if (bPublic && Line.StartsWith(TEXT("Object=")))
+				{
+					const FRecord Record = ParseStruct(Line.Mid(7).TrimEnd());
+					const auto Text = [&Record](const TCHAR* Key) { const FString* const Its = Record.Find(Key); return Its ? Unquote(*Its) : FString(); };
+					Out.Add({ Text(TEXT("Class")), Text(TEXT("MetaClass")), Text(TEXT("Name")), Text(TEXT("Description")) });
+				}
+			}
+		}
+		return Out;
+	}();
+	return All;
+}
+
+TArray<const ArenaCacheRecords::FPublic*> ArenaCacheRecords::FindPublic(const FString& Class)
+{
+	TArray<const FPublic*> Out;
+	for (const FPublic& Its : GetPublic())
+	{
+		if (Its.Class.Equals(Class, ESearchCase::IgnoreCase) || (!Its.MetaClass.IsEmpty() && Its.MetaClass.Equals(Class, ESearchCase::IgnoreCase)))
+		{
+			Out.Add(&Its);
+		}
+	}
+	return Out;
+}
+
+const TArray<FString>& ArenaCacheRecords::GetUnlisted()
+{
+	static const TArray<FString> All = []
+	{
+		const FString Install = ArenaContent::FindUT2004Install(), User = ArenaContent::GetUserContentDir();
+		TSet<FString> Listed;
+		TArray<FString> Out, Names;
+		const auto Find = [&Names](const FString& Dir, const TCHAR* Files)
+		{
+			Names.Reset();
+			if (!Dir.IsEmpty() && IFileManager::Get().DirectoryExists(*Dir))
+			{
+				IFileManager::Get().FindFilesRecursive(Names, *Dir, Files, true, false);
+				Names.Sort();
+			}
+		};
+		const FString Dirs[] = { ArenaContent::GetCacheDir() / TEXT("localization"), Install.IsEmpty() ? FString() : Install / TEXT("System"), User };
+		for (const FString& Dir : Dirs)
+		{
+			for (const TCHAR* const Kind : { TEXT("*.int"), TEXT("*.ucl") })
+			{
+				Find(Dir, Kind);
+				for (const FString& Name : Names)
+				{
+					Listed.Add(FPaths::GetBaseFilename(Name).ToLower());
+				}
+			}
+		}
+		for (const TCHAR* const Kind : { TEXT("Mutator"), TEXT("Game") })
+		{
+			for (const FRecord& Record : Read(Kind))
+			{
+				FString Package = Record.FindRef(TEXT("ClassName"));
+				Package.Split(TEXT("."), &Package, nullptr);
+				Listed.Add(Package.ToLower());
+			}
+		}
+		for (const FString& Dir : { Dirs[1], Dirs[2] })
+		{
+			Find(Dir, TEXT("*.u"));
+			for (const FString& Name : Names)
+			{
+				const FString Package = FPaths::GetBaseFilename(Name);
+				bool bKnown = false;
+				Listed.Add(Package.ToLower(), &bKnown);
+				if (!bKnown)
+				{
+					Out.Add(Package);
+				}
+			}
+		}
+		return Out;
+	}();
+	return All;
+}

@@ -11,6 +11,8 @@ class OPENUT2K4_API AArenaPlayerState : public APlayerState
 
 public:
 	UPROPERTY(Replicated, BlueprintReadOnly) int32 Team = -1;
+	/** On another server: the server's bAdmin (in our own games ArenaAdmin knows) */
+	bool bNetAdmin = false;
 	UPROPERTY(Replicated, BlueprintReadOnly) int32 Kills = 0;
 	UPROPERTY(Replicated, BlueprintReadOnly) int32 Deaths = 0;
 	UPROPERTY(Replicated, BlueprintReadOnly) int32 Suicides = 0;
@@ -43,6 +45,9 @@ public:
 	/** UnrealPlayer.MultiKillLevel + 1: kills of enemies less than four seconds apart (people only, as there). */
 	float LastKillTime = -100.f;
 	int32 MultiKillCount = 0;
+	/** TeamPlayerReplicationInfo.MultiKills and Spree, all kinds together: how many they have had. */
+	int32 NumMultiKills = 0;
+	int32 NumSprees = 0;
 	/** xPlayerReplicationInfo's headcount, flakcount, combocount and ranovercount: the announcer praises the 15th (10th). */
 	int32 HeadShots = 0;
 	int32 FlakKills = 0;
@@ -51,6 +56,8 @@ public:
 	/** (ASPlayerReplicationInfo.DestroyedVehicles, DisabledFinalObjective) Important vehicles destroyed, rounds of Assault won by the last objective: the trophies of its scoreboard. */
 	int32 VehiclesDestroyed = 0;
 	int32 LastObjectives = 0;
+	/** ASPlayerReplicationInfo.bTeleportToSpawnArea and TeleportTime: the round's clock when they were offered the new spawn area; -1: they were not. */
+	int32 TeleportClock = INDEX_NONE;
 	/** UnrealPlayer.LastTauntAnimTime, Controller.OldMessageTime (the time of the world). */
 	float LastTauntTime = -100.f;
 	float LastVoiceTime = -100.f;

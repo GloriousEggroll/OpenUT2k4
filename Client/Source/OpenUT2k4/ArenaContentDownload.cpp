@@ -68,7 +68,7 @@ namespace ArenaContentDownloadLocal
 		{ TEXT("All_ForceFeedback"), TEXT("ForceFeedback"), true },
 		{ TEXT("All_Help"), TEXT("Help"), true },
 		{ TEXT("All_KarmaData"), TEXT("KarmaData"), true },
-		{ TEXT("All_Web"), TEXT("Web"), true },
+		{ TEXT("All_Web"), TEXT("Web"), false },
 		{ TEXT("English_Manual"), TEXT("Manual"), true },
 	};
 

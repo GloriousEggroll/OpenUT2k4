@@ -26,6 +26,8 @@ struct FUE2WireContext
 	TFunction<int32(int32 Id)> ActorToChannel;
 	/** Writing: a static reference's PackageIndex -> package index in Map (INDEX_NONE: not in it). Identity when unset. */
 	TFunction<int32(int32 PackageIndex)> PackageToMap;
+	/** Writing: vectors and rotators as they are, not rounded (demos, Net/UE2Demo.h) */
+	bool bWhole = false;
 	/** Reading: an actor channel -> the caller's id (stored in Obj.Channel). Identity when unset. */
 	TFunction<int32(int32 Channel)> ChannelToActor;
 };

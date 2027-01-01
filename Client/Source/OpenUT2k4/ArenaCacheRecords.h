@@ -20,4 +20,16 @@ namespace ArenaCacheRecords
 	using FRecord = TMap<FString, FString>;
 	/** All records of a kind ("Weapon", "Crosshair", "Mutator"): the game's own first, then its mods', then the player's own content. */
 	TArray<FRecord> Read(const TCHAR* Kind);
+
+	/** Script packages that no list names (no .ucl, no .int): UT2004 only knows those by ?Mutator= and ?game=. Of its install, and the player's own content. */
+	const TArray<FString>& GetUnlisted();
+
+	/** What packages say they have (the [Public] part of their .int files): Object=(Class=Class,MetaClass=Engine.Mutator,Name=...,Description="..."). */
+	struct FPublic
+	{
+		FString Class, MetaClass, Name, Description;
+	};
+	const TArray<FPublic>& GetPublic();
+	/** Those of a class ("Texture"), or the classes of a kind ("Engine.Mutator"). */
+	TArray<const FPublic*> FindPublic(const FString& Class);
 }

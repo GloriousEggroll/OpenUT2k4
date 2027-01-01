@@ -80,6 +80,12 @@ public:
 	/** Actor.Rotation: only some of them turn into their flight. */
 	const FRotator& GetTurn() const { return Turn; }
 	void SetTurn(const FRotator& NewTurn) { Turn = NewTurn; }
+	/** The motor of one that is thrown out first has started. */
+	bool HasMotorStarted() const { return MotorDelay <= 0.f; }
+	/** What shows its body, null: it has none. */
+	UMeshComponent* GetMesh() const { return Mesh; }
+	/** Plays a sequence of an animated body, and Next once it is over. */
+	void PlayAnim(const TCHAR* Sequence, bool bLoop, float Rate = 1.f, const TCHAR* Next = nullptr, float NextRate = 1.f);
 
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 	virtual void EndPlay(const EEndPlayReason::Type Reason) override;
@@ -122,8 +128,6 @@ private:
 	bool AddMesh(const FString& StaticMesh, const FString& AnimatedMesh, const TArray<FString>& Skins);
 	/** Its body is see-through from both sides (BioGlob): shows its far side only where UT2004 does. */
 	void ShowFarSide(const FVector& Here);
-	/** Plays a sequence of an animated body, and Next once it is over. */
-	void PlayAnim(const TCHAR* Sequence, bool bLoop, float Rate = 1.f, const TCHAR* Next = nullptr, float NextRate = 1.f);
 
 	UPROPERTY() TObjectPtr<UMeshComponent> Mesh;
 	/** Of a see-through body: its material, and that without the far side. */

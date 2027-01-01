@@ -1,4 +1,5 @@
 #include "ArenaBotController.h"
+#include "ArenaDefense.h"
 #include "ArenaINV_MonsterController.h"
 #include "ArenaMover.h"
 #include "OpenUT2k4.h"
@@ -426,7 +427,7 @@ void AArenaBotController::UpdateEnemy(float DeltaSeconds)
 			continue;
 		}
 		const float Dist = FVector::Dist(MyLoc, Other->GetActorLocation());
-		if (Other->IsInvisible() && Dist > InvisibleNoticeRange && Other != Enemy)
+		if (Other->IsHardToSee() && Dist > InvisibleNoticeRange && Other != Enemy)
 		{
 			// Hard to spot: better bots notice more often
 			if (Rng.FRand() > 0.05f + 0.04f * Skill)
@@ -635,9 +636,12 @@ void AArenaBotController::UpdateGoal(float DeltaSeconds)
 		break;
 	}
 
-	const bool bReached = FVector::Dist2D(MyLoc, GoalLocation) < 100.f && FMath::Abs(MyLoc.Z - GoalLocation.Z) < 150.f;
+	// (Pawn.ReachedDestination: the point it defends from is 50 by 100 units big, and may hang in the air)
+	const bool bAtPoint = GoalKind == EArenaBotGoal::Objective && CurrentObjective.Stay > 0.f;
+	const bool bReached = FVector::Dist2D(MyLoc, GoalLocation) < (bAtPoint ? 150.f : 100.f) && FMath::Abs(MyLoc.Z - GoalLocation.Z) < (bAtPoint ? 288.f : 150.f);
 	bGoalReached = bReached;
-	const bool bCompletesOnReach = GoalKind != EArenaBotGoal::Objective || CurrentObjective.bCompleteOnReach;
+	ReachedSince = !bReached ? -1.f : ReachedSince < 0.f ? Now : ReachedSince;
+	const bool bCompletesOnReach = GoalKind != EArenaBotGoal::Objective || (CurrentObjective.bCompleteOnReach && HasStayed());
 	if (bReached && GoalKind != EArenaBotGoal::None && bCompletesOnReach)
 	{
 		if (GoalKind == EArenaBotGoal::Pickup)
@@ -685,7 +689,7 @@ void AArenaBotController::UpdateGoal(float DeltaSeconds)
 	};
 
 	// Pickups
-	if (GM && GM->GetLevelBuilder())
+	if (GM && GM->GetLevelBuilder() && !(Rules && !Rules->WantsPickups(this)))
 	{
 		for (AArenaPickup* Pickup : GM->GetLevelBuilder()->GetPickups())
 		{
@@ -778,6 +782,10 @@ void AArenaBotController::UpdateGoal(float DeltaSeconds)
 	CurrentObjective = Objectives.IsValidIndex(BestObjective) ? Objectives[BestObjective] : FArenaBotObjective();
 	if (bChanged)
 	{
+		ReachedSince = -1.f;
+	}
+	if (bChanged)
+	{
 		Path.Reset();
 		PathLinks.Reset();
 		bPathFailed = false;
@@ -837,10 +845,11 @@ void AArenaBotController::BoardLeader()
 		const FString Value = ArenaSP::GetStockValue(Class, Name);
 		return Value.IsEmpty() ? Default : FCString::Atod(*Value);
 	};
-	const FString Class = UArenaScriptEffects::GetClassOf(*Vehicle), Seat = UArenaScriptEffects::GetClassOf(*Vehicle->GetSeatPawn());
+	const AArenaONS_VehicleSeat& Its = *Vehicle->GetSeatPawn(Vehicle->GetFreeSeat());
+	const FString Class = UArenaScriptEffects::GetClassOf(*Vehicle), Seat = UArenaScriptEffects::GetClassOf(Its);
 	FVector Place;
 	FRotator Turn;
-	UArenaScriptEffects::GetPlaceOf(*Vehicle->GetSeatPawn(), Place, Turn);
+	UArenaScriptEffects::GetPlaceOf(Its, Place, Turn);
 	const double Reach = (Number(Class, TEXT("CollisionRadius"), 180.0) + Number(Seat, TEXT("EntryRadius"), 50.0)) * ArenaUE2World::Scale + Figure->GetCapsuleComponent()->GetScaledCapsuleRadius();
 	if (FVector::Dist(Figure->GetPlace(), Place) < Reach)
 	{
@@ -928,7 +937,7 @@ void AArenaBotController::Repath()
 	PrevPathPoint = P ? P->GetActorLocation() : FVector::ZeroVector;
 
 	AArenaNavGraph* Nav = GetNavGraph();
-	bPathFailed = !(P && Nav && Nav->NumNodes() > 0 && Nav->FindPath(P->GetActorLocation(), GoalLocation, Path, PathLinks, CanUseTranslocator()));
+	bPathFailed = !(P && Nav && Nav->NumNodes() > 0 && Nav->FindPath(P->GetActorLocation(), GoalLocation, Path, PathLinks, CanUseTranslocator(), false, GetMyTeam()));
 
 	if (bPathFailed || Path.Num() != PathLinks.Num())
 	{
@@ -1003,6 +1012,10 @@ bool AArenaBotController::IsSafeMove(const FVector& Dir, float Distance) const
 		return true;
 	}
 	const FVector Loc = P->GetActorLocation();
+	if (const AArenaNavGraph* const Nav = GetNavGraph(); Nav && Nav->IsForbidden(GetMyTeam(), Loc, Loc + D * FMath::Min(Distance, 200.f)))
+	{
+		return false; // (its own goal of Bombing Run)
+	}
 	FCollisionQueryParams Params(SCENE_QUERY_STAT(ArenaBotSafeMove), false, P);
 	FHitResult Wall;
 	// a wall ends the move early (we stop or slide along it)
@@ -1614,6 +1627,10 @@ void AArenaBotController::UpdateMovement(float DeltaSeconds)
 			// UE2 strafing on the way to an objective: the bot keeps moving to its MoveTarget at full speed and only
 			// faces (and shoots at) the enemy (Bot.FaceActor); no sideways drift that slows a flag / ball carrier
 		}
+		else if (IsSniping())
+		{
+			Dir = FVector::ZeroVector; // (Bot.ChooseAttackMode: RangedAttack)
+		}
 		else
 		{
 			// personality: CombatStyle and Aggressiveness move the preferred range; a hurt, cautious bot backs off
@@ -1756,6 +1773,13 @@ void AArenaBotController::UpdateMovement(float DeltaSeconds)
 		LastMoveDir = Dir;
 	}
 
+	// at the point it defends from it looks where that looks (ScriptedController: SequenceScript.Rotation)
+	if (bGoalReached && CurrentObjective.Stay > 0.f && GoalKind == EArenaBotGoal::Objective && (!Enemy || (!bEnemyVisible && Now - LastSeenEnemyTime > 1.5f)) && Now >= LookAtUntil)
+	{
+		Dir = FVector::ZeroVector;
+		DesiredRotation = FRotator(CurrentObjective.Face.Pitch, CurrentObjective.Face.Yaw, 0.f);
+	}
+
 	// ---- look direction when not fighting ----
 	if ((!Enemy || (!bEnemyVisible && Now - LastSeenEnemyTime > 1.5f)) && Now >= LookAtUntil && !Dir.IsNearlyZero())
 	{
@@ -1846,6 +1870,9 @@ void AArenaBotController::ChooseWeapon()
 	AArenaWeapon* Current = P->GetCurrentWeapon();
 	AArenaWeapon* Best = nullptr;
 	float BestRating = -TNumericLimits<float>::Max();
+	const FArenaDefense* const Defense = DefensePoint != INDEX_NONE && bGoalReached && CurrentObjective.Stay > 0.f ? FArenaDefense::Get(GetWorld()) : nullptr;
+	const FArenaDefense::FPoint* const Point = Defense ? Defense->GetPoint(DefensePoint) : nullptr;
+	const UClass* const Asked = Point ? FindWeaponUE2(Point->Weapon) : nullptr;
 	for (AArenaWeapon* W : P->GetWeapons())
 	{
 		if (!W || !W->HasAmmo())
@@ -1866,6 +1893,10 @@ void AArenaBotController::ChooseWeapon()
 		if (IsFavoriteWeapon(W))
 		{
 			Rating += 0.1f;
+		}
+		if (Asked && W->IsA(Asked))
+		{
+			Rating += 0.3f; // Bot.WeaponPreference: what the point it defends from is made for
 		}
 		if (Rating > BestRating)
 		{
@@ -2283,7 +2314,48 @@ bool AArenaBotController::IsFavoriteWeapon(const AArenaWeapon* W) const
 	return W && FavoriteWeapon && W->IsA(FavoriteWeapon);
 }
 
+bool AArenaBotController::HasStayed() const
+{
+	return CurrentObjective.Stay <= 0.f || (ReachedSince >= 0.f && GetWorld()->GetTimeSeconds() - ReachedSince >= CurrentObjective.Stay);
+}
+
+bool AArenaBotController::IsSniping() const
+{
+	const FArenaDefense* const Defense = DefensePoint != INDEX_NONE && bGoalReached && CurrentObjective.Stay > 0.f ? FArenaDefense::Get(GetWorld()) : nullptr;
+	const FArenaDefense::FPoint* const Point = Defense ? Defense->GetPoint(DefensePoint) : nullptr;
+	const AArenaCharacter* const P = Point && Point->bSniping ? GetArenaPawn() : nullptr;
+	const AArenaWeapon* const W = P ? P->GetCurrentWeapon() : nullptr;
+	return W && (W->IsA<AWeap_RailRifle>() || W->IsA<AWeap_MarksmanRifle>()); // (Weapon.bSniping)
+}
+
+bool AArenaBotController::IsFavoriteWeaponUE2(const FString& UE2Class) const
+{
+	const UClass* const Its = FavoriteWeapon ? FindWeaponUE2(UE2Class) : nullptr;
+	return Its && Its == FavoriteWeapon;
+}
+
+void AArenaBotController::TakeAfter(const ArenaSP::FPlayerRecord& Record)
+{
+	Accuracy = Record.Accuracy;
+	ReactionTimeAdjust = Record.ReactionTime;
+	Jumpiness = Record.Jumpiness;
+	StrafingAbility = Record.StrafingAbility;
+	SetAggressiveness(Record.Aggressiveness);
+	SetCombatStyle(Record.CombatStyle);
+	SetTactics(Record.Tactics);
+	if (!Record.FavoriteWeapon.IsEmpty())
+	{
+		SetFavoriteWeaponUE2(Record.FavoriteWeapon);
+	}
+}
+
 bool AArenaBotController::SetFavoriteWeaponUE2(const FString& UE2Class)
+{
+	FavoriteWeapon = FindWeaponUE2(UE2Class);
+	return FavoriteWeapon != nullptr;
+}
+
+UClass* AArenaBotController::FindWeaponUE2(const FString& UE2Class)
 {
 	// UT2004 weapon classes (package prefix optional) -> ours
 	FString Name = UE2Class;
@@ -2303,6 +2375,5 @@ bool AArenaBotController::SetFavoriteWeaponUE2(const FString& UE2Class)
 		{ TEXT("onsavril"), AWeap_SeekerLauncher::StaticClass() }, { TEXT("onsgrenadelauncher"), AWeap_StickyLauncher::StaticClass() },
 		{ TEXT("onsminelayer"), AWeap_CrawlerLayer::StaticClass() } };
 	UClass* const* Found = Map.Find(Name);
-	FavoriteWeapon = Found ? *Found : nullptr;
-	return Found != nullptr;
+	return Found ? *Found : nullptr;
 }

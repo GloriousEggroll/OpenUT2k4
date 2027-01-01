@@ -50,6 +50,12 @@ public:
 	/** End of the server tick: the pending movement corrections (one per player and tick, as UE2). */
 	void SendAdjustments();
 
+	/** A demo is recorded: UnrealGame.DemoRecSpectator, who sees everything, and the players' controllers, which nobody else is told of. */
+	void BeginDemo(FUE2ServerConnection& Conn);
+	void EndDemo();
+	/** The actor that stands for this one in the demo */
+	int32 GetDemoActor(int32 ActorId) const;
+
 	void PlayerJoined(FUE2ServerConnection& Conn);
 	void PlayerLeft(FUE2ServerConnection& Conn);
 	void ClientFunction(FUE2ServerConnection& Conn, int32 ActorId, FUSFunction* Function, const TArray<TPair<FName, FUE2NetValue>>& Params);
@@ -58,17 +64,27 @@ public:
 	bool GetViewLocation(int32 ConnId, FVector3f& OutLocation) const;
 	/** The PlayerController actor of a connection (0 before it joined). */
 	int32 GetControllerActor(int32 ConnId) const;
+	int32 GetConnOf(const AController* Controller) const;
+	class FUE2ServerVoice& GetVoice() { return *Voice; }
 	/** PRI actor of a player state (0 when none). */
 	int32 PRIActorOf(const APlayerState* PS) const;
 
 	// game events (UE2ServerHooks)
 	void OnDied(AArenaCharacter& Victim);
-	void OnHorn(const AActor& Vehicle, const FString& Sound, float Volume, float Radius);
+	void OnHorn(const AActor& Vehicle, const FString& Sound, float Volume, float Radius, int32 Slot);
+	void OnVehicleShot(const class AArenaONS_Vehicle& Vehicle, int32 Gun, int32 Mode, float Pitch);
+	void OnBeam(const AActor& From, const FString& Class, const FVector& Location, const FRotator& Rotation, const TCHAR* EndProperty, const FVector& End, float Scale, const FVector* HitNormal);
 	/** Weapon.ClientWeaponThrown, for the one who had it. */
 	void OnWeaponThrown(const AArenaCharacter& Figure, const class AArenaWeapon& Weapon);
 	void ShowEnd(const FArenaEndView& View);
+	void RunAdmin(APlayerState& Player, FName Function, const FString& Line);
 	void OnChat(APlayerState* From, const FString& Text, bool bTeam);
+	void ShowMap(const AController& Player);
+	void ShowWay(const AController& Player, const FString& Class, const FVector& From, const FVector& Velocity, TConstArrayView<FVector> Places);
 	void Call(const AController& Player, FName Function, const TArray<ArenaMessages::FValue>& Values);
+	/** The same for a demo: to this player's controller there, or (null) to its spectator. */
+	void Record(const AController* Player, FName Function, const TArray<ArenaMessages::FValue>& Values);
+	bool MakeParams(const TArray<ArenaMessages::FValue>& Values, TArray<FUE2NetValue>& Params);
 	/** Next map of the rotation (?MapList=, else every map of this game type), clients sent there. */
 	bool TravelToNextMap(AArenaGameMode* GM);
 	bool TravelToMap(AArenaGameMode* GM, const FString& MapName, int32 RotationSize);
@@ -81,6 +97,8 @@ private:
 		int32 ConnId = 0;
 		TWeakObjectPtr<AUE2RemoteController> Controller;
 		int32 PCActor = 0;
+		/** PlayerController.ChatManager: UT2004's client registers for voice chat, and keeps its lists of ignored players, once it has one. */
+		int32 ChatActor = 0;
 		bool bSpectator = false;
 		/** Out of lives, and watching the others until a new round (PlayerController.ServerSpectate). */
 		bool bWatching = false;
@@ -147,6 +165,8 @@ private:
 		int32 FireCommands = 0;
 		int32 Restarts = 0;
 	};
+	/** Tells them the id of one player (-1: of all others), by which they choose whom not to hear (ArenaChatBans). */
+	void TellPlayerIds(const FRemotePlayer& P, int32 PlayerId);
 
 	// mapping
 	FUE2SvActor* ActorFor(UObject* Native, const FString& ClassPath, FName Kind, bool* bOutNew = nullptr);
@@ -157,6 +177,7 @@ private:
 	void RefreshProjectiles();
 	void RefreshPickups();
 	void RefreshMovers();
+	void RefreshBreakables();
 	void RefreshFlags();
 	/** Double domination points, the bombing run ball. */
 	void RefreshObjectives();
@@ -172,6 +193,10 @@ private:
 	// players
 	FRemotePlayer* FindPlayer(int32 ConnId) { return Players.Find(ConnId); }
 	FRemotePlayer* FindPlayerByController(const AController* C);
+	/** Voice chat's VoiceReplicationInfo, after the players' infos. */
+	void RefreshVoice(AArenaGameState* GS);
+	int32 VoiceActor = 0;
+	TUniquePtr<class FUE2ServerVoice> Voice;
 	void SpawnRemotePlayer(FRemotePlayer& P, FUE2ServerConnection& Conn);
 	void UpdatePossession(FRemotePlayer& P);
 	void ServerMove(FRemotePlayer& P, float TimeStamp, const FVector& InAccel, const FVector& ClientLoc, bool bRun, bool bDuck, bool bJumpStatus,
@@ -215,6 +240,12 @@ private:
 	/** Instant hit shots: bullet impacts (attachment mHitLocation / SpawnHitCount) or a beam effect actor. */
 	void SpawnShotEffect(const FUE2SvActor& Pawn, FUE2SvActor& Attachment, const AArenaWeapon* Weapon);
 
+	void RefreshDemo();
+	int32 DemoConn = 0;
+	int32 DemoActor = 0;
+	int32 DemoInfo = 0;
+	TMap<TWeakObjectPtr<const AController>, int32> DemoControllers;
+
 	FUE2Server& Server;
 	TWeakObjectPtr<UWorld> World;
 	FString MapName;
@@ -233,6 +264,10 @@ private:
 	TMap<int32, double> DeadPawns;
 	/** Last weapon shot counts (FlashCount). */
 	TMap<int32, int32> FlashCounts;
+	/** xPawn.SetWeaponOverlay: what a weapon, or what shows in his hands, is drawn over with; the time it is told is that when it began. */
+	void SetWeaponGlow(struct FUE2SvActor& A, const class AArenaCharacter& Holder);
+	struct FWeaponGlow { FString Material; double End = 0.0; };
+	TMap<int32, FWeaponGlow> WeaponGlows;
 	TMap<int32, int32> HitscanCounts;
 	/** Short-lived effect actors (beams) and when they were made. */
 	TMap<int32, double> TempActors;
@@ -253,6 +288,8 @@ private:
 	TMap<int32, int32> TauntsShown;
 	/** Vehicle actor -> its gun actors; driver character -> its vehicle actor (this refresh). */
 	TMap<int32, TArray<int32>> VehicleGuns;
+	/** An ion tank's gun -> what it aims with (FX_IonPlasmaTank_AimLaser). */
+	TMap<int32, int32> GunLasers;
 	TMap<const AActor*, int32> DriverVehicles;
 	struct FFireSound { FUE2ObjectRef Sound; float Volume = 1.f; float Radius = 300.f; };
 	TMap<FString, FFireSound> FireSounds;
@@ -266,15 +303,29 @@ namespace UE2ServerHooks
 	OPENUT2K4_API bool IsHosting();
 	/** A vehicle's horn, for those who have joined and are near. */
 	OPENUT2K4_API void Horn(const AActor& Vehicle, const FString& Sound, float Volume, float Radius);
+	/** What a vehicle plays by PlaySound in no slot (its blades, a crash). */
+	OPENUT2K4_API void VehicleSound(const AActor& Vehicle, const FString& Sound, float Volume, float Radius = 300.f);
+	/** A gun of a vehicle shoots: its sound, for those who have joined. */
+	OPENUT2K4_API void VehicleShot(const class AArenaONS_Vehicle& Vehicle, int32 Gun, int32 Mode, float Pitch);
+	/** A beam of an actor's; End (UE2 units) is told as that property of its class (null: it has none). */
+	OPENUT2K4_API void Beam(const AActor& From, const FString& Class, const FVector& Location, const FRotator& Rotation, const TCHAR* EndProperty, const FVector& End, float Scale, const FVector* HitNormal = nullptr);
 	OPENUT2K4_API void WeaponThrown(const AArenaCharacter& Figure, const class AArenaWeapon& Weapon);
 	/** The match or a round is over: what those who have joined look at. */
 	OPENUT2K4_API void ShowEnd(const FArenaEndView& View);
 	/** A function of the PlayerController of one who has joined (ArenaMessages::Call). */
 	OPENUT2K4_API void Call(const AController& Player, const TCHAR* Function, const TArray<ArenaMessages::FValue>& Values);
+	/** What this player (null: everyone) is told, for a demo of this game. */
+	OPENUT2K4_API void Record(const UWorld* World, const AController* Player, const TCHAR* Function, const TArray<ArenaMessages::FValue>& Values);
 	/** End of the match on a UE2 server: the next map of the rotation, clients told to follow (ClientTravel). False when not hosting. */
 	OPENUT2K4_API bool TravelToNextMap(class AArenaGameMode* GM);
 	/** The same to a given map ("DM-Rankin"; the current one restarts it). False when not hosting. */
 	OPENUT2K4_API bool TravelToMap(class AArenaGameMode* GM, const FString& MapName);
+	/** Those who join could have that map. */
+	OPENUT2K4_API bool CanServe(const FString& MapName);
+	/** ONSPlayerReplicationInfo.ClientShowMap for one who has joined. */
+	OPENUT2K4_API void ShowMap(const AController& Player);
+	/** A wisp for one who has joined: where it starts, how fast (cm/s), and the places it flies to. */
+	OPENUT2K4_API void ShowWay(const AController& Player, const FString& Class, const FVector& From, const FVector& Velocity, TConstArrayView<FVector> Places);
 	/** Chat said by a local (listen host) player: relayed to the UE2 clients. */
 	OPENUT2K4_API void Chat(APlayerState* From, const FString& Text, bool bTeam);
 }

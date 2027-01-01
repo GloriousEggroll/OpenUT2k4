@@ -2197,16 +2197,39 @@ int32 AArenaNavGraph::RunCompareTest(const FString& File) const
 	return Failed;
 }
 
+void AArenaNavGraph::SetForbidden(int32 Team, TFunction<bool(const FVector&, const FVector&)>&& Crosses)
+{
+	if (Team == 0 || Team == 1)
+	{
+		Forbidden[Team] = MoveTemp(Crosses);
+	}
+}
+
 bool AArenaNavGraph::FindPath(const FVector& Start, const FVector& End, TArray<FVector>& OutPath, TArray<EArenaNavLinkType>& OutLinkTypes,
-	bool bCanTranslocate, bool bDoorsOpen) const
+	bool bCanTranslocate, bool bDoorsOpen, int32 Team) const
 {
 	using namespace ArenaNavBuild;
 
 	OutPath.Reset();
 	OutLinkTypes.Reset();
 
-	const int32 S = FindNearestNode(Start, true);
+	const TFunction<bool(const FVector&, const FVector&)>* const Crosses = (Team == 0 || Team == 1) && Forbidden[Team] ? &Forbidden[Team] : nullptr;
+	int32 S = FindNearestNode(Start, true);
 	const int32 E = FindNearestNode(End, true);
+	if (Crosses && S != INDEX_NONE && (*Crosses)(Start, Nodes[S].Location))
+	{
+		// the nearest one lies behind it
+		double Best = FMath::Square(1500.0);
+		for (int32 i = 0; i < Nodes.Num(); ++i)
+		{
+			const double Far = FVector::DistSquared(Start, Nodes[i].Location);
+			if (Far < Best && !(*Crosses)(Start, Nodes[i].Location) && IsClearLine(Start, Nodes[i].Location))
+			{
+				Best = Far;
+				S = i;
+			}
+		}
+	}
 	if (S == INDEX_NONE || E == INDEX_NONE)
 	{
 		return false;
@@ -2272,6 +2295,10 @@ bool AArenaNavGraph::FindPath(const FVector& Start, const FVector& End, TArray<F
 					continue; // UE2 BlockedPath: shut until the script opens it
 				}
 			}
+			if (Crosses && (*Crosses)(Nodes[Cur.Node].Location, Nodes[Link.To].Location))
+			{
+				continue;
+			}
 			const float NewG = G[Cur.Node] + Link.Cost;
 			if (NewG < G[Link.To])
 			{
@@ -2309,7 +2336,7 @@ bool AArenaNavGraph::FindPath(const FVector& Start, const FVector& End, TArray<F
 	if (OutPath.Num() >= 2 && OutLinkTypes[1] == EArenaNavLinkType::Walk &&
 		FVector::Dist2D(Start, OutPath[1]) < FVector::Dist2D(OutPath[0], OutPath[1]) + 50.f &&
 		FMath::Abs(Start.Z - OutPath[0].Z) < 120.f &&
-		IsClearLine(Start, OutPath[1]))
+		!(Crosses && (*Crosses)(Start, OutPath[1])) && IsClearLine(Start, OutPath[1]))
 	{
 		OutPath.RemoveAt(0);
 		OutLinkTypes.RemoveAt(0);

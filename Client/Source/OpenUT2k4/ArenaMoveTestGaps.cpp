@@ -448,7 +448,10 @@ bool UArenaMoveTestSubsystem::TickGapsTest(const FString& T, float DeltaTime)
 	// ---------------------------------------------------------------- vehicles at rest (flat and on a 15 degree slope)
 	if (T == TEXT("w_vehrest"))
 	{
-		// UE2 ONSWheeledCraft / ONSHoverCraft StopThreshold: an empty vehicle on the ground stays put
+		// an empty vehicle on the ground stays put, but one with wheels creeps down a slope that it faces (WheelLongSlip): the original's
+		// Scorpion by 10.7 of Karma's UU/s on 20 degrees, so 19 cm/s of ours, and 14 on 15 degrees with the sine of the slope
+		// (what lies on its hull is held by a friction of .25: the original's Manta stays on 14 degrees and slides on 16, 14 of its UU/s² faster per degree beyond;
+		// from the third to the sixth second on 15 that is some 100 cm/s)
 		static const EArenaONS_VehicleType Types[] = { EArenaONS_VehicleType::Dustrunner, EArenaONS_VehicleType::Caravan, EArenaONS_VehicleType::Bulwark,
 			EArenaONS_VehicleType::Wisp };
 		const int32 NumCases = UE_ARRAY_COUNT(Types) * 2;
@@ -489,8 +492,8 @@ bool UArenaMoveTestSubsystem::TickGapsTest(const FString& T, float DeltaTime)
 		{
 			AArenaONS_Vehicle* Veh = Cast<AArenaONS_Vehicle>(TrackedActor.Get());
 			const float Drift = Veh ? float(FVector::Dist2D(Veh->GetActorLocation(), TrackedLoc)) / SubTime : 999.f;
-			Result(*FString::Printf(TEXT("%s_%s_rest_drift"), Veh ? *Veh->GetVehicleName().ToLower() : TEXT("vehicle"), bSlope ? TEXT("slope15") : TEXT("flat")), 0.0, Drift,
-				TEXT("cm/s"), 2.0);
+			Result(*FString::Printf(TEXT("%s_%s_rest_drift"), Veh ? *Veh->GetVehicleName().ToLower() : TEXT("vehicle"), bSlope ? TEXT("slope15") : TEXT("flat")), bSlope && Type == EArenaONS_VehicleType::Wisp ? 100.0 : 0.0, Drift,
+				TEXT("cm/s"), bSlope && Type == EArenaONS_VehicleType::Wisp ? 25.0 : bSlope && SubIndex / 2 < 2 ? 15.0 : 2.0);
 			if (Veh)
 			{
 				Veh->Destroy();

@@ -48,6 +48,8 @@ struct FUE2SvProp
 		NotOwner,
 		/** Only in the initial bunch (bNetInitial). */
 		InitialOnly,
+		/** The owner's connection, and a demo that is being recorded. */
+		OwnerAndDemo,
 	};
 	FUE2NetValue Value;
 	/** The owner's connection gets this value instead (e.g. Role: AutonomousProxy for the owner). */
@@ -75,6 +77,8 @@ struct FUE2SvActor
 	bool bNetInitialRotation = false;
 	bool bAlwaysRelevant = false;
 	bool bOnlyRelevantToOwner = false;
+	/** With bOnlyRelevantToOwner: a demo gets it nevertheless. */
+	bool bForDemos = false;
 	bool bNetTemporary = false;
 	/** bTearOff sent: the channel closes after it. */
 	bool bTearOff = false;
@@ -88,6 +92,10 @@ struct FUE2SvActor
 	bool bUseLineOfSight = false;
 	/** Relevant exactly when this actor (e.g. an attachment's pawn) is open on the connection. */
 	int32 RelevancyParent = 0;
+	/** The script game server's (ScriptServer/ArenaScriptReplication.h): its values are asked for anew for everybody who gets them, when they are due. */
+	bool bByScript = false;
+	/** Who has been told of it before then is told again. */
+	double DueAt = 0.0;
 	/** UE2 NetPriority: the bandwidth goes to the actors with the highest priority * time since their last update. */
 	float NetPriority = 1.f;
 	/** Native actor / object it stands for (may be null for synthetic actors such as TeamInfo). */
@@ -127,6 +135,13 @@ struct FUE2ServerSettings
 	bool bAdvertise = false;
 	/** Listen server (a local player in the world) or dedicated. */
 	bool bListen = true;
+	/** Nobody can join: it is only there to record a demo of a game that isn't hosted. */
+	bool bOnlyDemo = false;
+	/** UT2004's own code runs the game: this class of it ("Package.Class"), with these options (ScriptServer/ArenaScriptServer.h). Empty: ours does. */
+	FString ScriptGame;
+	FString ScriptOptions;
+	/** (of such a game: its own AccessControl asks for it) */
+	FString AdminPassword;
 };
 
 class OPENUT2K4_API FUE2Server
@@ -136,7 +151,15 @@ public:
 	static bool Start(UWorld* World, const FUE2ServerSettings& Settings, FString& OutError);
 	static void Stop(const FString& Reason = FString());
 	static FUE2Server* Get();
-	static bool IsRunning() { return Get() != nullptr; }
+	/** Others can join */
+	static bool IsRunning() { const FUE2Server* const S = Get(); return S && !S->Settings.bOnlyDemo; }
+
+	/** Records a demo of the game that runs here (UT2004's "demorec" of who hosts or plays alone), until the match ends or StopDemo. */
+	static bool RecordDemo(UWorld* World, const FString& File, const FString& Recorder, FString& OutError);
+	/** False: none was being recorded. */
+	static bool StopDemo();
+	static bool IsRecording() { const FUE2Server* const S = Get(); return S && S->DemoConnection; }
+	FUE2ServerConnection* GetDemoConnection() const { return DemoConnection.Get(); }
 
 	~FUE2Server();
 
@@ -147,6 +170,8 @@ public:
 	int32 GetNumPlayers(bool bCountSpectators = false) const;
 	/** Whether there is room for that one among the players, or among those who watch. */
 	bool HasRoom(const FUE2ServerConnection& For, bool bSpectator) const;
+	/** The game that UT2004's own code runs, or null. */
+	const class FUSServerGame* GetScript() const { return Script.Get(); }
 	const TArray<TUniquePtr<FUE2ServerConnection>>& GetConnections() const { return Connections; }
 	FUE2ServerConnection* FindConnection(int32 ConnId) const;
 	FUE2ServerWorld* GetServerWorld() const { return ServerWorld.Get(); }
@@ -160,6 +185,11 @@ public:
 	bool HasPackageFile(const FString& Name) const;
 	/** The master package map (every USES package, the server's own generations). */
 	FUE2PackageMap& GetMasterMap() { return MasterMap; }
+	/** -UE2ServerTrace */
+	bool IsTracing() const { return bTrace; }
+	/** Somebody has seen that one in the last 5 s. */
+	bool IsSeen(const FUE2SvActor& Actor, FUE2ServerConnection& Conn, const FVector3f& ViewLoc, double Now);
+	class FArenaScriptReplication* GetScriptNet() const { return ScriptNet.Get(); }
 	/** A static object of the master map by path ("XGame.xPawn", "DM-Rankin.Mover0"); None when missing. */
 	FUE2ObjectRef FindStatic(const FString& Path);
 	/** A script class by "Package.Class" (null when the install does not have it). */
@@ -192,6 +222,11 @@ public:
 	void ConnectionJoined(FUE2ServerConnection& Conn);
 	void ConnectionClosed(FUE2ServerConnection& Conn, const FString& Reason);
 	void ClientFunction(FUE2ServerConnection& Conn, int32 ActorId, FUSFunction* Function, const TArray<TPair<FName, FUE2NetValue>>& Params);
+	/** Voice chat (UE2ServerVoice.h): OPENVOICE, and what comes in on a client's channel. */
+	void VoiceAsked(FUE2ServerConnection& Conn, int32 Codec);
+	void VoiceReceived(FUE2ServerConnection& Conn, TConstArrayView<uint8> Data, bool bControl);
+	/** The connection of a remote player's controller; 0: it is none of theirs. */
+	int32 GetConnOf(const AController* Controller) const;
 	int32 NextChallenge();
 	FSocket* GetSocket() const { return Socket; }
 	double GetTime() const;
@@ -205,9 +240,14 @@ private:
 	FUE2Server();
 	bool Init(UWorld* InWorld, const FUE2ServerSettings& InSettings, FString& OutError);
 	void BuildPackageList();
+	/** After the last AddPackage: numbers the objects and names of the packages as the clients do. */
+	void FinishPackageList();
 	void AddPackage(const FString& Name, int32 Depth);
 	void PreActorTick(UWorld* InWorld, ELevelTick TickType, float DeltaSeconds);
 	void PostActorTick(UWorld* InWorld, ELevelTick TickType, float DeltaSeconds);
+	/** Goes on to the level that the script game wants (LevelInfo.NextURL). */
+	void TravelScript(const FString& Url);
+	bool bTravels = false;
 	void ReceivePackets(double Now);
 	void Replicate(double Now);
 	bool IsRelevant(const FUE2SvActor& Actor, FUE2ServerConnection& Conn, const FVector3f& ViewLoc, double Now);
@@ -223,8 +263,14 @@ private:
 	FDelegateHandle PreTickHandle;
 	FDelegateHandle PostTickHandle;
 	TArray<TUniquePtr<FUE2ServerConnection>> Connections;
+	/** Not one of a player: what it is sent goes into the file. */
+	TUniquePtr<FUE2ServerConnection> DemoConnection;
 	int32 NextConnId = 1;
 	TUniquePtr<FUE2ServerWorld> ServerWorld;
+	/** In its place where UT2004's own code runs the game. */
+	TUniquePtr<class FUSServerGame> Script;
+	/** ... for those who have joined. */
+	TUniquePtr<class FArenaScriptReplication> ScriptNet;
 	TUniquePtr<FUE2MasterUplink> Uplink;
 
 	// packages
@@ -268,6 +314,11 @@ namespace ArenaHost
 	OPENUT2K4_API TArray<FUE2HostPlayer> GetUE2Players();
 	/** Removes a player (UT2004 admin "kick"); bBan also adds the player id to the ban list. */
 	OPENUT2K4_API bool KickUE2Player(int32 ConnId, bool bBan);
+	/** Their whole id, and where they come from. */
+	OPENUT2K4_API FString GetUE2PlayerId(int32 ConnId);
+	OPENUT2K4_API FString GetUE2PlayerAddress(int32 ConnId);
+	/** The id that the player at this computer has on a server (this one's too). */
+	OPENUT2K4_API FString GetOwnPlayerId();
 	/** A player id (or an OpenUT2k4 Validator key fingerprint) is on the ban list. */
 	OPENUT2K4_API bool IsUE2IdBanned(const FString& Id);
 	/** The ban list ("name (id...)") and lifting a ban. */

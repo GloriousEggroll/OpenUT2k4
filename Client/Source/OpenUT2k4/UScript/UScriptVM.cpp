@@ -6,6 +6,7 @@
 #include "UScriptRotation.h"
 #include "UScriptRuntime.h"
 #include "UScriptWorld.h"
+#include "../ScriptServer/ArenaScriptServer.h"
 
 namespace USVM
 {
@@ -297,7 +298,7 @@ static void USSkipParmsGeneric(FUSFrame& Stack, FUSFunction* Decl)
 	Stack.Code++;
 }
 
-static void USCallMissingNative(FUSFunction* Decl, FUSObject* Self, FUSFrame& Stack, void* Result)
+void USCallMissingNative(FUSFunction* Decl, FUSObject* Self, FUSFrame& Stack, void* Result)
 {
 	if (Decl && Stack.Node == Decl)
 	{
@@ -1490,13 +1491,42 @@ FUSFunction* USVM::FindFunction(const FUSObject* Self, FName Name, bool bGlobal)
 	return Self->Class->FindFunction(Name);
 }
 
+uint64 USVM::GetProbe(FName Event)
+{
+	static const TMap<FName, int32> Bits = []
+	{
+		static const TPair<const TCHAR*, int32> All[] = {
+			{ TEXT("Destroyed"), 1 }, { TEXT("GainedChild"), 2 }, { TEXT("LostChild"), 3 }, { TEXT("Trigger"), 6 }, { TEXT("UnTrigger"), 7 },
+			{ TEXT("Timer"), 8 }, { TEXT("HitWall"), 9 }, { TEXT("Falling"), 10 }, { TEXT("Landed"), 11 }, { TEXT("PhysicsVolumeChange"), 12 },
+			{ TEXT("Touch"), 13 }, { TEXT("UnTouch"), 14 }, { TEXT("Bump"), 15 }, { TEXT("BaseChange"), 18 }, { TEXT("Attach"), 19 },
+			{ TEXT("Detach"), 20 }, { TEXT("ZoneChange"), 23 }, { TEXT("AnimEnd"), 24 }, { TEXT("EndedRotation"), 25 },
+			{ TEXT("EncroachingOn"), 27 }, { TEXT("EncroachedBy"), 28 }, { TEXT("HeadVolumeChange"), 30 }, { TEXT("PostTouch"), 31 },
+			{ TEXT("MayFall"), 33 }, { TEXT("Tick"), 36 }, { TEXT("PlayerTick"), 37 }, { TEXT("ModifyVelocity"), 38 }, { TEXT("SeePlayer"), 40 },
+			{ TEXT("EnemyNotVisible"), 41 }, { TEXT("HearNoise"), 42 }, { TEXT("UpdateEyeHeight"), 43 }, { TEXT("SeeMonster"), 44 },
+			{ TEXT("SpecialHandling"), 46 }, { TEXT("NotifyBump"), 48 }, { TEXT("NotifyPhysicsVolumeChange"), 49 }, { TEXT("AIHearSound"), 50 },
+			{ TEXT("NotifyHeadVolumeChange"), 51 }, { TEXT("NotifyLanded"), 52 }, { TEXT("NotifyHitWall"), 53 }, { TEXT("PostNetReceive"), 54 },
+			{ TEXT("PreBeginPlay"), 55 }, { TEXT("BeginPlay"), 56 }, { TEXT("PostBeginPlay"), 57 }, { TEXT("PrepareForMove"), 62 },
+		};
+		TMap<FName, int32> Out;
+		for (const TPair<const TCHAR*, int32>& Its : All)
+		{
+			Out.Add(FName(Its.Key), Its.Value);
+		}
+		return Out;
+	}();
+	const int32* const Bit = Bits.Find(Event);
+	return Bit ? uint64(1) << *Bit : 0;
+}
+
 bool USVM::IsProbing(const FUSObject* Self, FName FuncName)
 {
-	if (!Self->StateFrame || Self->StateFrame->DisabledProbes.Num() == 0)
+	const FUSStateFrame* const SF = Self->StateFrame;
+	if (!SF)
 	{
 		return true;
 	}
-	return !Self->StateFrame->DisabledProbes.Contains(FuncName);
+	const uint64 Off = SF->Disabled | (SF->StateNode && SF->StateNode != Self->Class ? ~SF->StateNode->IgnoreMask : 0);
+	return Off == 0 || (Off & GetProbe(FuncName)) == 0;
 }
 
 static void USProcessInternal(FUSObject* Self, FUSFrame& Stack, void* Result)
@@ -1578,8 +1608,12 @@ bool USVM::EvalNetCondition(FUSObject* Self, const FUSFunction* Function)
 			Decl = static_cast<const FUSFunction*>(F);
 		}
 	}
-	FUSClass* Owner = Decl ? Decl->GetOwnerClass() : nullptr;
-	if (!Self || !Self->Data || !Decl || !Owner || Decl->RepOffset == 0xFFFF || int32(Decl->RepOffset) >= Owner->Script.Num())
+	return Decl && EvalCondition(Self, Decl->GetOwnerClass(), Decl->RepOffset);
+}
+
+bool USVM::EvalCondition(FUSObject* Self, FUSClass* Owner, uint16 RepOffset)
+{
+	if (!Self || !Self->Data || !Owner || RepOffset == 0xFFFF || int32(RepOffset) >= Owner->Script.Num())
 	{
 		return false;
 	}
@@ -1587,7 +1621,7 @@ bool USVM::EvalNetCondition(FUSObject* Self, const FUSFunction* Function)
 	const bool bOldAbort = GAbort;
 	GAbort = false;
 	uint32 Value = 0;
-	FUSFrame Frame(Self, Owner, Owner->Script.GetData() + Decl->RepOffset, nullptr);
+	FUSFrame Frame(Self, Owner, Owner->Script.GetData() + RepOffset, nullptr);
 	Frame.Step(Self, &Value);
 	const bool bFailed = GAbort;
 	GAbort = bOldAbort;
@@ -1638,7 +1672,7 @@ void USVM::CallFunction(FUSObject* Self, FUSFrame& Stack, void* Result, FUSFunct
 		USSkipParmsGeneric(Stack, Function);
 		return;
 	}
-	if (Function->FunctionFlags & USFlags::FUNC_Native)
+	if ((Function->FunctionFlags & USFlags::FUNC_Native) && !(bRemote && Self->World->SendsNatives()))
 	{
 		if (Function->Func)
 		{
@@ -1908,6 +1942,7 @@ void USVM::PutState(FUSObject* Self, FName State)
 	Node = Node ? Node : Self->Class;
 	if (SF.StateNode != Node)
 	{
+		SF.Disabled = 0;
 		SF.StateNode = Node;
 		SF.CodeNode = Node;
 		SF.Code = nullptr;
@@ -1930,11 +1965,12 @@ bool USVM::GotoState(FUSObject* Self, FName NewState, FName Label)
 	{
 		for (const TPair<FName, FUSState*>& KV : Self->Class->StateMap)
 		{
-			if (KV.Value->StateFlags & USFlags::STATE_Auto)
+			// the most derived auto state wins (StateMap holds the class's own version of each name): a WeaponLocker begins in LockerPickup, not in Pickup's Pickup
+			const FUSClass* const Of = StateNode ? static_cast<const FUSClass*>(StateNode->Outer) : nullptr;
+			const FUSClass* const Its = (KV.Value->StateFlags & USFlags::STATE_Auto) ? static_cast<const FUSClass*>(KV.Value->Outer) : nullptr;
+			if (Its && (!Of || (Its != Of && Its->IsChildOf(Of))))
 			{
-				// the most derived auto state wins (StateMap holds the class's own version of each name)
 				StateNode = KV.Value;
-				break;
 			}
 		}
 	}
@@ -1963,6 +1999,10 @@ bool USVM::GotoState(FUSObject* Self, FName NewState, FName Label)
 				return true; // preempted by a GotoState in EndState
 			}
 		}
+	}
+	if (SF->StateNode != StateNode)
+	{
+		SF->Disabled = 0;
 	}
 	SF->StateNode = StateNode;
 	SF->CodeNode = StateNode;
@@ -2012,8 +2052,15 @@ void USVM::ProcessState(FUSObject* Self, float DeltaSeconds)
 		switch (SF->LatentAction)
 		{
 		case USLatent::FinishAnim:
+			if (const USPresentation::IBody* const Body = Self->World ? Self->World->GetAnimBody(Self) : nullptr)
+			{
+				if (!Body->IsPlaying(int32(SF->LatentFloat)))
+				{
+					SF->LatentAction = 0;
+				}
+			}
 			// (one that begins again and again has no end to wait for)
-			if (const USPresentation::FAnim* Anim = USPresentation::FindAnim(Self); !Anim || !Anim->bPlaying || Anim->bLoop)
+			else if (const USPresentation::FAnim* Anim = USPresentation::FindAnim(Self); !Anim || !Anim->bPlaying || Anim->bLoop)
 			{
 				SF->LatentAction = 0;
 			}
@@ -2041,10 +2088,17 @@ void USVM::ProcessState(FUSObject* Self, float DeltaSeconds)
 			}
 			break;
 		default:
-			SF->LatentAction = 0;
+		{
+			// (what it does meanwhile may take it to another state)
+			const int32 Action = SF->LatentAction;
+			if ((!Self->World || Self->World->IsLatentOver(Self, Action, DeltaSeconds)) && SF->LatentAction == Action)
+			{
+				SF->LatentAction = 0;
+			}
 			break;
 		}
-		if (SF->LatentAction)
+		}
+		if (SF->LatentAction || !SF->Code || Self->IsPendingKill())
 		{
 			return;
 		}
@@ -2057,8 +2111,15 @@ void USVM::ProcessState(FUSObject* Self, float DeltaSeconds)
 	FUSStruct* OldNode = Stack.Node;
 	alignas(16) uint8 Buffer[TempBufferSize];
 	Stack.DiscardResult = Buffer;
-	while (!Self->IsPendingKill() && Stack.Code && !SF->LatentAction && !GAbort)
+	// (a state that never comes to an end goes on in the next step, so that it doesn't hold up all others)
+	constexpr int32 MostStatements = 20000;
+	for (int32 Statements = 0; !Self->IsPendingKill() && Stack.Code && !SF->LatentAction && !GAbort; ++Statements)
 	{
+		if (Statements == MostStatements)
+		{
+			UE_LOG(LogUScript, Warning, TEXT("%s: the code of state %s doesn't come to an end"), *Self->GetName(), SF->StateNode ? *SF->StateNode->GetName() : TEXT("-"));
+			break;
+		}
 		FMemory::Memzero(Buffer, 64);
 		Stack.Step(Self, Buffer);
 		SF->Code = Stack.Code;
@@ -2542,6 +2603,7 @@ void USVM::Init()
 	USNatives::RegisterCore();
 	USNatives::RegisterEngine();
 	USNatives::RegisterXGame();
+	USServerNatives::Register();
 }
 
 void USSkipNativeParms(FUSFrame& Stack)

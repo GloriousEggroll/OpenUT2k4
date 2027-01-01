@@ -415,7 +415,7 @@ bool ArenaChat::HandleKey(const FKey& Key)
 		CloseTyping();
 		if (!Line.IsEmpty())
 		{
-			if (S.History.IsEmpty() || S.History.Last() != Line)
+			if ((S.History.IsEmpty() || S.History.Last() != Line) && !Line.StartsWith(TEXT("AdminLogin"), ESearchCase::IgnoreCase))
 			{
 				S.History.Add(Line);
 			}
@@ -436,7 +436,7 @@ bool ArenaChat::HandleKey(const FKey& Key)
 				{
 					Send(PC, Rest, Word.Equals(TEXT("TeamSay"), ESearchCase::IgnoreCase));
 				}
-				else
+				else if (!PC->RunAdmin(Word, Rest))
 				{
 					PC->ConsoleCommand(Line, true);
 				}

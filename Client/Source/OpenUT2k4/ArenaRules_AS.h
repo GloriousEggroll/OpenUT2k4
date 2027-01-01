@@ -61,9 +61,13 @@ public:
 	virtual void CheckEndConditions() override {}
 	virtual void OnTimeLimitReached() override;
 	virtual bool OnPlayerUse(AController* Controller) override;
+	virtual bool DoScriptAction(const FArenaScriptedAction& Action, APawn* Cause) override;
+	virtual void OnNoTranslocator(AController& Player) override;
+	virtual void OnKilled(AController* Killer, AController* Victim, AArenaCharacter* VictimPawn, const FString& WeaponName, bool bHeadshot) override;
 
 	// bots
 	virtual bool AreScriptedDoorsPassable() const override { return true; }
+	virtual TOptional<FWayGoal> GetWayGoal(const AController& Player, int32 Team) const override;
 	virtual void GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBotObjective>& OutGoals) override;
 	virtual bool UpdateBotObjective(AArenaBotController* Bot, FArenaBotObjective& Objective) override;
 	virtual float GetBotEnemyWeight(AArenaBotController* Bot, AArenaCharacter* Candidate) const override;
@@ -87,7 +91,7 @@ public:
 		Tag_Mover = 6000
 	};
 	/** Drivers of our vehicles on an Assault map: the current objective of their team (UArenaGameRules hook). */
-	virtual bool GetVehicleDriveDestination(AController* Driver, const FVector& From, FVector& OutDestination) override;
+	virtual bool GetVehicleDriveDestination(AController* Driver, const FVector& From, FArenaDriveGoal& Out) override;
 	virtual bool GetVehicleSiegeTarget(int32 Team, const FVector& Eye, float Range, AActor*& OutTarget, FVector& OutPoint) override;
 	virtual void OnPawnSpawned(AArenaCharacter* Character) override;
 
@@ -115,7 +119,13 @@ protected:
 		FString SourceActor;
 		/** UT2004 needs a vehicle to get there (bMustBoardVehicleFirst, a vehicle path). */
 		bool bNeedsVehicle = false;
+		/** GameObjective.VehiclePathName: the point of the roads that vehicles go to for it. */
+		FString Road;
 	};
+	/** That by the objective's index. */
+	TMap<int32, FString> ObjectiveRoads;
+	/** Which bot is on its way to a vehicle, and until when that counts (Vehicle.SetReservation). */
+	TMap<TWeakObjectPtr<AArenaONS_Vehicle>, TPair<TWeakObjectPtr<AController>, double>> VehicleReservations;
 	/** Objectives (by index) that need a vehicle in UT2004 (we spawn none): dropped when the paths do not reach them. */
 	TSet<int32> VehicleObjectives;
 
@@ -133,9 +143,22 @@ protected:
 		bool bSpawnInFighter = false;
 		/** The spawn manager's Tag: the map's script toggles it (PlayerSpawnManager.Trigger flips bEnabled). */
 		FName Tag;
+		/** PlayerSpawnManager.bAllowTeleporting, DisabledVehicleFactoriesTag, Event */
+		bool bAllowsTeleport = true;
+		TArray<FName> ClosedFactories;
+		FName Event;
 		/** Enabled right now (bInitial at round start, then toggled by the map's events). */
 		bool bEnabledNow = false;
 	};
+	/** PlayerSpawnManager.SetEnabled */
+	void SetGroupEnabled(FSpawnGroup& Group, bool bEnabled);
+	/** ASGameInfo.NewSpawnAreaEnabled: that side may go there. */
+	void OfferSpawnArea(int32 Role);
+	/** ASGameInfo.TeleportPlayerToSpawn */
+	void TeleportToSpawn(AController& Player);
+	/** ASPlayerReplicationInfo.Timer: bots go there if that is worth it. */
+	void TeleportBots();
+	double NextBotTeleport = 0.0;
 	/** Fighters made for players spawning in space (removed when left empty). */
 	TArray<TWeakObjectPtr<AArenaONS_Vehicle>> SpawnedFighters;
 	/** Player starts made for the space spawn points (our level builder places starts on floors only). */
@@ -173,6 +196,9 @@ protected:
 	FDelegateHandle UE2EventHandle;
 	/** EndRound's ObjectiveFocus: what the attackers have to do now, else what they did last. */
 	const AArenaAS_Objective* GetObjectiveInFocus() const;
+	/** ASGameInfo.ShowPathTo: the one that a player who asks is told of. */
+	const AArenaAS_Objective* GetObjectiveToShow() const;
+	virtual void TellWay(const AController& Player, int32 Team) const override;
 	TWeakObjectPtr<const AArenaAS_Objective> LastDone;
 	/** GameObjective.EndCameraTag, by the objective's map actor. */
 	TMap<FString, FName> EndCameraTags;
@@ -210,6 +236,7 @@ protected:
 		AArenaONS_Vehicle::FMapRules Rules;
 		int32 RelTeam = 1;
 		FString VehicleEvent;
+		FName VehicleTag;
 		FString Source;
 		TWeakObjectPtr<APawn> Pawn;
 		float RespawnAt = 0.f;

@@ -8,11 +8,15 @@
 #include "ArenaEmitters.h"
 #include "ArenaHUD.h"
 #include "ArenaLevelBuilder.h"
+#include "ArenaMaterialAnim.h"
 #include "ArenaMover.h"
+#include "ArenaMusic.h"
 #include "ArenaPerformanceOverlay.h"
 #include "ArenaRuntimeContent.h"
 #include "ArenaRuntimeMap.h"
 #include "ArenaRuntimeSkeletal.h"
+#include "ArenaSceneWay.h"
+#include "ArenaScriptCanvas.h"
 #include "ArenaTriggers.h"
 #include "ArenaUE2Effects.h"
 #include "ArenaUE2World.h"
@@ -43,6 +47,7 @@
 #include "UScript/UScriptPresentation.h"
 #include "UScript/UScriptRuntime.h"
 #include "UScript/UScriptWorld.h"
+#include "UObject/UObjectIterator.h"
 
 namespace ArenaCinematicLocal
 {
@@ -50,8 +55,8 @@ namespace ArenaCinematicLocal
 	using USValues::Read;
 	using USValues::ReadObjects;
 
-	// ENetMode, ENetRole, EDrawType, EPathStyle, ECamOrientation
-	constexpr uint8 UE2_NM_Standalone = 0, UE2_ROLE_Authority = 4, UE2_DT_Mesh = 2, UE2_PATHSTYLE_Linear = 0, UE2_CAMORIENT_Interpolate = 3;
+	// ENetMode, ENetRole, EDrawType
+	constexpr uint8 UE2_NM_Standalone = 0, UE2_ROLE_Authority = 4, UE2_DT_Mesh = 2;
 
 	/** Before a scene runs it stands still in the dark for at least so many pictures and at most so long (seconds), until all of it can be drawn. */
 	constexpr int32 MinFrames = 4;
@@ -252,24 +257,36 @@ public:
 					Built.Add(O).Actor = Mover;
 				}
 			}
-			else if (O->IsA(TEXT("KActor")))
+			else if (O->IsA(TEXT("KActor")) || O->IsA(TEXT("StaticMeshActor")))
 			{
 				if (AStaticMeshActor* Thing = Things.FindRef(O->Name))
 				{
 					Built.Add(O).Actor = Thing;
 				}
 			}
-			else if (Native && Native->IsA<AArenaUE2EventActor>())
+			else if (Native && Native->IsA<AArenaEmitter>())
 			{
-				Native->Destroy(); // (it stands in for this one's script)
+				Built.Add(O).Actor = Native;
 			}
-			else if (Read<uint8>(O, TEXT("DrawType")) == UE2_DT_Mesh && !Native)
+			else
 			{
-				Drawn.Add(O);
+				if (Native && Native->IsA<AArenaUE2EventActor>())
+				{
+					Native->Destroy(); // (it stands in for this one's script)
+					Native = nullptr;
+				}
+				if (Read<uint8>(O, TEXT("DrawType")) == UE2_DT_Mesh && !Native)
+				{
+					Drawn.Add(O);
+				}
 			}
 		}
 
 		// ---- the level starts ----
+		for (TPair<FUSObject*, FBuilt>& Each : Built)
+		{
+			Each.Value.bHidden = P.bHidden.Get<uint32>(Each.Key) != 0;
+		}
 		P.bBegunPlay.Set<uint32>(Level, 1u);
 		Put<uint32>(Level, TEXT("bStartup"), 1u);
 		const TArray<FUSObject*> Placed = Actors;
@@ -277,7 +294,8 @@ public:
 		{
 			for (FUSObject* O : Placed)
 			{
-				if (!O->IsPendingKill())
+				// (the map's projectors are up already, UArenaProjectorSubsystem: their own code would attach them once more)
+				if (!O->IsPendingKill() && !O->IsA(TEXT("Projector")))
 				{
 					USActors::CallEvent(O, Event);
 				}
@@ -286,6 +304,11 @@ public:
 		for (FUSObject* O : Placed)
 		{
 			P.bScriptInitialized.Set<uint32>(O, 1u);
+			if (!O->IsPendingKill())
+			{
+				FindCarrier(*O);
+				Riding.Add(O, GetPose(*O));
+			}
 		}
 		Put<uint32>(Level, TEXT("bStartup"), 0u);
 
@@ -304,6 +327,20 @@ public:
 		Put(Player, TEXT("Player"), Viewport);
 		Put(Player, TEXT("ViewTarget"), Player);
 		Put(Player, TEXT("MyHud"), HUD);
+		Put(HUD, TEXT("PlayerOwner"), Player);
+		P.SetActorOwner(HUD, Player);
+		if (FUSObject* const Info = ConstructObject(RT.FindClass(TEXT("Engine.GameReplicationInfo")), L->PackageObject))
+		{
+			// (without one the player takes no messages)
+			Enter(*Info);
+			Put(Game, TEXT("GameReplicationInfo"), Info);
+			Put(Player, TEXT("GameReplicationInfo"), Info);
+		}
+		if (FUSObject* const Teller = ConstructObject(RT.FindClass(TEXT("Engine.BroadcastHandler")), L->PackageObject))
+		{
+			Enter(*Teller);
+			Put(Game, TEXT("BroadcastHandler"), Teller);
+		}
 		P.LinkController(Level, Player, true);
 		CleanupDestroyed();
 		UE_LOG(LogOpenUT2k4, Log, TEXT("Cinematic: %s: %d actors, %d shown by their script"), *Map, Actors.Num(), Drawn.Num());
@@ -313,6 +350,7 @@ public:
 	/** Shows it as it stands at the beginning, and loads what comes only later, so that nothing has to wait for it then. */
 	void Prepare()
 	{
+		FindSwitches();
 		Show();
 		TSet<FName> Sequences;
 		for (const FUSObject* O : GetObjects())
@@ -368,6 +406,18 @@ public:
 	/** The viewer is there: from now on it runs (CinematicGame.PostLogin). */
 	void Start()
 	{
+		// (by now the level can be asked what is where)
+		for (FUSObject* O : TArray<FUSObject*>(Actors))
+		{
+			if (O->IsA(TEXT("Pawn")) && !USProps().Base.Get<FUSObject*>(O))
+			{
+				FindCarrier(*O);
+			}
+		}
+		if (const FString Song = Read<FString>(Level, TEXT("Song")); !Song.IsEmpty() && Song != TEXT("None"))
+		{
+			PlayMusic(Song, 0.f);
+		}
 		for (const TWeakObjectPtr<AArenaEmitter>& Sample : Samples)
 		{
 			if (Sample.IsValid())
@@ -397,9 +447,32 @@ public:
 			{
 				UE2NetScriptMovement::Move(O, DeltaSeconds, World.Get(), Level);
 			}
+			if (!O->IsPendingKill())
+			{
+				Carry(*O);
+			}
 		}))
 		{
 		}
+#if !UE_BUILD_SHIPPING
+		static const bool bLog = FParse::Param(FCommandLine::Get(), TEXT("SceneObjects"));
+		if (static double Next = 0.0; bLog && TimeSeconds >= Next)
+		{
+			// (as the test mutator writes it with the original)
+			Next = TimeSeconds + 0.5;
+			for (FUSObject* O : Actors)
+			{
+				if (O->IsA(TEXT("Mover")) || O->IsA(TEXT("Pawn")) || O->IsA(TEXT("Emitter")) || O->IsA(TEXT("KActor")))
+				{
+					const FUSVector At = P.Location.Get<FUSVector>(O);
+					const FUSRotator Turn = P.Rotation.Get<FUSRotator>(O);
+					const FUSObject* const Base = P.Base.Get<FUSObject*>(O);
+					UE_LOG(LogOpenUT2k4, Log, TEXT("CAMO %.2f %s %s %.2f %.2f %.2f %d %d %d %s - %d"), double(TimeSeconds), *O->GetName(), P.bHidden.Get<uint32>(O) ? TEXT("True") : TEXT("False"), At.X, At.Y, At.Z,
+						Turn.Pitch, Turn.Yaw, Turn.Roll, Base ? *Base->GetName() : TEXT("None"), P.Physics.Get<uint8>(O));
+				}
+			}
+		}
+#endif
 		Show();
 		for (const FUE2NetScriptVisuals::FAnimStep& Step : Visuals.TakeAnimSteps())
 		{
@@ -418,6 +491,31 @@ public:
 			DestroyActor(O);
 		}
 		CleanupDestroyed();
+	}
+
+	/** SubActionGameSpeed: how fast the level's time goes. */
+	double GetPace() const { return Pace; }
+	/** The field of view on a 4:3 screen, if the film says one (else 0). */
+	double GetFov() const { return Fov; }
+	/** The camera has jumped since this was last asked. */
+	bool TakeCut() { const bool bWas = bCut; bCut = false; return bWas; }
+	/** The picture is shown as a film (SceneManager.bCinematicView). */
+	bool IsWide() const { return Shown && Read<uint32>(Shown, TEXT("bCinematicView")) != 0; }
+
+	/** The viewer's HUD: what is written beneath the picture. */
+	void DrawHUD(UCanvas* Canvas, APlayerController* Native)
+	{
+		FUSObject* const HUD = Read<FUSObject*>(Player, TEXT("MyHud"));
+		FUSFunction* const F = HUD ? USVM::FindFunction(HUD, TEXT("PostRender")) : nullptr;
+		CanvasObj = CanvasObj || !F ? CanvasObj : ConstructObject(FUSRuntime::Get().FindClass(TEXT("Engine.Canvas")));
+		if (!CanvasObj)
+		{
+			return;
+		}
+		Backend.Time = TimeSeconds;
+		Backend.Begin(CanvasObj, Canvas, Native);
+		FUSParms(F).Object(CanvasObj).Call(HUD);
+		Backend.End();
 	}
 
 	/** Its script has ended it. */
@@ -481,6 +579,23 @@ public:
 	virtual void LinkController(FUSObject* Controller, bool bAdd) override { USProps().LinkController(Level, Controller, bAdd); }
 	virtual bool HearsUpClose(const FUSObject& Actor, bool bAttenuate) const override { return true; }
 	virtual bool IsInterpolating(const FUSObject* Mover) const override { return Read<uint32>(Mover, TEXT("bInterpolating")) != 0; }
+	virtual int32 PlayMusic(const FString& Song, float FadeSeconds) override
+	{
+		if (UArenaMusicSubsystem* const Music = GetMusic(); Music && !Song.IsEmpty())
+		{
+			Music->PlaySong(Song, FadeSeconds);
+			return ++NumSongs;
+		}
+		return 0;
+	}
+	virtual void StopMusic(int32 Song, float FadeSeconds) override
+	{
+		// (one plays at a time: an older one has ended with the next)
+		if (UArenaMusicSubsystem* const Music = GetMusic(); Music && (Song == 0 || Song == NumSongs))
+		{
+			Music->StopSong(FadeSeconds);
+		}
+	}
 	virtual bool RunConsoleCommand(FUSObject* From, const FString& Command, FString& Out) override
 	{
 		UE_LOG(LogOpenUT2k4, Verbose, TEXT("Cinematic: %.3f command %s"), double(TimeSeconds), *Command);
@@ -508,10 +623,24 @@ public:
 			{
 				continue;
 			}
-			if (FUSFunction* F = USVM::FindFunction(O, bTrigger ? TEXT("Trigger") : TEXT("UnTrigger")))
+			const FBuilt* const Its = Built.Find(O);
+			if (AArenaEmitter* const Emitter = Its ? Cast<AArenaEmitter>(Its->Actor.Get()) : nullptr)
+			{
+				if (bTrigger)
+				{
+					Emitter->Trigger(nullptr, nullptr);
+				}
+			}
+			else if (FUSFunction* F = USVM::FindFunction(O, bTrigger ? TEXT("Trigger") : TEXT("UnTrigger")))
 			{
 				FUSParms(F).Object(Other).Object(Instigator).Call(O);
 			}
+		}
+		// (the game hears this one, unless the map is the end of the game: CinematicGame.PostBeginPlay. It opens the main menu.)
+		static const FName ToMenu(TEXT("BackToMenu"));
+		if (bTrigger && Event == ToMenu && Read<FString>(Level, TEXT("Title")) != TEXT("End Game"))
+		{
+			bOver = true;
 		}
 	}
 
@@ -604,35 +733,144 @@ private:
 		FUSVector Location;
 		FUSRotator Rotation;
 		bool bPlaced = false;
+		bool bHidden = false;
 	};
+	/** Where the actors were when those whom they carry were last taken along. */
+	TMap<FUSObject*, FTransform> Riding;
 	TMap<FUSObject*, FBuilt> Built;
 	TArray<TWeakObjectPtr<AArenaEmitter>> Samples;
 	FLinearColor FadeColor = FLinearColor::Black;
 	bool bOver = false;
+	int32 NumSongs = 0;
 
-	/** A SceneManager at work. All seconds are its scene's. */
+	UArenaMusicSubsystem* GetMusic() const
+	{
+		const UGameInstance* const Instance = World.IsValid() ? World->GetGameInstance() : nullptr;
+		return Instance ? Instance->GetSubsystem<UArenaMusicSubsystem>() : nullptr;
+	}
+
+	/** A MaterialSwitch that the map's MaterialTriggers turn on, and what shows it. */
+	struct FSwitch
+	{
+		FUSObject* Material = nullptr;
+		/** What it shows now: the path. */
+		FString Shown;
+		TSet<FString> Seen;
+		TArray<TPair<TWeakObjectPtr<UStaticMeshComponent>, int32>> Slots;
+	};
+	TArray<FSwitch> Switches;
+
+	void FindSwitches()
+	{
+		static const FName Kind(TEXT("MaterialSwitch"));
+		for (const FUSObject* Trigger : Actors)
+		{
+			for (FUSObject* Material : Trigger->IsA(TEXT("MaterialTrigger")) ? ReadObjects(Trigger, TEXT("MaterialsToTrigger")) : TArray<FUSObject*>())
+			{
+				if (!Material || !Material->IsA(Kind) || !FUSRuntime::Get().MaterializePlaceholder(Material) || Switches.ContainsByPredicate([Material](const FSwitch& S) { return S.Material == Material; }))
+				{
+					continue;
+				}
+				USActors::CallEvent(Material, TEXT("Reset")); // (as its trigger has done: the material had no values then)
+				FSwitch& New = Switches.AddDefaulted_GetRef();
+				New.Material = Material;
+				const FString Its = Material->GetPathName();
+				for (TObjectIterator<UStaticMeshComponent> It; It; ++It)
+				{
+					for (int32 Slot = 0; It->GetWorld() == World.Get() && Slot < It->GetNumMaterials(); ++Slot)
+					{
+						if (ArenaRuntimeContent::GetSourcePath(It->GetMaterial(Slot)).Equals(Its, ESearchCase::IgnoreCase))
+						{
+							New.Slots.Emplace(*It, Slot);
+						}
+					}
+				}
+				UE_LOG(LogOpenUT2k4, Log, TEXT("Cinematic: %s is to be seen in %d places"), *Material->GetPathName(), New.Slots.Num());
+				for (const FUSObject* Each : ReadObjects(Material, TEXT("Materials")))
+				{
+					if (Each)
+					{
+						ArenaRuntimeContent::LoadMaterialByObjectPath(Each->GetPathName()); // (nothing has to wait for it then)
+					}
+				}
+			}
+		}
+	}
+
+	void ShowSwitches()
+	{
+		for (FSwitch& S : Switches)
+		{
+			const FUSObject* const Now = Read<FUSObject*>(S.Material, TEXT("Material"));
+			if (const FString Path = Now ? Now->GetPathName() : FString(); !Path.IsEmpty() && Path != S.Shown)
+			{
+				S.Shown = Path;
+				UMaterialInterface* const Material = ArenaRuntimeContent::LoadMaterialByObjectPath(Path);
+				for (const TPair<TWeakObjectPtr<UStaticMeshComponent>, int32>& Each : S.Slots)
+				{
+					if (UStaticMeshComponent* const Comp = Each.Key.Get())
+					{
+						Comp->SetMaterial(Each.Value, Material);
+						if (Cast<AArenaMover>(Comp->GetOwner()))
+						{
+							ArenaRuntimeContent::SetMovableMaterials(*Comp);
+						}
+						if (!S.Seen.Contains(Path))
+						{
+							ArenaMaterialAnim::Restart(Cast<UMaterialInstanceDynamic>(Comp->GetMaterial(Each.Value)));
+						}
+					}
+				}
+				S.Seen.Add(Path);
+				UE_LOG(LogOpenUT2k4, Verbose, TEXT("Cinematic: %.3f %s shows %s"), TimeSeconds, *S.Material->GetPathName(), *Path);
+			}
+		}
+	}
+
+	/** ECamOrientation */
+	enum EOrientation : uint8 { Orient_None, Orient_LookAt, Orient_FacePath, Orient_Interpolate, Orient_Dolly };
+
+	/** A SceneManager at work. All seconds are its scene's; places in UT2004's units, angles as they are saved, 65536 a turn. */
 	struct FFilm
 	{
-		/** An action: the camera goes from place to place, and turns (angles as they are saved, 65536 a turn). */
+		/** An action: the camera goes from place to place, and turns. */
 		struct FMove
 		{
 			FUSObject* Action = nullptr;
 			double Start = 0.0, Duration = 0.0;
 			FVector From = FVector::ZeroVector, To = FVector::ZeroVector, FromTurn = FVector::ZeroVector, ToTurn = FVector::ZeroVector;
+			/** The two points between them that bend the way there. */
+			FVector Leave = FVector::ZeroVector, Arrive = FVector::ZeroVector;
+			bool bCurved = false;
+			FVector At(double Share) const { return bCurved ? ArenaSceneWay::Curve(From, Leave, Arrive, To, Share) : FMath::Lerp(From, To, Share); }
 		};
 		/** A sub-action. */
 		struct FCue
 		{
 			FUSObject* What = nullptr;
 			double Start = 0.0, Duration = 0.0;
-			bool bOver = false;
+			bool bBegun = false, bOver = false;
 		};
 		FUSObject* Manager = nullptr;
 		TArray<FMove> Moves;
 		TArray<FCue> Cues;
-		double Time = 0.0, Length = 0.0;
+		double Time = 0.0, Length = 0.0, Rate = 1.0;
+		int32 Last = INDEX_NONE;
+		FVector Place = FVector::ZeroVector, Turn = FVector::ZeroVector;
+		/** The orientation that rules now, and how it began. */
+		uint8 Orientation = Orient_FacePath;
+		FUSObject* LookAt = nullptr;
+		FUSObject* Ride = nullptr;
+		double OrientedAt = 0.0, EaseIn = 0.0;
+		FVector TurnThen = FVector::ZeroVector, RideOffset = FVector::ZeroVector;
 	};
-	TOptional<FFilm> Film;
+	TArray<TUniquePtr<FFilm>> Films;
+	/** The manager whose film the viewer sees, if one is running. */
+	FUSObject* Shown = nullptr;
+	double Pace = 1.0, Fov = 0.0;
+	bool bCut = false;
+	FUSObject* CanvasObj = nullptr;
+	FArenaScriptCanvas Backend;
 
 	/** What each actor of a level has. */
 	void Enter(FUSObject& Actor)
@@ -658,6 +896,75 @@ private:
 		return B && B->Actor.IsValid() ? B->Actor->GetRootComponent() : nullptr;
 	}
 
+	static FTransform GetPose(FUSObject& O)
+	{
+		const FUSEngineProps& P = USProps();
+		return FTransform(USUnits::FromUE2(P.Rotation.Get<FUSRotator>(&O)), P.Location.Get<FUSVector>(&O).ToFVector());
+	}
+
+	/** What carries it from the beginning: the actor whose tag or name is its AttachTag, else for a figure the mover that it stands on. */
+	void FindCarrier(FUSObject& O)
+	{
+		const FUSEngineProps& P = USProps();
+		const FName Tag = Read<FName>(&O, TEXT("AttachTag"));
+		FUSObject* Carrier = nullptr;
+		if (!Tag.IsNone())
+		{
+			FUSObject* const* const It = Actors.FindByPredicate([&O, Tag, &P](FUSObject* Other) { return Other != &O && (P.Tag.Get<FName>(Other) == Tag || Other->Name == Tag); });
+			Carrier = It ? *It : nullptr;
+		}
+		else if (O.IsA(TEXT("Pawn")))
+		{
+			const FVector From = USUnits::FromUE2(P.Location.Get<FUSVector>(&O));
+			FHitResult Hit;
+			const FVector Down(0.0, 0.0, (P.CollisionHeight.Get<float>(&O) + 40.0) * ArenaUE2World::Scale);
+			if (World->LineTraceSingleByChannel(Hit, From, From - Down, ECC_Pawn, FCollisionQueryParams(SCENE_QUERY_STAT(ArenaCinematic), true)))
+			{
+				for (const TPair<FUSObject*, FBuilt>& Each : Built)
+				{
+					Carrier = Each.Value.Actor == Hit.GetActor() && Each.Key->IsA(TEXT("Mover")) ? Each.Key : Carrier;
+				}
+			}
+		}
+		if (Carrier)
+		{
+			USActors::SetBase(&O, Carrier);
+			const FTransform Own = GetPose(O).GetRelativeTransform(GetPose(*Carrier));
+			Put(&O, TEXT("RelativeLocation"), FUSVector(Own.GetLocation()));
+			Put(&O, TEXT("RelativeRotation"), USUnits::ToUE2(Own.Rotator()));
+		}
+	}
+
+	/** It has moved: what is based on it goes along, as if both were one. */
+	void Carry(FUSObject& O)
+	{
+		FTransform* const Then = Riding.Find(&O);
+		const FTransform Now = GetPose(O);
+		if (!Then || Then->Equals(Now, 1e-4))
+		{
+			return;
+		}
+		const FTransform Before = *Then;
+		*Then = Now;
+		const FUSEngineProps& P = USProps();
+		for (FUSObject* const Rider : TArray<FUSObject*>(ReadObjects(&O, TEXT("Attached"))))
+		{
+			if (!Rider || Rider->IsPendingKill() || P.Base.Get<FUSObject*>(Rider) != &O || !Read<FName>(Rider, TEXT("AttachmentBone")).IsNone())
+			{
+				continue;
+			}
+			const FTransform Its = GetPose(*Rider);
+			Riding.FindOrAdd(Rider) = Its;
+			const FTransform There = Its.GetRelativeTransform(Before) * Now;
+			P.Location.Set<FUSVector>(Rider, FUSVector(There.GetLocation()));
+			if (!Before.GetRotation().Equals(Now.GetRotation(), 1e-7))
+			{
+				P.Rotation.Set<FUSRotator>(Rider, USUnits::ToUE2(There.Rotator()));
+			}
+			Carry(*Rider);
+		}
+	}
+
 	void Show()
 	{
 		const FUSEngineProps& P = USProps();
@@ -668,9 +975,23 @@ private:
 			const bool bHidden = P.bHidden.Get<uint32>(Each.Key) != 0;
 			if (!Mover)
 			{
-				if (B.Actor.IsValid())
+				if (B.Actor.IsValid() && B.bHidden != bHidden)
 				{
+					B.bHidden = bHidden;
 					B.Actor->SetActorHiddenInGame(bHidden);
+				}
+				if (B.Actor.IsValid() && B.Actor->IsA<AArenaEmitter>())
+				{
+					// (what is based on a mover goes along)
+					const FUSVector There = P.Location.Get<FUSVector>(Each.Key);
+					const FUSRotator Turn = P.Rotation.Get<FUSRotator>(Each.Key);
+					if (B.bPlaced && ((There - B.Location).SizeSquared() > 0.f || !(Turn == B.Rotation)))
+					{
+						B.Actor->SetActorLocationAndRotation(USUnits::FromUE2(There), USUnits::FromUE2(Turn));
+					}
+					B.bPlaced = true;
+					B.Location = There;
+					B.Rotation = Turn;
 				}
 				continue;
 			}
@@ -685,6 +1006,7 @@ private:
 				Mover->SetNetRest(USUnits::FromUE2(Location), USUnits::FromUE2(Rotation));
 			}
 		}
+		ShowSwitches();
 		Visuals.Sync(Drawn, [this](FUSObject* O) { return GetBuilt(O); });
 	}
 
@@ -693,39 +1015,26 @@ private:
 	/** The first thing in the map's scenes whose rules are not known. */
 	FString FindUnknown() const
 	{
+		static const TCHAR* const Known[] = { TEXT("SubActionOrientation"), TEXT("SubActionFade"), TEXT("SubActionTrigger"), TEXT("SubActionCameraShake"), TEXT("SubActionFOV"),
+			TEXT("SubActionSceneSpeed"), TEXT("SubActionGameSpeed") };
 		for (const FUSObject* Manager : Actors)
 		{
 			if (!Manager->IsA(TEXT("SceneManager")))
 			{
 				continue;
 			}
-			if (Read<uint8>(Manager, TEXT("Affect")) != 0 || Read<uint32>(Manager, TEXT("bLooping")) != 0 || !Read<FName>(Manager, TEXT("NextSceneTag")).IsNone())
-			{
-				return TEXT("a scene that leads an actor, repeats itself or is followed by another");
-			}
 			for (const FUSObject* Action : ReadObjects(Manager, TEXT("Actions")))
 			{
-				const bool bMoves = Action->IsA(TEXT("ActionMoveCamera"));
-				if (!(bMoves || Action->IsA(TEXT("ActionPause"))) || (bMoves && Read<uint8>(Action, TEXT("PathStyle")) != UE2_PATHSTYLE_Linear)
-					|| Read<uint32>(Action, TEXT("bConstantPathVelocity")) != 0)
+				if (!(Action->IsA(TEXT("ActionMoveCamera")) || Action->IsA(TEXT("ActionPause"))))
 				{
 					return FString::Printf(TEXT("the way of its camera (%s)"), *Action->GetName());
 				}
 				for (const FUSObject* Sub : ReadObjects(Action, TEXT("SubActions")))
 				{
-					if (Sub->IsA(TEXT("SubActionOrientation")))
+					if (!Algo::AnyOf(Known, [Sub](const TCHAR* Kind) { return Sub->IsA(Kind); }))
 					{
-						const FUSProperty* P = Sub->FindProperty(TEXT("CamOrientation")); // (a struct, whose first member is the kind)
-						if (P && *(Sub->Data + P->Offset) == UE2_CAMORIENT_Interpolate)
-						{
-							continue;
-						}
+						return Sub->GetName();
 					}
-					else if (Sub->IsA(TEXT("SubActionFade")) || Sub->IsA(TEXT("SubActionTrigger")) || Sub->IsA(TEXT("SubActionCameraShake")))
-					{
-						continue;
-					}
-					return Sub->GetName();
 				}
 			}
 		}
@@ -737,100 +1046,239 @@ private:
 		const FUSRotator Turn = USProps().Rotation.Get<FUSRotator>(Actor);
 		return FVector(Turn.Pitch, Turn.Yaw, Turn.Roll);
 	}
+	static FVector GetPlace(FUSObject* Actor) { return USProps().Location.Get<FUSVector>(Actor).ToFVector(); }
+	static FVector ToTurn(const FVector& Direction)
+	{
+		const FRotator R = Direction.Rotation();
+		return FVector(R.Pitch, R.Yaw, R.Roll) * (65536.0 / 360.0);
+	}
+	/** The short way round. */
+	static FVector Between(const FVector& A, const FVector& B, double Share)
+	{
+		const auto Short = [](double D) { return D - 65536.0 * FMath::RoundToDouble(D / 65536.0); };
+		const FVector D = B - A;
+		return A + FVector(Short(D.X), Short(D.Y), Short(D.Z)) * Share;
+	}
+	/** SceneManager.Affect */
+	static bool Leads(const FUSObject* Manager) { return Read<uint8>(Manager, TEXT("Affect")) == 1; }
 
 	void BeginFilm(FUSObject* Manager)
 	{
-		const FUSEngineProps& P = USProps();
-		USActors::CallEvent(Manager, TEXT("SceneStarted")); // (which finds the viewer)
 		Put<uint32>(Manager, TEXT("bIsSceneStarted"), 1u);
 		Put<float>(Manager, TEXT("SceneSpeed"), 1.f);
-		FUSObject* Viewer = Read<FUSObject*>(Manager, TEXT("Viewer"));
-		FFilm& F = Film.Emplace();
+		FFilm& F = *Films.Add_GetRef(MakeUnique<FFilm>());
 		F.Manager = Manager;
-		FVector Place = Viewer ? P.Location.Get<FUSVector>(Viewer).ToFVector() : FVector::ZeroVector;
-		FVector Turn = Viewer ? GetTurn(Viewer) : FVector::ZeroVector;
+		if (!Leads(Manager))
+		{
+			Shown = Manager;
+			Fov = 0.0;
+		}
+		bool bFirst = true;
+		FVector LastLeave = FVector::ZeroVector;
 		for (FUSObject* Action : ReadObjects(Manager, TEXT("Actions")))
 		{
-			FFilm::FMove& Move = F.Moves.Add_GetRef({ Action, F.Length, FMath::Max(double(Read<float>(Action, TEXT("Duration"))), 0.0), Place, Place, Turn, Turn });
-			if (FUSObject* Point = Action->IsA(TEXT("ActionMoveCamera")) ? Read<FUSObject*>(Action, TEXT("IntPoint")) : nullptr)
-			{
-				Move.To = Place = P.Location.Get<FUSVector>(Point).ToFVector();
-				Move.ToTurn = Turn = GetTurn(Point);
-			}
+			FFilm::FMove Move;
+			Move.Action = Action;
+			Move.Start = F.Length;
+			Move.Duration = FMath::Max(double(Read<float>(Action, TEXT("Duration"))), 0.0);
+			Move.bCurved = Action->IsA(TEXT("ActionMoveCamera")) && Read<uint8>(Action, TEXT("PathStyle")) == 1;
+			FUSObject* const Point = Action->IsA(TEXT("ActionMoveCamera")) ? Read<FUSObject*>(Action, TEXT("IntPoint")) : nullptr;
+			const FFilm::FMove* const Last = bFirst ? nullptr : &F.Moves.Last();
+			Move.To = Point ? GetPlace(Point) : Last ? Last->To : FVector::ZeroVector;
+			Move.ToTurn = Point ? GetTurn(Point) : Last ? Last->ToTurn : FVector::ZeroVector;
+			Move.From = Last ? Last->To : Move.To;
+			Move.FromTurn = Last ? Last->ToTurn : Move.ToTurn;
+			// (the way leaves a point as that point's own action says, and arrives as this one does)
+			Move.Leave = Move.From + LastLeave;
+			Move.Arrive = Move.To + Read<FUSVector>(Action, TEXT("EndControlPoint")).ToFVector();
+			LastLeave = Read<FUSVector>(Action, TEXT("StartControlPoint")).ToFVector();
+			bFirst = false;
 			for (FUSObject* Sub : ReadObjects(Action, TEXT("SubActions")))
 			{
-				F.Cues.Add({ Sub, Move.Start + Read<float>(Sub, TEXT("Delay")), Read<float>(Sub, TEXT("Duration")) });
+				F.Cues.Add({ Sub, Move.Start + Read<float>(Sub, TEXT("Delay")), FMath::Max(double(Read<float>(Sub, TEXT("Duration"))), 0.0) });
 			}
+#if !UE_BUILD_SHIPPING
+			if (FParse::Param(FCommandLine::Get(), TEXT("SceneLog")))
+			{
+				UE_LOG(LogOpenUT2k4, Log, TEXT("CAMM %s %s %.4f %.4f curved %d constant %d velocity %.3f from %s %s to %s %s leave %s arrive %s"), *Manager->GetName(), *Action->GetName(), Move.Start, Move.Duration, int32(Move.bCurved),
+					Read<uint32>(Action, TEXT("bConstantPathVelocity")) != 0 ? 1 : 0, Read<float>(Action, TEXT("PathVelocity")), *Move.From.ToCompactString(), *Move.FromTurn.ToCompactString(), *Move.To.ToCompactString(), *Move.ToTurn.ToCompactString(), *Move.Leave.ToCompactString(), *Move.Arrive.ToCompactString());
+			}
+#endif
 			F.Length += Move.Duration;
+			F.Moves.Add(Move);
 		}
-		UE_LOG(LogOpenUT2k4, Log, TEXT("Cinematic: %s begins, %.1f s with %d actions and %d sub-actions"), *Manager->GetName(), F.Length, F.Moves.Num(), F.Cues.Num());
+		F.Cues.StableSort([](const FFilm::FCue& A, const FFilm::FCue& B) { return A.Start < B.Start; });
+		if (F.Moves.Num())
+		{
+			F.Place = F.Moves[0].From;
+			F.Turn = F.Moves[0].FromTurn;
+		}
+		UE_LOG(LogOpenUT2k4, Log, TEXT("Cinematic: %.2f %s begins, %.1f s with %d actions and %d sub-actions"), double(TimeSeconds), *Manager->GetName(), F.Length, F.Moves.Num(), F.Cues.Num());
+		USActors::CallEvent(Manager, TEXT("SceneStarted")); // (which finds the viewer, and tells the map)
+	}
+
+	FFilm* FindFilm(const FUSObject* Manager) const
+	{
+		const TUniquePtr<FFilm>* const It = Films.FindByPredicate([Manager](const TUniquePtr<FFilm>& F) { return F->Manager == Manager; });
+		return It ? It->Get() : nullptr;
 	}
 
 	void TickFilm(FUSObject& Manager, float DeltaSeconds)
 	{
-		if (Film)
+		if (FFilm* const Running = FindFilm(&Manager))
 		{
-			if (Film->Manager != &Manager)
-			{
-				return;
-			}
-			Film->Time += DeltaSeconds;
+			Running->Time += DeltaSeconds * Running->Rate;
 		}
 		else if (Read<uint32>(&Manager, TEXT("bIsRunning")) != 0)
 		{
 			BeginFilm(&Manager);
 		}
-		else
+		FFilm* const It = FindFilm(&Manager);
+		if (!It)
 		{
 			return;
 		}
-		FFilm& F = *Film;
-		FVector Shake = FVector::ZeroVector;
-		for (int32 i = 0; i < F.Cues.Num(); ++i)
+		FFilm& F = *It;
+		const bool bLeads = Leads(&Manager);
+		const int32 At = F.Moves.FindLastByPredicate([&F](const FFilm::FMove& Move) { return Move.Start <= F.Time; });
+		const FFilm::FMove* const Move = At != INDEX_NONE ? &F.Moves[At] : nullptr;
+		const double Along = Move && Move->Duration > 0.0 ? FMath::Min((F.Time - Move->Start) / Move->Duration, 1.0) : 1.0;
+		F.Place = Move ? Move->At(Along) : F.Place;
+		if (!bLeads && At != F.Last)
 		{
-			FFilm::FCue& Cue = F.Cues[i];
+			// (it jumps to a point where an action without a duration leads)
+			for (int32 i = FMath::Max(F.Last, 0); i <= At; ++i)
+			{
+				bCut |= F.Moves[i].Duration <= 0.0 || F.Last == INDEX_NONE;
+			}
+			F.Last = At;
+		}
+		FVector Shake = FVector::ZeroVector;
+		struct FRange { float Min = 0.f, Max = 0.f; };
+		for (FFilm::FCue& Cue : F.Cues)
+		{
 			if (Cue.bOver || F.Time < Cue.Start)
 			{
 				continue;
 			}
 			const double Share = Cue.Duration > 0.0 ? FMath::Min((F.Time - Cue.Start) / Cue.Duration, 1.0) : 1.0;
+			const bool bBegins = !Cue.bBegun;
+			Cue.bBegun = true;
 			Cue.bOver = Share >= 1.0;
+			const auto Ranged = [&Cue, Share](const TCHAR* Name)
+			{
+				const FRange R = Read<FRange>(Cue.What, Name, FRange());
+				return FMath::Lerp(double(R.Min), double(R.Max), Share);
+			};
 			if (Cue.What->IsA(TEXT("SubActionFade")))
 			{
-				const float Bright = float(Read<uint32>(Cue.What, TEXT("bFadeOut")) ? 1.0 - Share : Share);
-				Put(Player, TEXT("FlashScale"), FUSVector(Bright, Bright, Bright));
-				FadeColor = FLinearColor(Read<FColor>(Cue.What, TEXT("FadeColor"), FColor::Black));
+				if (!bLeads)
+				{
+					const float Bright = float(Read<uint32>(Cue.What, TEXT("bFadeOut")) ? 1.0 - Share : Share);
+					Put(Player, TEXT("FlashScale"), FUSVector(Bright, Bright, Bright));
+					FadeColor = FLinearColor(Read<FColor>(Cue.What, TEXT("FadeColor"), FColor::Black));
+				}
 			}
 			else if (Cue.What->IsA(TEXT("SubActionTrigger")))
 			{
 				Cue.bOver = true;
 				SendEvent(F.Manager, Read<FName>(Cue.What, TEXT("EventName")), F.Manager, nullptr, true);
 			}
-			else if (Cue.What->IsA(TEXT("SubActionCameraShake")) && !Cue.bOver)
+			else if (Cue.What->IsA(TEXT("SubActionCameraShake")))
 			{
-				struct FRanges { FVector2f X, Y, Z; };
-				const FRanges R = Read<FRanges>(Cue.What, TEXT("Shake"), FRanges());
-				Shake += FVector(FMath::FRandRange(R.X.X, R.X.Y), FMath::FRandRange(R.Y.X, R.Y.Y), FMath::FRandRange(R.Z.X, R.Z.Y));
+				if (!Cue.bOver)
+				{
+					struct FRanges { FVector2f X, Y, Z; };
+					const FRanges R = Read<FRanges>(Cue.What, TEXT("Shake"), FRanges());
+					Shake += FVector(FMath::FRandRange(R.X.X, R.X.Y), FMath::FRandRange(R.Y.X, R.Y.Y), FMath::FRandRange(R.Z.X, R.Z.Y));
+				}
+			}
+			else if (Cue.What->IsA(TEXT("SubActionFOV")))
+			{
+				Fov = bLeads ? Fov : Ranged(TEXT("FOV"));
+			}
+			else if (Cue.What->IsA(TEXT("SubActionSceneSpeed")))
+			{
+				F.Rate = FMath::Max(Ranged(TEXT("SceneSpeed")), 0.01);
+				Put<float>(F.Manager, TEXT("SceneSpeed"), float(F.Rate));
+			}
+			else if (Cue.What->IsA(TEXT("SubActionGameSpeed")))
+			{
+				Pace = FMath::Max(Ranged(TEXT("GameSpeed")), 0.01);
+				USProps().TimeDilation.Set<float>(Level, float(Pace));
+			}
+			else if (const FUSProperty* const P = bBegins ? Cue.What->FindProperty(TEXT("CamOrientation")) : nullptr)
+			{
+				/** SceneManager.Orientation, as far as a map says it. */
+				struct FHow
+				{
+					uint8 Kind;
+					FUSObject* LookAt;
+					FUSObject* DollyWith;
+					float EaseIn;
+				};
+				FHow How;
+				FMemory::Memcpy(&How, Cue.What->Data + P->Offset, sizeof(How));
+				F.Orientation = How.Kind;
+				F.LookAt = How.LookAt;
+				F.Ride = How.DollyWith;
+				F.EaseIn = How.EaseIn;
+				F.OrientedAt = Cue.Start;
+				F.TurnThen = F.Turn;
+				F.RideOffset = F.Ride ? F.Place - GetPlace(F.Ride) : FVector::ZeroVector;
 			}
 		}
-		const int32 At = F.Moves.FindLastByPredicate([&F](const FFilm::FMove& Move) { return Move.Start <= F.Time; });
-		if (FUSObject* Viewer = Read<FUSObject*>(F.Manager, TEXT("Viewer")); Viewer && At != INDEX_NONE)
+		// how it looks: as the last orientation says, however long that was to last; before the first along its way
+		if (F.Orientation == Orient_Dolly && F.Ride)
 		{
-			const FFilm::FMove& Move = F.Moves[At];
-			const double Share = Move.Duration > 0.0 ? FMath::Min((F.Time - Move.Start) / Move.Duration, 1.0) : 1.0;
-			const FVector Turn = FMath::Lerp(Move.FromTurn, Move.ToTurn, Share) + Shake;
-			USProps().Location.Set<FUSVector>(Viewer, FUSVector(FMath::Lerp(Move.From, Move.To, Share)));
-			USProps().Rotation.Set<FUSRotator>(Viewer, FUSRotator(int32(Turn.X), int32(Turn.Y), int32(Turn.Z)));
-			Put(F.Manager, TEXT("CurrentAction"), Move.Action);
+			F.Place = GetPlace(F.Ride) + F.RideOffset;
 		}
+		FVector Wanted = F.Turn;
+		if ((F.Orientation == Orient_LookAt || F.Orientation == Orient_Dolly) && F.LookAt)
+		{
+			Wanted = ToTurn(GetPlace(F.LookAt) - F.Place);
+		}
+		else if (F.Orientation == Orient_Interpolate && Move)
+		{
+			Wanted = FMath::Lerp(Move->FromTurn, Move->ToTurn, Along);
+		}
+		else if (F.Orientation == Orient_FacePath && Move && Move->Duration > 0.0)
+		{
+			const double To = FMath::Min(Along + 0.001, 1.0);
+			const FVector Ahead = Move->At(To) - Move->At(To - 0.002);
+			Wanted = Ahead.IsNearlyZero(1e-6) ? F.Turn : ToTurn(Ahead);
+		}
+		F.Turn = F.EaseIn > 0.0 && F.Time < F.OrientedAt + F.EaseIn ? Between(F.TurnThen, Wanted, ArenaSceneWay::Ease((F.Time - F.OrientedAt) / F.EaseIn)) : Wanted;
+
+		FUSObject* const Led = bLeads ? Read<FUSObject*>(&Manager, TEXT("AffectedActor")) : Shown == &Manager ? Player : nullptr;
+		if (Led && Move)
+		{
+			const FVector Turn = F.Turn + Shake;
+			USProps().Location.Set<FUSVector>(Led, FUSVector(F.Place));
+			USProps().Rotation.Set<FUSRotator>(Led, FUSRotator(FMath::RoundToInt32(Turn.X), FMath::RoundToInt32(Turn.Y), FMath::RoundToInt32(Turn.Z)));
+			Put(F.Manager, TEXT("CurrentAction"), Move->Action);
+		}
+#if !UE_BUILD_SHIPPING
+		static const bool bLog = FParse::Param(FCommandLine::Get(), TEXT("SceneLog"));
+		if (bLog && !bLeads && Move)
+		{
+			// (as the test mutator writes it with the original)
+			UE_LOG(LogOpenUT2k4, Log, TEXT("CAMC %.2f %.3f %s %.2f %s %.2f %.2f %.2f %.0f %.0f %.0f %.2f %.2f -"), double(TimeSeconds), DeltaSeconds, *Manager.GetName(), F.Time, *Move->Action->GetName(),
+				F.Place.X, F.Place.Y, F.Place.Z, F.Turn.X, F.Turn.Y, F.Turn.Z, Read<FUSVector>(Player, TEXT("FlashScale"), FUSVector(1.f, 1.f, 1.f)).X, Fov > 0.0 ? Fov : 90.0);
+		}
+#endif
 		Put<float>(F.Manager, TEXT("CurrentTime"), float(F.Time));
 		Put<float>(F.Manager, TEXT("PctSceneComplete"), F.Length > 0.0 ? float(FMath::Min(F.Time / F.Length, 1.0)) : 1.f);
 		if (F.Time >= F.Length)
 		{
-			Film.Reset();
-			Put<uint32>(&Manager, TEXT("bIsRunning"), 0u);
+			const FName Next = Read<FName>(&Manager, TEXT("NextSceneTag"));
+			// (one that repeats itself and has another after it goes on to that: measured in UT2003's opening)
+			const bool bAgain = Next.IsNone() && Read<uint32>(&Manager, TEXT("bLooping")) != 0;
+			Films.RemoveAll([&Manager](const TUniquePtr<FFilm>& Each) { return Each->Manager == &Manager; });
+			Shown = Shown == &Manager ? nullptr : Shown;
+			Put<uint32>(&Manager, TEXT("bIsRunning"), bAgain ? 1u : 0u);
 			USActors::CallEvent(&Manager, TEXT("SceneEnded"));
-			bOver = true; // (the opening's script has ended it before)
+			SendEvent(&Manager, Next, &Manager, nullptr, true);
 		}
 	}
 };
@@ -977,6 +1425,7 @@ void AArenaCinematicGameMode::Tick(float DeltaSeconds)
 		Scene->Start();
 	}
 	Scene->Tick(DeltaSeconds);
+	GetWorldSettings()->SetTimeDilation(float(Scene->GetPace()));
 #if !UE_BUILD_SHIPPING
 	// -CinematicShots=<seconds>,<folder>: a picture, with the fades, every so many seconds of the scene
 	static const FString Shots = []()
@@ -1005,6 +1454,18 @@ bool AArenaCinematicGameMode::GetView(FVector& OutLocation, FRotator& OutRotatio
 		Scene->GetView(OutLocation, OutRotation);
 	}
 	return Scene.IsValid();
+}
+
+float AArenaCinematicGameMode::GetFOV() const { return Scene ? float(Scene->GetFov()) : 0.f; }
+bool AArenaCinematicGameMode::TakeCut() { return Scene && Scene->TakeCut(); }
+bool AArenaCinematicGameMode::IsWide() const { return Scene && Scene->IsWide(); }
+
+void AArenaCinematicGameMode::DrawSceneHUD(UCanvas* Canvas, APlayerController* Viewer)
+{
+	if (Scene && bRuns && !bLeaves)
+	{
+		Scene->DrawHUD(Canvas, Viewer);
+	}
 }
 
 FLinearColor AArenaCinematicGameMode::GetFade() const
@@ -1049,10 +1510,19 @@ void AArenaCinematicPlayerController::BeginPlay()
 
 void AArenaCinematicPlayerController::CalcCamera(float DeltaTime, FMinimalViewInfo& OutResult)
 {
-	const AArenaCinematicGameMode* Mode = GetWorld()->GetAuthGameMode<AArenaCinematicGameMode>();
+	AArenaCinematicGameMode* Mode = GetWorld()->GetAuthGameMode<AArenaCinematicGameMode>();
+	if (Mode && Mode->TakeCut() && PlayerCameraManager)
+	{
+		PlayerCameraManager->SetGameCameraCutThisFrame(); // (nothing of the picture before belongs into this one)
+	}
 	if (!Mode || !Mode->GetView(OutResult.Location, OutResult.Rotation))
 	{
 		Super::CalcCamera(DeltaTime, OutResult);
+	}
+	if (AArenaPlayerCameraManager* const Camera = Cast<AArenaPlayerCameraManager>(PlayerCameraManager))
+	{
+		const float Fov = Mode ? Mode->GetFOV() : 0.f;
+		Camera->ViewFOV43 = Fov > 0.f ? Fov : UArenaUserSettings::Get()->FOV;
 	}
 }
 
@@ -1089,8 +1559,19 @@ void AArenaCinematicHUD::DrawHUD()
 	{
 		return;
 	}
-	const AArenaCinematicGameMode* Mode = GetWorld()->GetAuthGameMode<AArenaCinematicGameMode>();
+	AArenaCinematicGameMode* Mode = GetWorld()->GetAuthGameMode<AArenaCinematicGameMode>();
 	const FArenaDraw D(Canvas);
 	D.Rect(0.f, 0.f, D.W(), D.H(), Mode ? Mode->GetFade() : FLinearColor::Black);
+	if (Mode && Mode->IsWide())
+	{
+		// (as AArenaHUD::DrawScene)
+		const float Bar = FMath::RoundToFloat(D.H() * 0.2f);
+		D.Rect(0.f, 0.f, D.W(), Bar, FLinearColor::Black);
+		D.Rect(0.f, D.H() - Bar, D.W(), Bar, FLinearColor::Black);
+	}
+	if (Mode)
+	{
+		Mode->DrawSceneHUD(Canvas, PlayerOwner);
+	}
 	ArenaPerformanceOverlay::Draw(D, GetWorld());
 }

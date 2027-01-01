@@ -219,8 +219,64 @@ WS3SPN / WSUTComp, the Vehicle CTF profile with NewNet weapons; see "Real client
 
 So the order of HAVE / SKIP relative to JOIN is the same: all of them before `JOIN`, in USES order. `PETE` and
 `REPEAT` are the stock engine's package check report (the server binary reads them, `REPEAT` carries scrambled
-package data); we do not send them, and the 3369 servers do not need them. `OPENVOICE` opens voice chat, which we do
-not have.
+package data); we do not send them, and the 3369 servers do not need them. `OPENVOICE` opens voice chat (see there); we
+send it, too, unless the player has switched that off.
+
+## Voice chat
+
+Measured between the original's clients and its server (a logging proxy, a file for a microphone), then run both ways: ours on
+the original's server, and the original's clients on ours. `Net/UE2Voice.*` is what goes over the network and our client's end,
+`Net/UE2ServerVoice.*` our server's, `ArenaVoice.*` microphone, playback and HUD, `ArenaMicrophone.*` the microphone itself,
+`ArenaVoiceCodec.*` the packing of speech (Speex 1.1.2, `ThirdParty/Speex`).
+
+- **Opening**: after `JOIN` the client says `OPENVOICE <codec>` (1 `CODEC_48NB`, 2 `CODEC_96WB`). The server opens a reliable
+  channel of type 4. With `UseVoIP=False` a client says nothing, and gets no channel.
+- **Messages**, 18 bytes in reliable bunches: command, int32 codec, int32 PlayerID, bytes of a frame, seven zeros, number of the
+  speaker (`PlayerReplicationInfo.VoiceID`, 0, 1, 2 ...). `0x80` to a client: that is you. `0x81` to a client: this one is about to
+  speak. `0x83` back, with the same values: ready. Speech goes to a listener only after that answer; what comes before is lost.
+- **Speech**, in unreliable bunches of up to 480 bytes: frames, each led by the speaker's number. `CODEC_48NB` is 8000 Hz, 30 ms
+  in 18 bytes (the mode "EPIC_48K" of Speex 1.1); `CODEC_96WB` 16000 Hz, 20 ms in 24 bytes (narrow band mode 3, wide band mode
+  1 without its four header bits).
+- **Rules** (scripts: `UnrealVoiceReplicationInfo`, `TeamVoiceReplicationInfo`, `UnrealChatRoom`): channel 0 Public, 1 Local
+  (heard within `LocalBroadcastRange`), 2 and 3 the teams', then one of each player's own, by PlayerID, which can have a password.
+  Members are bits of a mask, by VoiceID. A player speaks on one channel at a time and is heard by its other members, unless they
+  have silenced him. Spectators have no channel. A new team moves its player to its channel.
+- A client enters its channels (`PlayerController.RegisterVoiceChat`) once it has its `ChatManager`, the voice info and its own
+  player's info. The voice info has to come before the players', or their channels appear only when their info next changes.
+- **Loudness**: the original plays a voice at 0.59 of what was said, in both ears, near or far, whatever `VoiceVolume` and
+  `SoundVolume` say. Ours does so at the default volume of 4, and follows the slider.
+
+What differs from the original: the microphone is open only while a key to talk is held (the original's records all the time and
+begins with the last five seconds); the key of the channel that is already spoken on doesn't switch it off; a player whose team
+changes is shown to speak on the new team's channel at once. Text to speech isn't there.
+
+Keys: F talks on the current channel, I to the team, O locally, P to everybody. Console: `Speak <channel>`, `Join <channel>
+<password>`, `Leave <channel>`, `SetChatPassword <password>`. Linux records with SDL, Windows and macOS with the engine's audio
+capture; the latter two have only been compiled. On macOS the app's `Info.plist` needs `NSMicrophoneUsageDescription`.
+
+## Demos
+
+`demorec [name]`, `stopdemo`, `demoplay <name>`, the Community page; `Net/UE2Demo.*` (file), `Net/UE2DemoRecorder.*` (recording).
+UT2004's `.demo4` files, playable in both directions between UT2004 and OpenUT2k4.
+
+- **Header**: map, game class, goal score, time limit, 1 for a client's or 0 for a server's recording, recorder, date, packages with GUID and
+  generation. Then frames: seconds since the last one, then packets of at most 512 bytes, each with its size. The first frame (USES
+  lines and WELCOME, delta 0) has no entry of size 0; every later one begins with one.
+- WELCOME of a client's recording: `WELCOME LEVEL=<map> GAME= LONE=0 NETCLIENTDEMO TICKRATE=30`; of a server's: `... GAME=XGame.xDeathMatch
+  LONE=0 CLIENTDEMO TICKRATE=30`. The viewer is a `DemoRecSpectator`, which gets `ClientSetHUD` and `ClientSetMusic`.
+- **Values are not compressed**: Vector 3 floats, Rotator 3 int32, `CompressedPosition` 3 floats + 3 int32 + 3 floats, Quat 4 floats. Only the
+  place and direction in an actor's opening bunch are packed as on the network.
+- **Not recorded** (as in UT2004): `ClientPlaySound`, `PlayAnnouncement`, `PlayRewardAnnouncement`, `PlayStatusAnnouncement`, `ClientTravel`,
+  `ClientStopForceFeedback`, `ClientSetClassicView`.
+- A name is cleaned to a file name in our folder. "Record every match" (`bAutoDemoRec`) names them itself. No AVI export.
+
+## Administrators, muting, buddies
+
+- `adminlogin`, `admin` and `adminlogout` go out as UT2004's `ServerAdminLogin` / `Admin` / `AdminLogout`; our server answers them
+  (`ArenaAdmin.*`, `Server/Docs/DedicatedServer.md`). An address that the policies deny gets `FAILCODE LOCALBAN`.
+- **Muting** (`ArenaChatBans.*`, `UnrealPlayerChatManager`): text, speech and voice for each player by player id, and a ban from one's own voice
+  channel. The server keeps the messages back: a client sends `ServerChatRestriction`; `ClientReceiveBan` brings the stored ones.
+- **Buddies** are names in the user settings; the server browser's Buddies tab lists the servers they play on.
 
 ## CD key and AUTH
 
@@ -1476,7 +1532,7 @@ roles are used as they come (the client's: see "Notes for step 3"). Actors are c
 | `ONSWeapon` (turrets, gun pods) | its own mesh (class `Mesh`, `RedSkin` / `BlueSkin`) on the vehicle's `AttachmentBone`; `YawBone` / `PitchBone` turn towards the replicated `CurrentHitLocation` (at most a few degrees per frame, like UE2's turret rotation rate), within the class's `PitchUpLimit` / `PitchDownLimit` and `YawStartConstraint` .. `YawEndConstraint` (the Manta's guns: -45 .. 45); a gun whose yaw and pitch bone are the same bone (Manta, Raptor) gets both on it. A gun our rig already draws (same mesh) drives the rig's driver or rear turret instead; a rig gun the rig keeps fixed (the Hellbender's side gun) is replaced by an aimed one. What `FlashCount` and `HitCount` with `LastHitLocation` show is the gun's own code (next section) |
 | `GameObjective`: `ONSPowerCore` / `ONSPowerNode` | our `AArenaONS_PowerNode` made from the same map actor (`UE2SourceName`, the export name): `CoreStage` (0 active, 2 constructing, 1 / 4 neutral), `DefenderTeamIndex`, `Health` of `DamageCapacity` (construction progress counts it up), `bUnderAttack` / falling health (the HUD's flashing), `bPoweredByRed` / `bPoweredByBlue` (attackable / buildable). The node's own built / destroyed effects play on the changes; local construction, touch and damage are off (`SetNetState`). The ONS HUD (minimap, links, core health) reads the nodes |
 | `GameObjective` (Assault) | our `AArenaAS_Objective` made from the same map actor (all of the server's: in `?UE2Net=1` worlds our rules keep bot-only and unreachable ones). Current, as UT2004 works on them: active (`bActive`, not `bDisabled`) objectives of the highest `DefensePriority` (our stage; several when they share it, e.g. AS-Glacier's two consoles) plus active bonus objectives; completed = `bDisabled`. `DestroyableObjective` `Health` (the map's `DamageCapacity` is not replicated: the full health is the highest reported, or the map's when none was sent), `bIsCritical` / `bIsUnderAttack`. Hold / use progress is not replicated (only `HoldObjective.bIsHeld`; `SavedObjectiveProgress` is the round's saved total): while held, it is counted locally over the objective's time. `ASGameReplicationInfo.ObjectiveProgress` (objectives completed this round) is our stage counter. `ASGameReplicationInfo`: `bTeamZeroIsAttacking` (attacking team), `CurrentRound`, and the time left of the round: `RoundTimeLimit` - (`RoundStartTime` - `RemainingTime`), for `RoundStartTime` is the match's remaining time when the round began; once the round is over the clock stands. Objectives our rules left out (bot-only helpers, unreachable ones) are not shown |
-| `xBombFlag` (bombing run ball) | our `AArenaBR_Ball` (`AArenaCarryable::SetNetState`): carried by the `HolderPRI`'s pawn (our local pawn for our own PRI), thrown (falling with a velocity: flown locally between updates, bouncing), dropped, home. Loose, it shows its replicated `StaticMesh` at its `DrawScale` (`E_Pickups.BombBall.FullBomb`, 1.5); carried, our ball model on the carrier. No rules run (no pickups, scoring or returns here). Other `GameObject`s: a placeholder with their static mesh |
+| `xBombFlag` (bombing run ball) | our `AArenaBR_Ball` (`AArenaCarryable::SetNetState`): carried by the `HolderPRI`'s pawn (our local pawn for our own PRI), thrown (falling with a velocity: flown locally between updates, bouncing), dropped, home. Loose, it shows its replicated `StaticMesh` at its `DrawScale` (`E_Pickups.BombBall.FullBomb`, 1.5); carried, our ball model on the carrier. No rules run (no pickups, scoring or returns here). Whoever looks through the carrier's eyes does not see it. `ExplodeNow` of an `xBombDelivery` makes our goal explode Other `GameObject`s: a placeholder with their static mesh |
 | Everything else | ignored. Known infrastructure (inventory, squads, emitters, `LevelInfo`...) silently, the rest counted as unknown (mod classes) |
 
 ### What shots, wounds and wrecks look like
@@ -2488,7 +2544,7 @@ refreshes the bag from our native game every tick; each connection then sends wh
 | team scores | `XGame.xTeamRoster` | `TeamIndex`, `Score`, `HomeBase` (the flag base) |
 | `AArenaPlayerState` | `XGame.xPlayerReplicationInfo` (`Owner` is the player's own controller: only an owner's calls come through) | `PlayerName`, `Score`, `Deaths`, `CharacterName`, `bIsFemale` (the .upl record's `Sex`), `PlayerID`, `bBot`, `bNoTeam`, `Team`, `TeamID`, `bIsSpectator`, `bOnlySpectator`, `bOutOfLives`, `Ping`, `HasFlag`, `PlayerZone` / `PlayerVolume` (the pawn's zone and named volume as static map references: `GetLocationName` for team chat and the scoreboard) |
 | a remote player | `XGame.xPlayer` (owner only) | `Role`, `bNetOwner`, `PlayerReplicationInfo`, `GameReplicationInfo`, `Pawn`, `Adrenaline` |
-| `AArenaCharacter` | `XGame.xPawn` | `PawnPosition` (not owner; `GetPlace`, where a UE2 pawn would be), `ViewPitch`, `AmbientSound`, `SoundVolume`, `SoundRadius` (what its weapon hums: `GetHum`), `Physics` (initial), `PlayerReplicationInfo`, `Health`, `ShieldStrength`, `bIsCrouched`, `bInvis`, `AnimAction` (weapon switch), owner: `Owner`, `Controller`, `Inventory`; death: `bTearOff`, `TearOffMomentum`, `TakeHitLocation`, `HitDamageType` |
+| `AArenaCharacter` | `XGame.xPawn`; in Mutant `BonusPack.xMutantPawn` (the glow; `MutantPRI` of the GRI says whose) | `PawnPosition` (not owner; `GetPlace`, where a UE2 pawn would be), `ViewPitch`, `AmbientSound`, `SoundVolume`, `SoundRadius` (what its weapon hums: `GetHum`), `Physics` (initial), `PlayerReplicationInfo`, `Health`, `ShieldStrength`, `bIsCrouched`, `bInvis`, `AnimAction` (weapon switch), owner: `Owner`, `Controller`, `Inventory`, `bBerserk`, `GroundSpeed`, `AirSpeed`, `WaterSpeed`, `JumpZ`, `AirControl`; death: `bTearOff`, `TearOffMomentum`, `TakeHitLocation`, `HitDamageType` |
 | current weapon | its attachment (`XWeapons.RocketAttachment` ...) | `Instigator`, `Base`, `FlashCount` and `FiringMode` (each shot, from `AArenaWeapon::NetShotCount`), `mHitLocation` / `SpawnHitCount` (assault rifle, minigun) |
 | instant hit shots | `XWeapons.ShockBeamEffect`, `SuperShockBeamEffect`, `NewLightningBolt` (short-lived) | spawned at the shot's start, `mSpawnVecA` (end), `HitNormal`, `Instigator` |
 | `AArenaWeapon` (remote players' own) | the stock weapon (`XWeapons.RocketLauncher` ...), owner only | `Owner`, `Instigator`, `Inventory` (the next weapon), `AmmoCharge[0..1]`, `ThirdPersonActor` |
@@ -2497,13 +2553,23 @@ refreshes the bag from our native game every tick; each connection then sends wh
 | `AArenaMover` | the map's mover (map actor, its own class from the map package) | `SimOldPos`, `SimOldRot*`, `SimInterpolate` (alpha, rate, keys at the start of each move: `AArenaMover::GetNetMoveState`), `RealPosition` / `RealRotation` at rest |
 | `AArenaFlag` | `XGame.xRedFlag` / `xBlueFlag`; the map's `xRedFlagBase0` / `xBlueFlagBase0` | flag: `Team`, `bHome`, `bHeld`, `HolderPRI`, `Base` + `AttachmentBone FlagHand` while carried, `Location` when down; base: `bHidden` while the flag is away |
 | `AArenaDOM_ControlPoint` | the map's `xDomPointA` / `xDomPointB` | `ControllingTeam`, `bControllable` |
-| `AArenaBR_Ball` | `XGame.xBombFlag` | as the flag; thrown or lying: `Location`, `Velocity`, `Physics` |
+| `AArenaBR_Ball` | `XGame.xBombFlag` | as the flag, with `StaticMesh`, `DrawScale`, `RepSkin`, `SecondRepSkin` and `LightType` of its state (the carrier's team); thrown or lying: `Location`, `Velocity`, `Physics` (2 only while it falls: of a pass UT2004 sends where it is). `bHidden` in the pause after a goal. The GRI's `FlagState[0..1]`, `FlagTarget` (who it is passed to) and `FlagPos` |
+| the trail of the ball | `XGame.BombTrail` | `Base`: the ball |
+| `AArenaBR_Goal` | the map's `xBombDelivery` | `ExplodeNow`: counts the goals, each makes the clients explode it |
 | `AArenaONS_PowerNode` | the map's `ONSPowerNode*` / `ONSPowerCore*` (`UE2SourceName`) | `CoreStage`, `DefenderTeamIndex`, `Health` (as a fraction of the class's `DamageCapacity`, what the HUD shows), `bPoweredByRed`, `bPoweredByBlue` |
 | `AArenaONS_Vehicle` | `Onslaught.ONSHoverBike` (Wisp), `ONSRV` (Dustrunner), `ONSHoverTank` (Bulwark), `ONSAttackCraft` (Kestrel), `ONSPRV` (Caravan) | the class's KRigidBody state (`CarState` / `HoverState` / `TreadState` / `CopState`: `ChassisPosition`, `ChassisQuaternion`, `ChassisLinVel` x 10, the driver's controls as range bytes `ServerGas` / `ServerBrake` / `ServerSteering` / `ServerGear` or `ServerThrust` / `ServerStrafe` / `ServerTurn` / `ServerRise`, `ServerViewPitch` / `ServerViewYaw`). The position is the stock vehicle's origin, its mesh's origin: our actor location plus the art's `MeshOffset` (ArenaArtVehicles). Sent at our collision box centre, the clients' Karma chassis floated about 20 UU above the ground and the 3374 client showed "Daredevil!" stunt messages while standing still. `Team`, `bDriving`, `Driver`, `Health`, `bTeamLocked`, `bVehicleDestroyed` / `bDestroyAppearance` / `ExplosionCount`; owner: `Role` 3, `Owner`, `Controller`. Its guns: the class's default `DriverWeapons` (`ONSWeapon` actors on their `WeaponBone`), `CurrentHitLocation` (to everyone but the driver: our turret's aim, 5000 cm out) so the turret turns on the other clients. The Caravan's gunner seat: its `PassengerWeapons` pawn (`VehicleBase`, `Driver`, `Gun`) and that pawn's own gun (its `GunClass`, `ONSPRVSideGun`, on the vehicle's `WeaponBone`, as `ONSWeaponPawn.BeginPlay` / `AttachToVehicle`), with `CurrentHitLocation` from our rear turret's aim. Drivers: `xPawn.DrivenVehicle` |
 | `AArenaINV_Monster` | `SkaarjPack.SkaarjPupae`, `RazorFly`, `Manta`, `Krall`, `EliteKrall`, `GasBag`, `Brute`, `Behemoth`, `Skaarj`, `IceSkaarj`, `FireSkaarj`, `Warlord` | as a pawn (`PawnPosition`, `Health`, death) |
 | `AArenaAS_Objective` | the map's objective (`UE2SourceName`) | `bActive`, `bDisabled` (done), `DefenderTeamIndex`, `bIsCritical`, `Health` (destroyable ones) |
 | the game's own info (the class that `GameReplicationInfoClass` names) | `UT2k4Assault.ASGameReplicationInfo` (`bTeamZeroIsAttacking`, `CurrentRound`, `MaxRounds`, `ObjectiveProgress`), `SkaarjPack.InvasionGameReplicationInfo` (`WaveNumber`, `BaseDifficulty`), `BonusPack.MutantGameReplicationInfo` (who is the Mutant, who the last); LMS: GRI `MaxLives`; ONS players: `Onslaught.ONSPlayerReplicationInfo` | |
 | link gun beam / shield | `XWeapons.LinkBeamEffect` while the beam fires (`StartEffect`, `EndEffect`, `bHitSomething`, `Links`, `LinkColor` 0 / team + 1 while linked to a team mate, `LinkedPawn`, `bLockedOn`); `LinkAttachment.Links` and `LinkColor` (`LC_Red` / `LC_Blue` while linking a team mate, `LC_Gold` when powered by links, `LC_Green`); `ShieldEffect3rd(RED/BLUE)` on the shield gun's attachment, shown while the shield is up, `HitCount` with each hit it takes; the owner gets `ClientTakeHit(Drain)` on the weapon's channel | |
+
+Who gets the ball is told to take the launcher (`ClientSetWeapon`), at once and every half second until his `ServerChangedWeapon` names it, as
+`BallLauncher.Tick` does; when it leaves him, `ClientSwitchToBestWeapon`. The launcher itself goes a second later, so that his game can put it
+away. Joined players' controllers are no `APlayerController`: rules that ask whether somebody is a player must ask for `AAIController` instead.
+
+Onslaught: `ONSPlayerReplicationInfo.ClientShowMap` opens the map of a joined player (after a death, or by the use key at a node), his
+`SetStartCore` and `TeleportTo` come back; a wisp is a `WillowWhisp` of his own with its `WayPoints`; Esc opens the login menu of his game
+after `ClientReceiveLoginMenu`. Gun turrets (`ONSManualGunPawn`) go out as vehicles with their weapon, breakables as the map's own actors.
 
 Weapon, attachment, pickup and damage type classes come from tables in `UE2ServerWorld.cpp` (our weapon class to the
 stock names). Fire sounds come from the stock classes themselves: the weapon's `FireModeClass[mode]` default and its
@@ -2772,7 +2838,6 @@ Gaps:
   physics, not the net code).
 - Sounds: ambient map sounds are the clients' own (as in UE2); projectile explosions are simulated by the clients
   (as in UE2).
-- The ball of Bombing Run flies by numbers of our own.
 - The dedicated server's `say` uses `ArenaHost::UE2ServerSay`.
 - The master server query-back was not seen (likely NAT, see above).
 

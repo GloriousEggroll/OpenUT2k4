@@ -30,6 +30,9 @@ public:
 	/** Shows the coronas of a converted map's lights (its map.json). */
 	void Begin(const TSharedPtr<FJsonObject>& Map);
 
+	/** Light.bCorona of those with a tag. */
+	void Switch(FName Tag, bool bOn);
+
 	virtual bool DoesSupportWorldType(const EWorldType::Type WorldType) const override;
 	virtual void Tick(float DeltaTime) override;
 	virtual TStatId GetStatId() const override;
@@ -55,6 +58,7 @@ private:
 		TWeakObjectPtr<const AActor> Vehicle;
 		FVector Offset = FVector::ZeroVector;
 		bool bBrake = false, bOff = false;
+		FName Tag;
 		/** One that rides on a mover. */
 		FArenaMoverRide Ride;
 		/** 0 hidden .. 1. */

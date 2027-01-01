@@ -2,6 +2,8 @@
 #include "../OpenUT2k4.h"
 #include "../ArenaContent.h"
 #include "../ArenaLevelBuilder.h"
+#include "../ArenaSPData.h"
+#include "../ScriptServer/ArenaScriptHost.h"
 
 #include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
@@ -29,8 +31,7 @@ namespace ArenaServerConfigLocal
 		{ TEXT("ONS"), TEXT("Onslaught.ONSOnslaughtGame"), TEXT("Onslaught.ONSMapListOnslaught") },
 		{ TEXT("AS"), TEXT("UT2k4Assault.ASGameInfo"), TEXT("UT2k4Assault.ASMapList") },
 		{ TEXT("INV"), TEXT("SkaarjPack.Invasion"), TEXT("SkaarjPack.MapListSkaarjInvasion") },
-		// Vehicle CTF: stock class, CTF rules on VCTF- maps (no stock maps, no map list). Played as CTF here; vehicles
-		// are not replicated to UT2004 clients yet (Docs/UE2Net.md)
+		// Vehicle CTF: stock class, CTF rules on VCTF- maps (no stock maps, no map list). Its own code runs it (ResolveGame)
 		{ TEXT("CTF"), TEXT("XGame.xVehicleCTFGame"), TEXT("") },
 	};
 
@@ -359,6 +360,7 @@ bool FArenaServerConfig::Load(const TCHAR* CommandLine, FString& OutError)
 		}
 	}
 	ArenaServerConfigLocal::SwitchValue(CommandLine, TEXT("ServerConfig"), IniOverride);
+	AdminPassword = FPlatformMisc::GetEnvironmentVariable(TEXT("OPENUT2K4_ADMIN_PASSWORD")); // (Host Game: ArenaHost::LaunchDedicated)
 
 	// ---- the ini layers ----
 	Layers.Reset();
@@ -429,9 +431,7 @@ bool FArenaServerConfig::Load(const TCHAR* CommandLine, FString& OutError)
 	ModeId = ModeIdFromGameClass(GameClass);
 	if (ModeId.IsEmpty())
 	{
-		Warnings.Add(FString::Printf(TEXT("unknown game type %s: playing Deathmatch"), *GameClass));
-		ModeId = TEXT("DM");
-		GameClass = TEXT("XGame.xDeathMatch");
+		ModeId = TEXT("DM"); // (a mod's: ResolveGame)
 	}
 	else if (const ArenaServerConfigLocal::FGameType* G = ArenaServerConfigLocal::FindByClass(GameClass))
 	{
@@ -440,10 +440,6 @@ bool FArenaServerConfig::Load(const TCHAR* CommandLine, FString& OutError)
 	else if (const ArenaServerConfigLocal::FGameType* M = ArenaServerConfigLocal::FindByMode(ModeId))
 	{
 		GameClass = M->Class; // our id ("CTF") given as the game type
-	}
-	if (GameClass.Equals(TEXT("XGame.xVehicleCTFGame"), ESearchCase::IgnoreCase))
-	{
-		Warnings.Add(TEXT("XGame.xVehicleCTFGame is played with the CTF rules; vehicles are not replicated to UT2004 clients yet"));
 	}
 
 	for (const FArenaIniFile& F : Layers)
@@ -466,6 +462,11 @@ bool FArenaServerConfig::Load(const TCHAR* CommandLine, FString& OutError)
 	}
 	ArenaServerConfigLocal::SwitchValue(CommandLine, TEXT("ServerName"), ServerName);
 	ArenaServerConfigLocal::SwitchValue(CommandLine, TEXT("AdminConsolePort"), AdminConsolePort);
+	if (int32 WebPort = 0; FParse::Value(CommandLine, TEXT("-WebAdminPort="), WebPort))
+	{
+		bWebAdmin = WebPort > 0;
+		WebAdminPort = WebPort;
+	}
 	Port = FMath::Clamp(Port, 1, 65534);
 	MaxPlayers = FMath::Clamp(MaxPlayers, 1, 64);
 	MaxSpectators = FMath::Clamp(MaxSpectators, 0, 32);
@@ -500,7 +501,7 @@ FString FArenaServerConfig::UrlOption(const FString& Url, const FString& Key)
 	TArray<FString> Parts;
 	Url.ParseIntoArray(Parts, TEXT("?"), true);
 	FString Result;
-	for (int32 i = 1; i < Parts.Num(); ++i)
+	for (int32 i = 0; i < Parts.Num(); ++i)
 	{
 		FString K, V;
 		if (Parts[i].Split(TEXT("="), &K, &V) && K.Equals(Key, ESearchCase::IgnoreCase))
@@ -552,6 +553,7 @@ void FArenaServerConfig::ApplyIni(const FArenaIniFile& Ini)
 	if (Ini.Get(S, TEXT("Mutators"), V)) Mutators = ArenaServerConfigLocal::SplitList(V);
 	if (Ini.Get(S, TEXT("BotsWhenEmpty"), V)) bBotsWhenEmpty = FArenaIniFile::ParseBool(V, bBotsWhenEmpty);
 	if (Ini.Get(S, TEXT("ExtraOptions"), V)) ExtraOptions = V;
+	if (Ini.Get(S, TEXT("ScriptGame"), V) && !V.IsEmpty()) ScriptGame = FArenaIniFile::ParseBool(V, false);
 	if (Ini.Get(S, TEXT("TickRate"), V)) TickRate = FCString::Atoi(*V);
 	if (Ini.Get(S, TEXT("UseServerPackages"), V)) bUseServerPackages = FArenaIniFile::ParseBool(V, bUseServerPackages);
 	if (Ini.Get(S, TEXT("LANServer"), V)) bLANServer = FArenaIniFile::ParseBool(V, bLANServer);
@@ -568,6 +570,13 @@ void FArenaServerConfig::ApplyIni(const FArenaIniFile& Ini)
 	if (Ini.Get(TEXT("IpDrv.MasterServerUplink"), TEXT("DoUplink"), V)) bUplink = FArenaIniFile::ParseBool(V, bUplink);
 
 	if (Ini.Get(TEXT("Engine.AccessControl"), TEXT("AdminPassword"), V)) AdminPassword = V;
+	if (const TArray<FString> Rules = Ini.GetAll(TEXT("Engine.AccessControl"), TEXT("IPPolicies")); Rules.Num())
+	{
+		IPPolicies = Rules;
+	}
+	if (Ini.Get(TEXT("UWeb.WebServer"), TEXT("bEnabled"), V)) bWebAdmin = FArenaIniFile::ParseBool(V, bWebAdmin);
+	if (Ini.Get(TEXT("UWeb.WebServer"), TEXT("ListenAddress"), V)) WebAdminAddress = V;
+	if (Ini.Get(TEXT("UWeb.WebServer"), TEXT("ListenPort"), V)) WebAdminPort = FCString::Atoi(*V);
 	if (Ini.Get(TEXT("Engine.AccessControl"), TEXT("GamePassword"), V)) GamePassword = V;
 	for (const FString& Ban : Ini.GetAll(TEXT("Engine.AccessControl"), TEXT("BannedIDs")))
 	{
@@ -670,6 +679,7 @@ void FArenaServerConfig::ApplyURL(const FString& Url)
 		else if (K.Equals(TEXT("TimeLimit"), ESearchCase::IgnoreCase) || K.Equals(TEXT("Time"), ESearchCase::IgnoreCase)) TimeLimit = FCString::Atoi(*V);
 		else if (K.Equals(TEXT("GameDifficulty"), ESearchCase::IgnoreCase) || K.Equals(TEXT("Difficulty"), ESearchCase::IgnoreCase) || K.Equals(TEXT("Skill"), ESearchCase::IgnoreCase)) BotSkill = FMath::RoundToInt(FCString::Atof(*V));
 		else if (K.Equals(TEXT("Mutator"), ESearchCase::IgnoreCase)) Mutators = ArenaServerConfigLocal::SplitList(V);
+		else if (K.Equals(TEXT("ScriptGame"), ESearchCase::IgnoreCase)) ScriptGame = FArenaIniFile::ParseBool(V, true);
 		else if (K.Equals(TEXT("GamePassword"), ESearchCase::IgnoreCase)) GamePassword = V;
 		else if (K.Equals(TEXT("AdminPassword"), ESearchCase::IgnoreCase)) AdminPassword = V;
 		else if (K.Equals(TEXT("AdminName"), ESearchCase::IgnoreCase)) AdminName = V;
@@ -682,6 +692,44 @@ void FArenaServerConfig::ApplyURL(const FString& Url)
 			// anything else goes to the game as it is (?Translocator=1, ?WeaponStay=...)
 			ExtraOptions += TEXT("?") + Parts[i];
 		}
+	}
+}
+
+void FArenaServerConfig::ResolveGame()
+{
+	FString Why;
+	if (!ArenaServerConfigLocal::FindByClass(GameClass))
+	{
+		FString Base;
+		if (ArenaScriptHost::CanRunGame(GameClass, Base))
+		{
+			ModeId = Base;
+			Why = GameClass;
+		}
+		else
+		{
+			Warnings.Add(FString::Printf(TEXT("unknown game type %s: playing Deathmatch"), *GameClass));
+			GameClass = TEXT("XGame.xDeathMatch");
+		}
+	}
+	else if (GameClass.Equals(TEXT("XGame.xVehicleCTFGame"), ESearchCase::IgnoreCase))
+	{
+		Why = GameClass;
+	}
+	for (const FString& Its : Mutators)
+	{
+		if (Why.IsEmpty() && !ArenaScriptHost::RunsWithoutIt(Its) && ArenaScriptHost::CanRunMutator(Its))
+		{
+			Why = Its;
+		}
+	}
+	if (!ScriptGame.IsSet() || (!Why.IsEmpty() && Why == GameClass))
+	{
+		ScriptGame = !Why.IsEmpty();
+	}
+	if (!ScriptGame.GetValue() && !Why.IsEmpty())
+	{
+		Warnings.Add(FString::Printf(TEXT("%s needs ScriptGame=True"), *Why));
 	}
 }
 
@@ -750,9 +798,9 @@ void FArenaServerConfig::ResolveMaps()
 		{
 			Prefix = TEXT("DM");
 		}
-		else if (GameClass.Equals(TEXT("XGame.xVehicleCTFGame"), ESearchCase::IgnoreCase))
+		else if (const FString Own = ScriptGame.Get(false) ? ArenaSP::GetStockValue(GameClass, TEXT("MapPrefix")) : FString(); !Own.IsEmpty())
 		{
-			Prefix = TEXT("VCTF");
+			Prefix = Own;
 		}
 		for (const FArenaLayoutInfo& L : AArenaLevelBuilder::GetLayouts())
 		{
@@ -780,20 +828,37 @@ FString FArenaServerConfig::BuildMatchURL(const FString& MapName) const
 {
 	const FString Layout = AArenaLevelBuilder::MakeLayoutId(MapName);
 	FString Url = AArenaLevelBuilder::GetLevelForLayout(Layout);
-	Url += FString::Printf(TEXT("?Mode=%s?Layout=%s"), *ModeId, *Layout);
-	// bots: the dedicated server adds them as players join (MinPlayers); none to start with unless they play alone
-	Url += FString::Printf(TEXT("?Bots=%d?Skill=%d"), bBotsWhenEmpty ? MinPlayers : 0, BotSkill);
-	if (GoalScore >= 0)
+	const bool bScript = ScriptGame.Get(false);
+	Url += FString::Printf(TEXT("?Mode=%s?Layout=%s"), bScript ? TEXT("DM") : *ModeId, *Layout);
+	if (bScript)
 	{
-		Url += FString::Printf(TEXT("?Goal=%d"), GoalScore);
+		// (the level is only its walls here: Mode names no rules)
+		ArenaScriptHost::FMatch Match;
+		Match.Mode = ModeId;
+		Match.Mutators = Mutators;
+		Match.MinPlayers = MinPlayers;
+		Match.Skill = BotSkill;
+		Match.GoalScore = GoalScore;
+		Match.TimeLimit = TimeLimit;
+		Match.bInstagib = UrlOption(TEXT("?") + ExtraOptions, TEXT("Instagib")) == TEXT("1");
+		Url += FString::Printf(TEXT("?Bots=0?UE2Net?UE2Script=%s"), *GameClass) + ArenaScriptHost::MakeOptions(Match);
 	}
-	if (TimeLimit >= 0)
+	else
 	{
-		Url += FString::Printf(TEXT("?Time=%d"), TimeLimit);
-	}
-	if (Mutators.Num() > 0)
-	{
-		Url += TEXT("?Mutator=") + FString::Join(Mutators, TEXT(","));
+		// bots: the dedicated server adds them as players join (MinPlayers); none to start with unless they play alone
+		Url += FString::Printf(TEXT("?Bots=%d?Skill=%d"), bBotsWhenEmpty ? MinPlayers : 0, BotSkill);
+		if (GoalScore >= 0)
+		{
+			Url += FString::Printf(TEXT("?Goal=%d"), GoalScore);
+		}
+		if (TimeLimit >= 0)
+		{
+			Url += FString::Printf(TEXT("?Time=%d"), TimeLimit);
+		}
+		if (Mutators.Num() > 0)
+		{
+			Url += TEXT("?Mutator=") + FString::Join(Mutators, TEXT(","));
+		}
 	}
 	// our UE2 server (Net/UE2Server.h), dedicated: no player of its own
 	Url += FString::Printf(TEXT("?UE2Host=1?UE2Port=%d?UE2Dedicated=1"), Port);
@@ -833,7 +898,7 @@ FString FArenaServerConfig::BuildMatchURL(const FString& MapName) const
 	}
 	if (Maps.Num() > 1)
 	{
-		Url += TEXT("?MapList=") + FString::Join(Maps, TEXT(","));
+		Url += (bScript ? TEXT("?UE2MapList=") : TEXT("?MapList=")) + FString::Join(Maps, TEXT(","));
 	}
 	Url += ExtraOptions;
 	return Url;

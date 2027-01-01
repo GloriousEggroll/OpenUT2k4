@@ -208,7 +208,7 @@ Accessors: `GetGameMode()` (server only), `GetGameState()`, `GetLevelBuilder()`,
 | `RemovePawn(Controller)` | Destroy a pawn without a kill. Carried objects drop. |
 | `SetPlayerTeam(Controller, Team)` | Reassign team and recolour the pawn (Mutant, team swaps). |
 | `GetTeamSide(Team)` | 0 = red base side, 1 = blue base side; flips while `GS->bSidesSwapped`. |
-| `AddBot(Index, PreferredTeam = -1)` | Extra bot (Index picks the name). Returns `AArenaBotController*`. |
+| `AddBot(Index, PreferredTeam = -1, Character = "")` | Extra bot: the character of that name, else the one at Index of `?BotNames=`, else one chosen like `xTeamRoster.GetRandomPlayer` from the `.upl` lists (`BotUse`, nobody twice). It takes over looks, voice and skills of the record (`TakeAfter`). Returns `AArenaBotController*`. |
 | `EndRound(WinTeam, Message, IntermissionSeconds = 6)` | Phase `RoundOver`: no damage, no respawns, message shown. Then: `Round++`, `ShouldSwapSides`, all pawns removed, `OnRoundReset`, everyone respawns, `RemainingTime = TimeLimit`, 3 s countdown, `OnRoundStart`. |
 | `StartNextRound()` | Skip the intermission. |
 | `SetModeStatusLines(TArray<FString>)` | Replicated HUD text lines (drawn by the default `DrawHUD`). |
@@ -431,9 +431,23 @@ Movement, aiming, weapon choice and dodging stay automatic. Bots move on the nav
 
 Known limits:
 
-- A vehicle that a bot drives follows the same graph (`AArenaONS_Vehicle::RepathAI`). The graph is made for a person on
-  foot and knows nothing about the width of a vehicle. The tank is caught by low platforms and trees most often; the bot
-  gives up after 40 s and walks. UT2004's own road network (`RoadPathNode` and the ReachSpecs with their widths) is not read.
+- A vehicle that a bot drives takes the map's own roads (`FArenaRoads`): the ReachSpecs of the map package, of which a vehicle fits
+  those that are at least as wide and high as its class (flags 2, 4, 64, 128 and 512 are not for it). Ways cost their length and the
+  `ExtraCost` of their end, `BlockedPath` closes some until it is triggered. From off the roads it goes to the nearest wide point, however
+  far that is; a goal in reach needs no road. Maps without roads: the old graph.
+- When a bot gets in and out is in `ArenaVehicleBots.cpp`, by SquadAI, ONSSquadAI, AssaultSquadAI and Vehicle.uc: `VehiclePath` of the
+  objective, `ObjectiveGetOutDist` of the vehicle, 1600 units from what he defends (and nothing taken again within 2000), stuck for three
+  seconds, badly hurt. In Assault only a bot without a team bails out of a vehicle that is stuck. Who defends stops within 1200 units
+  of the node if he sees it. The node comes before enemies unless `KillEnemyFirst` says otherwise; artillery has its own order.
+- Of the big vehicles on AS-RobotFactory and AS-BP2-Thrust some find no way. The original finds none there either.
+- Who defends stands where the map's author wants it (`FArenaDefense`: `UnrealScriptedSequence`, claimed by the goal's
+  `DefenseScriptTags`): the points of highest `Priority` first, each for one bot of a team, looking where the point looks, with its
+  `WeaponPreference`. After every 3 s there (`PauseTime`) it goes on to another with a chance of 15 % (`SquadAI.SetDefenseScriptFor`), never while it has an enemy.
+  A point that it finds no way to is left out for 60 s: that number is ours, not UT2004's.
+  From a point with `bSniping` it doesn't strafe. Goals without points: a node near them. Onslaught's nodes (three maps have points) do not
+  use them yet.
+- No bot's way leads through its own goal of Bombing Run (`AArenaNavGraph::SetForbidden`): that hole kills it.
+- Not there: bots that repair a node before they board, those that ride along by the rules of their squad, node teleport for a vehicle.
 - On AS-RobotFactory the automatic link turrets shoot down every tank that bots attack with, and on AS-BP2-Thrust the
   attackers get stuck below the first objective. Bots complete no objective on these two maps.
 
@@ -493,8 +507,19 @@ actor location is home. It handles:
 - dropping on the carrier's death or removal: `AArenaCharacter::Die` / `EndPlay` call `Drop(Killer)`;
 - falling to the floor;
 - returning when there is no floor or it falls below kill Z;
-- auto return after `GetAutoReturnTime()` seconds on the ground (default 20, 0 = never);
+- auto return `GetAutoReturnTime()` seconds after it was dropped or thrown (default 25, 0 = never);
 - throwing with bouncing flight, catchable in the air.
+
+How it falls is UT2004's `PHYS_Falling` with `bBounce`, measured on a server alone (`arena.TestBall` repeats the log): half gravity
+(475 units/s²), no greatest speed, steps of at most 0.05 s, each with the new velocity for its whole way. It stops 2 units before what it
+meets, keeps `Bounciness` (0.4) of the mirrored velocity and goes on with it for the rest of the step. In a pass
+(`PHYS_Projectile`) the script adds 10 times the acceleration of the seeking, the engine adds it once more and cuts the velocity off at its
+size; when a wall ends a pass, the ball flies on for the rest of the step as it flew and then falls.
+
+Compared step by step with 49 logged throws and passes (2026-12-30): 38 are never more than 0.7 units off, the other 11 are
+off by 1 to 20 units at most in seven (small differences at a bounce that grow afterwards) and by 35, 39, 88 and 340 units in four. The
+cause of the largest one is known, that of the other three is not settled: at slanted corners of brushes UT2004's box meets the
+planes of the brush, ours the surface, so theirs bounced some 35 units earlier and another way.
 
 | Function | Purpose |
 |----------|---------|
@@ -502,7 +527,8 @@ actor location is home. It handles:
 | `Drop(By)` | Leave the carrier and fall to the floor. |
 | `Throw(Start, Velocity, By)` | Leave the carrier (if any) and fly. |
 | `ReturnHome(By)` | Send it home and notify `OnReturned`. |
-| `SendHome()` | Send it home silently. |
+| `SendHome(bDisable)` | Send it home silently. Disabled it is hidden and nobody can take it (the pause after a goal). |
+| `Push(Momentum)` | A shot or a blast pushes it. |
 | `SetHomeLocation(FloorLocation)` | Move the home spot. |
 | `SetTeam(Team)` | -1 = neutral. |
 | `GetCarryState()` | `Home`, `Carried`, `Dropped` or `InFlight`. |
@@ -521,7 +547,7 @@ Override hooks:
 - `GetCarrierHudText()`.
 
 Tuning properties: `DisplayName`, `AutoReturnTime`, `CarryOffset`, `CarryRotation`, `CarryScale`, `RestHeight`,
-`FlightGravityScale`, `Bounciness`, `FlightRadius`, `RepickDelay`.
+`Bounciness`, `Radius`, `HalfHeight`, `RepickDelay`, `UE2Class`.
 
 `AArenaCharacter` exposes `CarriedObject` / `GetCarriedObject()`, `HasFlag()`, `IsCarryingObjective()` and
 `Use()`. Report scores from the hooks to your rules, e.g.
@@ -532,9 +558,19 @@ The CTF flag (`AArenaFlag`) predates this class and keeps its own implementation
 its own, tumbles at UT2004's full gravity (`ArenaFalling.h`), lies on its side, and goes home after 25 s. A thrown weapon
 (`AArenaCharacter::ThrowWeapon`, `AArenaDroppedWeapon`) falls by the same rules.
 
+**Bombing Run** goes by `xBombingRun`, `xBombFlag`, `xBombDeliveryHole` and `BombingRunSquadAI`: whoever begins to touch the flat
+hole of the other team's gate with the ball scores 7 (and 5 for himself), a throw through it 3 (and 2), those of the team who had the ball
+since it left its base share 20 points (10 for a throw), each 1 to 5 (1 to 2). One's own hole kills. Then the ball is gone for 12 s (11 to the new round), everybody goes back to a start
+with at least 100 health. The launcher drains a player's translocator, heals 5 a second, and locks on to a team mate within 4000 units.
+Bots pass, shoot from the map's shoot spots (`RedShootSpot`, `BlueShootSpot`) and jump in.
+
 **Orders**: `AArenaBotController::SetOrders(EOrder, Giver)` is `Bot.SetOrders` (Defend, Hold, Attack, Follow, Freelance).
 Joined players give them with their voice menu. **Start node** in Onslaught: `UArenaRules_ONS::SetStartNode` (once or
-always), `GetStartNode`, and `Teleport` from a node of one's own to another.
+always), `GetStartNode`, and `Teleport` from a node of one's own to another. After a death the map opens (`ShowMapOnDeath`), a click
+there chooses the start; at a node of one's own the use key opens it to travel.
+
+**The way to a goal** (the keys of `BasePath 0|1`): a rules class answers `GetWayGoal(Player, Team, Out)` (`FWayGoal`: where to), the wisp of
+`UnrealGame.WillowWhisp` flies along the map's roads; `TellWay` sends it to those who have joined.
 
 ---
 
@@ -706,10 +742,13 @@ These are suggestions; the design is yours.
 
 **Mutant (MUT)**
 
-- Not a team game. Track the mutant controller (`PS->ModeFlags`).
+- `ArenaRules_MUT` follows `xMutantGame` and `xMutantPawn`. Not a team game; the mutant is in `PS->ModeFlags`.
 - `AreOnSameTeam`: true for two non-mutants. `ScoreKill`: only kills involving the mutant score.
-- `OnPawnSpawned` / kills transfer mutant status: buff via `GiveHealth`, `GiveDoubleDamage`, invisibility combo.
-- `GetBotEnemyWeight`: hunt the mutant.
+- The first kill, and then whoever kills the Mutant, becomes the Mutant: speeds, air control and jump x 1.5, 150 health and 100 shield,
+  every weapon but the Redeemer with 999 shots, berserk, the glow (`SetMutated`), and a start far from the old place.
+- The Mutant loses 1 health every 0.8 s and gains 25 for each kill (150 at most). It takes no health, shield, adrenaline or
+  double damage (`CanPickUp`), and its bots look for none (`WantsPickups`).
+- Nobody has the invisibility combo in this mode (`AllowsCombo`). `?BottomFeeder=` turns the bottom feeder on or off.
 
 **Invasion (INV)**
 
@@ -742,7 +781,22 @@ These are suggestions; the design is yours.
 
 ---
 
-## 12. Building and testing
+## 12. Films, tutorials, demos and the people around a match
+
+- **Films** (`ArenaCinematic.*`, `ArenaScenes.*`, rules in the header): maps of `UnrealGame.CinematicGame`, the openings of Assault
+  maps (`ASGameInfo.Login`: shown before the first round, fire skips them) and the Movies tab of the Community page.
+  Also measured: `NextSceneTag` starts the next scene, a scene that names itself loops; the letterbox covers 20 % of the height;
+  material switches are reset at PostBeginPlay, a `MaterialSequence` begins when it is first shown.
+- **Known film differences**: UT2004 draws the side stages almost black, ours are lit; the screen under the stage has another moire;
+  the `CameraTextureClient` screen of Mov-UT2-intro is not drawn; `TriggerLight0/1` do nothing; figures cast no shadows.
+- **Tutorials**: `TUT-*` maps run their own scripts (`ScriptedTrigger`, `ScriptedSequence`) in a match; missing script actions:
+  `SpawnActor`, `GotoMenu`. The second figure of the CTF lesson does not throw its translocator. Map subtitles are not translated (`.int`).
+- **Assault**: when an objective moves the spawn area, the player is offered a teleport to it (translocator key).
+- **Playing and watching**: Spectate / Join of the midgame menu changes sides at once (`BecomeSpectator`, `BecomeActivePlayer`).
+- **Community page** (`ArenaCommunityPage.*`): Demos and Movies. The tabs that need Epic's servers are gone. No "Create AVI".
+- **Administrators**, the web page: `Server/Docs/DedicatedServer.md`. **Demos, voice, muting**: `UE2Net.md`.
+
+## 13. Building and testing
 
 ```sh
 UE=~/UnrealEngine/Linux_Unreal_Engine_5.x

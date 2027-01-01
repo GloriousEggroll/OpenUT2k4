@@ -3,6 +3,7 @@
 #include "../ArenaGUI2K4Pages.h"
 #include "../ArenaUserSettings.h"
 #include "../ArenaGameSession.h"
+#include "HAL/PlatformApplicationMisc.h"
 
 #if __has_include("UE2NetJoin.h")
 #include "UE2NetJoin.h"
@@ -142,6 +143,8 @@ namespace ArenaServerBrowserPageLocal
 	}
 
 	const TCHAR* const ListFont = TEXT("UT2SmallFont");
+	/** Tabs(): "Buddies" */
+	constexpr int32 BuddyTab = 2;
 }
 
 using namespace ArenaServerBrowserPageLocal;
@@ -155,6 +158,7 @@ const TArray<FArenaServerBrowserPage::FTabDef>& FArenaServerBrowserPage::Tabs()
 	static const TArray<FTabDef> Defs = {
 		{ TEXT("Favourites"), nullptr, TEXT("Choose a server to join from among your favourites"), nullptr },
 		{ TEXT("LAN"), nullptr, TEXT("View the UT2004 servers running on your LAN"), nullptr },
+		{ TEXT("Buddies"), nullptr, TEXT("See which servers your buddies are playing on"), nullptr },
 		{ TEXT("DM"), TEXT("DM"), TEXT("Deathmatch servers on the internet"), TEXT("xDeathMatch") },
 		{ TEXT("TDM"), TEXT("TDM"), TEXT("Team Deathmatch servers on the internet"), TEXT("xTeamGame") },
 		{ TEXT("CTF"), TEXT("CTF"), TEXT("Capture the Flag servers on the internet"), TEXT("xCTFGame") },
@@ -178,7 +182,8 @@ FArenaServerBrowserPage::FArenaServerBrowserPage()
 		Fetched.Add(false);
 	}
 	const UArenaUserSettings* U = UArenaUserSettings::Get();
-	Tab = FMath::Clamp(U ? U->BrowserTab : 2, 0, Num - 1);
+	Tab = U ? Tabs().IndexOfByPredicate([U](const FTabDef& T) { return U->BrowserPage == T.Id; }) : INDEX_NONE;
+	Tab = Tabs().IsValidIndex(Tab) ? Tab : BuddyTab + 1;
 }
 
 FArenaServerBrowserPage::~FArenaServerBrowserPage() = default;
@@ -211,6 +216,11 @@ void FArenaServerBrowserPage::Refresh(int32 TabIndex)
 	else if (FCString::Strcmp(T.Id, TEXT("LAN")) == 0)
 	{
 		B.RefreshLAN();
+	}
+	else if (TabIndex == BuddyTab)
+	{
+		const UArenaUserSettings* U = UArenaUserSettings::Get();
+		B.RefreshBuddies(U ? U->Buddies : TArray<FString>());
 	}
 	else
 	{
@@ -403,6 +413,10 @@ void FArenaServerBrowserPage::RebuildRows(const FBrowser& B, bool bKeepOrder)
 	for (int32 i = 0; i < Servers.Num(); ++i)
 	{
 		const FServer& S = Servers[i];
+		if (Tab == BuddyTab && !B.HasBuddy(S))
+		{
+			continue;
+		}
 		if (bHideEmpty && S.bHasInfo && S.NumPlayers == 0)
 		{
 			continue;
@@ -539,10 +553,57 @@ void FArenaServerBrowserPage::DrawServerList(FGUI& G, const FRect& R, FBrowser& 
 		}
 		RulesSel = PlayersSel = -1;
 	}
+	{
+		// UT2K4Browser_ServerListBox
+		const TCHAR* const Box = TEXT("UT2k4Browser_ServerListBox");
+		auto Name = [Box](int32 Index, const TCHAR* Text) { return LocArray(TEXT("GUI2K4"), Box, TEXT("RCMenu.ContextItems"), Index, Text); };
+		const FServer* const S = SelectedServer(B);
+		TArray<FString> Menu;
+		if (S)
+		{
+			Menu = { Name(0, TEXT("Join Server")), Name(1, TEXT("Join As Spectator")), TEXT("-"), Name(3, TEXT("Refresh Server Info")), Name(4, TEXT("Refresh List")), TEXT("-"),
+				Name(10, TEXT("Add To Favorites")), Name(11, TEXT("Copy server address")), Name(12, TEXT("Open IP")) };
+		}
+		else
+		{
+			Menu = { Name(12, TEXT("Open IP")) };
+		}
+		const int32 Chosen = G.ContextMenu(FGUI::Id(TEXT("BrowserServersMenu")), ListR, Menu);
+		if (S && Chosen == 0)
+		{
+			bOutActivated = true;
+		}
+		else if (S && Chosen == 1)
+		{
+			Join(S->Address() + TEXT("?SpectatorOnly=1"));
+		}
+		else if (S && Chosen == 3)
+		{
+			B.Query(RowServers[SelectedRow]);
+		}
+		else if (S && Chosen == 4)
+		{
+			Refresh(Tab);
+		}
+		else if (S && Chosen == 6)
+		{
+			AddFavourite(S->Address());
+		}
+		else if (S && Chosen == 7)
+		{
+			FPlatformApplicationMisc::ClipboardCopy(*(TEXT("ut2004://") + S->Address()));
+		}
+		else if (Chosen == Menu.Num() - 1 && Chosen >= 0)
+		{
+			OpenIPText = S ? S->Address() : FString();
+			bOpenIP = true;
+			G.ResetInteraction();
+		}
+	}
 	if (Rows.Num() == 0)
 	{
 		const FFontRef F = G.Font(TEXT("UT2MenuFont"));
-		const FString Text = B.IsBusy() ? B.GetStatus() : (Tab == 0 ? FString(TEXT("No favourites yet: select a server and choose ADD FAVORITE, or use OPEN IP."))
+		const FString Text = Tab == BuddyTab && !B.IsBusy() ? FString(TEXT("None of your buddies is playing on a server now.")) : B.IsBusy() ? B.GetStatus() : (Tab == 0 ? FString(TEXT("No favourites yet: select a server and choose ADD FAVORITE, or use OPEN IP."))
 			: FString(TEXT("No servers to show.")));
 		G.TextIn(F, Text, ListR.Inset(G.L(12.f), 0.f, G.L(12.f), ListR.H * 0.5f), FLinearColor(0.8f, 0.85f, 1.f, 0.9f), EAlign::Center);
 	}
@@ -599,10 +660,118 @@ void FArenaServerBrowserPage::DrawDetails(FGUI& G, const FRect& RulesR, const FR
 			Captions, PlayerColumns(), INDEX_NONE, false);
 		bool bAct = false;
 		G.List(FGUI::Id(TEXT("BrowserPlayers")), ListR, Items, PlayersSel, bAct, TEXT("The players on the selected server"), ListFont, false, &PlayerColumns());
+		// UT2K4Browser_PlayersListBox
+		const FString Whom = Items.IsValidIndex(PlayersSel) ? StripColours(Items[PlayersSel].Cells[0]).TrimStartAndEnd() : FString();
+		const UArenaUserSettings* const U = UArenaUserSettings::Get();
+		TArray<FString> Menu;
+		if (U && !Whom.IsEmpty() && !U->Buddies.Contains(Whom))
+		{
+			Menu.Add(LocArray(TEXT("GUI2K4"), TEXT("UT2k4Browser_PlayersListBox"), TEXT("ContextMenuText"), 1, TEXT("Add To Buddy List")));
+		}
+		if (G.ContextMenu(FGUI::Id(TEXT("BrowserPlayersMenu")), ListR, Menu) == 0)
+		{
+			BuddyText = Whom;
+			bAddBuddy = true;
+			G.ResetInteraction();
+		}
 		if (S && Items.Num() == 0 && S->State == EServerState::Responded)
 		{
 			G.TextIn(G.Font(ListFont), S->DetailsAt < 0.0 ? FString(TEXT("Querying...")) : FString(TEXT("No players")),
 				ListR.Inset(0.f, 0.f, 0.f, FMath::Max(0.f, ListR.H - G.ListRowHeight(ListFont) * 2.f)), FLinearColor(0.75f, 0.8f, 0.95f, 0.85f), EAlign::Center);
+		}
+	}
+}
+
+void FArenaServerBrowserPage::DrawBuddies(FGUI& G, const FRect& R)
+{
+	UArenaUserSettings* const U = UArenaUserSettings::Get();
+	const TCHAR* const Own = TEXT("UT2k4Browser_ServerListPageBuddy");
+	const float HeadH = FMath::RoundToFloat(G.ListRowHeight(ListFont) * 1.35f);
+	const FRect ListR(R.X, R.Y + HeadH, R.W, R.H - HeadH);
+	static const TArray<FListColumn> Column = { { 1.f, EAlign::Left } };
+	TArray<FListItem> Items;
+	for (const FString& Name : U->Buddies)
+	{
+		FListItem It;
+		It.Cells = { Name };
+		Items.Add(MoveTemp(It));
+	}
+	ListBackground(G, R);
+	ColumnHeaders(G, FGUI::Id(TEXT("BrowserBuddiesHead")), FRect(R.X, R.Y, ListContentWidth(G, ListR, Items.Num(), ListFont), HeadH),
+		{ LocArray(TEXT("GUI2K4"), TEXT("UT2k4Browser_BuddyList"), TEXT("ColumnHeadings"), 0, TEXT("Buddy Name")) }, Column, INDEX_NONE, false);
+	bool bAct = false;
+	G.List(FGUI::Id(TEXT("BrowserBuddies")), ListR, Items, BuddySel, bAct, TEXT("Right click to add or remove a buddy"), ListFont, false, &Column);
+	TArray<FString> Menu = { LocArray(TEXT("GUI2K4"), Own, TEXT("RCMenu.ContextItems"), 0, TEXT("Add Buddy")) };
+	if (Items.IsValidIndex(BuddySel))
+	{
+		Menu.Add(LocArray(TEXT("GUI2K4"), Own, TEXT("RCMenu.ContextItems"), 1, TEXT("Remove Buddy")));
+	}
+	const int32 Chosen = G.ContextMenu(FGUI::Id(TEXT("BrowserBuddiesMenu")), ListR, Menu);
+	if (Chosen == 0)
+	{
+		BuddyText.Reset();
+		bAddBuddy = true;
+		G.ResetInteraction();
+	}
+	else if (Chosen == 1 && U->Buddies.IsValidIndex(BuddySel))
+	{
+		U->Buddies.RemoveAt(BuddySel);
+		U->Save();
+		BuddySel = -1;
+		Refresh(BuddyTab);
+	}
+	if (Items.Num() == 0)
+	{
+		const FFontRef F = G.Font(ListFont);
+		const FRect In = ListR.Inset(G.L(8.f), G.L(12.f), G.L(8.f), 0.f);
+		float Y = In.Y;
+		for (const FString& Line : G.Wrap(F, TEXT("Right click here to add a buddy."), In.W))
+		{
+			G.TextIn(F, Line, FRect(In.X, Y, In.W, F.Height), FLinearColor(0.75f, 0.8f, 0.95f, 0.85f), EAlign::Center);
+			Y += F.Height;
+		}
+	}
+}
+
+void FArenaServerBrowserPage::DrawAddBuddy(FGUI& G)
+{
+	// UT2K4GetDataMenu
+	const TCHAR* const Own = TEXT("UT2k4Browser_ServerListPageBuddy");
+	const FRect P = G.Page();
+	const float W = G.ScreenW(), H = G.ScreenH();
+	G.Draw().Rect(0.f, 0.f, W, H, FLinearColor(0.f, 0.f, 0.f, 0.55f));
+	const FRect Band(0.f, 0.33f * H, W, 0.3f * H);
+	if (!G.Image(TEXT("2K4Menus.NewControls.Display2"), Band, EImgStyle::Stretched, FLinearColor::White))
+	{
+		G.FallbackBox(Band, EMenuState::Blurry, false);
+	}
+	G.TextIn(G.Font(TEXT("UT2HeaderFont")), LocBrowser(Own, TEXT("AddBuddyLabel"), TEXT("Add Buddy")),
+		FRect(P.X, Band.Y + 0.04f * H, P.W, G.L(32.f)), FArenaDraw::UTColor(FColor(253, 237, 244)), EAlign::Center, true);
+	const uint32 EditId = FGUI::Id(TEXT("BuddyEdit"));
+	if (G.GetFocus() == 0)
+	{
+		G.SetFocus(EditId);
+	}
+	G.EditBox(EditId, FRect(P.X + 0.15f * P.W, Band.Y + 0.12f * H, 0.7f * P.W, 0.04f * H), LocBrowser(Own, TEXT("BuddyNameCaption"), TEXT("Buddy Name: ")), BuddyText,
+		TEXT("The name your buddy plays under"), 0.25f, 32);
+	const float BY = Band.Y + 0.21f * H, BH = 0.05f * H, BW = 0.2f * P.W;
+	const FString Name = BuddyText.TrimStartAndEnd();
+	const bool bAdd = G.Button(FGUI::Id(TEXT("BuddyOk")), FRect(P.X + 0.2f * P.W, BY, BW, BH), TEXT("RoundButton"), TEXT("OK"), TEXT("Add this name to your buddies"), !Name.IsEmpty());
+	const bool bNot = G.Button(FGUI::Id(TEXT("BuddyCancel")), FRect(P.X + 0.6f * P.W, BY, BW, BH), TEXT("RoundButton"), TEXT("CANCEL"), TEXT("Close without adding a buddy"), true);
+	if (bAdd || bNot || G.BackPressed())
+	{
+		bAddBuddy = false;
+		G.SetFocus(0);
+		UArenaUserSettings* const U = UArenaUserSettings::Get();
+		if (bAdd && !U->Buddies.Contains(Name))
+		{
+			U->Buddies.Add(Name);
+			U->Save();
+			Fetched[BuddyTab] = false;
+			if (Tab == BuddyTab)
+			{
+				Refresh(Tab);
+			}
 		}
 	}
 }
@@ -940,6 +1109,10 @@ bool FArenaServerBrowserPage::Draw(FGUI& G)
 		{
 			Captions.Add(LocArray(TEXT("GUI2K4"), TEXT("UT2k4ServerBrowser"), TEXT("PanelCaption"), 3, TEXT("LAN")));
 		}
+		else if (i == BuddyTab)
+		{
+			Captions.Add(LocArray(TEXT("GUI2K4"), TEXT("UT2k4ServerBrowser"), TEXT("PanelCaption"), 4, TEXT("Buddies")));
+		}
 		else
 		{
 			Captions.Add(Defs[i].Caption);
@@ -952,7 +1125,7 @@ bool FArenaServerBrowserPage::Draw(FGUI& G)
 	}
 	const int32 OldTab = Tab;
 	WatchJoin();
-	const bool bModal = bOpenIP || !Message.IsEmpty() || bPasswordBox || bStatsPrompt || !AntiCheatPrompt.IsEmpty();
+	const bool bModal = bOpenIP || bAddBuddy || !Message.IsEmpty() || bPasswordBox || bStatsPrompt || !AntiCheatPrompt.IsEmpty();
 	const FString PageCaption = LocBrowser(TEXT("UT2k4ServerBrowser"), TEXT("ServerBrowserHeader.Caption"), TEXT("Server Browser"));
 	const FTabbedFrame Frame = TabbedPage(G, FGUI::Id(TEXT("BrowserTabs")), PageCaption, Captions, Hints, Tab, TabChangedAt);
 	if (Tab != OldTab)
@@ -969,7 +1142,7 @@ bool FArenaServerBrowserPage::Draw(FGUI& G)
 			RowsRevision = 0;
 			if (UArenaUserSettings* U = UArenaUserSettings::Get())
 			{
-				U->BrowserTab = Tab;
+				U->BrowserPage = Defs[Tab].Id;
 				U->Save();
 			}
 			if (!Fetched[Tab])
@@ -1034,14 +1207,21 @@ bool FArenaServerBrowserPage::Draw(FGUI& G)
 	const float Gap = G.L(6.f);
 	const float Top = Panel.Y + RowH + Gap;
 	const float Avail = Panel.B() - Top;
-	const FRect ListR(Panel.X, Top, Panel.W, FMath::RoundToFloat(Avail * 0.6f));
+	// (UT2K4Browser_ServerListPageBuddy.MainSplitterPosition)
+	const float Left = Tab == BuddyTab ? FMath::RoundToFloat(Panel.W * 0.184326f) + Gap : 0.f;
+	if (Tab == BuddyTab)
+	{
+		DrawBuddies(G, FRect(Panel.X, Top, Left - Gap, Avail));
+	}
+	const FRect ListR(Panel.X + Left, Top, Panel.W - Left, FMath::RoundToFloat(Avail * 0.6f));
 	bool bActivated = false;
 	DrawServerList(G, ListR, B, bActivated);
 	const FServer* Sel = SelectedServer(B);
 	B.WantDetails(Sel ? RowServers[SelectedRow] : INDEX_NONE);
 	const float DY = ListR.B() + Gap;
 	const float DH = Panel.B() - DY;
-	DrawDetails(G, FRect(Panel.X, DY, Panel.W * 0.5f - Gap * 0.5f, DH), FRect(Panel.X + Panel.W * 0.5f + Gap * 0.5f, DY, Panel.W * 0.5f - Gap * 0.5f, DH), Sel);
+	const float HalfW = ListR.W * 0.5f;
+	DrawDetails(G, FRect(ListR.X, DY, HalfW - Gap * 0.5f, DH), FRect(ListR.X + HalfW + Gap * 0.5f, DY, HalfW - Gap * 0.5f, DH), Sel);
 	// joining a server that needs package downloads: their progress over the list (Net/UE2NetDownload.h)
 	DrawJoinProgress(G, FRect(ListR.X, ListR.Y + ListR.H * 0.3f, ListR.W, G.L(124.f)));
 
@@ -1067,6 +1247,11 @@ bool FArenaServerBrowserPage::Draw(FGUI& G)
 	if (bOpenIP)
 	{
 		DrawOpenIP(G);
+		return false;
+	}
+	if (bAddBuddy)
+	{
+		DrawAddBuddy(G);
 		return false;
 	}
 	if (!Message.IsEmpty())
@@ -1183,6 +1368,11 @@ void FArenaServerBrowserPage::ApplyTestCommand(const FString& Name, const FStrin
 	{
 		bOpenIP = true;
 		OpenIPText = Value;
+	}
+	else if (Name == TEXT("BrowserAddBuddy"))
+	{
+		bAddBuddy = true;
+		BuddyText = Value;
 	}
 	else if (Name == TEXT("BrowserAddFavourite"))
 	{

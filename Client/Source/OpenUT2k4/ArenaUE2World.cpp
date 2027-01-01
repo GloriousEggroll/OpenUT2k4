@@ -1,13 +1,19 @@
 #include "ArenaUE2World.h"
 #include "OpenUT2k4.h"
+#include "ArenaBreakable.h"
 #include "ArenaEmitters.h"
+#include "ArenaONS_GunPlace.h"
 #include "ArenaFluid.h"
 #include "ArenaHits.h"
 #include "ArenaMapBanner.h"
+#include "ArenaMapFigure.h"
 #include "ArenaSoftMesh.h"
 #include "ArenaMover.h"
+#include "ArenaDefense.h"
+#include "ArenaRoads.h"
 #include "ArenaRuntimeContent.h"
 #include "ArenaSkybox.h"
+#include "ArenaScenes.h"
 #include "ArenaTriggers.h"
 #include "ArenaWeaponActors.h"
 #include "ArenaWorldZones.h"
@@ -62,10 +68,12 @@ namespace ArenaUE2WorldLocal
 		Add(TEXT("Trigger"), AArenaTrigger::StaticClass());
 		Add(TEXT("Dispatcher"), AArenaDispatcher::StaticClass());
 		Add(TEXT("Counter"), AArenaCounter::StaticClass());
+		Add(TEXT("BlockedPath"), AArenaBlockedPath::StaticClass());
 		Add(TEXT("TriggeredCondition"), AArenaTriggeredCondition::StaticClass());
 		Add(TEXT("Trigger_ASMessageTrigger"), AArenaAnnouncerTrigger::StaticClass());
 		Add(TEXT("Teleporter"), AArenaTeleporter::StaticClass());
 		Add(TEXT("ScriptedTrigger"), AArenaScriptedTrigger::StaticClass());
+		Add(TEXT("SceneManager"), AArenaSceneManager::StaticClass());
 		Add(TEXT("Emitter"), AArenaEmitter::StaticClass());
 		Add(TEXT("xEmitter"), AArenaEmitter::StaticClass());
 		Add(TEXT("AmbientSound"), AArenaAmbientSound::StaticClass());
@@ -73,6 +81,9 @@ namespace ArenaUE2WorldLocal
 		Add(TEXT("FluidSurfaceOscillator"), AArenaFluidOscillator::StaticClass());
 		Add(TEXT("xProcMesh"), AArenaSoftMesh::StaticClass());
 		Add(TEXT("xTeamBanner"), AArenaMapBanner::StaticClass());
+		Add(TEXT("ONSStationaryWeaponPawn"), AArenaONS_GunPlace::StaticClass());
+		Add(TEXT("DECO_Smashable"), AArenaBreakable::StaticClass());
+		Add(TEXT("DECO_ExplodingBarrel"), AArenaBreakable::StaticClass());
 		Add(TEXT("uTeamBanner"), AArenaMapBanner::StaticClass());
 	}
 
@@ -793,6 +804,9 @@ TSet<int32> ArenaUE2World::SpawnWorldActors(UWorld* World, const TSharedPtr<FJso
 		(*Level)->TryGetNumberField(TEXT("kill_z_raw"), KillZ);
 		(*Level)->TryGetBoolField(TEXT("soft_kill_z"), bSoft);
 		Zones->SetLevelKillZ(float(KillZ * Scale), bSoft);
+		double StallZ = 10000.0;
+		(*Level)->TryGetNumberField(TEXT("stall_z_raw"), StallZ);
+		Zones->StallZ = float(StallZ * Scale);
 	}
 	if (Zones)
 	{
@@ -847,6 +861,7 @@ TSet<int32> ArenaUE2World::SpawnWorldActors(UWorld* World, const TSharedPtr<FJso
 	};
 	TMap<FString, FNavPt> NavPts;
 	TArray<TPair<FString, FString>> Forced;
+	TArray<FArenaRoads::FPoint> RoadPoints;
 	for (auto It = ForcedPaths().CreateIterator(); It; ++It)
 	{
 		if (!It.Key().IsValid())
@@ -879,8 +894,11 @@ TSet<int32> ArenaUE2World::SpawnWorldActors(UWorld* World, const TSharedPtr<FJso
 	/** Actors that ride on the mover with a tag. */
 	TArray<TPair<AActor*, FName>> Riders;
 	UArenaEventSubsystem* Events = World->GetSubsystem<UArenaEventSubsystem>();
+	UArenaScenes* const Scenes = UArenaScenes::Get(World);
 	TMap<FString, int32> Counts;
 	AArenaSkyZoneInfo* SkyZone = nullptr;
+	TArray<FArenaDefense::FPoint> DefensePoints;
+	TArray<FArenaDefense::FGoal> DefenseGoals;
 	for (const TSharedPtr<FJsonValue>& V : *Actors)
 	{
 		FArenaUE2ActorDesc D;
@@ -892,8 +910,38 @@ TSet<int32> ArenaUE2World::SpawnWorldActors(UWorld* World, const TSharedPtr<FJso
 		{
 			Events->AddPlace(D.Tag, D.Location);
 		}
+		if (Scenes)
+		{
+			Scenes->AddActor(D);
+		}
+		if (D.IsA(TEXT("UnrealScriptedSequence")) && !D.Tag.IsNone())
+		{
+			FArenaDefense::FPoint& Point = DefensePoints.AddDefaulted_GetRef();
+			Point.Name = D.Name;
+			Point.Tag = D.Tag.ToString().ToLower();
+			Point.Location = D.Location;
+			Point.Rotation = D.Rotation;
+			Point.Weapon = D.Props.Str(TEXT("WeaponPreference"));
+			Point.Priority = FMath::Max(int32(D.Props.Num(TEXT("Priority"))), 0);
+			Point.bSniping = D.Props.Bool(TEXT("bSniping"));
+			Point.bStays = D.Props.Bool(TEXT("bDontChangeScripts"));
+			Point.bRoams = D.Props.Bool(TEXT("bRoamingScript"));
+			Point.bNotInVehicle = D.Props.Bool(TEXT("bNotInVehicle"));
+		}
+		if (const FString Tags = D.IsA(TEXT("GameObjective")) ? D.Props.Str(TEXT("DefenseScriptTags")) : FString(); !Tags.IsEmpty())
+		{
+			DefenseGoals.Add({ D.Location, Tags.ToLower() });
+		}
 		if (D.IsA(TEXT("NavigationPoint")))
 		{
+			FArenaRoads::FPoint& Road = RoadPoints.AddDefaulted_GetRef();
+			Road.Name = D.Name;
+			Road.Class = D.Class;
+			Road.Location = D.Location;
+			Road.Radius = D.CollisionRadius > 0.f ? D.CollisionRadius / Scale : Road.Radius;
+			Road.Height = D.CollisionHeight > 0.f ? D.CollisionHeight / Scale : Road.Height;
+			Road.ExtraCost = FMath::Max(int32(D.Props.Num(TEXT("ExtraCost"))), 0);
+			Road.bBlocked = D.Props.Bool(TEXT("bBlocked"));
 			FNavPt& Pt = NavPts.Add(D.Name, { D.Location, D.IsA(TEXT("JumpDest")) });
 			Pt.bOnlyTranslocator = D.Props.Bool(TEXT("bOnlyTranslocator"));
 			Pt.bNoLowGrav = D.Props.Bool(TEXT("bNoLowGrav"));
@@ -979,6 +1027,14 @@ TSet<int32> ArenaUE2World::SpawnWorldActors(UWorld* World, const TSharedPtr<FJso
 			}
 		}
 		UClass* NativeClass = FindClass(D.ClassChain);
+		if (!NativeClass && AArenaMapFigure::Is(D, *World))
+		{
+			NativeClass = AArenaMapFigure::StaticClass();
+		}
+		if (AArenaSceneFigure::Is(D, *World))
+		{
+			NativeClass = AArenaSceneFigure::StaticClass();
+		}
 		const FString Ambient = D.Props.Str(TEXT("AmbientSound"));
 		if (!NativeClass && Ambient.IsEmpty())
 		{
@@ -1054,6 +1110,10 @@ TSet<int32> ArenaUE2World::SpawnWorldActors(UWorld* World, const TSharedPtr<FJso
 			U->PostInitUE2();
 		}
 	}
+	if (Scenes)
+	{
+		Scenes->CloseFile();
+	}
 	for (const TPair<AActor*, FName>& R : Riders)
 	{
 		AActor* const* Base = Spawned.FindByPredicate([&R](const AActor* A) { const AArenaMover* M = Cast<AArenaMover>(A); return M && M->Tag == R.Value; });
@@ -1070,6 +1130,18 @@ TSet<int32> ArenaUE2World::SpawnWorldActors(UWorld* World, const TSharedPtr<FJso
 			APaths[i].ObjectiveLocation = *O;
 			APaths[i].bHasObjective = true;
 		}
+	}
+	if (World->GetNetMode() != NM_Client && !World->URL.HasOption(TEXT("UE2Net")))
+	{
+		for (FArenaRoads::FPoint& Point : RoadPoints)
+		{
+			const TWeakObjectPtr<AActor>* const Gate = Named.Find(Point.Name);
+			Point.Gate = Gate ? Cast<AArenaBlockedPath>(Gate->Get()) : nullptr;
+		}
+		FString Map;
+		Doc->TryGetStringField(TEXT("map"), Map);
+		FArenaRoads::Load(World, Map, MoveTemp(RoadPoints));
+		FArenaDefense::Load(World, MoveTemp(DefensePoints), MoveTemp(DefenseGoals));
 	}
 	{
 		TArray<FForcedPath>& Paths = ForcedPaths().FindOrAdd(World);

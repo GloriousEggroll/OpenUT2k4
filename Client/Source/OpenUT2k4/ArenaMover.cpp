@@ -129,13 +129,15 @@ void AArenaMover::InitFromUE2(const FArenaUE2ActorDesc& Desc)
 			Mesh->CullDistance = float(P.Num(TEXT("CullDistance"))) * S;
 			Mesh->SetStaticMesh(SM);
 			ArenaRuntimeContent::SetActorMaterials(*Mesh, Desc.Json, Desc.StaticMesh);
+			ArenaRuntimeContent::SetMovableMaterials(*Mesh);
 			if (UArenaBakedLightSubsystem* Light = UArenaBakedLightSubsystem::Get(this))
 			{
 				Light->LightActorMesh(Mesh, Desc.Json, Desc.StaticMesh);
 			}
 		}
 	}
-	const bool bCollides = P.Bool(TEXT("bCollideActors"), true) && P.Bool(TEXT("bBlockActors"), true);
+	// (bBlockActors makes no difference, as for the static meshes of a map: lines and boxes meet it all the same. Measured)
+	const bool bCollides = P.Bool(TEXT("bCollideActors"), true);
 	if (!bCollides)
 	{
 		Mesh->SetCollisionProfileName(UCollisionProfile::NoCollision_ProfileName);

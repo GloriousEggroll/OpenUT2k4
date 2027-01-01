@@ -1,11 +1,16 @@
 #include "ArenaCommands.h"
 #include "ArenaBotController.h"
 #include "ArenaCharacter.h"
+#include "ArenaChatBans.h"
+#include "ArenaDamage.h"
 #include "ArenaGameMode.h"
+#include "ArenaGameRules.h"
 #include "ArenaGameState.h"
 #include "ArenaMessages.h"
 #include "ArenaONS_Vehicle.h"
 #include "ArenaPlayerState.h"
+#include "ArenaNavGraph.h"
+#include "ArenaRoads.h"
 #include "ArenaRuntimeContent.h"
 #include "ArenaScriptEffects.h"
 #include "ArenaSounds.h"
@@ -24,12 +29,10 @@ namespace ArenaCommandsLocal
 		return Figure && !Figure->IsDead() ? Figure : nullptr;
 	}
 
-	/** Vehicle.HornSounds, a list ("(Sound'A.B',Sound'A.C')"): the path of one of them. */
+	/** Vehicle.HornSounds: the path of one of them. */
 	FString GetHorn(const FString& Vehicle, int32 Index)
 	{
-		TArray<FString> Parts;
-		ArenaSP::GetStockValue(Vehicle, TEXT("HornSounds")).ParseIntoArray(Parts, TEXT("'"), false);
-		return Parts.IsValidIndex(Index * 2 + 1) ? Parts[Index * 2 + 1] : FString();
+		return ArenaSP::GetStockValue(Vehicle, TEXT("HornSounds"), Index);
 	}
 
 	/** UnrealPlayer.LastTauntAnimTime: a horn or a gesture every 0.3 s. */
@@ -113,8 +116,7 @@ void ArenaCommands::SoundHorn(AArenaONS_Vehicle& Vehicle, int32 Horn)
 		UE_LOG(LogOpenUT2k4, Verbose, TEXT("Horn: %s of %s"), *Sound, *Vehicle.GetVehicleName());
 	}
 	// ONSVehicle.ServerPlayHorn: one bot that sees the vehicle comes along
-	const AArenaONS_VehicleSeat* const Seat = Vehicle.GetSeatPawn();
-	if (Horn > 0 || Driver->IsA<AArenaBotController>() || Vehicle.GetNumSeats() < 2 || !Seat || Vehicle.GetSeatCharacter(1))
+	if (Horn > 0 || Driver->IsA<AArenaBotController>() || Vehicle.GetFreeSeat() < 1)
 	{
 		return;
 	}
@@ -171,7 +173,8 @@ void ArenaCommands::SendVoice(const APlayerState& Sender, const APlayerState* Re
 	ArenaMessages::ForEachPlayer(World, [&](const AController& Player)
 	{
 		const AArenaPlayerState* const Its = Player.GetPlayerState<AArenaPlayerState>();
-		if (Its && (Its == &Sender || Its == Recipient || (!Recipient && (bToAll || (From && From->Team == Its->Team)))))
+		if (Its && (Its == &Sender || Its == Recipient || (!Recipient && (bToAll || (From && From->Team == Its->Team))))
+			&& ArenaChatBans::Hears(Its, &Sender, ArenaChatBans::Speech))
 		{
 			ArenaMessages::Call(World, ArenaMessages::FTo::One(&Player), TEXT("ClientVoiceMessage"),
 				{ FValue::Actor(&Sender), FValue::Actor(Recipient), FValue::Name(Type), FValue::Byte(Index) });
@@ -244,4 +247,108 @@ void ArenaCommands::Speak(AController& Player, FName Type, int32 Index, const FS
 			SendVoice(*Its, From, TEXT("ACK"), 0, false);
 		}
 	}
+}
+
+void ArenaCommands::ShowPath(AController& Player, int32 Team)
+{
+	constexpr double Scale = ArenaUE2World::Scale;
+	UWorld* const World = Player.GetWorld();
+	const AArenaGameMode* const Game = World ? World->GetAuthGameMode<AArenaGameMode>() : nullptr;
+	const UArenaGameRules* const Rules = Game ? Game->GetRules() : nullptr;
+	if (!Rules || !Rules->IsTeamGame() || UArenaGameRules::GetTeamOf(&Player) < 0)
+	{
+		return;
+	}
+	if (UE2ServerHooks::IsHosting())
+	{
+		// (LastWhispTime)
+		static TMap<TWeakObjectPtr<const AController>, double> Last;
+		const double Now = World->GetTimeSeconds();
+		if (const double* const Before = Last.Find(&Player); Before && Now >= *Before && Now - *Before < 0.5)
+		{
+			return;
+		}
+		for (auto It = Last.CreateIterator(); It; ++It)
+		{
+			if (!It.Key().IsValid())
+			{
+				It.RemoveCurrent();
+			}
+		}
+		Last.Add(&Player, Now);
+	}
+	const APawn* const Pawn = Player.GetPawn();
+	const AArenaCharacter* const Figure = Cast<AArenaCharacter>(Pawn);
+	const AArenaONS_Vehicle* const Vehicle = Cast<AArenaONS_Vehicle>(Pawn);
+	if (!Pawn || (Figure && Figure->IsDead()))
+	{
+		return;
+	}
+	if (const TOptional<UArenaGameRules::FWayGoal> Goal = Rules->GetWayGoal(Player, Team))
+	{
+		// Controller.FindPathToward
+		FArenaRoads::FBody Body;
+		Body.bWalks = !Vehicle;
+		Body.Radius = Vehicle ? Vehicle->GetBotData().Body.Radius : 25.f;
+		Body.Height = Vehicle ? Vehicle->GetBotData().Body.Height : 44.f;
+		const FVector Here = Pawn->GetActorLocation(), Up(0.0, 0.0, Body.Height * Scale);
+		TArray<FVector> Way;
+		const FArenaRoads* const Roads = FArenaRoads::Get(World);
+		if (!Roads || !Roads->FindWay(*Pawn, Body, Roads->FindAt(Goal->Place, 100.0 * Scale), Goal->Place, nullptr, Way))
+		{
+			TArray<EArenaNavLinkType> Links;
+			const AArenaNavGraph* const Graph = Game->GetNavGraph(); // (a map without roads of its own)
+			if (!Graph || !Graph->FindPath(Here, Goal->Place, Way, Links))
+			{
+				Way.Reset();
+			}
+		}
+		if (Way.Num())
+		{
+			// WillowWhisp.PostBeginPlay
+			constexpr int32 Most = 10;
+			FCollisionQueryParams Query(SCENE_QUERY_STAT(ArenaWisp), false, Pawn);
+			TArray<FVector> Places = { Here + Up + 200.0 * Scale * Player.GetControlRotation().Vector() };
+			if (FHitResult Hit; World->LineTraceSingleByChannel(Hit, Here, Places[0], ECC_WorldStatic, Query))
+			{
+				Places[0] = Hit.Location;
+			}
+			const int32 Start = Way.Num() > 1 && FVector::Dist(Here, Way[1]) < 1200.0 * Scale && ArenaDamage::IsFree(World, Here, Way[1], Query) ? 1 : 0;
+			for (int32 i = Start; i < FMath::Min(Way.Num(), Start + Most); ++i)
+			{
+				Places.Add(Way[i] + Up);
+			}
+			const FVector Velocity = 500.0 * Scale * (Places[0] - Here).GetSafeNormal() + Pawn->GetVelocity();
+			const FString Named = ArenaMessages::GetGameValue(World, TEXT("PathWhisps"), Goal->Team);
+			const FString Class = Named.IsEmpty() ? FString(Goal->Team == 0 ? TEXT("XEffects.RedWhisp") : TEXT("XEffects.BlueWhisp")) : Named;
+			UE_LOG(LogOpenUT2k4, Verbose, TEXT("Wisp: %s over %d places to %s (team %d)"), *Class, Places.Num(), *(Goal->Place / Scale).ToCompactString(), Team);
+			if (const APlayerController* const Local = Cast<APlayerController>(&Player); Local && Local->IsLocalController())
+			{
+				if (UArenaScriptEffects* const Effects = UArenaScriptEffects::Get(World))
+				{
+					UArenaScriptEffects::FActor Wisp;
+					Wisp.Class = Class;
+					Wisp.Location = Here;
+					Wisp.Velocity = Velocity;
+					Wisp.bFromServer = true; // (its way is told to it, as to a client)
+					Wisp.Values.Emplace(TEXT("NumPoints"), FString::FromInt(Places.Num()));
+					for (int32 i = 0; i < Places.Num(); ++i)
+					{
+						const FVector P = Places[i] / Scale;
+						Wisp.Values.Emplace(*FString::Printf(TEXT("WayPoints[%d]"), i), FString::Printf(TEXT("(X=%.2f,Y=%.2f,Z=%.2f)"), P.X, P.Y, P.Z));
+					}
+					Effects->Spawn(Wisp);
+				}
+			}
+			else
+			{
+				UE2ServerHooks::ShowWay(Player, Class, Here, Velocity, Places);
+			}
+		}
+		else
+		{
+			UE_LOG(LogOpenUT2k4, Verbose, TEXT("Wisp: no way to %s (team %d)"), *(Goal->Place / Scale).ToCompactString(), Team);
+		}
+	}
+	Rules->TellWay(Player, Team);
 }

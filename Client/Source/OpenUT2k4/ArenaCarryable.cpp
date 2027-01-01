@@ -5,12 +5,16 @@
 #include "ArenaGameState.h"
 #include "ArenaTypes.h"
 #include "ArenaWorldZones.h"
+#include "ArenaDamage.h"
+#include "ArenaHitBoxes.h"
+#include "ArenaMover.h"
+#include "ArenaUE2World.h"
 #include "Components/SceneComponent.h"
-#include "Components/SphereComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/PointLightComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "GameFramework/Controller.h"
 #include "GameFramework/WorldSettings.h"
 
@@ -25,15 +29,21 @@ AArenaCarryable::AArenaCarryable()
 	Model = CreateDefaultSubobject<USceneComponent>(TEXT("Model"));
 	Model->SetupAttachment(Root);
 
-	Trigger = CreateDefaultSubobject<USphereComponent>(TEXT("Trigger"));
-	Trigger->SetupAttachment(Model);
-	Trigger->InitSphereRadius(80.f);
-	Trigger->SetCollisionObjectType(ECC_WorldDynamic);
-	Trigger->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
-	Trigger->SetCollisionResponseToAllChannels(ECR_Ignore);
-	Trigger->SetCollisionResponseToChannel(ECC_Pawn, ECR_Overlap);
-	Trigger->SetGenerateOverlapEvents(true);
-	Trigger->SetCanEverAffectNavigation(false);
+	Target = CreateDefaultSubobject<UStaticMeshComponent>(TEXT("Target"));
+	Target->SetupAttachment(Root);
+	Target->SetUsingAbsoluteLocation(true);
+	Target->SetUsingAbsoluteRotation(true);
+	Target->SetUsingAbsoluteScale(true);
+	Target->SetHiddenInGame(true);
+	Target->SetCastShadow(false);
+	Target->SetCanEverAffectNavigation(false);
+	Target->SetGenerateOverlapEvents(false);
+	Target->SetCollisionObjectType(ECC_WorldDynamic);
+	Target->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	Target->SetCollisionResponseToAllChannels(ECR_Ignore);
+	Target->SetCollisionResponseToChannel(ECC_Weapon, ECR_Block);
+	Target->SetCollisionResponseToChannel(ECC_Projectile, ECR_Block);
+	Target->ComponentTags.Add(ARENA_SHOT_BLOCKER_TAG);
 
 	Light = CreateDefaultSubobject<UPointLightComponent>(TEXT("Light"));
 	Light->SetupAttachment(Model);
@@ -49,10 +59,12 @@ void AArenaCarryable::BeginPlay()
 	Super::BeginPlay();
 	HomeLocation = GetActorLocation();
 	Model->SetRelativeLocation(FVector(0.f, 0.f, RestHeight));
+	Target->SetStaticMesh(ArenaAssets::Cylinder());
+	Target->SetWorldScale3D(FVector(Radius / 50.f, Radius / 50.f, HalfHeight / 50.f));
 	BuildModel();
 	bModelBuilt = true;
-	Trigger->OnComponentBeginOverlap.AddDynamic(this, &AArenaCarryable::OnOverlap);
-	bCheckOverlaps = true;
+	Turn = Model->GetComponentRotation();
+	ShowTarget();
 }
 
 void AArenaCarryable::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -151,19 +163,27 @@ FVector AArenaCarryable::GetObjectLocation() const
 	return Model ? Model->GetComponentLocation() : GetActorLocation();
 }
 
-float AArenaCarryable::GetTimeOnGround() const
+float AArenaCarryable::GetTimeLoose() const
 {
-	return CarryState == EArenaCarryState::Dropped && GetWorld() ? GetWorld()->GetTimeSeconds() - DroppedTime : 0.f;
+	return (CarryState == EArenaCarryState::Dropped || CarryState == EArenaCarryState::InFlight) && GetWorld() ? GetWorld()->GetTimeSeconds() - DroppedTime : 0.f;
 }
 
 void AArenaCarryable::PlaceModel(const FVector& WorldLocation, float Yaw)
 {
 	Model->DetachFromComponent(FDetachmentTransformRules::KeepWorldTransform);
 	Model->AttachToComponent(RootComponent, FAttachmentTransformRules::KeepWorldTransform);
-	Model->SetWorldLocationAndRotation(WorldLocation, FRotator(0.f, Yaw, 0.f));
+	Turn = FRotator(0.f, Yaw, 0.f);
+	Model->SetWorldLocationAndRotation(WorldLocation, Turn);
 	Model->SetWorldScale3D(FVector::OneVector);
-	Trigger->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
-	bCheckOverlaps = true;
+	Touching.Reset();
+	ShowTarget();
+}
+
+void AArenaCarryable::ShowTarget()
+{
+	const bool bThere = CarryState != EArenaCarryState::Carried && !bDisabled && !bNetDriven;
+	Target->SetCollisionEnabled(bThere ? ECollisionEnabled::QueryOnly : ECollisionEnabled::NoCollision);
+	Target->SetWorldLocation(Model->GetComponentLocation());
 }
 
 void AArenaCarryable::ReleaseFromCarrier()
@@ -194,9 +214,10 @@ bool AArenaCarryable::PickUp(AArenaCharacter* Character)
 	bTakenFromHome = CarryState == EArenaCarryState::Home;
 	Character->CarriedObject = this;
 	CarryState = EArenaCarryState::Carried;
-	FlightVelocity = FVector::ZeroVector;
-	bCheckOverlaps = false;
-	Trigger->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	FlightVelocity = FlightAcceleration = FVector::ZeroVector;
+	bGlides = false;
+	Touching.Reset();
+	ShowTarget();
 
 	USceneComponent* AttachParent = Character->BodyRoot ? Character->BodyRoot.Get() : Character->GetRootComponent();
 	Model->AttachToComponent(AttachParent, FAttachmentTransformRules::SnapToTargetNotIncludingScale);
@@ -222,36 +243,28 @@ void AArenaCarryable::Drop(AController* By)
 		CarryState = EArenaCarryState::Dropped;
 		DroppedTime = GetWorld()->GetTimeSeconds();
 		PlaceModel(At, Model->GetComponentRotation().Yaw);
-		Trigger->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-		bCheckOverlaps = false;
 		return;
 	}
 	AArenaCharacter* OldCarrier = Carrier;
 	AController* CarrierController = IsValid(OldCarrier) ? OldCarrier->GetController() : nullptr;
-	const FVector From = IsValid(OldCarrier) ? OldCarrier->GetActorLocation() : Model->GetComponentLocation();
+	const FVector From = IsValid(OldCarrier) ? OldCarrier->GetPlace() : Model->GetComponentLocation();
 	const float Yaw = IsValid(OldCarrier) ? OldCarrier->GetActorRotation().Yaw : 0.f;
+	// (Pawn.Died and GameInfo.DiscardInventory: 0.5 * Velocity; whoever leaves the game: 0)
+	const FVector Velocity = IsValid(OldCarrier) && !OldCarrier->IsActorBeingDestroyed() ? OldCarrier->GetVelocity() * 0.5 : FVector::ZeroVector;
 	ReleaseFromCarrier();
 
-	FHitResult Hit;
-	FCollisionQueryParams Query(SCENE_QUERY_STAT(ArenaCarryableDrop), false, this);
-	if (OldCarrier)
-	{
-		Query.AddIgnoredActor(OldCarrier);
-	}
-	const bool bFloor = GetWorld()->LineTraceSingleByObjectType(Hit, From, From - FVector(0.f, 0.f, 20000.f), FCollisionObjectQueryParams(ECC_WorldStatic), Query);
-
-	CarryState = EArenaCarryState::Dropped;
+	CarryState = EArenaCarryState::InFlight;
 	DroppedTime = GetWorld()->GetTimeSeconds();
 	NoRepickUntil = 0.f;
-	OnDropped(By ? By : CarrierController);
-
-	if (!bFloor)
+	PlaceModel(From, Yaw);
+	FlightVelocity = Velocity;
+	FlightAcceleration = FVector::ZeroVector;
+	bGlides = false;
+	if (OldCarrier)
 	{
-		// Fell into a bottomless area: counts as an automatic return
-		ReturnHome(nullptr);
-		return;
+		Touching.Add(OldCarrier);
 	}
-	PlaceModel(Hit.ImpactPoint + FVector(0.f, 0.f, RestHeight), Yaw);
+	OnDropped(By ? By : CarrierController);
 }
 
 void AArenaCarryable::Throw(const FVector& Start, const FVector& Velocity, AController* By)
@@ -262,11 +275,14 @@ void AArenaCarryable::Throw(const FVector& Start, const FVector& Velocity, ACont
 	}
 	const bool bWasCarried = CarryState == EArenaCarryState::Carried;
 	ReleaseFromCarrier();
-	PlaceModel(Start, Velocity.Rotation().Yaw);
 	CarryState = EArenaCarryState::InFlight;
+	bDisabled = false;
+	PlaceModel(Start, Velocity.Rotation().Yaw);
 	FlightVelocity = Velocity;
-	FlightStartTime = GetWorld()->GetTimeSeconds();
-	NoRepickUntil = FlightStartTime + RepickDelay;
+	FlightAcceleration = FVector::ZeroVector;
+	bGlides = false;
+	DroppedTime = GetWorld()->GetTimeSeconds();
+	NoRepickUntil = DroppedTime + RepickDelay;
 	if (bWasCarried)
 	{
 		OnDropped(By);
@@ -283,19 +299,22 @@ void AArenaCarryable::ReturnHome(AController* By)
 	OnReturned(By);
 }
 
-void AArenaCarryable::SendHome()
+void AArenaCarryable::SendHome(bool bDisable)
 {
 	ReleaseFromCarrier();
 	CarryState = EArenaCarryState::Home;
-	FlightVelocity = FVector::ZeroVector;
+	bDisabled = bDisable;
+	Model->SetVisibility(!bDisable, true);
+	FlightVelocity = FlightAcceleration = FVector::ZeroVector;
+	bGlides = false;
+	Spin = FRotator::ZeroRotator;
 	NoRepickUntil = 0.f;
 	PlaceModel(HomeLocation + FVector(0.f, 0.f, GetHomeHeight()), GetActorRotation().Yaw);
 }
 
-void AArenaCarryable::SetNetState(EArenaCarryState NewState, AArenaCharacter* NewCarrier, const FVector& Location, const FVector& Velocity)
+void AArenaCarryable::SetNetState(EArenaCarryState NewState, AArenaCharacter* NewCarrier, const FVector& Location, const FVector& Velocity, bool bFalls)
 {
 	bNetDriven = true;
-	bCheckOverlaps = false;
 	if (NewState == EArenaCarryState::Carried && IsValid(NewCarrier))
 	{
 		if (Carrier == NewCarrier && CarryState == EArenaCarryState::Carried)
@@ -322,19 +341,29 @@ void AArenaCarryable::SetNetState(EArenaCarryState NewState, AArenaCharacter* Ne
 		switch (NewState)
 		{
 		case EArenaCarryState::InFlight:
-			if (bWasCarried || CarryState != EArenaCarryState::InFlight || FVector::DistSquared(Model->GetComponentLocation(), Location) > FMath::Square(150.f))
+			if (bWasCarried || CarryState != EArenaCarryState::InFlight)
 			{
 				PlaceModel(Location, Velocity.Rotation().Yaw);
+				DroppedTime = GetWorld()->GetTimeSeconds();
+			}
+			else
+			{
+				Model->SetWorldLocation(Location);
 			}
 			CarryState = EArenaCarryState::InFlight;
 			FlightVelocity = Velocity;
-			FlightStartTime = GetWorld()->GetTimeSeconds();
+			bGlides = !bFalls;
 			break;
 		case EArenaCarryState::Dropped:
+			if (bWasCarried || CarryState == EArenaCarryState::Home)
+			{
+				DroppedTime = GetWorld()->GetTimeSeconds();
+				PlaceModel(Location, Model->GetComponentRotation().Yaw);
+			}
 			CarryState = EArenaCarryState::Dropped;
 			FlightVelocity = FVector::ZeroVector;
-			DroppedTime = GetWorld()->GetTimeSeconds();
-			PlaceModel(Location + FVector(0.f, 0.f, RestHeight), Model->GetComponentRotation().Yaw);
+			bGlides = false;
+			Model->SetWorldLocation(Location);
 			break;
 		default:
 			CarryState = EArenaCarryState::Home;
@@ -343,8 +372,7 @@ void AArenaCarryable::SetNetState(EArenaCarryState NewState, AArenaCharacter* Ne
 			break;
 		}
 	}
-	Trigger->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-	bCheckOverlaps = false;
+	ShowTarget();
 	OnNetStateChanged();
 }
 
@@ -354,7 +382,7 @@ void AArenaCarryable::SetNetState(EArenaCarryState NewState, AArenaCharacter* Ne
 
 bool AArenaCarryable::CanBePickedUpBy(AArenaCharacter* Character) const
 {
-	if (!Character || !Character->IsAlive() || Character->CarriedObject || !IsMatchPlaying())
+	if (!Character || !Character->IsAlive() || Character->CarriedObject || bDisabled || !IsMatchPlaying())
 	{
 		return false;
 	}
@@ -373,11 +401,6 @@ void AArenaCarryable::OnTouched(AArenaCharacter* Character)
 	}
 }
 
-void AArenaCarryable::OnOverlap(UPrimitiveComponent* OverlappedComp, AActor* OtherActor, UPrimitiveComponent* OtherComp, int32 OtherBodyIndex, bool bFromSweep, const FHitResult& SweepResult)
-{
-	TryTouch(Cast<AArenaCharacter>(OtherActor));
-}
-
 void AArenaCarryable::TryTouch(AArenaCharacter* Character)
 {
 	if (!Character || !Character->IsAlive() || !HasAuthority() || bNetDriven || CarryState == EArenaCarryState::Carried)
@@ -387,58 +410,264 @@ void AArenaCarryable::TryTouch(AArenaCharacter* Character)
 	OnTouched(Character);
 }
 
-// ---------------------------------------------------------------------------------------------
-// Tick
-// ---------------------------------------------------------------------------------------------
-
-void AArenaCarryable::TickFlight(float DeltaSeconds)
+bool AArenaCarryable::Touches(const AArenaCharacter& Character, const FVector& From, const FVector& To) const
 {
-	UWorld* World = GetWorld();
-	const FVector From = Model->GetComponentLocation();
-	// UE2 physFalling in the physics volume at the item: its full Gravity vector (sideways tubes carry a thrown
-	// ball / flag), TerminalVelocity, and ZoneVelocity when the volume moves projectiles and effects (bMoveProjectiles)
-	FVector ZoneMove = FVector::ZeroVector;
-	const UArenaWorldZoneSubsystem* Zones = UArenaWorldZoneSubsystem::Get(this);
-	if (const AArenaPhysicsVolume* Vol = Zones && Zones->HasVolumes() ? Zones->GetPhysicsVolumeAt(From) : nullptr; Vol && Vol->bMoveProjectiles)
+	// upright cylinders: when its middle is within the other's cylinder made wider and higher by its own
+	const FVector Place = Character.GetPlace(), A = From - Place, Way = To - From;
+	const double Reach = Radius + Character.GetHalfWidth(), Rise = HalfHeight + Character.GetHalfHeight();
+	double Begin = 0.0, End = 1.0;
+	if (FMath::Abs(Way.Z) < UE_KINDA_SMALL_NUMBER)
 	{
-		ZoneMove = Vol->ZoneVelocity;
-	}
-	FlightVelocity = ArenaWorldZones::NewFallVelocity(World, From, FlightVelocity, FlightGravityScale, DeltaSeconds, bFallsAsWhatBounces ? EArenaFalls::Bouncing : EArenaFalls::Limited);
-
-	const FVector To = From + (FlightVelocity + ZoneMove) * DeltaSeconds;
-	FCollisionQueryParams Query(SCENE_QUERY_STAT(ArenaCarryableFlight), false, this);
-	FHitResult Hit;
-	const bool bHit = World->SweepSingleByObjectType(Hit, From, To, FQuat::Identity, FCollisionObjectQueryParams(ECC_WorldStatic),
-		FCollisionShape::MakeSphere(FlightRadius), Query);
-	if (bHit && !Hit.bStartPenetrating)
-	{
-		Model->SetWorldLocation(Hit.Location);
-		FlightVelocity = FMath::GetReflectionVector(FlightVelocity, Hit.ImpactNormal) * Bounciness;
-		if (Hit.ImpactNormal.Z > 0.7f && FlightVelocity.Size() < 200.f)
+		if (FMath::Abs(A.Z) >= Rise)
 		{
-			// Came to rest on a floor
-			CarryState = EArenaCarryState::Dropped;
-			DroppedTime = World->GetTimeSeconds();
-			FlightVelocity = FVector::ZeroVector;
-			PlaceModel(Hit.ImpactPoint + FVector(0.f, 0.f, RestHeight), Model->GetComponentRotation().Yaw);
-			OnLanded();
-			return;
+			return false;
 		}
 	}
 	else
 	{
-		Model->SetWorldLocation(To);
+		const double T1 = (-Rise - A.Z) / Way.Z, T2 = (Rise - A.Z) / Way.Z;
+		Begin = FMath::Max(Begin, FMath::Min(T1, T2));
+		End = FMath::Min(End, FMath::Max(T1, T2));
 	}
-
-	const AWorldSettings* WS = World->GetWorldSettings();
-	const float KillZ = Zones && Zones->HasBspTree() ? Zones->GetKillZAt(Model->GetComponentLocation()) : WS ? WS->KillZ : -100000.f;
-	if (bNetDriven)
+	if (Begin > End)
 	{
-		return; // the server says where it is
+		return false;
 	}
-	if (Model->GetComponentLocation().Z < KillZ || World->GetTimeSeconds() - FlightStartTime > 10.f)
+	const FVector2D Flat(A.X, A.Y), Go(Way.X, Way.Y);
+	const double Nearest = Go.SizeSquared() > UE_KINDA_SMALL_NUMBER ? FMath::Clamp(-(Flat | Go) / Go.SizeSquared(), Begin, End) : Begin;
+	return (Flat + Go * Nearest).SizeSquared() < FMath::Square(Reach);
+}
+
+void AArenaCarryable::CheckTouches(const FVector& From, const FVector& To)
+{
+	if (bDisabled || bNetDriven || !HasAuthority() || !IsMatchPlaying())
+	{
+		return;
+	}
+	TArray<AArenaCharacter*, TInlineAllocator<8>> New;
+	for (TActorIterator<AArenaCharacter> It(GetWorld()); It; ++It)
+	{
+		AArenaCharacter* const Its = *It;
+		// (who sits in a vehicle is no body that anything touches)
+		if (!Its->IsAlive() || !Its->GetController() || !Touches(*Its, From, To))
+		{
+			Touching.Remove(Its);
+			continue;
+		}
+		const bool bKnown = Touching.Contains(Its);
+		if (!Touches(*Its, To, To))
+		{
+			Touching.Remove(Its); // (gone past)
+		}
+		else
+		{
+			Touching.Add(Its);
+		}
+		if (!bKnown)
+		{
+			New.Add(Its);
+		}
+	}
+	New.Sort([&From](const AArenaCharacter& A, const AArenaCharacter& B) { return FVector::DistSquared(A.GetPlace(), From) < FVector::DistSquared(B.GetPlace(), From); });
+	for (AArenaCharacter* const Its : New)
+	{
+		if (CarryState == EArenaCarryState::Carried || bDisabled)
+		{
+			return;
+		}
+		TryTouch(Its);
+	}
+}
+
+void AArenaCarryable::TouchAgain(AArenaCharacter& Character)
+{
+	const FVector Here = Model->GetComponentLocation();
+	if (CarryState != EArenaCarryState::Carried && Touches(Character, Here, Here))
+	{
+		TryTouch(&Character);
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shots
+// ---------------------------------------------------------------------------------------------
+
+void AArenaCarryable::Push(const FVector& Velocity)
+{
+	// xBombFlag.TakeDamage
+	if (Velocity.IsZero() || CarryState == EArenaCarryState::Home || CarryState == EArenaCarryState::Carried || bNetDriven || !HasAuthority())
+	{
+		return;
+	}
+	CarryState = EArenaCarryState::InFlight;
+	bGlides = false;
+	FlightVelocity += Velocity;
+}
+
+float AArenaCarryable::GetShare(const FVector& Origin, double Reach) const
+{
+	if (CarryState == EArenaCarryState::Home || CarryState == EArenaCarryState::Carried || bDisabled || Reach <= 0.0)
+	{
+		return 0.f;
+	}
+	const FVector Here = Model->GetComponentLocation();
+	const double Far = FVector::Dist(Here, Origin);
+	if (Far >= Reach + Radius || !ArenaDamage::IsFree(GetWorld(), Origin, Here, FCollisionQueryParams(SCENE_QUERY_STAT(ArenaCarryableBlast), false, this)))
+	{
+		return 0.f;
+	}
+	return float(1.0 - FMath::Max(0.0, (Far - Radius) / Reach));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Flight
+// ---------------------------------------------------------------------------------------------
+
+void AArenaCarryable::RandSpin()
+{
+	constexpr double Most = 30000.0 * 360.0 / 65536.0;
+	Spin = FRotator(FMath::FRandRange(-Most, Most), FMath::FRandRange(-Most, Most), FMath::FRandRange(-Most, Most));
+}
+
+void AArenaCarryable::Land()
+{
+	CarryState = EArenaCarryState::Dropped;
+	FlightVelocity = FlightAcceleration = FVector::ZeroVector;
+	bGlides = false;
+	ShowTarget();
+	OnLanded();
+	const FVector Here = Model->GetComponentLocation();
+	const UArenaWorldZoneSubsystem* const Zones = UArenaWorldZoneSubsystem::Get(this);
+	const AArenaPhysicsVolume* const Volume = Zones && Zones->HasVolumes() ? Zones->GetPhysicsVolumeAt(Here) : nullptr;
+	if (!bNetDriven && Volume && Volume->bPainCausing)
 	{
 		ReturnHome(nullptr);
+	}
+}
+
+void AArenaCarryable::HitWall(const FVector& Normal)
+{
+	FlightVelocity = FMath::GetReflectionVector(FlightVelocity, Normal) * Bounciness;
+	RandSpin();
+	if (FlightVelocity.Size() < 20.0 * ArenaUE2World::Scale && Normal.Z >= 0.7)
+	{
+		Land();
+	}
+}
+
+void AArenaCarryable::TickFlight(float DeltaSeconds)
+{
+	UWorld* const World = GetWorld();
+	SteerFlight(DeltaSeconds);
+	const UArenaWorldZoneSubsystem* const Zones = UArenaWorldZoneSubsystem::Get(this);
+	const FVector Half(Radius, Radius, HalfHeight);
+
+	// PHYS_Falling does a step of more than 0.05 s in equal parts; PHYS_Projectile doesn't
+	const int32 Parts = bGlides ? 1 : FMath::Clamp(FMath::CeilToInt32(DeltaSeconds / 0.05f - 0.001f), 1, 20);
+	for (int32 Part = 0; Part < Parts && CarryState == EArenaCarryState::InFlight; ++Part)
+	{
+		double Left = DeltaSeconds / Parts;
+		// A pass that a wall ends within its step: it goes on for what is left of that as it flew, then falls for as long, but gets as far
+		// by that as in a whole step (measured)
+		double Again = 0.0;
+		bool bAsBefore = false;
+		for (int32 Hits = 0; Hits < 6 && Left > 1.0e-5 && CarryState == EArenaCarryState::InFlight; ++Hits)
+		{
+			const FVector From = Model->GetComponentLocation();
+			const bool bFlies = bGlides || bAsBefore;
+			if (bFlies)
+			{
+				FlightVelocity += FlightAcceleration * Left;
+				const double Most = FlightAcceleration.Size();
+				FlightVelocity = Most > 0.0 ? FlightVelocity.GetClampedToMaxSize(Most) : FlightVelocity;
+			}
+			else
+			{
+				// what bounces falls at half the gravity, and its own pull counts by half, too; it goes on with what it has after the step
+				FlightVelocity = ArenaWorldZones::NewFallVelocity(World, From, FlightVelocity, ArenaTuning::BounceGravityScale, float(Left), EArenaFalls::Bouncing)
+					+ FlightAcceleration * (0.5 * Left);
+			}
+			FVector Go = FlightVelocity;
+			if (const AArenaPhysicsVolume* const Volume = Zones && Zones->HasVolumes() ? Zones->GetPhysicsVolumeAt(From) : nullptr; Volume && Volume->bMoveProjectiles)
+			{
+				Go += Volume->ZoneVelocity;
+			}
+			const double Time = !bFlies && Again < 0.0 ? DeltaSeconds : Left;
+			const FVector To = From + Go * Time;
+			FCollisionQueryParams Query(SCENE_QUERY_STAT(ArenaCarryableFlight), false, this);
+			FHitResult Hit;
+			// what moves looks 2 units farther than it goes, and stops that much before what it meets (measured)
+			constexpr double Ahead = 2.0 * ArenaUE2World::Scale;
+			const FVector Way = (To - From).GetSafeNormal();
+			const double Length = FVector::Dist(From, To);
+			bool bHit = ArenaDamage::TraceBox(World, From, To + Way * Ahead, Half, Query, Hit, false, UE2Class);
+			if (bHit && !Hit.bStartPenetrating)
+			{
+				const double Free = FMath::Max(double(Hit.Distance) - Ahead, 0.0);
+				bHit = Free < Length;
+				Hit.Location = From + Way * Free;
+				Hit.Time = Length > 0.0 ? float(Free / Length) : 0.f;
+			}
+			// movers are no part of the level, but in its way like that
+			FHitResult Lift;
+			if (World->SweepSingleByObjectType(Lift, From, bHit ? FVector(Hit.Location) : To, FQuat::Identity, FCollisionObjectQueryParams(ECC_WorldDynamic), FCollisionShape::MakeBox(Half), Query)
+				&& Cast<AArenaMover>(Lift.GetActor()) && !Lift.bStartPenetrating)
+			{
+				Hit = Lift;
+				bHit = true;
+			}
+			const FVector Now = !bHit ? To : Hit.bStartPenetrating ? From : FVector(Hit.Location);
+			Turn += (bFlies ? FRotator::ZeroRotator : Spin) * (bHit ? Time * Hit.Time : Time);
+			Turn.Normalize();
+			Model->SetWorldLocationAndRotation(Now, bGlides && !FlightAcceleration.IsNearlyZero() ? FlightAcceleration.Rotation() : Turn);
+			Target->SetWorldLocation(Now);
+			if (!bNetDriven)
+			{
+				OnFlown(From, Now);
+				CheckTouches(From, Now);
+			}
+			if (CarryState != EArenaCarryState::InFlight)
+			{
+				return; // (somebody has it, or it scored)
+			}
+			if (!bHit)
+			{
+				if (!bAsBefore)
+				{
+					break;
+				}
+				bAsBefore = false;
+				Left = Again;
+				Again = -1.0;
+				continue;
+			}
+			if (Hit.bStartPenetrating)
+			{
+				// partly inside of something: it gets out, and on as if it weren't there
+				Model->AddWorldOffset(Hit.Normal * (Hit.PenetrationDepth + 0.1) + ((FlightVelocity | Hit.Normal) > 0.0 ? FlightVelocity * Left : FVector::ZeroVector));
+				if ((FlightVelocity | Hit.Normal) >= 0.0)
+				{
+					break;
+				}
+			}
+			Left *= 1.0 - (Hit.bStartPenetrating ? 0.0 : double(Hit.Time));
+			const bool bWasPass = bGlides;
+			UE_LOG(LogOpenUT2k4, VeryVerbose, TEXT("Ball: wall %s, %s of %s"), *Hit.ImpactNormal.ToString(), *Hit.Normal.ToString(), *GetNameSafe(Hit.GetComponent()));
+			HitWall(Hit.ImpactNormal);
+			bAsBefore = bWasPass && !bGlides;
+			Again = bAsBefore ? Left : 0.0;
+		}
+	}
+	if (bNetDriven || CarryState != EArenaCarryState::InFlight)
+	{
+		return; // (the server says where it is)
+	}
+	const AWorldSettings* const WS = World->GetWorldSettings();
+	const FVector Here = Model->GetComponentLocation();
+	const float KillZ = Zones && Zones->HasBspTree() ? Zones->GetKillZAt(Here) : WS ? WS->KillZ : -100000.f;
+	if (Here.Z < KillZ)
+	{
+		ReturnHome(nullptr); // (FellOutOfWorld)
 	}
 }
 
@@ -456,44 +685,27 @@ void AArenaCarryable::Tick(float DeltaSeconds)
 		{
 			TickFlight(DeltaSeconds);
 		}
-		Trigger->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 		return;
 	}
-
-	switch (CarryState)
+	if (CarryState == EArenaCarryState::Carried)
 	{
-	case EArenaCarryState::Carried:
 		if (!IsValid(Carrier) || Carrier->IsDead())
 		{
 			Drop(nullptr);
 		}
-		break;
-	case EArenaCarryState::Dropped:
-		if (GetAutoReturnTime() > 0.f && GetWorld()->GetTimeSeconds() - DroppedTime >= GetAutoReturnTime())
-		{
-			ReturnHome(nullptr);
-		}
-		break;
-	case EArenaCarryState::InFlight:
-		TickFlight(DeltaSeconds);
-		break;
-	default:
-		break;
+		return;
 	}
-
-	// Re-test characters already inside the trigger (rules may allow a pickup later, e.g. after the throw delay)
-	if (CarryState != EArenaCarryState::Carried)
+	if (CarryState == EArenaCarryState::InFlight)
 	{
-		bCheckOverlaps = false;
-		TArray<AActor*> Overlapping;
-		Trigger->GetOverlappingActors(Overlapping, AArenaCharacter::StaticClass());
-		for (AActor* Actor : Overlapping)
-		{
-			TryTouch(Cast<AArenaCharacter>(Actor));
-			if (CarryState == EArenaCarryState::Carried)
-			{
-				break;
-			}
-		}
+		TickFlight(DeltaSeconds);
+	}
+	else
+	{
+		const FVector Here = Model->GetComponentLocation();
+		CheckTouches(Here, Here);
+	}
+	if (GetAutoReturnTime() > 0.f && GetTimeLoose() >= GetAutoReturnTime())
+	{
+		ReturnHome(nullptr);
 	}
 }

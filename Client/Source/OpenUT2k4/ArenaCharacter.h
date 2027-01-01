@@ -86,7 +86,7 @@ public:
 	 * sphere scales with it (IsHeadShot: HeadHeight x HeadScale, HeadRadius x HeadScale). */
 	float HeadScale = 1.f;
 	/** UE2 IsHeadShot: the shot ray passes within HeadRadius 9 UU of the head (bone + HeadHeight 6 UU). */
-	bool IsHeadshotUE2(const FVector& HitLocation, const FVector& RayDir) const;
+	bool IsHeadshotUE2(const FVector& HitLocation, const FVector& RayDir, const FVector* HeadAt = nullptr) const;
 	/** UE2 xPawn.CheckReflect: the held Shield Gun reflects a shot hitting at HitLocation (OutRefNormal = view
 	 * direction) and drains AmmoDrain energy. */
 	bool CheckShieldReflect(const FVector& HitLocation, FVector& OutRefNormal, int32 AmmoDrain);
@@ -261,7 +261,23 @@ public:
 	EArenaCombo GetActiveCombo() const { return ActiveCombo; }
 	float GetComboRemaining() const;
 	virtual void ActivateCombo(EArenaCombo Combo);
-	bool IsInvisible() const { return ActiveCombo == EArenaCombo::Invisible; }
+	/**
+	 * xPawn.bInvis: the combo, or he is the Mutant; on a server what that says. Everything of his is drawn with InvisMaterial then, and he
+	 * has no shadow. Bots overlook only the one with the combo (Pawn.Visibility).
+	 */
+	bool IsInvisible() const;
+	bool IsHardToSee() const { return ActiveCombo == EArenaCombo::Invisible; }
+	bool bNetInvisible = false;
+	/** xMutantGame.SetMutant: invisible, berserk, half as fast again, without adrenaline; he glows (xMutantPawn.TickFX). */
+	void SetMutated(bool bNow);
+	bool IsMutated() const { return bMutated; }
+	/** He glows like the Mutant (BonusPack.MutantGlow): asked for in every frame. */
+	bool GlowsAsMutant() const { return bMutated || bNetMutant; }
+	bool bNetMutant = false;
+	/** What his weapons are drawn over with (xPawn.SetWeaponOverlay), empty: nothing. */
+	FString GetWeaponGlow() const;
+	/** Controller.bAdrenalineEnabled. */
+	bool bAdrenalineEnabled = true;
 
 	// ---- carried objectives ----
 	/** CTF flag being carried (managed by AArenaFlag). */
@@ -331,6 +347,8 @@ public:
 	/** The character that it is, as far as one is known. */
 	const ArenaSP::FPlayerRecord* GetRecord() const { return Record; }
 	void SetRecord(const FString& CharacterName);
+	/** Who it is without a player of that name (xPawn.PlacedCharacterName). */
+	FString PlacedCharacter;
 	/** It rides in a vehicle, on which another body shows it. */
 	virtual bool IsRiding() const;
 	/** Somebody else's on a server: a client only knows what that tells. */
@@ -339,6 +357,8 @@ public:
 	virtual AArenaPhysicsVolume* GetVolume() const;
 	/** Half the height of UE2's collision cylinder (cm), and its radius. */
 	virtual float GetHalfHeight() const;
+	/** The player at this computer holds the button of that kind of fire. */
+	bool IsFireButtonDown(uint8 Mode) const { return Mode < 2 && bFireButton[GetFireMode(Mode)]; }
 	virtual float GetHalfWidth() const { return ArenaTuning::CapsuleRadius; }
 	/** Pawn.GroundSpeed (units of UE2 per second), Actor.Mass. */
 	virtual float GetGroundSpeed() const;
@@ -408,6 +428,13 @@ protected:
 	void SetupSkeletalBody();
 	/** Team skin (or team tint) on the player model. */
 	void ApplyBodySkin();
+	/** The skins of one who is invisible, and back; the glow of the Mutant. */
+	void UpdateInvisible();
+	void UpdateMutantGlow();
+	UPROPERTY(Transient) TArray<TObjectPtr<class UMaterialInterface>> SeenSkins;
+	UPROPERTY(Transient) TObjectPtr<class UMaterialInterface> InvisibleSkin;
+	TWeakObjectPtr<class AArenaEmitter> MutantGlow;
+	bool bMutated = false;
 	/** Show the third-person mesh of the weapon in the right hand. */
 	void UpdateThirdPersonWeapon();
 	/** Debug helpers (arena.BehindView, arena.DebugCycleWeapons). */

@@ -52,10 +52,7 @@ AArenaMapPart* AArenaMapPart::Spawn(AActor& Owner, const TCHAR* Path, const FTra
 	{
 		UStaticMeshComponent* C = NewObject<UStaticMeshComponent>(Part);
 		C->SetStaticMesh(Static);
-		for (int32 Slot = 0; Slot < C->GetNumMaterials(); ++Slot)
-		{
-			C->SetMaterial(Slot, ArenaRuntimeContent::GetMovableMaterial(C->GetMaterial(Slot)));
-		}
+		ArenaRuntimeContent::SetMovableMaterials(*C);
 		Part->Mesh = C;
 	}
 	else

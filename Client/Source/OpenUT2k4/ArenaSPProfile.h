@@ -123,7 +123,7 @@ namespace ArenaSP
 	/** A message / page the menu shows after special events (UT2K4SP_Main.HandleSpecialEvent). */
 	struct FMenuRequest
 	{
-		enum EKind : uint8 { Message, Draft, Injury, Challenge, Donation, HighScore, Trade, UnTrade, LadderMessage } Kind = Message;
+		enum EKind : uint8 { Message, Draft, Injury, Challenge, Donation, HighScore, Trade, UnTrade, LadderMessage, Tutorial } Kind = Message;
 		int32 Index = 0;
 		FString Param1;
 		FString Param2;

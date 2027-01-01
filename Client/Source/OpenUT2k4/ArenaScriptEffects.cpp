@@ -36,6 +36,7 @@
 #include "Net/UE2NetActors.h"
 #include "Net/UE2NetScriptMovement.h"
 #include "Net/UE2NetScriptVisuals.h"
+#include "Net/UE2ServerWorld.h"
 #include "UScript/ArenaUScript.h"
 #include "UScript/UScriptBridge.h"
 #include "UScript/UScriptCore.h"
@@ -419,8 +420,29 @@ public:
 		{
 			Call(O, TEXT("SpawnHitEffects"), [&](FUSParms& Parms) { Parms.Object(GetHitActor(Other)).Vector(USUnits::ToUE2(Gun.Target)).Vector(FUSVector(Normal)); });
 		}
+		else if (What == EFires::Charge)
+		{
+			Call(O, TEXT("OwnerEffects"), nullptr);
+			Put<FUSObject*>(O, TEXT("AmbientSound"), Read<FUSObject*>(O, TEXT("ChargeUpSound"), Read<FUSObject*>(O, TEXT("ChargingSound"), nullptr)));
+		}
+		else if (What == EFires::Charged)
+		{
+			Put<FUSObject*>(O, TEXT("AmbientSound"), Read<FUSObject*>(O, TEXT("ChargeLoop"), Read<FUSObject*>(O, TEXT("ChargedLoop"), nullptr)));
+		}
+		else if (What == EFires::Release)
+		{
+			Put<uint32>(O, TEXT("bHoldingFire"), 0u);
+			Put<FUSObject*>(O, TEXT("AmbientSound"), nullptr);
+			Call(O, TEXT("FlashMuzzleFlash"), nullptr);
+			Call(O, TEXT("PlaySound"), [&](FUSParms& Parms)
+			{
+				Parms.Object(Read<FUSObject*>(O, TEXT("FireSoundClass"), nullptr)).Byte(0).Float(Read<float>(O, TEXT("FireSoundVolume"), 160.f) / 255.f).Bool(false)
+					.Float(Read<float>(O, TEXT("FireSoundRadius"), 300.f)).Float(Gun.Pitch).Bool(false);
+			});
+		}
 		else if (What == EFires::Stop)
 		{
+			Put<uint32>(O, TEXT("bHoldingFire"), 0u);
 			Call(O, TEXT("ClientStopFire"), [](FUSParms& Parms) { Parms.Object(nullptr).Bool(false); });
 			Put<FUSObject*>(O, TEXT("AmbientSound"), nullptr); // (CeaseFire)
 		}
@@ -442,6 +464,29 @@ public:
 		}
 		Settle();
 		++NumRun;
+		return true;
+	}
+
+	bool TellGun(const FGun& Gun, FName Function, int32& InOutHeld)
+	{
+		if (!RunGun(Gun, EFires::Ready, InOutHeld, FVector::ZeroVector, nullptr))
+		{
+			return false;
+		}
+		FUSObject* const O = Held.FindRef(InOutHeld);
+		if (!O)
+		{
+			return false;
+		}
+		const FUSEngineProps& P = USProps();
+		P.Role.Set<uint8>(O, UE2_ROLE_Authority);
+		Call(O, Function, nullptr);
+		P.Role.Set<uint8>(O, UE2_ROLE_SimulatedProxy);
+		if (FGunBody* Shown = Guns.Find(O))
+		{
+			FUE2NetScriptVisuals::Play(O, Shown->Hum, Shown->Body.Get());
+		}
+		Settle();
 		return true;
 	}
 
@@ -724,6 +769,10 @@ public:
 			FUSObject* Sound = reinterpret_cast<FUSObject* const*>(Sounds.Data)[FMath::RandHelper(Sounds.Num - 1)]; // (never the last, as there)
 			const float Loud = 2.5f * Read<float>(O, TEXT("TransientSoundVolume"), 0.3f);
 			Call(O, TEXT("PlaySound"), [Sound, Loud](FUSParms& Parms) { Parms.Object(Sound).Byte(0).Float(Loud); });
+			if (Sound)
+			{
+				UE2ServerHooks::VehicleSound(Vehicle, Sound->GetPathName(), Loud);
+			}
 		}
 	}
 
@@ -772,6 +821,12 @@ public:
 			}
 		}
 		return true;
+	}
+
+	bool GetVehicleRules(const AActor& Vehicle, FArenaVehicleRules& Out)
+	{
+		const FUSObject* const O = IsPawn(&Vehicle) ? GetPawn(&Vehicle) : nullptr;
+		return O && ArenaVehicleDrive::ReadRules(*O, Out);
 	}
 
 	/** What the engine does with ONSVehicle.DamagedEffect, as measured. */
@@ -873,7 +928,7 @@ public:
 		{
 			return false;
 		}
-		USProps().Role.Set<uint8>(O, UE2_ROLE_SimulatedProxy);
+		USProps().Role.Set<uint8>(O, Actor.bAsGame ? UE2_ROLE_Authority : UE2_ROLE_SimulatedProxy);
 		OutHeld = ++LastHeld;
 		FKept& Effect = Kept.Add(OutHeld);
 		Effect.Object = O;
@@ -1427,6 +1482,10 @@ private:
 				*reinterpret_cast<int32*>(At) = Number.Value;
 			}
 		}
+		for (const TPair<FName, bool>& Next : Now.Calls)
+		{
+			Call(O, Next.Key, [&Next](FUSParms& Parms) { Parms.Bool(Next.Value); });
+		}
 	}
 
 	/** If that is an effect that is kept, its shooter holds its gun now, until the caller takes it away again. */
@@ -1740,6 +1799,19 @@ private:
 		return true;
 	}
 
+	/** It is kept, and told in every frame what it needs (the ball's trail: where it is). */
+	bool IsTold(const FUSObject* O) const
+	{
+		for (const TPair<int32, FKept>& Effect : Kept)
+		{
+			if (Effect.Value.Object == O)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
 	/** Another one's code can still change it. */
 	bool IsKnown(const FUSObject* O) const
 	{
@@ -1772,7 +1844,7 @@ private:
 				continue;
 			}
 			const bool bShown = Visuals.Show(O, [this](FUSObject* Other) { return GetBody(Other); });
-			if (!Turrets.Contains(O) && IsIdle(O) && !IsKnown(O) && (!bShown || Visuals.Release(O)))
+			if (!Turrets.Contains(O) && !IsTold(O) && IsIdle(O) && !IsKnown(O) && (!bShown || Visuals.Release(O)))
 			{
 				Actors.Remove(O);
 				for (FUSObject* Own : GetObjects())
@@ -2163,12 +2235,22 @@ void UArenaScriptEffects::Aim(FUSObject& Gun, const FGun& Now)
 	Put<FUSRotator>(&Gun, TEXT("CurrentAim"), USUnits::ToUE2(Turn.UnrotateVector(Now.Direction).Rotation()));
 	Put<FUSVector>(&Gun, TEXT("CurrentHitLocation"), USUnits::ToUE2(Now.Target));
 	Put<uint32>(&Gun, TEXT("bCorrectAim"), Now.bOnTarget ? 1u : 0u);
+	if (const float Off = Now.Side != 0.0 ? Read<float>(&Gun, TEXT("DualFireOffset"), 0.f) : 0.f; Off != 0.f)
+	{
+		Put<float>(&Gun, TEXT("DualFireOffset"), FMath::Abs(Off) * float(Now.Side));
+	}
 }
 
 bool UArenaScriptEffects::RunGun(const FGun& Gun, EFires What, int32& Held, const FVector& Normal, const AActor* Other)
 {
 	FScripts* S = Gun.Class.IsEmpty() ? nullptr : GetScripts();
 	return S && S->RunGun(Gun, What, Held, Normal, Other);
+}
+
+bool UArenaScriptEffects::TellGun(const FGun& Gun, FName Function, int32& Held)
+{
+	FScripts* S = Gun.Class.IsEmpty() ? nullptr : GetScripts();
+	return S && S->TellGun(Gun, Function, Held);
 }
 
 bool UArenaScriptEffects::Explode(const AActor& Vehicle, bool bGone, bool* bHides)
@@ -2213,6 +2295,12 @@ bool UArenaScriptEffects::GetWreckRules(const AActor& Vehicle, FWreckRules& Out)
 {
 	FScripts* S = GetScripts();
 	return S && S->GetWreckRules(Vehicle, Out);
+}
+
+bool UArenaScriptEffects::GetVehicleRules(const AActor& Vehicle, FArenaVehicleRules& Out)
+{
+	FScripts* const S = GetScripts();
+	return S && S->GetVehicleRules(Vehicle, Out);
 }
 
 FString UArenaScriptEffects::GetVehicleName(const FString& Class)
@@ -2278,8 +2366,8 @@ FString UArenaScriptEffects::GetClassOf(const AActor& Pawn)
 	}
 	if (const AArenaONS_VehicleSeat* Seat = Cast<AArenaONS_VehicleSeat>(&Pawn))
 	{
-		const ArenaArtVehicles::FVehicleArt* const Art = Seat->GetVehicle() ? ArenaArtVehicles::Find(Seat->GetVehicle()->GetVehicleType()) : nullptr;
-		return Art && Art->SeatClass ? Art->SeatClass : TEXT("Onslaught.ONSWeaponPawn");
+		const FArenaVehicleArms* const Arms = Seat->GetVehicle() ? &Seat->GetVehicle()->GetArms() : nullptr;
+		return Arms && Arms->Seats.IsValidIndex(Seat->GetSeatIndex()) && !Arms->Seats[Seat->GetSeatIndex()].Class.IsEmpty() ? Arms->Seats[Seat->GetSeatIndex()].Class : TEXT("Onslaught.ONSWeaponPawn");
 	}
 	return Pawn.IsA<AArenaGuidedWarhead>() ? TEXT("XWeapons.RedeemerWarhead") : Pawn.IsA<ACharacter>() ? TEXT("XGame.xPawn") : TEXT("Engine.Vehicle");
 }

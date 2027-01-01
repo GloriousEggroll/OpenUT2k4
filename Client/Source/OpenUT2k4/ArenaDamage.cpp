@@ -1,6 +1,12 @@
 #include "ArenaDamage.h"
+#include "ArenaCarryable.h"
 #include "ArenaINV_MonsterController.h"
 #include "OpenUT2k4.h"
+#include "ArenaAssets.h"
+#include "ArenaBreakable.h"
+#include "ArenaMover.h"
+#include "ArenaRuntimeMap.h"
+#include "Components/StaticMeshComponent.h"
 #include "ArenaAS_Turret.h"
 #include "ArenaBotController.h"
 #include "ArenaCharacter.h"
@@ -15,6 +21,8 @@
 #include "ArenaSPData.h"
 #include "ArenaScriptEffects.h"
 #include "ArenaUE2World.h"
+#include "ArenaVehicleShots.h"
+#include "Components/SphereComponent.h"
 #include "ArenaScriptEffects.h"
 #include "ArenaWeaponEffects.h"
 #include "ArenaWeapons.h"
@@ -35,6 +43,7 @@
 namespace ArenaDamageLocal
 {
 	FString TypeDealt;
+	const FArenaHitInfo* HitDealt = nullptr;
 }
 
 namespace
@@ -90,10 +99,27 @@ float ArenaDamage::ApplyDamage(AActor* Victim, float Damage, AController* Instig
 		return 0.f;
 	}
 
+	if (AArenaBreakable* const Thing = AArenaBreakable::Of(Victim))
+	{
+		Thing->Hurt(Damage, InstigatorController);
+		return Damage;
+	}
+	if (AArenaCarryable* const Thing = Cast<AArenaCarryable>(Victim))
+	{
+		Thing->Push(Info.Momentum); // (it weighs what a player does)
+		return 0.f;
+	}
 	if (AArenaCharacter* Char = Cast<AArenaCharacter>(Victim))
 	{
 		if (Char->IsDead())
 		{
+			// (a blast tells the bodies itself)
+			if (!Info.bRadial)
+			{
+				const AActor* const By = InstigatorController ? InstigatorController->GetPawn() : DamageCauser;
+				const FVector Place = Info.HitLocation.IsZero() ? Char->GetPlace() : Info.HitLocation;
+				Char->StrikeBody(GetDamageType(DamageCauser, Info), Info.Momentum.IsNearlyZero() && By ? Place - By->GetActorLocation() : Info.Momentum, Place);
+			}
 			return 0.f;
 		}
 		AController* VictimController = Char->GetController();
@@ -122,6 +148,7 @@ float ArenaDamage::ApplyDamage(AActor* Victim, float Damage, AController* Instig
 	Event.HitInfo.Location = Event.HitInfo.ImpactPoint = Info.HitLocation.IsZero() ? Victim->GetActorLocation() : Info.HitLocation;
 	const FString Type = GetDamageType(DamageCauser, Info);
 	const TGuardValue<FString> Dealt(ArenaDamageLocal::TypeDealt, Type);
+	const TGuardValue<const FArenaHitInfo*> Hit(ArenaDamageLocal::HitDealt, &Info);
 	const float Taken = Victim->TakeDamage(Damage, Event, InstigatorController, DamageCauser);
 	if (AArenaONS_Vehicle* Vehicle = Taken > 0.f ? Cast<AArenaONS_Vehicle>(Victim) : nullptr)
 	{
@@ -137,6 +164,18 @@ float ArenaDamage::ApplyDamage(AActor* Victim, float Damage, AController* Instig
 const FString& ArenaDamage::GetTypeDealt()
 {
 	return ArenaDamageLocal::TypeDealt;
+}
+
+bool ArenaDamage::GetPushDealt(FVector& OutMomentum, FVector& OutPlace)
+{
+	const FArenaHitInfo* const Hit = ArenaDamageLocal::HitDealt;
+	if (!Hit || Hit->Momentum.IsZero())
+	{
+		return false;
+	}
+	OutMomentum = Hit->Momentum;
+	OutPlace = Hit->HitLocation;
+	return true;
 }
 
 float ArenaDamage::GetVehicleScale(const FString& DamageType)
@@ -291,8 +330,15 @@ bool ArenaDamage::SeesPawn(const FVector& Eye, const FVector& From, const FVecto
 	return Free(Eye, Place + Side) || Free(Eye, Place - Side);
 }
 
+double ArenaDamage::GetLineGap(const FHitResult& Hit)
+{
+	const UStaticMeshComponent* const Mesh = Cast<UStaticMeshComponent>(Hit.GetComponent());
+	const bool bMesh = Mesh && Mesh->GetStaticMesh() != ArenaAssets::Cylinder() && (Mesh->ComponentHasTag(ArenaRuntimeMap::MeshTag) || (Mesh->GetOwner() && Mesh->GetOwner()->IsA<AArenaMover>()) || ArenaHitBoxes::IsPart(*Mesh));
+	return (bMesh ? 4.0 : 0.5) * ArenaUE2World::Scale;
+}
+
 bool ArenaDamage::TraceBox(const UWorld* World, const FVector& From, const FVector& To, const FVector& Half, FCollisionQueryParams Query, FHitResult& Out,
-	bool bActors, bool bOfVehicle)
+	bool bActors, const FString& Asker)
 {
 	const FVector Way = (To - From).GetSafeNormal();
 	const double Length = FVector::Dist(From, To);
@@ -314,7 +360,7 @@ bool ArenaDamage::TraceBox(const UWorld* World, const FVector& From, const FVect
 	{
 		const UPrimitiveComponent* const Met = Hit.GetComponent();
 		const AArenaBlockingVolume* const Volume = Cast<AArenaBlockingVolume>(Hit.GetActor());
-		if (Met && (Volume ? Volume->BlocksOnlyVehicles() && !bOfVehicle : !bActors && Met->GetCollisionObjectType() != ECC_WorldStatic))
+		if (Met && (Volume ? !Volume->Blocks(Asker) : !bActors && Met->GetCollisionObjectType() != ECC_WorldStatic))
 		{
 			Query.AddIgnoredComponent(Met);
 			continue;
@@ -338,10 +384,10 @@ bool ArenaDamage::TraceBox(const UWorld* World, const FVector& From, const FVect
 	return bMet;
 }
 
-bool ArenaDamage::FitsBox(const UWorld* World, const FVector& Middle, const FVector& Half, bool bOfVehicle)
+bool ArenaDamage::FitsBox(const UWorld* World, const FVector& Middle, const FVector& Half, const FString& Asker)
 {
 	FHitResult Hit;
-	if (TraceBox(World, Middle, Middle + FVector(0.0, 0.0, 0.01), Half, FCollisionQueryParams(SCENE_QUERY_STAT(ArenaFitsBox), false), Hit, false, bOfVehicle) && Hit.bStartPenetrating)
+	if (TraceBox(World, Middle, Middle + FVector(0.0, 0.0, 0.01), Half, FCollisionQueryParams(SCENE_QUERY_STAT(ArenaFitsBox), false), Hit, false, Asker) && Hit.bStartPenetrating)
 	{
 		return false;
 	}
@@ -407,8 +453,24 @@ FString ArenaDamage::GetDamageType(const AActor* DamageCauser, const FArenaHitIn
 	return Kind.IsEmpty() ? ArenaLocalMessages::GetDamageType(Info.WeaponName, Info.bHeadshot) : Kind;
 }
 
+void ArenaDamage::StrikeWall(AActor& Wall, float Damage, float Radius, float Momentum, const FVector& Way, AController* InstigatorController, AActor& Projectile,
+	const FString& WeaponName, const FString& DamageType)
+{
+	FArenaHitInfo Info;
+	Info.WeaponName = WeaponName;
+	Info.DamageType = DamageType;
+	Info.HitLocation = Projectile.GetActorLocation();
+	Info.Momentum = Way.GetSafeNormal() * Momentum;
+	ApplyDamage(&Wall, Damage, InstigatorController, &Projectile, Info);
+	if (AArenaONS_Vehicle* const Vehicle = Cast<AArenaONS_Vehicle>(&Wall); Radius > 0.f && IsValid(Vehicle) && !Vehicle->IsDestroyedVehicle())
+	{
+		Vehicle->HurtRiders(Info.HitLocation, Damage, Radius, Momentum, InstigatorController, &Projectile, Info);
+	}
+}
+
 void ArenaDamage::ApplyRadialDamage(UWorld* World, const FVector& Origin, float Damage, float Radius, float Momentum,
-	AController* InstigatorController, AActor* DamageCauser, const FString& WeaponName, float SelfDamageScale, AActor* IgnoreActor, const FString& DamageType, float OnVehicles)
+	AController* InstigatorController, AActor* DamageCauser, const FString& WeaponName, float SelfDamageScale, AActor* IgnoreActor, const FString& DamageType, float OnVehicles,
+	int32 SparedTeam, float Lift, AActor* Touched)
 {
 	if (!World || Radius <= 0.f || (Damage <= 0.f && Momentum <= 0.f))
 	{
@@ -419,6 +481,7 @@ void ArenaDamage::ApplyRadialDamage(UWorld* World, const FVector& Origin, float 
 	ObjParams.AddObjectTypesToQuery(ECC_Pawn);
 	ObjParams.AddObjectTypesToQuery(ECC_WorldDynamic);
 	ObjParams.AddObjectTypesToQuery(ECC_PhysicsBody);
+	ObjParams.AddObjectTypesToQuery(ECC_Vehicle);
 
 	FCollisionQueryParams QP(SCENE_QUERY_STAT(ArenaRadialDamage), false);
 	if (DamageCauser)
@@ -437,6 +500,16 @@ void ArenaDamage::ApplyRadialDamage(UWorld* World, const FVector& Origin, float 
 		if (It->IsDead() && *It != IgnoreActor && !ArenaUE2World::IsUE2NetWorld(World))
 		{
 			Bodies.Add(*It);
+		}
+	}
+
+	// (a shell in the air: it goes off, with nothing else to it)
+	TArray<AArenaProjectile*, TInlineAllocator<4>> Shells;
+	for (TActorIterator<AArenaProjectile> It(World); It; ++It)
+	{
+		if (It->IsHurtByBlasts() && *It != DamageCauser && Damage > 0.f && FVector::Dist(It->GetActorLocation(), Origin) < Radius + It->Collision->GetScaledSphereRadius())
+		{
+			Shells.Add(*It);
 		}
 	}
 
@@ -476,6 +549,11 @@ void ArenaDamage::ApplyRadialDamage(UWorld* World, const FVector& Origin, float 
 		}
 	}
 
+	if (IsValid(Touched) && Touched != IgnoreActor && Touched->CanBeDamaged() && !Victims.Contains(Touched))
+	{
+		Victims.Add(Touched, TPair<UPrimitiveComponent*, float>(nullptr, Radius));
+	}
+
 	APawn* InstigatorPawn = InstigatorController ? InstigatorController->GetPawn() : nullptr;
 	if (!InstigatorPawn && DamageCauser)
 	{
@@ -488,6 +566,16 @@ void ArenaDamage::ApplyRadialDamage(UWorld* World, const FVector& Origin, float 
 		if (!IsValid(Victim))
 		{
 			continue;
+		}
+
+		if (SparedTeam >= 0)
+		{
+			const AArenaCharacter* const Who = Cast<AArenaCharacter>(Victim);
+			const AArenaONS_Vehicle* const What = Cast<AArenaONS_Vehicle>(Victim);
+			if ((Who && ArenaONS::TeamOfCharacter(Who) == SparedTeam) || (What && What->GetTeam() == SparedTeam))
+			{
+				continue;
+			}
 		}
 
 		// Line of sight to the centre, then to the upper body (feet behind a ledge still get hit).
@@ -503,13 +591,19 @@ void ArenaDamage::ApplyRadialDamage(UWorld* World, const FVector& Origin, float 
 			VehicleSize = FVector2D(FCString::Atod(*ArenaSP::GetStockValue(Class, TEXT("CollisionRadius"))), FCString::Atod(*ArenaSP::GetStockValue(Class, TEXT("CollisionHeight"))))
 				* ArenaUE2World::Scale;
 		}
-		bool bVisible = HasRadialLOS(World, Origin, Centre, Victim, DamageCauser);
-		if (!bVisible)
+		// Whom it reaches at all is decided by that middle alone, however wide they are (see AArenaONS_Vehicle::GetBlastMiddle).
+		const bool bReaches = !(Its || Vehicle || Victim->IsA<AArenaAS_Turret>()) || FVector::Dist(Vehicle ? Vehicle->GetBlastMiddle() : Centre, Origin) < Radius;
+		if (!bReaches && Victim != Touched)
+		{
+			continue;
+		}
+		bool bVisible = bReaches && HasRadialLOS(World, Origin, Centre, Victim, DamageCauser);
+		if (!bVisible && bReaches)
 		{
 			const FVector Box = Victim->GetComponentsBoundingBox().GetExtent();
 			bVisible = HasRadialLOS(World, Origin, Centre + FVector(0.f, 0.f, Box.Z * 0.75f), Victim, DamageCauser);
 		}
-		if (!bVisible)
+		if (!bVisible && Victim != Touched)
 		{
 			continue;
 		}
@@ -530,7 +624,17 @@ void ArenaDamage::ApplyRadialDamage(UWorld* World, const FVector& Origin, float 
 		{
 			Dist = FMath::Max(0.f, FVector::Dist(Centre, Origin) - VehicleSize.X);
 		}
-		const float Falloff = 1.f - FMath::Min(1.f, Dist / Radius);
+		else if (const AArenaVehicleShield* Shield = Cast<AArenaVehicleShield>(Victim))
+		{
+			Dist = FMath::Max(0.f, FVector::Dist(Centre, Origin) - Shield->GetSize());
+		}
+		float Falloff = 1.f - FMath::Min(1.f, Dist / Radius);
+		if (!bVisible)
+		{
+			const AArenaAS_Turret* const Turret = Cast<AArenaAS_Turret>(Victim);
+			const FVector2D Size = Its ? FVector2D(Its->GetHalfWidth(), Its->GetHalfHeight()) : Turret ? FVector2D(Turret->GetTurretDesc().Size) : VehicleSize;
+			Falloff = FMath::Max(Falloff, float(Size.X / FMath::Max(Size.X + Size.Y, 1.0)));
+		}
 		if (Falloff <= 0.f)
 		{
 			continue;
@@ -538,6 +642,10 @@ void ArenaDamage::ApplyRadialDamage(UWorld* World, const FVector& Origin, float 
 
 		FVector Dir = Centre - Origin;
 		Dir = Dir.SizeSquared() < 1.f ? FVector::UpVector : Dir.GetSafeNormal();
+		if (Lift != 1.f)
+		{
+			Dir = FVector(Dir.X, Dir.Y, Dir.Z * Lift).GetSafeNormal();
+		}
 
 		FArenaHitInfo Info;
 		Info.WeaponName = WeaponName;
@@ -576,6 +684,10 @@ void ArenaDamage::ApplyRadialDamage(UWorld* World, const FVector& Origin, float 
 		if (Dmg > 0.f)
 		{
 			ApplyDamage(Victim, Dmg, InstigatorController, DamageCauser, Info);
+			if (AArenaONS_Vehicle* const Hurt = Cast<AArenaONS_Vehicle>(Victim); Hurt && IsValid(Hurt) && !Hurt->IsDestroyedVehicle() && InstigatorController)
+			{
+				Hurt->HurtRiders(Origin, Damage, Radius, Momentum, InstigatorController, DamageCauser, Info);
+			}
 		}
 		else if (AArenaCharacter* Char = Cast<AArenaCharacter>(Victim))
 		{
@@ -587,6 +699,27 @@ void ArenaDamage::ApplyRadialDamage(UWorld* World, const FVector& Origin, float 
 		}
 	}
 
+	for (TActorIterator<AArenaBreakable> It(World); It && !(DamageCauser && DamageCauser->IsA<AArenaBreakable>()); ++It)
+	{
+		if (const float Share = It->GetShare(Origin, Radius); Share > 0.f)
+		{
+			It->Hurt(Damage * Share, InstigatorController);
+		}
+	}
+	for (TActorIterator<AArenaCarryable> It(World); It; ++It)
+	{
+		if (const float Share = It->GetShare(Origin, Radius); Share > 0.f)
+		{
+			It->Push((It->GetObjectLocation() - Origin).GetSafeNormal() * (Momentum * Share));
+		}
+	}
+	for (AArenaProjectile* const Shell : Shells)
+	{
+		if (IsValid(Shell) && HasRadialLOS(World, Origin, Shell->GetActorLocation(), Shell, DamageCauser))
+		{
+			Shell->TakeProjectileDamage(InstigatorController, false);
+		}
+	}
 	for (AArenaCharacter* const Body : Bodies)
 	{
 		const FVector Place = Body->GetPlace(), Way = Place - Origin;

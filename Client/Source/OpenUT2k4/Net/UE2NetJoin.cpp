@@ -16,7 +16,11 @@
 #include "Misc/CoreDelegates.h"
 #include "Misc/DelayedAutoRegister.h"
 #include "UObject/UObjectGlobals.h"
+#include "UE2DemoRecorder.h"
 #include "UE2NetConnection.h"
+#include "UE2Server.h"
+#include "UE2ServerConnection.h"
+#include "GameFramework/PlayerState.h"
 #include "UE2NetDownload.h"
 #include "UE2NetWorld.h"
 #include "UE2NetPlay.h"
@@ -506,6 +510,10 @@ namespace UE2NetJoinLocal
 			{
 				ArenaNet::JoinServer(Address);
 			}
+			if (FParse::Value(FCommandLine::Get(), TEXT("UE2Demo="), Address))
+			{
+				ArenaNet::PlayDemo(Address);
+			}
 		}
 		if (GReconnectTime > 0.0 && FPlatformTime::Seconds() >= GReconnectTime)
 		{
@@ -519,6 +527,18 @@ namespace UE2NetJoinLocal
 		if (GConnection)
 		{
 			GConnection->Tick(FPlatformTime::Seconds());
+			if (GConnection->GetDemo() && !GConnection->IsOpen())
+			{
+				// a demo that is over, or was stopped: back to the main menu
+				UWorld* const Shown = GNetWorld ? GNetWorld->GetWorld() : nullptr;
+				ResetNetWorld();
+				GConnection.Reset();
+				if (Shown)
+				{
+					UGameplayStatics::OpenLevel(Shown, FName(TEXT("/Game/Maps/MainMenu")), true, TEXT("game=Menu"));
+				}
+				return true;
+			}
 			if (GNetWorld)
 			{
 				if (!GNetWorld->GetWorld() || !GConnection->IsOpen())
@@ -531,6 +551,10 @@ namespace UE2NetJoinLocal
 					if (GNetPlay)
 					{
 						GNetPlay->Tick(DeltaTime);
+					}
+					if (GConnection && GConnection->Recorder)
+					{
+						GConnection->Recorder->Tick(FPlatformTime::Seconds(), [](FUE2DemoRecorder::FOwn& Own) { if (GNetPlay) { GNetPlay->GetOwn(Own); } });
 					}
 					if (GNetScriptHUD)
 					{
@@ -679,7 +703,13 @@ namespace ArenaNet
 	{
 		using namespace UE2NetJoinLocal;
 		FUE2NetConnection::FSettings S;
-		if (!ParseServerURL(Address, S))
+		if (Address.StartsWith(TEXT("demo:")))
+		{
+			S.DemoFile = Address.Mid(5);
+			S.Host = FPaths::GetBaseFilename(S.DemoFile);
+			S.bSpectator = true;
+		}
+		else if (!ParseServerURL(Address, S))
 		{
 			UE_LOG(LogUE2Net, Warning, TEXT("JoinServer: bad address \"%s\""), *Address);
 			return false;
@@ -730,7 +760,7 @@ namespace ArenaNet
 				GServerMessage = Params[1].Value.S;
 				UE_LOG(LogUE2Net, Log, TEXT("Server message (%s): %s"), *Params[0].Value.S, *GServerMessage);
 			}
-			if (Function && Function->Name == TEXT("ClientTravel"))
+			if (Function && Function->Name == TEXT("ClientTravel") && !GConnection->GetDemo())
 			{
 				bServerTravel = true;
 				bChangingMap = true;
@@ -846,6 +876,97 @@ namespace ArenaNet
 		return true;
 	}
 
+	bool PlayDemo(const FString& Name)
+	{
+		const FString File = UE2Demo::Find(Name);
+		if (File.IsEmpty())
+		{
+			UE_LOG(LogUE2Net, Warning, TEXT("There is no demo %s"), *Name);
+			return false;
+		}
+		return JoinServer(TEXT("demo:") + File);
+	}
+
+	TArray<FString> GetMissingPackages(const UE2Demo::FHeader& Header)
+	{
+		FUE2PackageMap Packages;
+		for (const UE2Demo::FPackage& It : Header.Packages)
+		{
+			Packages.AddUses(FString::Printf(TEXT("GUID=%s PKG=%s FLAGS=0 SIZE=0 GEN=%d"), *UE2GuidToString(It.Guid), *It.Name, It.Generation));
+		}
+		Packages.MatchLocalPackages();
+		return Packages.GetMissing();
+	}
+
+	bool IsRecordingDemo()
+	{
+		using namespace UE2NetJoinLocal;
+		return (GConnection && GConnection->Recorder) || FUE2Server::IsRecording();
+	}
+
+	bool RecordDemo(UWorld* World, const FString& Name, FString& OutText)
+	{
+		using namespace UE2NetJoinLocal;
+		if (IsRecordingDemo())
+		{
+			OutText = TEXT("A demo is being recorded already");
+			return false;
+		}
+		if (!World || IsPlayingDemo())
+		{
+			OutText = TEXT("There is nothing to record here");
+			return false;
+		}
+		const FString File = UE2Demo::MakeFile(Name);
+		const APlayerController* const Own = World->GetFirstPlayerController();
+		const FString Recorder = Own && Own->PlayerState ? Own->PlayerState->GetPlayerName() : FString(TEXT("Player"));
+		FString Error;
+		bool bDone = false;
+		if (GConnection && GConnection->GetState() == FUE2NetConnection::EState::Joined && ArenaUE2World::IsUE2NetWorld(World))
+		{
+			const TSharedPtr<FUE2DemoRecorder> Its = MakeShared<FUE2DemoRecorder>(*GConnection);
+			bDone = Its->Start(File, GConnection->GetSettings().PlayerName, Error);
+			if (bDone)
+			{
+				GConnection->Recorder = Its;
+			}
+		}
+		else if (World->GetAuthGameMode<AArenaGameMode>() && World->GetGameState<AArenaGameState>())
+		{
+			bDone = FUE2Server::RecordDemo(World, File, Recorder, Error);
+		}
+		else
+		{
+			Error = TEXT("no game is running");
+		}
+		OutText = bDone ? FString::Printf(TEXT("Demo recording started to %s"), *File) : FString::Printf(TEXT("The demo can't be recorded: %s"), *Error);
+		UE_LOG(LogUE2Net, Log, TEXT("%s"), *OutText);
+		return bDone;
+	}
+
+	bool StopDemo(FString& OutText)
+	{
+		using namespace UE2NetJoinLocal;
+		const bool bWas = IsRecordingDemo();
+		if (GConnection)
+		{
+			GConnection->Recorder.Reset();
+		}
+		FUE2Server::StopDemo();
+		OutText = bWas ? TEXT("Demo recording stopped") : TEXT("No demo is being recorded");
+		return bWas;
+	}
+
+	bool IsPlayingDemo()
+	{
+		return IsConnectedToServer() && UE2NetJoinLocal::GConnection->GetDemo();
+	}
+
+	bool OpenDemoMenu()
+	{
+		return IsPlayingDemo() && UE2NetJoinLocal::GNetScriptHUD && UE2NetJoinLocal::GNetScriptHUD->OpenDemoMenu();
+	}
+
 	void LeaveServer()
 	{
 		using namespace UE2NetJoinLocal;
@@ -870,6 +991,12 @@ namespace ArenaNet
 	bool IsConnectedToServer()
 	{
 		return UE2NetJoinLocal::GConnection && UE2NetJoinLocal::GConnection->IsOpen();
+	}
+
+	bool IsOnServer(const FString& Address)
+	{
+		using namespace UE2NetJoinLocal;
+		return GCurrentURL == Address && (IsConnectedToServer() || GReconnectTime > 0.0);
 	}
 
 	FString FindSpawnBlockingAntiCheat(const FString& Text)

@@ -7,6 +7,7 @@
 #include "ArenaSPData.h"
 #include "ArenaUE2World.h"
 #include "ArenaUserSettings.h"
+#include "ArenaVoice.h"
 #include "ArenaWeaponPrefs.h"
 #include "Net/UE2NetLog.h"
 #include "UScript/UScriptBridge.h"
@@ -464,6 +465,179 @@ bool FArenaScriptPlayer::GetViewOf(FUSObject& O, FVector& OutPivot, FRotator& Ou
 	OutLook = USUnits::FromUE2(P.Rotation.Get<FUSRotator>(&O));
 	OutDistance = AArenaPlaceView::CameraDist * P.CollisionRadius.Get<float>(Default, 0.f) * Scale;
 	return OutDistance > 0.0;
+}
+
+bool FArenaScriptPlayer::DrawNodeMap(FUSObject* PC, FUSObject* ScriptHud, UCanvas* Canvas, APlayerController* Native, FArenaNodeMap& Map)
+{
+	NodeUnderMouse = nullptr;
+	float* const HudScale = PropPtr<float>(ScriptHud, TEXT("HudScale"));
+	FUSFunction* const Locate = ScriptHud ? USVM::FindFunction(ScriptHud, TEXT("LocatePowerCore")) : nullptr;
+	if (!PC || !Canvas || !CanvasObj || !HudScale || !Locate)
+	{
+		return false;
+	}
+	FUSObject* const PRI = GetObj(PC, TEXT("PlayerReplicationInfo"));
+	FUSObject* const Team = GetObj(PRI, TEXT("Team"));
+	FUSObject* const Preferred = GetObj(PRI, TEXT("StartCore"));
+	Backend.Begin(CanvasObj, Canvas, Native);
+	{
+		TGuardValue<float> Full(*HudScale, 1.f);
+		CallWith(ScriptHud, TEXT("DrawRadarMap"), [&](FUSParms& P) { P.Object(CanvasObj).Float(Map.Centre.X).Float(Map.Centre.Y).Float(Map.Radius).Bool(false); });
+	}
+	if (Preferred && !Preferred->IsPendingKill())
+	{
+		CallWith(ScriptHud, TEXT("DrawSpawnIcon"), [&](FUSParms& P)
+		{
+			P.Object(CanvasObj).Vector(USValues::Read<FUSVector>(Preferred, TEXT("HUDLocation"), FUSVector())).Bool(USValues::Read<uint32>(Preferred, TEXT("bFinalCore"), 0u) != 0);
+			P.Float(USValues::Read<float>(ScriptHud, TEXT("IconScale"), 1.f)).Float(*HudScale);
+		});
+	}
+	Backend.End();
+
+	Map.Hint = FArenaNodeMap::EHint::None;
+	Map.Team = Team ? USValues::Read<int32>(Team, TEXT("TeamIndex"), -1) : -1;
+	FUSObject* const* const Symbols = PropPtr<FUSObject*>(USProps().GRI.Get<FUSObject*>(Level), TEXT("TeamSymbols")); // (two of them)
+	Map.TeamSymbol = Symbols && (Map.Team == 0 || Map.Team == 1) && Symbols[Map.Team] ? Symbols[Map.Team]->GetPathName() : FString();
+	const FVector2D Off = Map.Mouse - Map.Centre;
+	if (FMath::Max(FMath::Abs(Off.X), FMath::Abs(Off.Y)) > Map.Radius)
+	{
+		return true;
+	}
+	FUSParms At(Locate);
+	At.Float(Off.X).Float(Off.Y).Float(Map.Radius);
+	At.Call(ScriptHud);
+	FUSObject* const Node = At.ReturnAddr() ? *reinterpret_cast<FUSObject* const*>(At.ReturnAddr()) : nullptr;
+	const uint8 Stage = Node ? USValues::Read<uint8>(Node, TEXT("CoreStage"), uint8(255)) : 255;
+	if (Stage == 255 || USValues::ReadObjects(Node, TEXT("PowerLinks")).IsEmpty())
+	{
+		return true;
+	}
+	const auto Is = [Node](const TCHAR* Name) { return USValues::Read<uint32>(Node, Name, 0u) != 0; };
+	const bool bCore = Is(TEXT("bFinalCore"));
+	if (FUSFunction* const Open = USVM::FindFunction(ScriptHud, TEXT("PowerCoreAttackable")))
+	{
+		FUSParms P(Open);
+		P.Object(Node);
+		P.Call(ScriptHud);
+		Map.bAttackable = P.ReturnBool();
+	}
+	Map.bOurs = Map.Team >= 0 && USValues::Read<uint8>(Node, TEXT("DefenderTeamIndex"), uint8(255)) == Map.Team;
+	Map.bCanBegin = Map.bOurs && Stage == 0 && (!Is(TEXT("bUnderAttack")) || bCore);
+	NodeUnderMouse = Map.bCanBegin ? Node : nullptr;
+	using EHint = FArenaNodeMap::EHint;
+	Map.Hint = Is(TEXT("bUnderAttack")) || (Stage == 0 && Is(TEXT("bSevered"))) ? EHint::UnderAttack
+		: Node == Preferred ? EHint::Preferred
+		: bCore ? (Map.bOurs ? EHint::Core : EHint::EnemyCore)
+		: !Map.bAttackable ? EHint::Locked
+		: Stage == 4 ? EHint::Unclaimed : EHint::Attackable;
+	return true;
+}
+
+void FArenaScriptPlayer::TickVoice(FUSObject* PC, FUSObject* Hud, FUSObject* Info, FUSObject* GRI, TConstArrayView<FUSObject*> PRIs, bool bJoined)
+{
+	if (const float* const Time = Hud ? PropPtr<float>(Level, TEXT("TimeSeconds")) : nullptr)
+	{
+		int32 Who = 0;
+		float Ago = 0.f, Loud = 0.f;
+		if (ArenaVoice::GetLastHeard(Who, Ago))
+		{
+			USValues::Put<int32>(Hud, TEXT("LastPlayerIDTalking"), Who);
+			USValues::Put<float>(Hud, TEXT("LastPlayerIDTalkingTime"), *Time - Ago);
+		}
+		if (ArenaVoice::GetOwnLevel(Loud, Ago))
+		{
+			USValues::Put<float>(Hud, TEXT("LastVoiceGain"), Loud);
+			USValues::Put<float>(Hud, TEXT("LastVoiceGainTime"), *Time - Ago);
+		}
+	}
+	const uint32* const bEnabled = PropPtr<uint32>(Info, TEXT("bEnableVoiceChat"));
+	if (!PC || !Info || Info->IsPendingKill() || !bEnabled || !*bEnabled)
+	{
+		return;
+	}
+	if (VoiceInfo != Info)
+	{
+		VoiceInfo = Info;
+		VoicePlayer = nullptr;
+		VoiceOf.Reset();
+		SetObj(Info, TEXT("GRI"), GRI);
+		SetObj(GRI, TEXT("VoiceReplicationInfo"), Info);
+		CallWith(Info, TEXT("PostNetBeginPlay"), [](FUSParms&) {});
+	}
+	for (FUSObject* const PRI : PRIs)
+	{
+		// PlayerReplicationInfo.PostNetReceive
+		if (PRI && !VoiceOf.Contains(PRI) && USValues::Read<uint8>(PRI, TEXT("VoiceID")) != 255 && !USValues::Read<uint32>(PRI, TEXT("bOnlySpectator")))
+		{
+			VoiceOf.Add(PRI);
+			SetObj(PRI, TEXT("VoiceInfo"), Info);
+			CallWith(Info, TEXT("AddVoiceChatter"), [PRI](FUSParms& P) { P.Object(PRI); });
+		}
+	}
+	FUSObject* const Own = GetObj(PC, TEXT("PlayerReplicationInfo"));
+	if (VoicePlayer == PC || !Own || !VoiceOf.Contains(Own) || GetObj(PC, TEXT("VoiceReplicationInfo")) != Info
+		|| (GRI && USValues::Read<uint32>(GRI, TEXT("bTeamGame")) && !GetObj(Own, TEXT("Team"))))
+	{
+		return;
+	}
+	VoicePlayer = PC;
+	const UArenaUserSettings* const Settings = UArenaUserSettings::Get();
+	USValues::Put<uint32>(PC, TEXT("bVoiceChatEnabled"), ArenaVoice::IsEnabled() ? 1u : 0u);
+	if (!bJoined)
+	{
+		return; // (our own server knows its host: UE2ServerVoice)
+	}
+	const auto PutWords = [](FUSObject* Its, const TCHAR* Name, const FString& Words)
+	{
+		if (FString* const Text = PropPtr<FString>(Its, Name))
+		{
+			*Text = Words;
+		}
+	};
+	USValues::Put<uint8>(PC, TEXT("AutoJoinMask"), uint8(Settings->VoiceAutoJoin));
+	USValues::Put<uint32>(PC, TEXT("bEnableInitialChatRoom"), Settings->bVoiceAutoSpeak ? 1u : 0u);
+	PutWords(PC, TEXT("DefaultActiveChannel"), Settings->VoiceDefaultChannel);
+	PutWords(PC, TEXT("ChatPassword"), Settings->VoiceChatPassword);
+	PutWords(PC, TEXT("LastActiveChannel"), FString());
+	CallWith(PC, TEXT("RegisterVoiceChat"), [](FUSParms&) {});
+}
+
+void FArenaScriptPlayer::ForgetVoice(FUSObject* PRI)
+{
+	if (VoiceOf.Remove(PRI) > 0 && VoiceInfo && !VoiceInfo->IsPendingKill())
+	{
+		CallWith(VoiceInfo, TEXT("RemoveVoiceChatter"), [PRI](FUSParms& P) { P.Object(PRI); });
+	}
+	if (PRI == VoiceInfo)
+	{
+		VoiceInfo = nullptr;
+	}
+}
+
+FString FArenaScriptPlayer::GetVoiceChannel(FUSObject* PC)
+{
+	FString Title;
+	FUSObject* const Room = GetObj(PC, TEXT("ActiveRoom"));
+	if (FUSFunction* const F = Room && !Room->IsPendingKill() ? USVM::FindFunction(Room, TEXT("GetTitle")) : nullptr)
+	{
+		FUSParms Parms(F);
+		Parms.Call(Room);
+		Title = Parms.ReturnStr();
+	}
+	return Title;
+}
+
+bool FArenaScriptPlayer::AskForNode(FUSObject* PC, EArenaNodeChoice Choice)
+{
+	FUSObject* const Node = NodeUnderMouse && !NodeUnderMouse->IsPendingKill() ? NodeUnderMouse : nullptr;
+	FUSObject* const PRI = Node ? GetObj(PC, TEXT("PlayerReplicationInfo")) : nullptr;
+	if (Choice == EArenaNodeChoice::Travel)
+	{
+		return PRI && CallWith(PRI, TEXT("TeleportTo"), [Node](FUSParms& P) { P.Object(Node); });
+	}
+	const bool bNow = Choice == EArenaNodeChoice::Begin;
+	FUSObject* const Which = !bNow && PRI && GetObj(PRI, TEXT("StartCore")) == Node ? nullptr : Node;
+	return PRI && CallWith(PRI, TEXT("SetStartCore"), [Which, bNow](FUSParms& P) { P.Object(Which).Bool(bNow); });
 }
 
 void FArenaScriptPlayer::MarkPawns(FUSObject* PC, TConstArrayView<ArenaPawnMarks::FPawn> Pawns)

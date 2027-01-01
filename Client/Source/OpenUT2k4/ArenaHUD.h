@@ -240,6 +240,10 @@ protected:
 
 	/** HudCDeathmatch.ZoomFadeOut: the view is black for a moment when some weapons begin and end their zoom. */
 	void DrawZoomFade();
+	/** A filmed scene of the map: what it fades to, and the bars above and below a film. */
+	void DrawScene();
+	/** Action_DrawHUDMaterial, over the HUD. */
+	void DrawScenePictures();
 
 	bool bUTHud = false;
 	/** The server's HUD class drew itself this frame (Net/UE2NetScriptHUD.h). */

@@ -1,4 +1,5 @@
 #include "ArenaMessages.h"
+#include "WebAdmin/ArenaWebAdmin.h"
 
 #include "ArenaGameState.h"
 #include "ArenaLocalMessages.h"
@@ -90,11 +91,21 @@ void ArenaMessages::ForEachPlayer(const UWorld* World, TFunctionRef<void(const A
 
 void ArenaMessages::Call(const UWorld* World, const FTo& To, const TCHAR* Function, const TArray<FValue>& Values)
 {
+	// what everyone is told, the spectator of a demo is told once; the rest goes to the player it is for, there too
+	const bool bAll = To.Who == FTo::EWho::All;
+	if (bAll)
+	{
+		UE2ServerHooks::Record(World, nullptr, Function, Values);
+	}
 	ForEachPlayer(World, [&](const AController& Player)
 	{
 		if (!To.Includes(Player))
 		{
 			return;
+		}
+		if (!bAll)
+		{
+			UE2ServerHooks::Record(World, &Player, Function, Values);
 		}
 		const APlayerController* const Own = Cast<APlayerController>(&Player);
 		if (!Own || !Own->IsLocalController())
@@ -140,6 +151,10 @@ void ArenaMessages::PlaySound(const UWorld* World, const FString& Sound, const F
 
 void ArenaMessages::Write(const UWorld* World, const FString& Text, FName Type, const FTo& To)
 {
+	if (To.Who == FTo::EWho::All)
+	{
+		ArenaWebAdmin::Note(Text);
+	}
 	if (!Text.IsEmpty())
 	{
 		Call(World, To, TEXT("ClientMessage"), { FValue::Text(Text), FValue::Name(Type) });

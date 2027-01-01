@@ -1,15 +1,19 @@
 #include "UE2NetConnection.h"
+#include "UE2Voice.h"
+#include "../ArenaVoice.h"
 
 #include "Sockets.h"
 #include "SocketSubsystem.h"
 #include "IPAddress.h"
 #include "../UScript/UScriptRuntime.h"
+#include "UE2DemoRecorder.h"
 #include "UE2NetCDKey.h"
 #include "UE2NetLog.h"
 #include "UE2NetValidator.h"
 #include "UE2ServerCodec.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
+#include "Misc/ScopeExit.h"
 
 DEFINE_LOG_CATEGORY(LogUE2Net);
 
@@ -27,6 +31,15 @@ namespace UE2NetConnectionLocal
 	constexpr uint8 ChControl = 1;
 	constexpr uint8 ChActor = 2;
 	constexpr uint8 ChFile = 3;
+	constexpr uint8 ChVoice = UE2Voice::ChannelType;
+
+	/** An address of a local network, or this computer's own. */
+	bool IsLocalAddress(const FInternetAddr& Address)
+	{
+		uint32 Ip = 0;
+		Address.GetIp(Ip);
+		return Ip >> 24 == 127 || Ip >> 24 == 10 || Ip >> 16 == 0xc0a8 || Ip >> 20 == 0xac1;
+	}
 	/** UE2 function flag: the call must arrive (sent reliably). */
 	constexpr uint32 UE2FUNC_NetReliable = 0x00000080;
 	/** UE2 property flags of function parameters. */
@@ -213,6 +226,10 @@ bool FUE2NetConnection::Connect(const FSettings& InSettings, FString& OutError)
 	AdmissionNotice.Reset();
 	AntiTCCSession = {};
 	ScreenMessageTime = 0.0;
+	if (!Settings.DemoFile.IsEmpty())
+	{
+		return OpenDemo(OutError);
+	}
 #if !UE_BUILD_SHIPPING
 	{
 		// test hook: -UE2NetLag=<ms> adds that much round trip time (half to each direction)
@@ -280,10 +297,56 @@ bool FUE2NetConnection::Connect(const FSettings& InSettings, FString& OutError)
 	return true;
 }
 
+bool FUE2NetConnection::OpenDemo(FString& OutError)
+{
+	Demo = MakeUnique<UE2Demo::FReader>();
+	if (!Demo->Open(Settings.DemoFile, OutError))
+	{
+		Demo.Reset();
+		return false;
+	}
+	const UE2Demo::FHeader& H = Demo->GetHeader();
+	UE_LOG(LogUE2Net, Log, TEXT("Demo %s: %s, %s, by %s on %s, %.0f seconds, %d packages"), *Settings.DemoFile, *H.Map, *H.GameClass, *H.Recorder, *H.Date,
+		Demo->GetLength(), H.Packages.Num());
+	ClientVersion = UE2LocalProtocolVersion();
+	NegotiatedVersion = ClientVersion;
+	ConnectTime = LastReceiveTime = DemoTickTime = FPlatformTime::Seconds();
+	DemoTime = 0.0;
+	State = EState::LoggingIn;
+	return true;
+}
+
+void FUE2NetConnection::TickDemo(double Now)
+{
+	// before the map is there only the packets of the beginning are read: they name it. What comes after waits for it.
+	if (State == EState::Joined)
+	{
+		DemoTime += FMath::Min(Now - DemoTickTime, 0.25) * DemoSpeed;
+	}
+	DemoTickTime = LastReceiveTime = Now;
+	TArrayView<const uint8> Packet;
+	while (IsOpen() && State != EState::Welcomed && Demo->Next(DemoTime, Packet))
+	{
+		++PacketsIn;
+		BytesIn += Packet.Num();
+		ReceivedRawPacket(Packet.GetData(), Packet.Num(), Now);
+	}
+	PendingAcks.Reset();
+	if (IsOpen() && Demo->AtEnd() && State != EState::Welcomed)
+	{
+		SetClosed(State == EState::Joined ? FString() : FString(TEXT("the demo ends before its map is named")));
+	}
+}
+
 void FUE2NetConnection::Close(const FString& Reason)
 {
 	if (!IsOpen())
 	{
+		return;
+	}
+	if (Demo)
+	{
+		SetClosed(Reason);
 		return;
 	}
 	// UE2's UNetConnection::Close: a reliable close bunch on the control channel, flushed at once; the server closes the
@@ -349,6 +412,7 @@ void FUE2NetConnection::SetClosed(const FString& Reason)
 	}
 	State = EState::Closed;
 	CloseReason = Reason;
+	Recorder.Reset();
 	UE_LOG(LogUE2Net, Log, TEXT("Connection to %s closed%s%s (packets in %d out %d, bytes in %lld out %lld, actors opened %d closed %d, properties %d, calls %d, bunch errors %d)"),
 		*GetAddressString(), Reason.IsEmpty() ? TEXT("") : TEXT(": "), *Reason, PacketsIn, PacketsOut, BytesIn, BytesOut,
 		ActorsOpened, ActorsClosed, PropertiesReceived, FunctionsReceived, BunchErrors);
@@ -410,8 +474,13 @@ void FUE2NetConnection::RememberScreenMessage(const FString& Message, const FStr
 
 void FUE2NetConnection::Tick(double Now)
 {
-	if (!IsOpen() || !Socket)
+	if (!IsOpen() || (!Socket && !Demo))
 	{
+		return;
+	}
+	if (Demo)
+	{
+		TickDemo(Now);
 		return;
 	}
 	if (bScriptDisconnect)
@@ -613,6 +682,10 @@ void FUE2NetConnection::ReceivedNak(int32 NakId)
 
 void FUE2NetConnection::QueueBunch(FOutBunch&& Bunch)
 {
+	if (Demo)
+	{
+		return; // (nobody listens)
+	}
 	if (Bunch.bReliable)
 	{
 		Bunch.Sequence = ++OutReliable[Bunch.Channel];
@@ -767,7 +840,7 @@ void FUE2NetConnection::ReceivedBunch(FInBunch& Bunch)
 		{
 			return; // unreliable data for a channel that is gone or not open yet
 		}
-		if (Bunch.ChType != ChControl && Bunch.ChType != ChActor && Bunch.ChType != ChFile)
+		if (Bunch.ChType != ChControl && Bunch.ChType != ChActor && Bunch.ChType != ChFile && Bunch.ChType != ChVoice)
 		{
 			UE_LOG(LogUE2Net, Warning, TEXT("Bunch opens channel %d with unknown type %d"), Ch, Bunch.ChType);
 			++BunchErrors;
@@ -870,6 +943,20 @@ void FUE2NetConnection::ProcessBunch(FInBunch& Bunch)
 		if (!IsOpen() || !Channels.Contains(Bunch.Channel))
 		{
 			return;
+		}
+	}
+	else if (Type == ChVoice)
+	{
+		TArray<uint8> Bytes;
+		Bytes.SetNumUninitialized(int32(Bunch.Data.GetNumBits() / 8));
+		if (Bytes.Num() > 0)
+		{
+			Bunch.Data.ReadBytes(Bytes.GetData(), Bytes.Num());
+		}
+		VoiceChannel = Bunch.bClose ? 0 : Bunch.Channel;
+		if (OnVoice && Bytes.Num() > 0)
+		{
+			OnVoice(Bytes, Bunch.bReliable);
 		}
 	}
 	if (Bunch.bClose && IsOpen())
@@ -1046,6 +1133,15 @@ void FUE2NetConnection::SendJoin()
 	// packages we cannot match leave the server's map for this connection (SKIP), so that the numbering of
 	// everything after them stays the same on both sides; objects in them then arrive as None
 	TArray<FString> Skipped;
+	if (Demo)
+	{
+		if (const TArray<FString> Missing = PackageMap.GetMissing(); Missing.Num() > 0)
+		{
+			// (its numbers count all of them)
+			SetClosed(FString::Printf(TEXT("This demo needs packages that you don't have: %s"), *FString::Join(Missing, TEXT(", "))));
+			return;
+		}
+	}
 	for (const FUE2PackageInfo& Info : PackageMap.GetList())
 	{
 		if (!Info.bGuidMatch)
@@ -1064,8 +1160,26 @@ void FUE2NetConnection::SendJoin()
 	UE_LOG(LogUE2Net, Log, TEXT("Joining: %d packages, %d objects, %d names%s"), PackageMap.GetList().Num(), PackageMap.GetMaxObjectIndex(),
 		PackageMap.GetMaxNameIndex(), Skipped.Num() ? *FString::Printf(TEXT(", skipped %s"), *FString::Join(Skipped, TEXT(", "))) : TEXT(""));
 	SendControl(TEXT("JOIN"));
+	if (!Demo && ArenaVoice::IsEnabled())
+	{
+		SendControl(FString::Printf(TEXT("OPENVOICE %d"), int32(ArenaVoice::GetCodec(IsLocalAddress(*RemoteAddr)))));
+	}
 	State = EState::Joined;
 	Flush(FPlatformTime::Seconds());
+}
+
+void FUE2NetConnection::SendVoice(TConstArrayView<uint8> Data, bool bControl)
+{
+	if (!VoiceChannel || !IsOpen() || Demo)
+	{
+		return;
+	}
+	FOutBunch B;
+	B.Channel = VoiceChannel;
+	B.ChType = ChVoice;
+	B.bReliable = bControl;
+	B.Data.WriteBytes(Data.GetData(), Data.Num());
+	QueueBunch(MoveTemp(B));
 }
 
 // =================================================================================================
@@ -1168,6 +1282,23 @@ bool FUE2NetConnection::ReadObject(FUE2BitReader& R, FUE2ObjectRef& Out)
 bool FUE2NetConnection::ReadStruct(FUE2BitReader& R, FUSStruct* Struct, FUE2NetValue& Out, int32 Depth)
 {
 	const FName StructName = Struct->Name;
+	if (Demo && (StructName == TEXT("Vector") || StructName == TEXT("Rotator")))
+	{
+		// a demo keeps them as they are (only where an actor is spawned do they come short)
+		const bool bVector = StructName == TEXT("Vector");
+		Out.Kind = bVector ? FUE2NetValue::EKind::Vector : FUE2NetValue::EKind::Rotator;
+		if (bVector)
+		{
+			const float X = R.ReadFloat(), Y = R.ReadFloat(), Z = R.ReadFloat();
+			Out.V = decltype(Out.V)(X, Y, Z);
+		}
+		else
+		{
+			const int32 X = R.ReadInt32(), Y = R.ReadInt32(), Z = R.ReadInt32();
+			Out.R = FIntVector(X, Y, Z);
+		}
+		return !R.IsError();
+	}
 	if (StructName == TEXT("Vector"))
 	{
 		Out.Kind = FUE2NetValue::EKind::Vector;
@@ -1180,6 +1311,13 @@ bool FUE2NetConnection::ReadStruct(FUE2BitReader& R, FUSStruct* Struct, FUE2NetV
 		Out.R = ReadCompressedRotator(R);
 		return !R.IsError();
 	}
+	if (StructName == TEXT("Plane") && Demo)
+	{
+		Out.Kind = FUE2NetValue::EKind::Plane;
+		const float X = R.ReadFloat(), Y = R.ReadFloat(), Z = R.ReadFloat(), W = R.ReadFloat();
+		Out.P = FVector4f(X, Y, Z, W);
+		return !R.IsError();
+	}
 	if (StructName == TEXT("Plane"))
 	{
 		Out.Kind = FUE2NetValue::EKind::Plane;
@@ -1187,7 +1325,7 @@ bool FUE2NetConnection::ReadStruct(FUE2BitReader& R, FUSStruct* Struct, FUE2NetV
 		Out.P = FVector4f(X, Y, Z, W);
 		return !R.IsError();
 	}
-	if (StructName == TEXT("CompressedPosition"))
+	if (StructName == TEXT("CompressedPosition") && !Demo)
 	{
 		// Pawn.PawnPosition (UT2004): location and velocity as compressed vectors, the rotation as pitch and yaw
 		// bytes only (no roll, no "present" bits). Worked out from captured traffic: see Docs/UE2Net.md.
@@ -1210,14 +1348,14 @@ bool FUE2NetConnection::ReadStruct(FUE2BitReader& R, FUSStruct* Struct, FUE2NetV
 	{
 		// Object.Quat (the ONS vehicles' KRigidBody state structs: HoverCraftState, SCarState, CopterState,
 		// TreadCraftState): only X, Y and Z go over the wire as floats, W is implied (a unit quaternion, W >= 0).
-		// Worked out from captured ONSHoverBike bunches: see Docs/UE2Net.md.
+		// Worked out from captured ONSHoverBike bunches: see Docs/UE2Net.md. (A demo has W too.)
 		Out.Kind = FUE2NetValue::EKind::Struct;
 		FUE2NetValue X, Y, Z, W;
 		X.Kind = Y.Kind = Z.Kind = W.Kind = FUE2NetValue::EKind::Float;
 		X.F = R.ReadFloat();
 		Y.F = R.ReadFloat();
 		Z.F = R.ReadFloat();
-		W.F = FMath::Sqrt(FMath::Max(0.f, 1.f - X.F * X.F - Y.F * Y.F - Z.F * Z.F));
+		W.F = Demo ? R.ReadFloat() : FMath::Sqrt(FMath::Max(0.f, 1.f - X.F * X.F - Y.F * Y.F - Z.F * Z.F));
 		Out.Members.Emplace(TEXT("X"), MoveTemp(X));
 		Out.Members.Emplace(TEXT("Y"), MoveTemp(Y));
 		Out.Members.Emplace(TEXT("Z"), MoveTemp(Z));
@@ -1426,6 +1564,17 @@ void FUE2NetConnection::ReceivedActorBunch(FInBunch& Bunch)
 	{
 		return;
 	}
+	if (Recorder)
+	{
+		Recorder->Begin(*Actor, bJustOpened);
+	}
+	ON_SCOPE_EXIT
+	{
+		if (Recorder)
+		{
+			Recorder->End();
+		}
+	};
 
 	TArray<FString> Changed;
 	// UE2 receives a run of properties, notifies the actor and executes the
@@ -1460,6 +1609,16 @@ void FUE2NetConnection::ReceivedActorBunch(FInBunch& Bunch)
 	const FUE2ClassNetCache* Cache = Actor->NetCache;
 	if (Settings.bTraceBits)
 	{
+		if (bJustOpened)
+		{
+			FString Fields;
+			for (int32 i = 0; i < Cache->GetMaxIndex(); ++i)
+			{
+				const FUSField* const F = Cache->GetFromIndex(i);
+				Fields += FString::Printf(TEXT(" %d:%s"), i, F ? *F->Name.ToString() : TEXT("-"));
+			}
+			Trace(FString::Printf(TEXT("[ch %d] fields%s"), Actor->Channel, *Fields));
+		}
 		Trace(FString::Printf(TEXT("[ch %d] bits %s"), Actor->Channel, *R.PeekBitString(4096)));
 	}
 	const FString ShortClass = Actor->Class ? Actor->Class->GetName() : FString();
@@ -1494,6 +1653,10 @@ void FUE2NetConnection::ReceivedActorBunch(FInBunch& Bunch)
 			if (Settings.bTrace)
 			{
 				Trace(FString::Printf(TEXT("[ch %d] %s.%s = %s"), Actor->Channel, *ShortClass, *Key, *ValueToString(Value)));
+			}
+			if (Recorder)
+			{
+				Recorder->Property(Prop, Element, Value);
 			}
 			Actor->Properties.Add(Key, MoveTemp(Value));
 			Changed.Add(Key);
@@ -1546,6 +1709,14 @@ void FUE2NetConnection::ReceivedActorBunch(FInBunch& Bunch)
 				break;
 			}
 			++FunctionsReceived;
+			if (Recorder)
+			{
+				Recorder->Function(Function, Params);
+			}
+			if (Function->Name == TEXT("ClientSetHUD"))
+			{
+				HUDTold = Params;
+			}
 			if (!Publish(true)) return;
 			HandleFunction(*Actor, Function, Params);
 			Actor = IsOpen() ? Actors.Find(Bunch.Channel) : nullptr;
@@ -1604,6 +1775,10 @@ void FUE2NetConnection::CloseActor(int32 Channel)
 	if (Actors.RemoveAndCopyValue(Channel, Actor))
 	{
 		++ActorsClosed;
+		if (Recorder)
+		{
+			Recorder->Closed(Channel);
+		}
 		if (Settings.bTrace)
 		{
 			Trace(FString::Printf(TEXT("[ch %d] close %s"), Channel, Actor.Class ? *Actor.Class->GetName() : *PackageMap.GetObjectPath(Actor.Archetype)));
@@ -1766,18 +1941,28 @@ bool FUE2NetConnection::SendFunction(int32 Channel, FName FunctionName, const TA
 
 int32 FUE2NetConnection::FindPlayerControllerChannel() const
 {
-	// only the owning client gets a PlayerController replicated, so ours is the one in the list
+	// only the owning client gets a PlayerController replicated, so ours is the one in the list. A demo that a server recorded
+	// has those of all players and one of its own, with whose eyes it is watched.
+	int32 Found = 0;
 	for (const TPair<int32, FUE2NetActor>& KV : Actors)
 	{
 		for (const FUSClass* C = KV.Value.Class; C; C = C->GetSuperClass())
 		{
-			if (C->Name == TEXT("PlayerController"))
+			if (Demo && C->Name == TEXT("DemoRecSpectator"))
 			{
 				return KV.Key;
 			}
+			if (C->Name == TEXT("PlayerController"))
+			{
+				if (!Demo)
+				{
+					return KV.Key;
+				}
+				Found = Found ? FMath::Min(Found, KV.Key) : KV.Key;
+			}
 		}
 	}
-	return 0;
+	return Found;
 }
 
 // =================================================================================================

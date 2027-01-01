@@ -319,6 +319,32 @@ FString UArenaMusicSubsystem::ChooseTrackFor(UWorld* World)
 	return Track;
 }
 
+void UArenaMusicSubsystem::StopSong(float FadeSeconds)
+{
+	WantedPath.Reset();
+	FadeOutCurrent(FadeSeconds);
+}
+
+void UArenaMusicSubsystem::PlaySong(const FString& Song, TOptional<float> FadeSeconds)
+{
+	NextFade = FadeSeconds;
+	FString Name = Song;
+	Name.RemoveFromEnd(TEXT(".ogg"), ESearchCase::IgnoreCase);
+	for (const TPair<FString, FString>& Pair : GetTrackList())
+	{
+		if (Pair.Key.Equals(Name, ESearchCase::IgnoreCase))
+		{
+			if (const FString Path = ResolveTrackPath(Pair.Value); !Path.IsEmpty() && (Path != PlayingPath || !Current || !Current->IsPlaying()))
+			{
+				WantedPath = Path;
+				RequestTrack(Path);
+			}
+			return;
+		}
+	}
+	UE_LOG(LogOpenUT2k4, Log, TEXT("Music: a script asks for %s, which is not there"), *Name);
+}
+
 void UArenaMusicSubsystem::Tick(float DeltaTime)
 {
 	UWorld* World = GetTickableGameObjectWorld();
@@ -462,7 +488,8 @@ void UArenaMusicSubsystem::StartPlaying(USoundBase* Sound, const FString& Path)
 	Comp->SetVolumeMultiplier(AppliedVolume);
 	Comp->bIsMusic = true;
 	Comp->bIsUISound = true; // keeps playing while the game is paused
-	Comp->FadeIn(ArenaMusic::FadeInTime, 1.f);
+	Comp->FadeIn(NextFade.Get(ArenaMusic::FadeInTime), 1.f);
+	NextFade.Reset();
 	Current = Comp;
 	PlayingPath = Path;
 	UE_LOG(LogOpenUT2k4, Log, TEXT("Music: playing %s (%.1fs, volume %.2f)"), *Path, Sound->GetDuration(), AppliedVolume);

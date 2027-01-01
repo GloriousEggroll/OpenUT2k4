@@ -684,6 +684,23 @@ UMaterialInterface* ArenaRuntimeContent::GetMovableMaterial(UMaterialInterface* 
 	return !Path.IsEmpty() && FArenaMaterialProgram::AsksForSecondUV(Path) ? LoadMaterialByObjectPath(Path, EMaterialVariant::Movable) : Material;
 }
 
+void ArenaRuntimeContent::SetMovableMaterials(UMeshComponent& Mesh)
+{
+	TArray<FString> Paths;
+	bool bAsks = false;
+	for (int32 Slot = 0; Slot < Mesh.GetNumMaterials(); ++Slot)
+	{
+		bAsks |= FArenaMaterialProgram::AsksForSecondUV(Paths.Add_GetRef(GetSourcePath(Mesh.GetMaterial(Slot))));
+	}
+	for (int32 Slot = 0; bAsks && Slot < Paths.Num(); ++Slot)
+	{
+		if (!Paths[Slot].IsEmpty())
+		{
+			Mesh.SetMaterial(Slot, LoadMaterialByObjectPath(Paths[Slot], EMaterialVariant::Movable));
+		}
+	}
+}
+
 UMaterialInterface* ArenaRuntimeContent::LoadMaterialWithInput(const FString& Path, const FString& Node, const FString& Input)
 {
 	using namespace ArenaRuntimePrivate;

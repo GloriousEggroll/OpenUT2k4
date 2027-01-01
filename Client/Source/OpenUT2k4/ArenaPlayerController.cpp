@@ -1,4 +1,9 @@
 #include "ArenaPlayerController.h"
+#include "ArenaMidGameMenu.h"
+#include "ArenaAdmin.h"
+#include "Engine/Console.h"
+#include "Engine/GameViewportClient.h"
+#include "Net/UE2Server.h"
 #include "ArenaCommands.h"
 #include "ArenaScriptHUD.h"
 #include "Net/UE2NetModMenus.h"
@@ -10,12 +15,14 @@
 #include "ArenaWeapon.h"
 #include "ArenaTranslocator.h"
 #include "ArenaGameMode.h"
+#include "ArenaGameRules.h"
 #include "ArenaGameState.h"
 #include "ArenaMessages.h"
 #include "ArenaONS_PowerNode.h"
 #include "ArenaONS_Vehicle.h"
 #include "ArenaPlaceView.h"
 #include "ArenaPlayerState.h"
+#include "ArenaScenes.h"
 #include "ArenaScriptHUD.h"
 #include "ArenaUserSettings.h"
 #include "ArenaAssets.h"
@@ -35,6 +42,7 @@
 #include "InputCoreTypes.h"
 #include "Camera/CameraComponent.h"
 #include "Camera/PlayerCameraManager.h"
+#include "GameFramework/SpectatorPawn.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Engine/LocalPlayer.h"
 #include "Engine/World.h"
@@ -44,7 +52,11 @@
 #include "Misc/Parse.h"
 #include "Net/UE2NetWorld.h"
 #include "Net/UE2NetPlay.h"
+#include "Net/UE2NetJoin.h"
 #include "Net/UE2NetScriptHUD.h"
+#include "Net/UE2ServerVoice.h"
+#include "ArenaVoice.h"
+#include "Algo/AnyOf.h"
 
 namespace ArenaPCLocal
 {
@@ -236,7 +248,7 @@ void AArenaPlayerController::ConfigureInputMappings()
 
 	UInputAction* Suicide = Add(TEXT("Suicide"), EInputActionValueType::Boolean);
 	MapBinding(Suicide, TEXT("Suicide"));
-	for (const TCHAR* const Name : { TEXT("SpeechMenu"), TEXT("ThrowWeapon"), TEXT("DropFlag"), TEXT("Horn") })
+	for (const TCHAR* const Name : { TEXT("SpeechMenu"), TEXT("ThrowWeapon"), TEXT("DropFlag"), TEXT("Horn"), TEXT("BasePath0"), TEXT("BasePath1") })
 	{
 		MapBinding(Add(Name, EInputActionValueType::Boolean), Name);
 	}
@@ -377,7 +389,16 @@ void AArenaPlayerController::SetupInputComponent()
 	EIC->BindAction(A(TEXT("ThrowWeapon")), ETriggerEvent::Started, this, &AArenaPlayerController::OnThrowWeapon);
 	EIC->BindAction(A(TEXT("DropFlag")), ETriggerEvent::Started, this, &AArenaPlayerController::OnDropFlag);
 	EIC->BindAction(A(TEXT("Horn")), ETriggerEvent::Started, this, &AArenaPlayerController::OnHorn);
+	EIC->BindActionValueLambda(A(TEXT("BasePath0")), ETriggerEvent::Started, [this](const FInputActionValue&) { OnBasePath(0); });
+	EIC->BindActionValueLambda(A(TEXT("BasePath1")), ETriggerEvent::Started, [this](const FInputActionValue&) { OnBasePath(1); });
 	EIC->BindAction(A(TEXT("Use")), ETriggerEvent::Started, this, &AArenaPlayerController::OnUse);
+	static const TPair<const TCHAR*, const TCHAR*> VoiceActions[] = { { TEXT("VoiceTalk"), nullptr }, { TEXT("VoicePublic"), TEXT("Public") },
+		{ TEXT("VoiceTeam"), TEXT("Team") }, { TEXT("VoiceLocal"), TEXT("Local") } };
+	for (const TPair<const TCHAR*, const TCHAR*>& Voice : VoiceActions)
+	{
+		EIC->BindActionValueLambda(A(Voice.Key), ETriggerEvent::Started, [this, Channel = Voice.Value](const FInputActionValue&) { StartVoice(Channel); });
+		EIC->BindActionValueLambda(A(Voice.Key), ETriggerEvent::Completed, [this](const FInputActionValue&) { StopVoice(); });
+	}
 	EIC->BindAction(A(TEXT("Translocator")), ETriggerEvent::Started, this, &AArenaPlayerController::OnTranslocatorKey);
 	EIC->BindAction(A(TEXT("Talk")), ETriggerEvent::Started, this, &AArenaPlayerController::Talk);
 	EIC->BindAction(A(TEXT("TeamTalk")), ETriggerEvent::Started, this, &AArenaPlayerController::TeamTalk);
@@ -465,6 +486,52 @@ bool AArenaPlayerController::IsPawnDead() const
 		return Char->IsDead();
 	}
 	return GetPawn() == nullptr;
+}
+
+void AArenaPlayerController::BeginScene(AArenaSceneManager& Scene)
+{
+	UArenaScenes* const Scenes = UArenaScenes::Get(this);
+	if (!Scenes)
+	{
+		return;
+	}
+	if (APawn* const Body = GetPawn())
+	{
+		OldPawn = Body;
+		if (ACharacter* const Figure = Cast<ACharacter>(Body))
+		{
+			Figure->GetCharacterMovement()->StopMovementImmediately();
+		}
+		UnPossess();
+	}
+	Scenes->SetShown(&Scene);
+	SetViewTarget(&Scene);
+	Zoom = decltype(Zoom)();
+}
+
+void AArenaPlayerController::EndScene()
+{
+	if (UArenaScenes* const Scenes = UArenaScenes::Get(this))
+	{
+		Scenes->SetShown(nullptr);
+		Scenes->Bright = 1.f;
+	}
+	APawn* const Body = OldPawn.Get();
+	OldPawn = nullptr;
+	if (Body && !GetPawn())
+	{
+		Possess(Body);
+	}
+	if (APawn* const Own = GetPawn())
+	{
+		SetViewTarget(Own);
+	}
+}
+
+AArenaSceneManager* AArenaPlayerController::GetScene() const
+{
+	const UArenaScenes* const Scenes = UArenaScenes::Get(this);
+	return Scenes && IsLocalController() ? Scenes->GetShown() : nullptr;
 }
 
 bool AArenaPlayerController::IsPawnInputBlocked() const
@@ -585,9 +652,35 @@ void AArenaPlayerController::Watch(APlayerState& Other)
 	ScoresDue = 0.f;
 }
 
+bool AArenaPlayerController::OnlyWatches() const
+{
+	return PlayerState && PlayerState->IsOnlyASpectator() && GetNetMode() != NM_Client && !ArenaUE2World::IsUE2NetWorld(GetWorld());
+}
+
+void AArenaPlayerController::LookFreely()
+{
+	const APawn* const Before = GetSpectatorPawn();
+	const bool bAlready = Before && GetViewTarget() == Before;
+	FVector Place;
+	FRotator Look;
+	GetPlayerViewPoint(Place, Look);
+	if (!Before)
+	{
+		ChangeState(NAME_Spectating);
+	}
+	Watched = nullptr;
+	bBehindView = bShowScores = false; // (Dead.EndState)
+	ScoresDue = 0.f;
+	if (APawn* const Camera = GetSpectatorPawn(); Camera && !bAlready)
+	{
+		Camera->SetActorLocation(Place);
+		SetViewTarget(Camera);
+	}
+}
+
 void AArenaPlayerController::TickDeath()
 {
-	if (ViewHeldUntil > 0.f && !GetPawn() && !ArenaUE2World::IsUE2NetWorld(GetWorld()))
+	if ((OnlyWatches() ? Watched.IsValid() : ViewHeldUntil > 0.f) && !GetPawn() && !ArenaUE2World::IsUE2NetWorld(GetWorld()))
 	{
 		// (RealViewTarget: a player is watched, not a pawn)
 		APawn* const His = Watched.IsValid() ? Watched->GetPawn() : nullptr;
@@ -660,6 +753,10 @@ void AArenaPlayerController::BeginEnd()
 
 void AArenaPlayerController::SeeEnd(const AActor* Focus)
 {
+	if (GetScene())
+	{
+		return;
+	}
 	BeginEnd();
 	if (const APawn* const Someone = Cast<APawn>(Focus); Someone && !Focus->IsA<AArenaONS_PowerNode>())
 	{
@@ -826,6 +923,15 @@ bool AArenaPlayerController::InputKey(const FInputKeyEventArgs& Params)
 			return true;
 		}
 	}
+	if ((Params.Event == IE_Pressed || Params.Event == IE_Released) && (Params.Key == EKeys::Left || Params.Key == EKeys::Right || Params.Key == EKeys::Up || Params.Key == EKeys::Down)
+		&& ArenaNet::IsPlayingDemo())
+	{
+		if (FUE2NetScriptHUD* const Theirs = FUE2NetScriptHUD::Get())
+		{
+			Theirs->ConsoleKey(UE2NetModMenus::KeyCode(Params.Key), Params.Event == IE_Pressed);
+			return true;
+		}
+	}
 	// A server's interactions have the wheel before it changes the weapon: some zoom with it (IK_STORM_V4b.ZoomInteraction)
 	if (Params.Event == IE_Pressed && (Params.Key == EKeys::MouseScrollUp || Params.Key == EKeys::MouseScrollDown) && Zoom.IsZoomed())
 	{
@@ -863,6 +969,11 @@ void AArenaPlayerController::PlayerTick(float DeltaTime)
 	ExpireMessages();
 	UpdateStartupMessages();
 	TickDeath();
+	ArenaMidGameMenu::TickMap(*this);
+	if (const FString Note = ArenaVoice::TakeNote(); !Note.IsEmpty())
+	{
+		AddConsoleLine(Note, FColor::White);
+	}
 #if !UE_BUILD_SHIPPING
 	TickTestMessages();
 #endif
@@ -870,8 +981,13 @@ void AArenaPlayerController::PlayerTick(float DeltaTime)
 	TickZoom(DeltaTime);
 	if (AArenaPlayerCameraManager* Manager = Cast<AArenaPlayerCameraManager>(PlayerCameraManager))
 	{
-		Manager->ViewFOV43 = Zoom.FOVAngle; // (whatever is looked through)
-		Manager->DefaultFOV = ArenaDisplay::GetCameraFOV(Zoom.FOVAngle, Manager->DefaultAspectRatio);
+		AArenaSceneManager* const Scene = GetScene();
+		if (Scene && GetViewTarget() != Scene)
+		{
+			SetViewTarget(Scene); // (the start of the match has shown them their pawn since)
+		}
+		Manager->ViewFOV43 = Scene ? Scene->GetFOV() : Zoom.FOVAngle; // (whatever is looked through)
+		Manager->DefaultFOV = ArenaDisplay::GetCameraFOV(Manager->ViewFOV43, Manager->DefaultAspectRatio);
 	}
 	if (AArenaCharacter* Char = GetArenaCharacter())
 	{
@@ -1379,12 +1495,20 @@ void AArenaPlayerController::OnDodgePressed()
 
 bool AArenaPlayerController::AskToGoOn()
 {
-	if (!IsPawnDead())
+	if (GetScene())
+	{
+		if (AArenaGameMode* const Mode = GetWorld()->GetAuthGameMode<AArenaGameMode>())
+		{
+			Mode->SkipIntro();
+		}
+		return true;
+	}
+	if (!IsPawnDead() || OnlyWatches())
 	{
 		return false;
 	}
 	AArenaGameMode* const GM = GetWorld()->GetAuthGameMode<AArenaGameMode>();
-	if (GM && !IsViewHeld())
+	if (GM && !IsViewHeld() && !ArenaMidGameMenu::ShowMapFirst(*this))
 	{
 		GM->RequestRespawn(this);
 	}
@@ -1407,6 +1531,11 @@ void AArenaPlayerController::OnFirePressed()
 	}
 	if (AskToGoOn())
 	{
+		return;
+	}
+	if (const AArenaGameMode* const Mode = OnlyWatches() ? GetWorld()->GetAuthGameMode<AArenaGameMode>() : nullptr; Mode && Mode->GetRules())
+	{
+		Mode->GetRules()->WatchNext(*this); // (Spectating.Fire)
 		return;
 	}
 	if (AArenaCharacter* Char = GetArenaCharacter())
@@ -1446,6 +1575,11 @@ void AArenaPlayerController::OnAltFirePressed()
 	}
 	if (AskToGoOn())
 	{
+		return;
+	}
+	if (OnlyWatches())
+	{
+		LookFreely(); // (Spectating.AltFire)
 		return;
 	}
 	if (AArenaCharacter* Char = GetArenaCharacter())
@@ -1575,6 +1709,11 @@ void AArenaPlayerController::OnNextWeapon()
 		Vehicle->MoveCamera(1);
 		return;
 	}
+	if (AArenaONS_VehicleSeat* const Seat = Cast<AArenaONS_VehicleSeat>(GetPawn()))
+	{
+		Seat->MoveCamera(1);
+		return;
+	}
 	if (AArenaCharacter* Char = GetArenaCharacter())
 	{
 		if (Char->IsAlive())
@@ -1609,6 +1748,11 @@ void AArenaPlayerController::OnPrevWeapon()
 		Vehicle->MoveCamera(-1);
 		return;
 	}
+	if (AArenaONS_VehicleSeat* const Seat = Cast<AArenaONS_VehicleSeat>(GetPawn()))
+	{
+		Seat->MoveCamera(-1);
+		return;
+	}
 	if (AArenaCharacter* Char = GetArenaCharacter())
 	{
 		if (Char->IsAlive())
@@ -1641,6 +1785,11 @@ void AArenaPlayerController::OnSlot(int32 Slot)
 	if (ArenaNet::HandleNetPlayInput(this, int32(FUE2NetPlay::EInput::Slot), Slot))
 	{
 		return; // playing on a UT2004 server (Net/UE2NetPlay.h)
+	}
+	if (AArenaONS_Vehicle* const Vehicle = ArenaONS::GetControlledVehicle(this))
+	{
+		Vehicle->ChangeSeat(ArenaONS::GetControlledSeat(this), Slot - 1); // (Vehicle.SwitchWeapon)
+		return;
 	}
 	AArenaCharacter* Char = GetArenaCharacter();
 	if (!Char || !Char->IsAlive())
@@ -1686,7 +1835,13 @@ void AArenaPlayerController::OnTranslocatorKey()
 		T->Reselect();
 		return;
 	}
+	const AArenaWeapon* const Before = Char->GetCurrentWeapon();
 	Char->SwitchToSlot(10);
+	AArenaGameMode* const Mode = GetWorld()->GetAuthGameMode<AArenaGameMode>();
+	if (Mode && Mode->GetRules() && Before == Char->GetCurrentWeapon() && !Char->GetWeapons().ContainsByPredicate([](const AArenaWeapon* It) { return It && It->Slot == 10; }))
+	{
+		Mode->GetRules()->OnNoTranslocator(*this); // (Pawn.SwitchWeapon)
+	}
 }
 
 void AArenaPlayerController::OnScoreboardPressed()
@@ -1763,6 +1918,14 @@ void AArenaPlayerController::OnHorn()
 	}
 }
 
+void AArenaPlayerController::OnBasePath(int32 TeamNum)
+{
+	if (!IsPawnInputBlocked() && !ArenaNet::HandleNetPlayInput(this, int32(FUE2NetPlay::EInput::BasePath), TeamNum))
+	{
+		ArenaCommands::ShowPath(*this, TeamNum);
+	}
+}
+
 void AArenaPlayerController::OnSuicide()
 {
 	if (IsPawnInputBlocked())
@@ -1820,6 +1983,15 @@ void AArenaPlayerController::OnPausePressed()
 	{
 		OpenPauseSettings(false);
 		ArenaAssets::PlaySound2D(this, TEXT("S_MenuMove"), 0.6f);
+		return;
+	}
+	if (FUE2NetScriptHUD* const Theirs = FUE2NetScriptHUD::Get(); Theirs && Theirs->IsMenuOpen())
+	{
+		Theirs->MenuKey(27, 1); // (Escape goes to it; it has the keyboard by itself, unless the press came in another way)
+		return;
+	}
+	if (!bPauseMenuOpen && ArenaNet::OpenDemoMenu())
+	{
 		return;
 	}
 	SetPauseMenuOpen(!bPauseMenuOpen);
@@ -2106,6 +2278,80 @@ void AArenaPlayerController::Say(const FString& Msg)
 	ArenaChat::Send(this, Msg, false);
 }
 
+bool AArenaPlayerController::RunAdmin(const FString& Word, const FString& Line)
+{
+	const bool bLogin = Word.Equals(TEXT("AdminLogin"), ESearchCase::IgnoreCase), bLogout = Word.Equals(TEXT("AdminLogout"), ESearchCase::IgnoreCase);
+	if (!bLogin && !bLogout && !Word.Equals(TEXT("Admin"), ESearchCase::IgnoreCase))
+	{
+		return false;
+	}
+	if (const ULocalPlayer* const Local = bLogin ? GetLocalPlayer() : nullptr; Local && Local->ViewportClient && Local->ViewportClient->ViewportConsole)
+	{
+		// (a password does not belong into the list of old commands, which the engine also writes to a file)
+		UConsole* const Console = Local->ViewportClient->ViewportConsole;
+		if (Console->HistoryBuffer.RemoveAll([](const FString& Old) { return Old.TrimStart().StartsWith(TEXT("AdminLogin"), ESearchCase::IgnoreCase); }))
+		{
+			Console->SaveConfig();
+		}
+	}
+	if (FUE2NetPlay* const Play = FUE2NetPlay::Get(); Play && ArenaUE2World::IsUE2NetWorld(GetWorld()))
+	{
+		Play->Admin(bLogin ? TEXT("ServerAdminLogin") : bLogout ? TEXT("AdminLogout") : TEXT("Admin"), Line);
+	}
+	else if (PlayerState && ArenaHost::IsUE2Hosting())
+	{
+		bLogin ? ArenaAdmin::Login(*PlayerState, Line) : bLogout ? ArenaAdmin::Logout(*PlayerState) : ArenaAdmin::Command(*PlayerState, Line);
+	}
+	return true;
+}
+
+FString AArenaPlayerController::ConsoleCommand(const FString& Command, bool bWriteToLog)
+{
+	const FString Line = Command.TrimStartAndEnd();
+	FString Word, Rest;
+	if (!Line.Split(TEXT(" "), &Word, &Rest))
+	{
+		Word = Line;
+	}
+	const bool bRecord = Word.Equals(TEXT("DemoRec"), ESearchCase::IgnoreCase);
+	if (bRecord || Word.Equals(TEXT("StopDemo"), ESearchCase::IgnoreCase) || Word.Equals(TEXT("DemoStop"), ESearchCase::IgnoreCase))
+	{
+		FString Text;
+		bRecord ? ArenaNet::RecordDemo(GetWorld(), Rest, Text) : ArenaNet::StopDemo(Text);
+		AddConsoleLine(Text, FColor::White);
+		return Text;
+	}
+	if (Word.Equals(TEXT("DemoPlay"), ESearchCase::IgnoreCase))
+	{
+		DemoPlay(Rest);
+		return FString();
+	}
+	return Super::ConsoleCommand(Command, bWriteToLog);
+}
+
+void AArenaPlayerController::DemoPlay(const FString& Name)
+{
+	if (!ArenaNet::PlayDemo(Name.TrimStartAndEnd()))
+	{
+		ClientMessage(FString::Printf(TEXT("There is no demo %s"), *Name));
+	}
+}
+
+void AArenaPlayerController::AdminLogin(const FString& NameAndPassword)
+{
+	RunAdmin(TEXT("AdminLogin"), NameAndPassword);
+}
+
+void AArenaPlayerController::AdminLogout()
+{
+	RunAdmin(TEXT("AdminLogout"), FString());
+}
+
+void AArenaPlayerController::Admin(const FString& Command)
+{
+	RunAdmin(TEXT("Admin"), Command);
+}
+
 void AArenaPlayerController::TeamSay(const FString& Msg)
 {
 	ArenaChat::Send(this, Msg, true);
@@ -2127,6 +2373,76 @@ void AArenaPlayerController::TeamTalk()
 	}
 }
 
+bool AArenaPlayerController::RunVoiceCommand(const FString& Command)
+{
+	static const TCHAR* const Verbs[] = { TEXT("Speak"), TEXT("SpeakLast"), TEXT("SpeakDefault"), TEXT("Join"), TEXT("Leave"), TEXT("SetChatPassword"),
+		TEXT("EnableVoiceChat"), TEXT("DisableVoiceChat") };
+	FString Verb, Rest;
+	if (!Command.TrimStartAndEnd().Split(TEXT(" "), &Verb, &Rest))
+	{
+		Verb = Command.TrimStartAndEnd();
+	}
+#if !UE_BUILD_SHIPPING
+	if (Verb.Equals(TEXT("VoiceTalk"), ESearchCase::IgnoreCase))
+	{
+		// (for tests: the key, down with 1 and up with 0; only from this computer's console)
+		if (Rest == TEXT("1"))
+		{
+			StartVoice(nullptr);
+		}
+		else
+		{
+			StopVoice();
+		}
+		return true;
+	}
+#endif
+	if (!Algo::AnyOf(Verbs, [&Verb](const TCHAR* Its) { return Verb.Equals(Its, ESearchCase::IgnoreCase); }))
+	{
+		return false;
+	}
+	if (FUE2NetScriptHUD* const Joined = FUE2NetScriptHUD::Get())
+	{
+		return Joined->VoiceCommand(Command);
+	}
+	FUE2ServerVoice* const Hosted = FUE2ServerVoice::Get();
+	return Hosted && Hosted->HostCommand(Command);
+}
+
+void AArenaPlayerController::StartVoice(const TCHAR* Channel)
+{
+	if (++VoiceKeys == 1)
+	{
+		bVoiceBack = false;
+	}
+	ArenaVoice::SetTalking(true);
+	if (Channel)
+	{
+		// (in UT2004 the key of the channel that is spoken on turns that off; whoever holds it wants to be heard there)
+		const FUE2NetScriptHUD* const Joined = FUE2NetScriptHUD::Get();
+		const FUE2ServerVoice* const Hosted = FUE2ServerVoice::Get();
+		const FString On = Joined ? Joined->GetVoiceChannel() : Hosted ? Hosted->GetHostChannel() : FString();
+		if (!On.Equals(Channel, ESearchCase::IgnoreCase))
+		{
+			bVoiceBack = RunVoiceCommand(FString(TEXT("Speak ")) + Channel);
+		}
+	}
+}
+
+void AArenaPlayerController::StopVoice()
+{
+	if (VoiceKeys <= 0)
+	{
+		return;
+	}
+	ArenaVoice::SetTalking(false);
+	if (--VoiceKeys == 0 && bVoiceBack)
+	{
+		bVoiceBack = false;
+		RunVoiceCommand(TEXT("SpeakLast"));
+	}
+}
+
 bool AArenaPlayerController::ProcessConsoleExec(const TCHAR* Cmd, FOutputDevice& Ar, UObject* Executor)
 {
 	if (Super::ProcessConsoleExec(Cmd, Ar, Executor))
@@ -2135,5 +2451,5 @@ bool AArenaPlayerController::ProcessConsoleExec(const TCHAR* Cmd, FOutputDevice&
 	}
 	// on a UT2004 server: an exec function of the server mod's own classes (UTComp: "mymenu" opens its menu)
 	FUE2NetScriptHUD* S = FUE2NetScriptHUD::Get();
-	return S && Cmd && S->ConsoleExec(Cmd, true);
+	return Cmd && (RunVoiceCommand(Cmd) || (S && S->ConsoleExec(Cmd, true)));
 }

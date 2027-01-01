@@ -37,11 +37,12 @@ namespace ArenaHitBoxes
 	OPENUT2K4_API bool IsPart(const UPrimitiveComponent& Component);
 	/**
 	 * Where something meets the first of these on its way (0 .. 1). Extent: half its size, or zero. UE2 says it does a little
-	 * before the box: 0.5 units for a line, 4 for something with a size.
+	 * before the box: 0.5 units for a line (4 before the triangles of a static mesh), 4 for something with a size.
 	 */
 	OPENUT2K4_API bool Find(TConstArrayView<UPrimitiveComponent*> Parts, const FVector& From, const FVector& To, const FVector& Extent, double& OutTime, FVector& OutNormal);
 	/** How far it is until something touches the first of these (cm), without such a distance. */
-	OPENUT2K4_API bool Touch(TConstArrayView<UPrimitiveComponent*> Parts, const FVector& From, const FVector& To, const FVector& Extent, double& OutWay, FVector& OutNormal);
+	OPENUT2K4_API bool Touch(TConstArrayView<UPrimitiveComponent*> Parts, const FVector& From, const FVector& To, const FVector& Extent, double& OutWay, FVector& OutNormal,
+		const UPrimitiveComponent** OutPart = nullptr);
 	/**
 	 * What moves by Karma is a wall to a projectile (HitWall, with its normal and the vehicle: a grenade explodes, goop sticks to it);
 	 * players, turrets and whatever else is in the way are touched (ProcessTouch). Measured with eleven kinds of targets.

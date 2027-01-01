@@ -1,5 +1,9 @@
 #include "UE2ServerWorld.h"
+#include "UE2ServerVoice.h"
 
+#include "../ArenaAdmin.h"
+#include "../WebAdmin/ArenaWebAdmin.h"
+#include "../Server/ArenaServerConfig.h"
 #include "../ArenaCommands.h"
 #include "UE2BoxPawn.h"
 #include "UE2Server.h"
@@ -13,11 +17,14 @@
 #include "UE2NetLog.h"
 #include "../ArenaCharacter.h"
 #include "../ArenaChat.h"
+#include "../ArenaChatBans.h"
 #include "../ArenaCharacterMovement.h"
 #include "../ArenaAS_Info.h"
 #include "../ArenaAS_Objective.h"
 #include "../ArenaArtItems.h"
 #include "../ArenaBR_Ball.h"
+#include "../ArenaBR_BallLauncher.h"
+#include "../ArenaBR_Goal.h"
 #include "../ArenaINV_Monster.h"
 #include "../ArenaINV_WaveState.h"
 #include "../ArenaContent.h"
@@ -29,6 +36,7 @@
 #include "../ArenaGameRules.h"
 #include "../ArenaGameState.h"
 #include "../ArenaLevelBuilder.h"
+#include "../ArenaBreakable.h"
 #include "../ArenaMover.h"
 #include "../ArenaONS_PowerNode.h"
 #include "../ArenaONS_Vehicle.h"
@@ -36,6 +44,10 @@
 #include "../ArenaPlayerController.h"
 #include "../ArenaPlayerState.h"
 #include "../ArenaProjectile.h"
+#include "../ArenaSPData.h"
+#include "../ArenaVehicleGuns.h"
+#include "../ArenaVehicleShots.h"
+#include "../ArenaWebProjectile.h"
 #include "../ArenaRules_MUT.h"
 #include "../ArenaRules_ONS.h"
 #include "../ArenaRuntimeContent.h"
@@ -205,9 +217,86 @@ namespace UE2ServerWorldLocal
 		return N ? *N : FString(TEXT("DeathMatch"));
 	}
 
+	/** Actor.SimAnim, as the original writes one that PlayAnim began: how far it is, and how fast (measured with CamSim, FArenaPawnAnim::Take). Length: at that rate. */
+	FUE2NetValue PlayedAnim(const TCHAR* Name, double Since, double Length, double Rate = 1.0)
+	{
+		const double Share = FMath::Clamp(Since / FMath::Max(Length, 0.01), 0.0, 1.0);
+		FUE2NetValue Shown;
+		Shown.Kind = FUE2NetValue::EKind::Struct;
+		Shown.Members.Emplace(TEXT("AnimSequence"), UE2Codec::Name(Name));
+		Shown.Members.Emplace(TEXT("bAnimLoop"), UE2Codec::Bool(false));
+		Shown.Members.Emplace(TEXT("AnimRate"), UE2Codec::Byte(Share < 1.0 ? uint8(FMath::Clamp(124 + int32(31.0 * Rate), 124, 248)) : 124));
+		Shown.Members.Emplace(TEXT("AnimFrame"), UE2Codec::Byte(uint8(127 + int32(127.0 * FMath::Min(Share, 0.99)))));
+		Shown.Members.Emplace(TEXT("TweenRate"), UE2Codec::Byte(0));
+		return Shown;
+	}
+
+	/** What the clients know of a vehicle's gun: where it points, its shots and what it charges. */
+	void SetGun(FUE2Server& Server, FUE2SvActor& G, const AArenaONS_Vehicle& V, int32 Gun)
+	{
+		const FArenaVehicleGunState* const State = V.GetGunState(Gun);
+		if (State && V.GetArms().Guns[Gun].IsHeld())
+		{
+			// (Fire, Timer of ONSRVWebLauncher and ONSPRVRearGun)
+			const bool bWeb = V.GetArms().Guns[Gun].Kind == FArenaVehicleGun::EKind::Web;
+			const FUE2ObjectRef Hum = State->bHeld ? Server.FindStatic(ArenaSP::GetStockValue(V.GetArms().Guns[Gun].Class, State->bFull ? (bWeb ? TEXT("ChargeLoop") : TEXT("ChargedLoop")) : (bWeb ? TEXT("ChargeUpSound") : TEXT("ChargingSound")))) : FUE2ObjectRef();
+			G.Set(TEXT("AmbientSound"), Hum.IsStatic() ? UE2Codec::Static(Hum) : UE2Codec::None());
+			if (!bWeb)
+			{
+				G.Set(TEXT("bClientTrigger"), UE2Codec::Bool((State->Charges & 1) != 0));
+			}
+		}
+		if (!State || !V.GetSeatCharacter(V.GetArms().Guns[Gun].Seat))
+		{
+			return;
+		}
+		using EKind = FArenaVehicleGun::EKind;
+		const EKind Kind = State ? V.GetArms().Guns[Gun].Kind : EKind::Plain;
+		if (Kind == EKind::Shield)
+		{
+			G.Set(TEXT("bShieldActive"), UE2Codec::Bool(State->bShieldUp));
+			G.Set(TEXT("ShieldHitCount"), UE2Codec::Byte(State->ShieldHits));
+			G.Set(TEXT("CurrentShieldHealth"), UE2Codec::Float(State->Shield), FUE2SvProp::OwnerOnly);
+		}
+		else if (Kind == EKind::Volley)
+		{
+			G.Set(TEXT("bLocked"), UE2Codec::Bool(State->bLocked));
+			G.Set(TEXT("LockedTarget"), UE2Codec::Vec(UU(State->Locked)));
+		}
+		else if (Kind == EKind::Ion)
+		{
+			const FUE2ObjectRef Hum = State->bHeld ? Server.FindStatic(ArenaSP::GetStockValue(V.GetArms().Guns[Gun].Class, TEXT("ChargingSound"))) : FUE2ObjectRef();
+			G.Set(TEXT("AmbientSound"), Hum.IsStatic() ? UE2Codec::Static(Hum) : UE2Codec::None());
+			G.Set(TEXT("bFireMode"), UE2Codec::Bool(State->bOther), FUE2SvProp::NotOwner);
+			G.Set(TEXT("BeamCount"), UE2Codec::Int(State->Beams), FUE2SvProp::NotOwner);
+		}
+		else if (Kind == EKind::Implosion)
+		{
+			G.Set(TEXT("bForceCenterAim"), UE2Codec::Bool(V.GetPutUp() != AArenaONS_Vehicle::EPutUp::Yes));
+			if (State->Anim)
+			{
+				G.Set(TEXT("SimAnim"), PlayedAnim(State->Anim, V.GetWorld()->GetTimeSeconds() - State->AnimSince, V.GetAnimLength(Gun, State->Anim) / FMath::Max(State->AnimRate, 0.01f), State->AnimRate));
+			}
+		}
+		if (!State || !V.GetSeatCharacter(V.GetArms().Guns[Gun].Seat))
+		{
+			return;
+		}
+		// (those two to everyone but who sits there, who aims and flashes itself)
+		G.Set(TEXT("CurrentHitLocation"), UE2Codec::Vec(UU(V.GetFirePlace(Gun) + V.GetGunAim(Gun) * 5000.0)), FUE2SvProp::NotOwner);
+		G.Set(TEXT("FlashCount"), UE2Codec::Byte(State->Shots), FUE2SvProp::NotOwner);
+		G.Set(TEXT("HitCount"), UE2Codec::Byte(State->Hits));
+		G.Set(TEXT("LastHitLocation"), UE2Codec::Vec(UU(State->LastHit)));
+		G.Set(TEXT("bActive"), UE2Codec::Bool(true));
+	}
+
 	FString ProjectileClass(const AArenaProjectile* P)
 	{
 		const FArenaProjectileParams& Params = P->GetParams();
+		if (Params.UE2Class.StartsWith(TEXT("Onslaught.")) || Params.UE2Class.StartsWith(TEXT("OnslaughtBP.")) || Params.UE2Class.StartsWith(TEXT("OnslaughtFull.")))
+		{
+			return Params.UE2Class;
+		}
 		switch (Params.Kind)
 		{
 		case EArenaProjKind::Grenade: return TEXT("XWeapons.Grenade");
@@ -288,6 +377,7 @@ FUE2ServerWorld::FUE2ServerWorld(FUE2Server& InServer, UWorld* InWorld)
 	const AArenaGameMode* GM = InWorld ? InWorld->GetAuthGameMode<AArenaGameMode>() : nullptr;
 	ModeId = GM ? GM->GetModeId() : FString(TEXT("DM"));
 	StartTime = FPlatformTime::Seconds();
+	Voice = MakeUnique<FUE2ServerVoice>(Server);
 
 	// map actors the clients have from their own copy of the map: the level info and the flag bases
 	const TArray<FMapActor> MapActors = LoadMapActors(MapName);
@@ -330,8 +420,7 @@ FUE2ServerWorld::FUE2ServerWorld(FUE2Server& InServer, UWorld* InWorld)
 		}
 		Out.Throttle = FMath::Clamp(P->DriveForward / 5000.f, -1.f, 1.f);
 		Out.Steer = FMath::Clamp(P->DriveStrafe / 5000.f, -1.f, 1.f);
-		Out.Rise = FMath::Clamp(P->DriveUp / 5000.f, -1.f, 1.f) + (P->bDriveJump ? 1.f : 0.f);
-		Out.bJump = P->bDriveJump;
+		Out.Rise = FMath::Clamp(P->DriveUp / 5000.f, -1.f, 1.f); // (ProcessDrive: InJump does nothing)
 		Out.bFire = P->bVehicleFire[0];
 		Out.bAltFire = P->bVehicleFire[1];
 		Out.bUse = P->bVehicleUse;
@@ -482,7 +571,9 @@ void FUE2ServerWorld::Refresh(float DeltaSeconds)
 	}
 	Server.bOver = GS->Phase == EArenaMatchPhase::Ended || GS->Phase == EArenaMatchPhase::RoundOver;
 	RefreshGame(GM, GS);
+	Voice->Tick(*W, HasTeams(*GS, ModeId));
 	RefreshPlayerStates(GS);
+	RefreshVoice(GS);
 #if !UE_BUILD_SHIPPING
 	{
 		// test hook -UE2ServerTestDrive=<seconds>: the remote players' pawns then enter the nearest free vehicle (they cannot
@@ -508,11 +599,23 @@ void FUE2ServerWorld::Refresh(float DeltaSeconds)
 				{
 					const double D = FVector::DistSquared(It->GetActorLocation(), Ch->GetActorLocation());
 					static const bool bMulti = FParse::Param(FCommandLine::Get(), TEXT("UE2ServerTestDriveSeats"));
-					if (!It->HasDriver() && !It->IsDestroyedVehicle() && D < BestD && (!bMulti || It->GetNumSeats() > 1))
+					// (-UE2ServerTestDriveClass=<ONSRV>: one of that class)
+					static const FString Kind = [] { FString Name; FParse::Value(FCommandLine::Get(), TEXT("UE2ServerTestDriveClass="), Name); return Name; }();
+					if (!It->HasDriver() && !It->IsDestroyedVehicle() && D < BestD && (!bMulti || It->GetNumSeats() > 1)
+						&& (Kind.IsEmpty() || UArenaScriptEffects::GetClassOf(**It).EndsWith(TEXT(".") + Kind)))
 					{
 						BestD = D;
 						Best = *It;
 					}
+				}
+				if (FString Made; !Best && Ch && Ch->IsAlive() && FParse::Value(FCommandLine::Get(), TEXT("UE2ServerTestDriveMake="), Made))
+				{
+					// (-UE2ServerTestDriveMake=OnslaughtBP.ONSShockTank: the map has none yet, so one is made beside them)
+					const FVector Way = Ch->GetActorForwardVector() * 700.0 + FVector(0.0, 0.0, 250.0);
+					const FTransform Place(Ch->GetActorRotation(), Ch->GetActorLocation() + Way);
+					Best = World->SpawnActorDeferred<AArenaONS_Vehicle>(AArenaONS_Vehicle::StaticClass(), Place, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+					Best->InitVehicle(ArenaArtVehicles::FindType(Made).Get(EArenaONS_VehicleType::Bulwark), Ch->GetTeam(), nullptr);
+					Best->FinishSpawning(Place);
 				}
 				if (Best && Ch)
 				{
@@ -639,9 +742,11 @@ void FUE2ServerWorld::Refresh(float DeltaSeconds)
 	RefreshVehicles();
 	RefreshPawns(DeltaSeconds);
 	RefreshControllers();
+	RefreshDemo();
 	RefreshProjectiles();
 	RefreshPickups();
 	RefreshMovers();
+	RefreshBreakables();
 	RefreshFlags();
 	RefreshObjectives();
 	// actors whose native object is gone
@@ -892,6 +997,43 @@ void FUE2ServerWorld::RefreshGame(AArenaGameMode* GM, AArenaGameState* GS)
 	}
 }
 
+void FUE2ServerWorld::RefreshVoice(AArenaGameState* GS)
+{
+	FUE2SvActor* A = Server.FindActor(VoiceActor);
+	const bool bTeams = Voice->HasTeamChannels();
+	if (!A)
+	{
+		A = Server.CreateActor(bTeams ? TEXT("UnrealGame.TeamVoiceReplicationInfo") : TEXT("UnrealGame.UnrealVoiceReplicationInfo"), TEXT("VRI"));
+		if (!A)
+		{
+			return;
+		}
+		VoiceActor = A->Id;
+		A->bAlwaysRelevant = true;
+		A->UpdateInterval = 0.25f;
+		A->NetPriority = 3.f;
+		A->Set(TEXT("bEnableVoiceChat"), UE2Codec::Bool(Voice->IsEnabled()), FUE2SvProp::InitialOnly);
+		A->Set(TEXT("bPrivateChat"), UE2Codec::Bool(Voice->AllowsPrivate()), FUE2SvProp::InitialOnly);
+		A->Set(TEXT("BroadcastRadius"), UE2Codec::Float(Voice->GetLocalRadius()), FUE2SvProp::InitialOnly);
+	}
+	A->SeenFrame = Server.Frame;
+	A->Set(TEXT("DefaultChannel"), UE2Codec::Int(Voice->GetDefaultChannel()));
+	A->Set(TEXT("PublicMask"), UE2Codec::Int(Voice->GetMask(0)));
+	A->Set(TEXT("LocalMask"), UE2Codec::Int(Voice->GetMask(1)));
+	if (bTeams)
+	{
+		A->Set(TEXT("RedTeamMask"), UE2Codec::Int(Voice->GetMask(2)));
+		A->Set(TEXT("BlueTeamMask"), UE2Codec::Int(Voice->GetMask(3)));
+		A->Set(TEXT("bTeamChatOnly"), UE2Codec::Bool(Voice->IsTeamOnly()));
+	}
+}
+
+int32 FUE2ServerWorld::GetConnOf(const AController* Controller) const
+{
+	const FRemotePlayer* const P = const_cast<FUE2ServerWorld*>(this)->FindPlayerByController(Controller);
+	return P ? P->ConnId : 0;
+}
+
 void FUE2ServerWorld::RefreshPlayerStates(AArenaGameState* GS)
 {
 	const bool bTeams = HasTeams(*GS, ModeId);
@@ -918,6 +1060,14 @@ void FUE2ServerWorld::RefreshPlayerStates(AArenaGameState* GS)
 		A->Set(TEXT("PlayerName"), UE2Codec::Str(PS->GetPlayerName()));
 		A->Set(TEXT("Score"), UE2Codec::Float(PS->GetScore()));
 		A->Set(TEXT("Deaths"), UE2Codec::Float(float(PS->Deaths)));
+		if (A->ClassPath.Equals(TEXT("UT2k4Assault.ASPlayerReplicationInfo"), ESearchCase::IgnoreCase))
+		{
+			A->Set(TEXT("DisabledObjectivesCount"), UE2Codec::Byte(FMath::Clamp(PS->ObjectiveScore, 0, 255)));
+			A->Set(TEXT("DisabledFinalObjective"), UE2Codec::Byte(FMath::Clamp(PS->LastObjectives, 0, 255)));
+			A->Set(TEXT("DestroyedVehicles"), UE2Codec::Byte(FMath::Clamp(PS->VehiclesDestroyed, 0, 255)));
+			A->Set(TEXT("bTeleportToSpawnArea"), UE2Codec::Bool(PS->TeleportClock >= 0));
+			A->Set(TEXT("TeleportTime"), UE2Codec::Int(FMath::Max(PS->TeleportClock, 0)));
+		}
 		A->Set(TEXT("CharacterName"), UE2Codec::Str(PS->CharacterName.IsEmpty() ? FString(TEXT("Jakob")) : PS->CharacterName));
 		{
 			// PlayerReplicationInfo.bIsFemale (xPawn.Setup from the record's Sex): female voices and taunts on the clients
@@ -925,6 +1075,12 @@ void FUE2ServerWorld::RefreshPlayerStates(AArenaGameState* GS)
 			A->Set(TEXT("bIsFemale"), UE2Codec::Bool(Rec && Rec->Sex.Equals(TEXT("Female"), ESearchCase::IgnoreCase)));
 		}
 		A->Set(TEXT("PlayerID"), UE2Codec::Int(PS->GetPlayerId()), FUE2SvProp::InitialOnly);
+		{
+			const FUE2ServerVoice::FShown Shown = Voice->GetShown(PS);
+			A->Set(TEXT("VoiceID"), UE2Codec::Byte(Shown.Id));
+			A->Set(TEXT("VoiceMemberMask"), UE2Codec::Int(Shown.Members));
+			A->Set(TEXT("ActiveChannel"), UE2Codec::Int(Shown.Active));
+		}
 		if (!PS->VoiceName.IsEmpty())
 		{
 			A->Set(TEXT("VoiceTypeName"), UE2Codec::Str(PS->VoiceName), FUE2SvProp::InitialOnly);
@@ -937,6 +1093,7 @@ void FUE2ServerWorld::RefreshPlayerStates(AArenaGameState* GS)
 		}
 		A->Set(TEXT("bBot"), UE2Codec::Bool(PS->IsABot()), FUE2SvProp::InitialOnly);
 		A->Set(TEXT("bNoTeam"), UE2Codec::Bool(!bTeams), FUE2SvProp::InitialOnly);
+		A->Set(TEXT("bAdmin"), UE2Codec::Bool(ArenaAdmin::IsAdmin(PS)));
 		A->Set(TEXT("bOnlySpectator"), UE2Codec::Bool(PS->IsOnlyASpectator()));
 		A->Set(TEXT("bIsSpectator"), UE2Codec::Bool(PS->IsSpectator() || PS->IsOnlyASpectator()));
 		A->Set(TEXT("bOutOfLives"), UE2Codec::Bool(PS->bEliminated));
@@ -986,6 +1143,117 @@ void FUE2ServerWorld::RefreshPlayerStates(AArenaGameState* GS)
 	}
 }
 
+void FUE2ServerWorld::BeginDemo(FUE2ServerConnection& Conn)
+{
+	DemoConn = Conn.GetId();
+	FUE2SvActor* const Its = Server.CreateActor(TEXT("UnrealGame.DemoRecSpectator"), TEXT("PC"));
+	FUE2SvActor* const Info = Server.CreateActor(TEXT("UnrealGame.TeamPlayerReplicationInfo"), TEXT("PRI"));
+	if (!Its || !Info)
+	{
+		return;
+	}
+	DemoActor = Its->Id;
+	DemoInfo = Info->Id;
+	// DemoRecSpectator.InitPlayerReplicationInfo
+	Info->bAlwaysRelevant = false;
+	Info->bOnlyRelevantToOwner = true;
+	Info->OwnerConn = DemoConn;
+	Info->Set(TEXT("PlayerName"), UE2Codec::Str(TEXT("DemoRecSpectator")));
+	for (const TCHAR* const Flag : { TEXT("bIsSpectator"), TEXT("bOnlySpectator"), TEXT("bOutOfLives") })
+	{
+		Info->Set(Flag, UE2Codec::Bool(true));
+	}
+	Its->bOnlyRelevantToOwner = true;
+	Its->OwnerConn = DemoConn;
+	// (it stands where a player could start)
+	UWorld* const W = World.Get();
+	AArenaGameMode* const GM = W ? W->GetAuthGameMode<AArenaGameMode>() : nullptr;
+	const AActor* const Start = GM ? GM->ChoosePlayerStart(nullptr) : nullptr;
+	const FVector Place = Start ? Start->GetActorLocation() : FVector::ZeroVector;
+	Its->Location = UU(Place);
+	Its->Set(TEXT("Role"), UE2Codec::Byte(3));
+	Its->Set(TEXT("bNetOwner"), UE2Codec::Bool(true));
+	Its->Set(TEXT("Location"), UE2Codec::Vec(UU(Place)));
+	Its->Set(TEXT("Rotation"), UE2Codec::Rot(FIntVector(0, RotUU(Start ? Start->GetActorRotation().Yaw : 0.0), 0)));
+	Its->Set(TEXT("PlayerReplicationInfo"), UE2Codec::Actor(DemoInfo));
+	const double Now = Server.GetTime();
+	Conn.ReplicateActor(*Its, Now, true);
+	CallActor(DemoConn, DemoActor, TEXT("ClientSetHUD"), { UE2Codec::Static(Server.FindStatic(GameValue(ModeId, TEXT("HUDType"), TEXT("XInterface.HudCDeathMatch")))),
+		UE2Codec::Static(Server.FindStatic(GameValue(ModeId, TEXT("ScoreBoardType"), TEXT("XInterface.ScoreBoardDeathMatch")))) });
+	RefreshDemo();
+}
+
+void FUE2ServerWorld::EndDemo()
+{
+	DemoConn = 0;
+	for (const TPair<TWeakObjectPtr<const AController>, int32>& C : DemoControllers)
+	{
+		Server.DestroyActor(C.Value);
+	}
+	DemoControllers.Reset();
+	Server.DestroyActor(DemoActor);
+	Server.DestroyActor(DemoInfo);
+	DemoActor = DemoInfo = 0;
+}
+
+int32 FUE2ServerWorld::GetDemoActor(int32 ActorId) const
+{
+	for (const TPair<int32, FRemotePlayer>& P : Players)
+	{
+		if (P.Value.PCActor == ActorId)
+		{
+			const int32* const Its = DemoControllers.Find(P.Value.Controller.Get());
+			return Its ? *Its : 0;
+		}
+	}
+	return ActorId;
+}
+
+void FUE2ServerWorld::RefreshDemo()
+{
+	if (!DemoConn)
+	{
+		return;
+	}
+	for (auto It = DemoControllers.CreateIterator(); It; ++It)
+	{
+		if (!It.Key().IsValid())
+		{
+			Server.DestroyActor(It.Value());
+			It.RemoveCurrent();
+		}
+	}
+	ArenaMessages::ForEachPlayer(World.Get(), [this](const AController& C)
+	{
+		int32& Id = DemoControllers.FindOrAdd(&C);
+		FUE2SvActor* A = Server.FindActor(Id);
+		if (!A)
+		{
+			A = Server.CreateActor(TEXT("XGame.xPlayer"), TEXT("DemoPC"));
+			if (!A)
+			{
+				return;
+			}
+			Id = A->Id;
+			A->bOnlyRelevantToOwner = true;
+			A->bForDemos = true;
+			A->UpdateInterval = 0.f;
+			A->Set(TEXT("Role"), UE2Codec::Byte(2));
+			A->Set(TEXT("bNetOwner"), UE2Codec::Bool(true));
+		}
+		const APawn* const Pawn = C.GetPawn();
+		const AArenaCharacter* const Figure = Cast<AArenaCharacter>(Pawn);
+		const AUE2RemoteController* const Remote = Cast<AUE2RemoteController>(&C);
+		const FRemotePlayer* const P = Remote ? Players.Find(Remote->ConnId) : nullptr;
+		const FRotator View = P ? P->View : C.GetControlRotation();
+		A->Location = UU(Pawn ? Pawn->GetActorLocation() : P ? P->SpectatorLocation : FVector::ZeroVector);
+		A->Set(TEXT("Rotation"), UE2Codec::Rot(FIntVector(RotUU(View.Pitch), RotUU(View.Yaw), RotUU(View.Roll))));
+		A->Set(TEXT("Pawn"), UE2Codec::Actor(Figure && Figure->IsDead() ? 0 : PawnActorOf(Pawn)));
+		A->Set(TEXT("PlayerReplicationInfo"), UE2Codec::Actor(PRIActorOf(C.PlayerState)));
+		A->Set(TEXT("GameReplicationInfo"), UE2Codec::Actor(GRIActor));
+	});
+}
+
 void FUE2ServerWorld::RefreshControllers()
 {
 	const double Now = FPlatformTime::Seconds();
@@ -1019,6 +1287,12 @@ void FUE2ServerWorld::RefreshControllers()
 		PC->Set(TEXT("bNetOwner"), UE2Codec::Bool(true));
 		PC->Set(TEXT("PlayerReplicationInfo"), UE2Codec::Actor(PRIActorOf(C->PlayerState)));
 		PC->Set(TEXT("GameReplicationInfo"), UE2Codec::Actor(GRIActor));
+		PC->Set(TEXT("VoiceReplicationInfo"), UE2Codec::Actor(VoiceActor));
+		PC->Set(TEXT("ChatManager"), UE2Codec::Actor(P.ChatActor));
+		if (FUE2SvActor* const Chat = Server.FindActor(P.ChatActor))
+		{
+			Chat->SeenFrame = Server.Frame;
+		}
 		const bool bInVehicle = Pawn && !Ch && (Cast<AArenaONS_Vehicle>(Pawn) || Cast<AArenaONS_VehicleSeat>(Pawn));
 		PC->Set(TEXT("Pawn"), UE2Codec::Actor((bAlive || bInVehicle) ? PawnActorOf(Pawn) : 0));
 		const AArenaPlayerState* const Info = C->GetPlayerState<AArenaPlayerState>();
@@ -1043,7 +1317,9 @@ void FUE2ServerWorld::RefreshPawns(float DeltaSeconds)
 		}
 		bool bNew = false;
 		// invasion monsters are the stock SkaarjPack monsters
-		FString PawnClass = TEXT("XGame.xPawn");
+		const FUE2SvActor* const Info = Server.FindActor(GRIActor);
+		const bool bMutantGame = Info && Info->ClassPath.Equals(TEXT("BonusPack.MutantGameReplicationInfo"), ESearchCase::IgnoreCase);
+		FString PawnClass = bMutantGame ? TEXT("BonusPack.xMutantPawn") : TEXT("XGame.xPawn");
 		const AArenaINV_Monster* Monster = Cast<AArenaINV_Monster>(Ch);
 		if (Monster)
 		{
@@ -1068,7 +1344,8 @@ void FUE2ServerWorld::RefreshPawns(float DeltaSeconds)
 			A->OwnerConn = 0;
 		}
 		const FRemotePlayer* Owner = A->OwnerConn ? Players.Find(A->OwnerConn) : nullptr;
-		const int32 OwnerPC = Owner ? Owner->PCActor : 0;
+		const int32* const Recorded = DemoConn ? DemoControllers.Find(Ch->GetController()) : nullptr;
+		const int32 OwnerPC = Owner ? Owner->PCActor : Recorded ? *Recorded : 0;
 		const FVector Loc = Ch->GetActorLocation();
 		const FVector Vel = Ch->GetVelocity();
 		const FRotator Turned = Ch->GetBodyRotation();
@@ -1086,8 +1363,8 @@ void FUE2ServerWorld::RefreshPawns(float DeltaSeconds)
 		A->SetOwnerValue(TEXT("Role"), UE2Codec::Byte(3));
 		if (OwnerPC)
 		{
-			A->Set(TEXT("Owner"), UE2Codec::Actor(OwnerPC), FUE2SvProp::OwnerOnly);
-			A->Set(TEXT("Controller"), UE2Codec::Actor(OwnerPC), FUE2SvProp::OwnerOnly);
+			A->Set(TEXT("Owner"), UE2Codec::Actor(OwnerPC), FUE2SvProp::OwnerAndDemo);
+			A->Set(TEXT("Controller"), UE2Codec::Actor(OwnerPC), FUE2SvProp::OwnerAndDemo);
 		}
 		// (UE2's pawn is higher than ours: where the clients expect it)
 		const FVector NetLoc = Loc + FVector(0.0, 0.0, Ch->GetRise());
@@ -1117,6 +1394,17 @@ void FUE2ServerWorld::RefreshPawns(float DeltaSeconds)
 		if (!Monster)
 		{
 			A->Set(TEXT("bInvis"), UE2Codec::Bool(Ch->IsInvisible()));
+			A->Set(TEXT("bBerserk"), UE2Codec::Bool(Ch->IsBerserk()), FUE2SvProp::OwnerOnly);
+			const UCharacterMovementComponent& Move = *Ch->GetCharacterMovement();
+			A->Set(TEXT("GroundSpeed"), UE2Codec::Float(Move.MaxWalkSpeed / ArenaUE2World::Scale), FUE2SvProp::OwnerOnly);
+			A->Set(TEXT("AirSpeed"), UE2Codec::Float(Move.MaxWalkSpeed / ArenaUE2World::Scale), FUE2SvProp::OwnerOnly);
+			A->Set(TEXT("WaterSpeed"), UE2Codec::Float(Move.MaxSwimSpeed / ArenaUE2World::Scale), FUE2SvProp::OwnerOnly);
+			A->Set(TEXT("JumpZ"), UE2Codec::Float(Move.JumpZVelocity / ArenaUE2World::Scale), FUE2SvProp::OwnerOnly);
+			A->Set(TEXT("AirControl"), UE2Codec::Float(Move.AirControl), FUE2SvProp::OwnerOnly);
+			if (bMutantGame)
+			{
+				A->Set(TEXT("MutantGRI"), UE2Codec::Actor(GRIActor));
+			}
 		}
 		PawnEventSounds(*A, Ch);
 
@@ -1176,6 +1464,7 @@ void FUE2ServerWorld::RefreshPawns(float DeltaSeconds)
 				Att->NetPriority = 2.f;
 				Att->Set(TEXT("Instigator"), UE2Codec::Actor(A->Id));
 				Att->Set(TEXT("Base"), UE2Codec::Actor(A->Id));
+				SetWeaponGlow(*Att, *Ch);
 				// FlashCount: changes with every shot (0 = not firing), the fire mode with it
 				int32& Last = FlashCounts.FindOrAdd(Att->Id);
 				const FUE2SvProp* FC = Att->Props.Find(TEXT("FlashCount"));
@@ -1215,7 +1504,7 @@ void FUE2ServerWorld::RefreshPawns(float DeltaSeconds)
 			const AArenaPlayerState* TeamPS = Ch->GetPlayerState<AArenaPlayerState>();
 			RefreshWeaponEffects(*A, AttachId, Current, TeamPS ? TeamPS->Team : -1);
 		}
-		if (Owner)
+		if (Owner || Recorded)
 		{
 			// the owner's inventory: each weapon an owner-only actor, linked through Inventory like UE2's list
 			const TArray<TObjectPtr<AArenaWeapon>>& Weapons = Ch->GetWeapons();
@@ -1234,6 +1523,7 @@ void FUE2ServerWorld::RefreshPawns(float DeltaSeconds)
 				}
 				WA->OwnerConn = A->OwnerConn;
 				WA->bOnlyRelevantToOwner = true;
+				WA->bForDemos = Recorded != nullptr;
 				WA->Location = A->Location;
 				WA->UpdateInterval = 0.2f;
 				WA->NetPriority = 1.f;
@@ -1242,13 +1532,17 @@ void FUE2ServerWorld::RefreshPawns(float DeltaSeconds)
 				WA->Set(TEXT("AmmoCharge[0]"), UE2Codec::Int(Wp->bInfiniteAmmo ? 999 : Wp->Ammo));
 				WA->Set(TEXT("AmmoCharge[1]"), UE2Codec::Int(Wp->bInfiniteAmmo ? 999 : (Wp->AltMaxAmmo > 0 ? Wp->AltAmmo : Wp->Ammo)));
 				WA->Set(TEXT("ThirdPersonActor"), UE2Codec::Actor(Wp == Current ? AttachId : 0));
+				if (Wp == Current)
+				{
+					SetWeaponGlow(*WA, *Ch);
+				}
 				List.Add(WA);
 			}
 			for (int32 i = 0; i < List.Num(); ++i)
 			{
 				List[i]->Set(TEXT("Inventory"), UE2Codec::Actor(i + 1 < List.Num() ? List[i + 1]->Id : 0));
 			}
-			A->Set(TEXT("Inventory"), UE2Codec::Actor(List.Num() > 0 ? List[0]->Id : 0), FUE2SvProp::OwnerOnly);
+			A->Set(TEXT("Inventory"), UE2Codec::Actor(List.Num() > 0 ? List[0]->Id : 0), FUE2SvProp::OwnerAndDemo);
 		}
 	}
 	(void)DeltaSeconds;
@@ -1280,6 +1574,48 @@ void FUE2ServerWorld::RefreshProjectiles()
 		if (APawn* Inst = P->GetInstigator())
 		{
 			A->Set(TEXT("Instigator"), UE2Codec::Actor(PawnActorOf(Inst)), FUE2SvProp::InitialOnly);
+		}
+		if (const AArenaWebProjectile* const Knot = Cast<AArenaWebProjectile>(P))
+		{
+			const int32* const LeaderId = NativeActors.Find(const_cast<AArenaWebProjectile*>(Knot->GetLeader()));
+			A->Set(TEXT("Leader"), UE2Codec::Actor(LeaderId ? *LeaderId : 0), FUE2SvProp::InitialOnly);
+			A->Set(TEXT("ProjNumber"), UE2Codec::Int(Knot->GetNumber()), FUE2SvProp::InitialOnly);
+			if (Knot->GetNumber() == 0)
+			{
+				A->Set(TEXT("ProjTeam"), UE2Codec::Byte(uint8(FMath::Clamp(Knot->GetWebTeam(), 0, 255))), FUE2SvProp::InitialOnly);
+			}
+			A->Set(TEXT("Physics"), UE2Codec::Byte(Knot->IsStuck() ? 0 : 6)); // (PHYS_None, PHYS_Projectile)
+		}
+		else if (A->Class->FindPropertyByName(TEXT("HomingTarget")) && P->GetParams().SeekTarget.IsValid())
+		{
+			const int32* const Target = NativeActors.Find(P->GetParams().SeekTarget.Get());
+			A->Set(TEXT("HomingTarget"), UE2Codec::Actor(Target ? *Target : 0), FUE2SvProp::InitialOnly);
+		}
+		if (const AArenaVolleyRocket* const Rocket = Cast<AArenaVolleyRocket>(P))
+		{
+			// (its clients fly it themselves from this)
+			const AArenaVolleyRocket::FWay& Way = Rocket->GetWay();
+			A->Set(TEXT("Target"), UE2Codec::Vec(UU(Way.Target)), FUE2SvProp::InitialOnly);
+			A->Set(TEXT("SecondTarget"), UE2Codec::Vec(UU(Way.Second.Get(FVector::ZeroVector))), FUE2SvProp::InitialOnly);
+			A->Set(TEXT("SwitchTargetTime"), UE2Codec::Float(Way.SwitchTime), FUE2SvProp::InitialOnly);
+			A->Set(TEXT("bFinalTarget"), UE2Codec::Bool(Rocket->IsFinal()), FUE2SvProp::InitialOnly);
+			A->Set(TEXT("RepAxisDir"), UE2Codec::Vec(FVector3f(Rocket->GetAxis())), FUE2SvProp::InitialOnly);
+			A->Set(TEXT("AxisOrigin"), UE2Codec::Vec(UU(Rocket->GetAxisOrigin())), FUE2SvProp::InitialOnly);
+			A->Set(TEXT("bSpiralClockwise"), UE2Codec::Bool(Rocket->IsClockwise()), FUE2SvProp::InitialOnly);
+		}
+		else if (const AArenaMortarCamera* const Eye = Cast<AArenaMortarCamera>(P))
+		{
+			A->Set(TEXT("bDeployed"), UE2Codec::Bool(Eye->IsDeployed()));
+			A->Set(TEXT("bShotDown"), UE2Codec::Bool(Eye->IsShotDown()));
+			A->Set(TEXT("TeamNum"), UE2Codec::Byte(uint8(FMath::Clamp(Eye->GetCameraTeam(), 0, 255))));
+			if (Eye->IsDeployed())
+			{
+				A->Set(TEXT("RealLocation"), UE2Codec::Vec(UU(Eye->GetStay())));
+			}
+		}
+		if (A->Class->FindPropertyByName(TEXT("InitialDir")) && Class == TEXT("OnslaughtFull.ONSMASRocketProjectile"))
+		{
+			A->Set(TEXT("InitialDir"), UE2Codec::Vec(FVector3f(Vel.GetSafeNormal())), FUE2SvProp::InitialOnly);
 		}
 		A->Set(TEXT("Velocity"), UE2Codec::Vec(UU(Vel)), A->bNetTemporary ? FUE2SvProp::InitialOnly : FUE2SvProp::All, !A->bNetTemporary);
 		if (!A->bNetTemporary)
@@ -1333,6 +1669,34 @@ void FUE2ServerWorld::RefreshPickups()
 			HearSound(DefaultObject(Class, TEXT("PickupSound")), A->Location, 1.f, 300.f, 0, A->Id * 16 + 7, true);
 		}
 		bWasAvailable = P->IsAvailable();
+	}
+}
+
+void FUE2ServerWorld::RefreshBreakables()
+{
+	for (TActorIterator<AArenaBreakable> It(World.Get()); It; ++It)
+	{
+		int32* const Id = NativeActors.Find(*It);
+		FUE2SvActor* A = Id ? Server.FindActor(*Id) : nullptr;
+		if (!A)
+		{
+			if (Id || !It->IsBroken())
+			{
+				continue; // (as the client's own copy of the map has it)
+			}
+			A = Server.CreateMapActor(MapName + TEXT(".") + It->UE2Name, It->UE2Class, TEXT("Decoration"));
+			NativeActors.Add(*It, A ? A->Id : 0);
+			if (!A)
+			{
+				continue;
+			}
+			A->Native = *It;
+		}
+		A->SeenFrame = Server.Frame;
+		A->Location = UU(It->GetActorLocation());
+		A->Set(TEXT("bHidden"), UE2Codec::Bool(It->IsBroken()));
+		A->Set(TEXT("bCollideActors"), UE2Codec::Bool(!It->IsBroken()));
+		A->Set(TEXT("bBlockActors"), UE2Codec::Bool(!It->IsBroken()));
 	}
 }
 
@@ -1573,6 +1937,33 @@ void FUE2ServerWorld::RefreshObjectives()
 			A->Set(TEXT("Health"), UE2Codec::Int(FMath::Max(0, FMath::RoundToInt(Obj->GetHealth()))));
 		}
 	}
+	// bombing run: the map's xBombDelivery actors, of which only ExplodeNow changes
+	for (TActorIterator<AArenaBR_Goal> It(W); It; ++It)
+	{
+		AArenaBR_Goal* const Goal = *It;
+		if (Goal->GetNumScored() == 0 || Goal->GetUE2Name().IsEmpty())
+		{
+			continue;
+		}
+		const int32* const Known = NativeActors.Find(Goal);
+		FUE2SvActor* A = Known ? Server.FindActor(*Known) : nullptr;
+		if (!A && !Known)
+		{
+			A = Server.CreateMapActor(MapName + TEXT(".") + Goal->GetUE2Name(), FString(), TEXT("Objective"));
+			NativeActors.Add(Goal, A ? A->Id : 0);
+			if (A)
+			{
+				A->Native = Goal;
+			}
+		}
+		if (A)
+		{
+			A->SeenFrame = Server.Frame;
+			A->bAlwaysRelevant = true;
+			A->Location = UU(Goal->GetHoopCenter());
+			A->Set(TEXT("ExplodeNow"), UE2Codec::Int(Goal->GetNumScored()));
+		}
+	}
 	// bombing run: the ball (XGame.xBombFlag, a GameObject like the CTF flags)
 	for (TActorIterator<AArenaBR_Ball> It(W); It; ++It)
 	{
@@ -1598,14 +1989,44 @@ void FUE2ServerWorld::RefreshObjectives()
 		A->Set(TEXT("Base"), UE2Codec::Actor(bHeld ? PawnActorOf(Carrier) : 0));
 		A->Set(TEXT("bOnlyDrawIfAttached"), UE2Codec::Bool(bHeld));
 		A->Set(TEXT("AttachmentBone"), UE2Codec::Name(bHeld ? FName(TEXT("FlagHand")) : NAME_None));
-		A->Set(TEXT("bHidden"), UE2Codec::Bool(false));
+		A->Set(TEXT("bHidden"), UE2Codec::Bool(Ball->IsDisabled()));
+		{
+			// xBombFlag's state Held: another body, in the colour of the carrier's team; that one's ring stays so in a pass
+			const int32 Side = bHeld ? Carrier->GetTeam() : Ball->IsPassed() ? Ball->GetLastThrowerTeam() : INDEX_NONE;
+			const FUE2NetValue Colour = Side == 0 || Side == 1 ? UE2Codec::Static(Server.FindStatic(Side == 0 ? TEXT("XGameShaders.BRShaders.BombIconRS") : TEXT("XGameShaders.BRShaders.BombIconBS"))) : UE2Codec::None();
+			A->Set(TEXT("StaticMesh"), UE2Codec::Static(Server.FindStatic(bHeld ? TEXT("XGame_rc.BombEffectMesh") : TEXT("E_Pickups.BombBall.FullBomb"))));
+			A->Set(TEXT("DrawScale"), UE2Codec::Float(bHeld ? 1.f : 1.5f));
+			A->Set(TEXT("LightType"), UE2Codec::Byte(bHeld ? 0 : 1));
+			A->Set(TEXT("RepSkin"), bHeld ? Colour : UE2Codec::None());
+			A->Set(TEXT("SecondRepSkin"), Side == 0 || Side == 1 ? Colour : UE2Codec::Static(Server.FindStatic(TEXT("XGameShaders.BRShaders.BombIconYS"))));
+		}
+		if (FUE2SvActor* const GRI = Server.FindActor(GRIActor))
+		{
+			// GRI.FlagState: 0 home, 1 held by its own team, 2 held by the enemy, 3 down; FlagTarget: who the ball is for
+			const AArenaBR_BallLauncher* const Launcher = bHeld ? Cast<AArenaBR_BallLauncher>(Carrier->GetCurrentWeapon()) : nullptr;
+			const AArenaCharacter* const Target = Launcher ? Launcher->GetLockedTarget() : Ball->GetHomingTarget();
+			for (int32 Team = 0; Team < 2; ++Team)
+			{
+				GRI->Set(FString::Printf(TEXT("FlagState[%d]"), Team), UE2Codec::Byte(Ball->IsHome() ? 0 : !bHeld ? 3 : Carrier->GetTeam() == Team ? 1 : 2));
+			}
+			GRI->Set(TEXT("FlagTarget"), UE2Codec::Actor(Target ? PRIActorOf(Target->GetPlayerState()) : 0));
+			GRI->Set(TEXT("FlagPos"), UE2Codec::Vec(UU(bHeld ? Carrier->GetPlace() : Loc)));
+		}
+		// (its trail is an actor of its own that is fixed to it)
+		if (FUE2SvActor* const Trail = Ball->HasTrail() ? ActorFor(Ball->Target, TEXT("XGame.BombTrail"), TEXT("Effect")) : nullptr)
+		{
+			Trail->bAlwaysRelevant = true;
+			Trail->Location = A->Location;
+			Trail->Set(TEXT("Base"), UE2Codec::Actor(A->Id));
+		}
 		if (!bHeld)
 		{
 			// thrown or lying: simulated by the clients from location, velocity and physics (falling while it moves)
-			const FVector Vel = Ball->GetVelocity();
+			// (a pass isn't: of what isn't falling UT2004 sends only where it is)
+			const bool bFalls = Ball->GetCarryState() == EArenaCarryState::InFlight && !Ball->IsPassed();
 			A->Set(TEXT("Location"), UE2Codec::Vec(A->Location), FUE2SvProp::All, true);
-			A->Set(TEXT("Velocity"), UE2Codec::Vec(UU(Vel)), FUE2SvProp::All, true);
-			A->Set(TEXT("Physics"), UE2Codec::Byte(Vel.IsNearlyZero(1.f) ? 0 : 2));
+			A->Set(TEXT("Velocity"), UE2Codec::Vec(bFalls ? UU(Ball->GetVelocity()) : FVector3f::ZeroVector), FUE2SvProp::All, true);
+			A->Set(TEXT("Physics"), UE2Codec::Byte(bFalls ? 2 : 0));
 		}
 	}
 }
@@ -1690,11 +2111,7 @@ void FUE2ServerWorld::RefreshVehicles()
 		{
 			continue;
 		}
-		// our vehicles as their stock counterparts (the same roles in ONS)
-		static const TCHAR* Classes[] = { TEXT("Onslaught.ONSHoverBike"), TEXT("Onslaught.ONSRV"), TEXT("Onslaught.ONSHoverTank"), TEXT("Onslaught.ONSAttackCraft"),
-			TEXT("Onslaught.ONSPRV") };
-		const int32 Type = int32(V->GetVehicleType());
-		const FString Class = Type >= 0 && Type < int32(UE_ARRAY_COUNT(Classes)) ? Classes[Type] : TEXT("Onslaught.ONSRV");
+		const FString Class = UArenaScriptEffects::GetClassOf(*V);
 		bool bNew = false;
 		FUE2SvActor* A = ActorFor(V, Class, TEXT("Vehicle"), &bNew);
 		if (!A)
@@ -1719,7 +2136,9 @@ void FUE2ServerWorld::RefreshVehicles()
 		if (Owner)
 		{
 			A->Set(TEXT("Owner"), UE2Codec::Actor(Owner->PCActor), FUE2SvProp::OwnerOnly);
-			A->Set(TEXT("Controller"), UE2Codec::Actor(Owner->PCActor), FUE2SvProp::OwnerOnly);
+			// (a call leaves at once, a variable at the end of the tick: they learn that they are its Controller after ClientKDriverEnter,
+			// so its ActivateOverlay does nothing and they sit in the cockpit of a turret's gun, not in the HUDOverlay)
+			A->Set(TEXT("Controller"), Owner->DrivenPawn.Get() == V ? UE2Codec::Actor(Owner->PCActor) : UE2Codec::None(), FUE2SvProp::OwnerOnly);
 		}
 		// the KRigidBody state struct of its kind: position, rotation, velocity (x10, unpacked with 0.1 by KUpdateState)
 		static const TCHAR* StateNames[] = { TEXT("CarState"), TEXT("HoverState"), TEXT("TreadState"), TEXT("CopState") };
@@ -1738,31 +2157,32 @@ void FUE2ServerWorld::RefreshVehicles()
 				State.Kind = FUE2NetValue::EKind::Struct;
 				State.Members.Emplace(TEXT("ChassisPosition"), UE2Codec::Vec(A->Location));
 				State.Members.Emplace(TEXT("ChassisQuaternion"), MoveTemp(Quat));
-				State.Members.Emplace(TEXT("ChassisLinVel"), UE2Codec::Vec(UU(V->GetVelocity()) * 10.f));
-				// the driver's controls as range bytes (FloatToRangeByte: -1..1 -> 0..255, 128 neutral) and view
-				const FRemotePlayer* Drv = FindPlayerByController(V->GetController());
-				const float Throttle = Drv ? FMath::Clamp(Drv->DriveForward / 5000.f, -1.f, 1.f) : 0.f;
-				const float Steer = Drv ? FMath::Clamp(Drv->DriveStrafe / 5000.f, -1.f, 1.f) : 0.f;
-				const float Rise = Drv ? FMath::Clamp(Drv->DriveUp / 5000.f, -1.f, 1.f) : 0.f;
-				auto RangeByte = [](float X) { return UE2Codec::Byte(uint8(FMath::Clamp(FMath::RoundToInt((X + 1.f) * 127.5f), 0, 255))); };
+				// (as the original packs them: Karma's velocity x 10 and spin x 1000, what the driver does as (x + 1) x 128)
+				const ArenaKarma::FVehicle& Moves = V->GetSolver();
+				const FArenaONS_VehicleInput& Does = V->GetDriverInput();
+				State.Members.Emplace(TEXT("ChassisLinVel"), UE2Codec::Vec(UU(V->GetKarmaVelocity()) * 10.f));
+				State.Members.Emplace(TEXT("ChassisAngVel"), UE2Codec::Vec(FVector3f(V->GetKarmaSpin() * 1000.0)));
+				const auto RangeByte = [](double X) { return UE2Codec::Byte(uint8(FMath::Clamp(FMath::FloorToInt32((X + 1.0) * 128.0), 0, 255))); };
 				const FRotator ViewRot = V->GetController() ? V->GetController()->GetControlRotation() : Rot;
-				State.Members.Emplace(TEXT("ServerViewPitch"), UE2Codec::Int(RotUU(ViewRot.Pitch)));
-				State.Members.Emplace(TEXT("ServerViewYaw"), UE2Codec::Int(RotUU(ViewRot.Yaw)));
 				if (FCString::Strcmp(StateName, TEXT("CarState")) == 0)
 				{
-					State.Members.Emplace(TEXT("ServerGas"), RangeByte(Throttle));
-					State.Members.Emplace(TEXT("ServerBrake"), RangeByte(FMath::Abs(Throttle) < 0.01f ? 1.f : 0.f));
-					State.Members.Emplace(TEXT("ServerHandbrake"), RangeByte(0.f));
-					State.Members.Emplace(TEXT("ServerSteering"), RangeByte(Steer));
-					State.Members.Emplace(TEXT("ServerGear"), UE2Codec::Byte(Throttle < -0.01f ? 0 : 1));
+					State.Members.Emplace(TEXT("ServerHandbrake"), RangeByte(Moves.bHandbrake ? 1.0 : 0.0));
+					State.Members.Emplace(TEXT("ServerBrake"), RangeByte(Moves.Brake));
+					State.Members.Emplace(TEXT("ServerGas"), RangeByte(Moves.Gas));
+					State.Members.Emplace(TEXT("ServerGear"), UE2Codec::Byte(uint8(FMath::Clamp(Moves.Gear, 0, 255))));
+					State.Members.Emplace(TEXT("ServerSteering"), RangeByte(-Does.Steer));
 				}
 				else
 				{
-					State.Members.Emplace(TEXT("ServerThrust"), RangeByte(Throttle));
-					State.Members.Emplace(TEXT("ServerStrafe"), RangeByte(Steer));
-					State.Members.Emplace(TEXT("ServerTurn"), RangeByte(Steer));
-					State.Members.Emplace(TEXT("ServerRise"), RangeByte(Rise));
+					State.Members.Emplace(TEXT("ServerThrust"), RangeByte(Does.Throttle));
+					State.Members.Emplace(FCString::Strcmp(StateName, TEXT("TreadState")) == 0 ? TEXT("ServerTurn") : TEXT("ServerStrafe"), RangeByte(-Does.Steer));
+					if (FCString::Strcmp(StateName, TEXT("CopState")) == 0)
+					{
+						State.Members.Emplace(TEXT("ServerRise"), RangeByte(Does.Rise));
+					}
 				}
+				State.Members.Emplace(TEXT("ServerViewPitch"), UE2Codec::Int(RotUU(ViewRot.Pitch)));
+				State.Members.Emplace(TEXT("ServerViewYaw"), UE2Codec::Int(RotUU(ViewRot.Yaw)));
 				A->Set(StateName, State, FUE2SvProp::All, true);
 				break;
 			}
@@ -1778,6 +2198,84 @@ void FUE2ServerWorld::RefreshVehicles()
 		A->Set(TEXT("Health"), UE2Codec::Int(FMath::Max(0, FMath::RoundToInt(V->GetHealth()))));
 		A->Set(TEXT("HealthMax"), UE2Codec::Float(V->GetMaxHealth()));
 		A->Set(TEXT("bTeamLocked"), UE2Codec::Bool(V->IsLocked()));
+		if (A->Class->FindPropertyByName(TEXT("bClientLeftArmBroke")))
+		{
+			A->Set(TEXT("bClientLeftArmBroke"), UE2Codec::Bool(V->IsBladeBroken(1)));
+			A->Set(TEXT("bClientRightArmBroke"), UE2Codec::Bool(V->IsBladeBroken(0)));
+			// (bReplicateAnimations; as the original writes it: 17 frames, 30 of them in a second)
+			if (bool bOut = false; const TOptional<double> Since = V->GetBladesSince(bOut))
+			{
+				constexpr double Frames = 17.0, Rate = 30.0;
+				const double Frame = FMath::Clamp((World->GetTimeSeconds() - *Since) * Rate, 0.0, Frames - 1.0);
+				FUE2NetValue Shown;
+				Shown.Kind = FUE2NetValue::EKind::Struct;
+				Shown.Members.Emplace(TEXT("AnimSequence"), UE2Codec::Name(bOut ? TEXT("RVarmEXTEND") : TEXT("RVarmRETRACT")));
+				Shown.Members.Emplace(TEXT("bAnimLoop"), UE2Codec::Bool(false));
+				Shown.Members.Emplace(TEXT("AnimRate"), UE2Codec::Byte(Frame < Frames - 1.0 ? 155 : 124));
+				Shown.Members.Emplace(TEXT("AnimFrame"), UE2Codec::Byte(127 + int32(127.0 * Frame / Frames)));
+				Shown.Members.Emplace(TEXT("TweenRate"), UE2Codec::Byte(0));
+				A->Set(TEXT("SimAnim"), Shown);
+			}
+		}
+		if (A->Class->FindPropertyByName(TEXT("ServerPhysics")))
+		{
+			// (PHYS_Karma, PHYS_None)
+			A->Set(TEXT("ServerPhysics"), UE2Codec::Byte(V->GetPutUp() == AArenaONS_Vehicle::EPutUp::No ? 13 : 0));
+			A->Set(TEXT("bDeployed"), UE2Codec::Bool(V->GetPutUp() == AArenaONS_Vehicle::EPutUp::Yes || V->GetPutUp() == AArenaONS_Vehicle::EPutUp::Folds));
+			double Since = 0.0;
+			if (const TCHAR* const Anim = V->GetBodyAnim(Since))
+			{
+				A->Set(TEXT("SimAnim"), PlayedAnim(Anim, World->GetTimeSeconds() - Since, V->GetAnimLength(INDEX_NONE, Anim)));
+			}
+		}
+		const FArenaVehicleSeat* const Front = V->GetNumSeats() > 0 ? &V->GetArms().Seats[0] : nullptr;
+		if (Front && Front->SecondGun != INDEX_NONE)
+		{
+			A->Set(TEXT("ActiveWeapon"), UE2Codec::Byte(V->GetGunOf(0) == Front->SecondGun ? 1 : 0), FUE2SvProp::OwnerOnly);
+		}
+		const bool bMortar = A->Class->FindPropertyByName(TEXT("MortarCamera")) != nullptr;
+		const int32* const EyeId = bMortar ? NativeActors.Find(V->GetMortarCamera()) : nullptr;
+		if (bMortar)
+		{
+			A->Set(TEXT("MortarCamera"), UE2Codec::Actor(EyeId ? *EyeId : 0));
+		}
+		if (V->IsStand())
+		{
+			// ONSStationaryWeaponPawn: a pawn that nobody sees until its gun is gone, and turns as its gunner looks; the gun stays as it was put up
+			const bool bGone = V->IsDestroyedVehicle();
+			if (Driver && V->GetController())
+			{
+				const FRotator Look = V->GetViewRotation();
+				A->Rotation = FIntVector(RotUU(Look.Pitch), RotUU(Look.Yaw), RotUU(Look.Roll));
+			}
+			A->Set(TEXT("bClientTrigger"), UE2Codec::Bool(bGone));
+			A->Set(TEXT("bHidden"), UE2Codec::Bool(!bGone));
+			TArray<int32>& Its = VehicleGuns.FindOrAdd(A->Id);
+			if (Its.IsEmpty())
+			{
+				if (FUE2SvActor* const G = Server.CreateActor(V->GetArms().Guns[0].Class, TEXT("VehicleWeapon")))
+				{
+					Its.Add(G->Id);
+				}
+			}
+			if (FUE2SvActor* const G = Its.Num() ? Server.FindActor(Its[0]) : nullptr)
+			{
+				G->SeenFrame = Server.Frame;
+				G->Location = A->Location;
+				G->Rotation = FIntVector(RotUU(Rot.Pitch), RotUU(Rot.Yaw), RotUU(Rot.Roll));
+				G->Set(TEXT("Rotation"), UE2Codec::Rot(G->Rotation)); // (it has no Base)
+				G->RelevancyParent = A->Id;
+				G->OwnerConn = A->OwnerConn;
+				G->UpdateInterval = 0.1f;
+				G->Set(TEXT("Owner"), UE2Codec::Actor(A->Id));
+				G->Set(TEXT("Instigator"), UE2Codec::Actor(A->Id));
+				G->Set(TEXT("Team"), UE2Codec::Byte(V->GetTeam() == 0 || V->GetTeam() == 1 ? V->GetTeam() : 255));
+				G->Set(TEXT("bHidden"), UE2Codec::Bool(bGone));
+				SetGun(Server, *G, *V, 0);
+				A->Set(TEXT("Gun"), UE2Codec::Actor(G->Id));
+			}
+			continue;
+		}
 		if (V->IsDestroyedVehicle())
 		{
 			A->Set(TEXT("bVehicleDestroyed"), UE2Codec::Bool(true));
@@ -1797,8 +2295,9 @@ void FUE2ServerWorld::RefreshVehicles()
 				}
 			}
 		}
-		for (const int32 GunId : Guns)
+		for (int32 GunNum = 0; GunNum < Guns.Num(); ++GunNum)
 		{
+			const int32 GunId = Guns[GunNum];
 			if (FUE2SvActor* G = Server.FindActor(GunId))
 			{
 				G->SeenFrame = Server.Frame;
@@ -1810,20 +2309,47 @@ void FUE2ServerWorld::RefreshVehicles()
 				G->Set(TEXT("Owner"), UE2Codec::Actor(A->Id));
 				G->Set(TEXT("Instigator"), UE2Codec::Actor(A->Id));
 				G->Set(TEXT("Team"), UE2Codec::Byte(V->GetTeam() == 0 || V->GetTeam() == 1 ? V->GetTeam() : 255));
-				// ONSWeapon.CurrentHitLocation (to everyone but the driver, who aims itself): the turret turns to it
-				if (Driver)
+				const int32 GunIndex = Front && GunNum > 0 ? Front->SecondGun : Front ? Front->Gun : INDEX_NONE;
+				SetGun(Server, *G, *V, GunIndex);
+				if (bMortar)
 				{
-					const FQuat Aim = V->GetActorQuat() * V->GetTurretAim(false).Quaternion();
-					const FVector Hit = V->GetTurretPivot(false) + Aim.GetForwardVector() * 5000.f;
-					G->Set(TEXT("CurrentHitLocation"), UE2Codec::Vec(UU(Hit)), FUE2SvProp::NotOwner);
+					G->Set(TEXT("MortarCamera"), UE2Codec::Actor(EyeId ? *EyeId : 0), FUE2SvProp::OwnerOnly);
+				}
+				FVector From, To;
+				const bool bAims = V->GetLaser(GunIndex, From, To);
+				int32& LaserId = GunLasers.FindOrAdd(GunId);
+				FUE2SvActor* Laser = LaserId ? Server.FindActor(LaserId) : nullptr;
+				if (bAims && !Laser)
+				{
+					Laser = Server.CreateActor(TEXT("OnslaughtFull.FX_IonPlasmaTank_AimLaser"), TEXT("Effect"));
+					LaserId = Laser ? Laser->Id : 0;
+				}
+				else if (!bAims && LaserId)
+				{
+					Server.DestroyActor(LaserId);
+					LaserId = 0;
+					Laser = nullptr;
+				}
+				if (Laser)
+				{
+					Laser->SeenFrame = Server.Frame;
+					Laser->Location = UU(From);
+					Laser->OwnerConn = A->OwnerConn;
+					Laser->UpdateInterval = 0.05f;
+					Laser->bAlwaysRelevant = true;
+					Laser->Set(TEXT("Owner"), UE2Codec::Actor(GunId));
+					Laser->Set(TEXT("WeaponOwner"), UE2Codec::Actor(GunId), FUE2SvProp::OwnerOnly);
+					Laser->Set(TEXT("StartLocation"), UE2Codec::Vec(UU(From)), FUE2SvProp::NotOwner, true);
+					Laser->Set(TEXT("EndLocation"), UE2Codec::Vec(UU(To)), FUE2SvProp::NotOwner, true);
 				}
 			}
 		}
-		// a gunner seat (the Caravan's): the vehicle's PassengerWeapons pawn
-		if (AArenaONS_VehicleSeat* Seat = V->GetSeatPawn())
+		// the seats of the gunners: the pawns of the vehicle's PassengerWeapons
+		const TArray<TPair<FString, FName>> Pawns = V->GetNumSeats() > 1 ? DefaultVehicleWeapons(Class, TEXT("PassengerWeapons"), TEXT("WeaponPawnClass")) : TArray<TPair<FString, FName>>();
+		for (int32 SeatIndex = 1; SeatIndex < V->GetNumSeats(); ++SeatIndex)
 		{
-			const TArray<TPair<FString, FName>> Pawns = DefaultVehicleWeapons(Class, TEXT("PassengerWeapons"), TEXT("WeaponPawnClass"));
-			FUE2SvActor* SA = Pawns.Num() ? ActorFor(Seat, Pawns[0].Key, TEXT("Vehicle")) : nullptr;
+			AArenaONS_VehicleSeat* const Seat = V->GetSeatPawn(SeatIndex);
+			FUE2SvActor* SA = Seat && Pawns.IsValidIndex(SeatIndex - 1) ? ActorFor(Seat, Pawns[SeatIndex - 1].Key, TEXT("Vehicle")) : nullptr;
 			if (SA)
 			{
 				SA->Location = A->Location;
@@ -1836,7 +2362,7 @@ void FUE2ServerWorld::RefreshVehicles()
 				if (Gunner)
 				{
 					SA->Set(TEXT("Owner"), UE2Codec::Actor(Gunner->PCActor), FUE2SvProp::OwnerOnly);
-					SA->Set(TEXT("Controller"), UE2Codec::Actor(Gunner->PCActor), FUE2SvProp::OwnerOnly);
+					SA->Set(TEXT("Controller"), Gunner->DrivenPawn.Get() == Seat ? UE2Codec::Actor(Gunner->PCActor) : UE2Codec::None(), FUE2SvProp::OwnerOnly);
 				}
 				SA->Set(TEXT("VehicleBase"), UE2Codec::Actor(A->Id));
 				// ONSWeaponPawn.BeginPlay / AttachToVehicle: the seat's own gun (GunClass), on the vehicle's WeaponBone;
@@ -1844,14 +2370,14 @@ void FUE2ServerWorld::RefreshVehicles()
 				TArray<int32>& SeatGuns = VehicleGuns.FindOrAdd(SA->Id);
 				if (SeatGuns.Num() == 0)
 				{
-					FUSClass* SeatClass = Server.FindClass(Pawns[0].Key);
+					FUSClass* SeatClass = Server.FindClass(Pawns[SeatIndex - 1].Key);
 					FUSObject* SeatDef = SeatClass ? SeatClass->GetDefaultObject() : nullptr;
 					FUSProperty* GunProp = SeatDef ? SeatDef->FindProperty(TEXT("GunClass")) : nullptr;
 					const FUSObject* GunClass = GunProp && SeatDef->Data && (GunProp->Type == EUSType::Class || GunProp->Type == EUSType::Object)
 						? *reinterpret_cast<FUSObject* const*>(SeatDef->Data + GunProp->Offset) : nullptr;
 					if (FUE2SvActor* G = GunClass ? Server.CreateActor(GunClass->GetPathName(), TEXT("VehicleWeapon")) : nullptr)
 					{
-						G->Set(TEXT("AttachmentBone"), UE2Codec::Name(Pawns[0].Value), FUE2SvProp::All);
+						G->Set(TEXT("AttachmentBone"), UE2Codec::Name(Pawns[SeatIndex - 1].Value), FUE2SvProp::All);
 						SeatGuns.Add(G->Id);
 					}
 				}
@@ -1868,11 +2394,7 @@ void FUE2ServerWorld::RefreshVehicles()
 						G->Set(TEXT("Owner"), UE2Codec::Actor(SA->Id));
 						G->Set(TEXT("Instigator"), UE2Codec::Actor(SA->Id));
 						G->Set(TEXT("Team"), UE2Codec::Byte(V->GetTeam() == 0 || V->GetTeam() == 1 ? V->GetTeam() : 255));
-						if (Seat->GetRider())
-						{
-							const FQuat Aim = V->GetActorQuat() * V->GetTurretAim(true).Quaternion();
-							G->Set(TEXT("CurrentHitLocation"), UE2Codec::Vec(UU(V->GetTurretPivot(true) + Aim.GetForwardVector() * 5000.f)), FUE2SvProp::NotOwner);
-						}
+						SetGun(Server, *G, *V, V->GetGunOf(SeatIndex));
 						SA->Set(TEXT("Gun"), UE2Codec::Actor(GunId));
 					}
 				}
@@ -1892,6 +2414,10 @@ void FUE2ServerWorld::RefreshVehicles()
 		{
 			for (const int32 GunId : It.Value())
 			{
+				if (int32 Laser = 0; GunLasers.RemoveAndCopyValue(GunId, Laser) && Laser)
+				{
+					Server.DestroyActor(Laser);
+				}
 				Server.DestroyActor(GunId);
 			}
 			It.RemoveCurrent();
@@ -1958,6 +2484,11 @@ void FUE2ServerWorld::HearSound(const FUE2ObjectRef& Sound, const FVector3f& Loc
 	if (!Sound.IsStatic())
 	{
 		return;
+	}
+	if (const FUE2SvActor* const By = DemoConn ? Server.FindActor(Id / 16) : nullptr)
+	{
+		CallActor(DemoConn, By->Id, TEXT("DemoPlaySound"), { UE2Codec::Static(Sound), UE2Codec::Byte((Id / 2) & 7), UE2Codec::Float(Volume), UE2Codec::Bool((Id & 1) != 0),
+			UE2Codec::Float(Radius), UE2Codec::Float(1.f), UE2Codec::Bool(bAttenuate) });
 	}
 	const FVector3f Params(FMath::Clamp(Volume, 0.f, 4.f) * 1000.f, FMath::Max(Radius, 1.f), 1000.f);
 	for (const TPair<int32, FRemotePlayer>& P : Players)
@@ -2233,6 +2764,17 @@ void FUE2ServerWorld::PlayerJoined(FUE2ServerConnection& Conn)
 	P.ConnId = Conn.GetId();
 	P.bSpectator = Conn.bSpectatorOnly;
 	SpawnRemotePlayer(P, Conn);
+	// GameInfo.NotifyLogin
+	if (const APlayerState* const PS = P.Controller.IsValid() ? P.Controller->PlayerState : nullptr)
+	{
+		for (const TPair<int32, FRemotePlayer>& Other : Players)
+		{
+			if (Other.Key != Conn.GetId() && !Other.Value.bSpectator)
+			{
+				TellPlayerIds(Other.Value, PS->GetPlayerId());
+			}
+		}
+	}
 }
 
 int32 FUE2ServerWorld::PickTeam(const AArenaPlayerState& Player, const AArenaGameState& GS, const FString& Wish)
@@ -2404,6 +2946,10 @@ void FUE2ServerWorld::SpawnRemotePlayer(FRemotePlayer& P, FUE2ServerConnection& 
 		// the connection goes by the name the game gave the player (the admin list, logs)
 		Conn.PlayerName = Name;
 		PS->CharacterName = Option(TEXT("Character"));
+		if (const FString Admin = Option(TEXT("AdminName")), Password = Option(TEXT("Password")); !Admin.IsEmpty() && !Password.IsEmpty())
+		{
+			ArenaAdmin::Login(*PS, FArenaServerConfig::UrlOption(Url, TEXT("AdminName")) + TEXT(" ") + FArenaServerConfig::UrlOption(Url, TEXT("Password"))); // (GameInfo.Login)
+		}
 		PS->VoiceName = Option(TEXT("Voice")).Left(64);
 		if (P.bSpectator)
 		{
@@ -2418,7 +2964,9 @@ void FUE2ServerWorld::SpawnRemotePlayer(FRemotePlayer& P, FUE2ServerConnection& 
 	// the game info and the players first: the controller, its weapons and HUD refer to them (Weapon.PutDown reads the GRI)
 	RefreshGame(GM, GS);
 	RefreshPlayerStates(GS);
-	for (int32 Id : { LevelInfoActor, GRIActor, TeamActors[0], TeamActors[1] })
+	RefreshVoice(GS);
+	// (voice chat's info before the players': their client takes a player into its channels when that info comes, or not until it changes)
+	for (int32 Id : { LevelInfoActor, GRIActor, VoiceActor, TeamActors[0], TeamActors[1] })
 	{
 		if (FUE2SvActor* A = Server.FindActor(Id))
 		{
@@ -2436,6 +2984,13 @@ void FUE2ServerWorld::SpawnRemotePlayer(FRemotePlayer& P, FUE2ServerConnection& 
 	if (FUE2SvActor* PC = Server.CreateActor(TEXT("XGame.xPlayer"), TEXT("PC")))
 	{
 		P.PCActor = PC->Id;
+		if (FUE2SvActor* const Chat = Server.CreateActor(TEXT("UnrealGame.UnrealPlayerChatManager"), TEXT("ChatManager")))
+		{
+			P.ChatActor = Chat->Id;
+			Chat->OwnerConn = P.ConnId;
+			Chat->bOnlyRelevantToOwner = true;
+			Chat->Set(TEXT("Owner"), UE2Codec::Actor(PC->Id));
+		}
 		PC->OwnerConn = P.ConnId;
 		PC->bOnlyRelevantToOwner = true;
 		PC->Native = C;
@@ -2452,6 +3007,9 @@ void FUE2ServerWorld::SpawnRemotePlayer(FRemotePlayer& P, FUE2ServerConnection& 
 	RefreshControllers();
 	CallPC(P.ConnId, TEXT("ClientSetHUD"), { UE2Codec::Static(Server.FindStatic(GameValue(ModeId, TEXT("HUDType"), TEXT("XInterface.HudCDeathMatch")))),
 		UE2Codec::Static(Server.FindStatic(GameValue(ModeId, TEXT("ScoreBoardType"), TEXT("XInterface.ScoreBoardDeathMatch")))) });
+	// (DeathMatch.PostLogin: the menu that Esc opens; without it they get the one of a lost connection)
+	CallPC(P.ConnId, TEXT("ClientReceiveLoginMenu"), { UE2Codec::Str(ArenaMessages::GetGameValue(W, TEXT("LoginMenuClass"))),
+		UE2Codec::Bool(ArenaMessages::GetGameValue(W, TEXT("bAlwaysShowLoginMenu")).Equals(TEXT("True"), ESearchCase::IgnoreCase)) });
 	if (!P.bSpectator && GS->Phase != EArenaMatchPhase::Ended)
 	{
 		GM->RestartPlayer(C);
@@ -2482,6 +3040,7 @@ void FUE2ServerWorld::PlayerLeft(FUE2ServerConnection& Conn)
 	}
 	AUE2RemoteController* C = P.Controller.Get();
 	const APlayerState* PS = C ? C->PlayerState : nullptr;
+	Voice->PlayerLeft(Conn.GetId(), Cast<AArenaPlayerState>(PS));
 	ArenaMessages::Send(World.Get(), TEXT("Engine.GameMessage"), 4, PS);
 	UE_LOG(LogUE2Net, Log, TEXT("UE2Server: %s left (moves %d, steps %d, adjustments %d, corrections %d, confirmations %d, pushes %d, client positions taken %d, average error %.1f UU, max %.1f UU, fire %d, restarts %d)"),
 		*Conn.PlayerName, P.Moves, P.Steps, P.Adjustments, P.Corrections, P.Confirmations, P.Pushes, P.Trusted, P.Moves ? P.ErrorSum / P.Moves : 0.0, P.MaxError, P.FireCommands, P.Restarts);
@@ -2499,6 +3058,7 @@ void FUE2ServerWorld::PlayerLeft(FUE2ServerConnection& Conn)
 		NativeActors.Remove(C);
 		C->Destroy();
 	}
+	Server.DestroyActor(P.ChatActor);
 	Server.DestroyActor(P.PCActor);
 }
 
@@ -2514,7 +3074,9 @@ void FUE2ServerWorld::UpdatePossession(FRemotePlayer& P)
 	APawn* Vehicle = (!Ch && C->GetPawn() && (Cast<AArenaONS_Vehicle>(C->GetPawn()) || Cast<AArenaONS_VehicleSeat>(C->GetPawn()))) ? C->GetPawn() : nullptr;
 	const AArenaGameState* GS = C->GetWorld() ? C->GetWorld()->GetGameState<AArenaGameState>() : nullptr;
 	// (Vehicle.LandMovementState, ONSWeaponPawn's)
-	const FName SeatState = Cast<AArenaONS_VehicleSeat>(Vehicle) ? TEXT("PlayerTurreting") : TEXT("PlayerDriving");
+	const AArenaONS_Vehicle* const Mount = Cast<AArenaONS_Vehicle>(Vehicle);
+	const bool bStand = Mount && Mount->IsStand();
+	const FName SeatState = bStand || Cast<AArenaONS_VehicleSeat>(Vehicle) ? TEXT("PlayerTurreting") : TEXT("PlayerDriving");
 	const EArenaMatchPhase Phase = GS ? GS->Phase : EArenaMatchPhase::Playing;
 	const bool bOver = Phase == EArenaMatchPhase::Ended || (Phase == EArenaMatchPhase::RoundOver && P.bEndShown);
 	if (P.bEndShown && !bOver)
@@ -2547,6 +3109,12 @@ void FUE2ServerWorld::UpdatePossession(FRemotePlayer& P)
 			P.bVehicleFire[0] = P.bVehicleFire[1] = false;
 			CallPC(P.ConnId, TEXT("ClientRestart"), { UE2Codec::Actor(VehicleActor) });
 			Server.CallClient(P.ConnId, VehicleActor, TEXT("ClientKDriverEnter"), { UE2Codec::Actor(PCActor) });
+			// (ONSVehicle.KDriverEnter: without it they know none of its guns)
+			const TArray<int32>* const Guns = Mount && !bStand ? VehicleGuns.Find(VehicleActor) : nullptr;
+			for (int32 i = 0; Guns && i < Guns->Num(); ++i)
+			{
+				CallActor(P.ConnId, VehicleActor, TEXT("ClientRegisterVehicleWeapon"), { UE2Codec::Actor((*Guns)[i]), UE2Codec::Int(i) });
+			}
 			P.State = SeatState;
 			P.LastSentState = P.State;
 		}
@@ -2675,15 +3243,66 @@ void FUE2ServerWorld::CallActor(int32 ConnId, int32 ActorId, FName Function, con
 	Server.CallClient(ConnId, ActorId, Function, Params, bForceUnreliable);
 }
 
-void FUE2ServerWorld::Call(const AController& Player, FName Function, const TArray<ArenaMessages::FValue>& Values)
+void FUE2ServerWorld::ShowMap(const AController& Player)
 {
-	using EKind = ArenaMessages::FValue::EKind;
+	if (const FRemotePlayer* const P = FindPlayerByController(&Player))
+	{
+		CallActor(P->ConnId, PRIActorOf(Player.PlayerState), TEXT("ClientShowMap"), {});
+	}
+}
+
+void FUE2ServerWorld::ShowWay(const AController& Player, const FString& Class, const FVector& From, const FVector& Velocity, TConstArrayView<FVector> Places)
+{
 	const FRemotePlayer* const P = FindPlayerByController(&Player);
-	if (!P)
+	FUE2SvActor* const Wisp = P ? Server.CreateActor(Class, TEXT("Effect")) : nullptr;
+	if (!Wisp)
 	{
 		return;
 	}
+	// (WillowWhisp: sent once, its client flies it on)
+	Wisp->Location = UU(From);
+	Wisp->OwnerConn = P->ConnId;
+	Wisp->bOnlyRelevantToOwner = true;
+	Wisp->UpdateInterval = 0.f;
+	Wisp->NetPriority = 3.f;
+	Wisp->Set(TEXT("NumPoints"), UE2Codec::Int(Places.Num()), FUE2SvProp::InitialOnly);
+	for (int32 i = 0; i < Places.Num(); ++i)
+	{
+		Wisp->Set(FString::Printf(TEXT("WayPoints[%d]"), i), UE2Codec::Vec(UU(Places[i])), FUE2SvProp::InitialOnly);
+	}
+	Wisp->Set(TEXT("Velocity"), UE2Codec::Vec(UU(Velocity)), FUE2SvProp::InitialOnly);
+	TempActors.Add(Wisp->Id, FPlatformTime::Seconds());
+}
+
+void FUE2ServerWorld::Call(const AController& Player, FName Function, const TArray<ArenaMessages::FValue>& Values)
+{
 	TArray<FUE2NetValue> Params;
+	if (const FRemotePlayer* const P = FindPlayerByController(&Player); P && MakeParams(Values, Params))
+	{
+		CallPC(P->ConnId, Function, Params);
+	}
+}
+
+void FUE2ServerWorld::Record(const AController* Player, FName Function, const TArray<ArenaMessages::FValue>& Values)
+{
+	// (these a demo doesn't get: PlayerController's "if !bDemoRecording")
+	static const TSet<FName> NotRecorded = { TEXT("ClientPlaySound"), TEXT("PlayAnnouncement"), TEXT("PlayRewardAnnouncement"), TEXT("PlayStatusAnnouncement"),
+		TEXT("ClientTravel"), TEXT("ClientOpenMenu"), TEXT("ClientReplaceMenu"), TEXT("ClientCloseMenu"), TEXT("ClientReceiveLoginMenu") };
+	if (!DemoConn || NotRecorded.Contains(Function))
+	{
+		return;
+	}
+	const int32* const Its = Player ? DemoControllers.Find(Player) : &DemoActor;
+	TArray<FUE2NetValue> Params;
+	if (Its && *Its && MakeParams(Values, Params))
+	{
+		CallActor(DemoConn, *Its, Function, Params);
+	}
+}
+
+bool FUE2ServerWorld::MakeParams(const TArray<ArenaMessages::FValue>& Values, TArray<FUE2NetValue>& Params)
+{
+	using EKind = ArenaMessages::FValue::EKind;
 	for (const ArenaMessages::FValue& Value : Values)
 	{
 		FUE2NetValue& Param = Params.AddDefaulted_GetRef();
@@ -2702,7 +3321,7 @@ void FUE2ServerWorld::Call(const AController& Player, FName Function, const TArr
 			const FUE2ObjectRef Shared = FindShared(Value.String);
 			if (!Shared.IsStatic() && Params.Num() == 1)
 			{
-				return; // a message that they don't have
+				return false; // a message that they don't have
 			}
 			Param = UE2Codec::Static(Shared);
 			break;
@@ -2716,7 +3335,23 @@ void FUE2ServerWorld::Call(const AController& Player, FName Function, const TArr
 		default: break;
 		}
 	}
-	CallPC(P->ConnId, Function, Params);
+	return true;
+}
+
+void FUE2ServerWorld::SetWeaponGlow(FUE2SvActor& A, const AArenaCharacter& Holder)
+{
+	const FString Material = Holder.GetWeaponGlow();
+	const double Now = World->GetTimeSeconds(), End = Material.IsEmpty() ? 0.0 : Holder.IsInvisible() ? 20000.0 : Now + Holder.GetDoubleDamageRemaining();
+	FWeaponGlow& Told = WeaponGlows.FindOrAdd(A.Id);
+	if (Told.Material == Material && FMath::Abs(Told.End - End) < 0.5)
+	{
+		return;
+	}
+	Told.Material = Material;
+	Told.End = End;
+	const FUE2ObjectRef Ref = Material.IsEmpty() ? FUE2ObjectRef() : Server.FindStatic(Material);
+	A.Set(TEXT("OverlayMaterial"), Ref.IsStatic() ? UE2Codec::Static(Ref) : UE2Codec::None());
+	A.Set(TEXT("OverlayTimer"), UE2Codec::Float(Ref.IsStatic() ? float(Holder.IsInvisible() ? End : End - Now) : 0.f));
 }
 
 FUE2ObjectRef FUE2ServerWorld::FindShared(const FString& Path)
@@ -2839,6 +3474,10 @@ void FUE2ServerWorld::ClientFunction(FUE2ServerConnection& Conn, int32 ActorId, 
 	{
 		const FUE2SvActor* WA = Server.FindActor(Arg(1).Obj.Channel);
 		AArenaWeapon* Wp = WA ? Cast<AArenaWeapon>(WA->Native.Get()) : nullptr;
+		if (AArenaBR_BallLauncher* const Ball = Cast<AArenaBR_BallLauncher>(Wp))
+		{
+			Ball->SetInHands();
+		}
 		if (Ch && Wp && Wp->GetArenaOwner() == Ch && Ch->GetCurrentWeapon() != Wp)
 		{
 			Ch->SwitchToWeapon(Wp);
@@ -2883,6 +3522,46 @@ void FUE2ServerWorld::ClientFunction(FUE2ServerConnection& Conn, int32 ActorId, 
 			Body->bIsTyping = Arg(0).I != 0;
 		}
 	}
+	else if (Name == TEXT("ServerAdminLogin") || Name == TEXT("AdminLogout") || Name == TEXT("Admin") || Name == TEXT("AdminCommand"))
+	{
+		if (AArenaPlayerState* const PS = C ? C->GetPlayerState<AArenaPlayerState>() : nullptr)
+		{
+			RunAdmin(*PS, FName(*Name), Name == TEXT("AdminLogout") ? FString() : Arg(0).S);
+		}
+	}
+	else if (Name == TEXT("ServerChangeVoiceChatMode") || Name == TEXT("ServerJoinVoiceChannel") || Name == TEXT("ServerLeaveVoiceChannel")
+		|| Name == TEXT("ServerSpeak") || Name == TEXT("ServerSetChatPassword"))
+	{
+		if (AArenaPlayerState* const PS = C ? C->GetPlayerState<AArenaPlayerState>() : nullptr)
+		{
+			if (Name == TEXT("ServerChangeVoiceChatMode")) Voice->ChangeMode(*PS, Arg(0).I != 0);
+			else if (Name == TEXT("ServerJoinVoiceChannel")) Voice->Join(*PS, Arg(0).I, Arg(1).S);
+			else if (Name == TEXT("ServerLeaveVoiceChannel")) Voice->Leave(*PS, Arg(0).I);
+			else if (Name == TEXT("ServerSpeak")) Voice->Speak(*PS, Arg(0).I, Arg(1).S);
+			else Voice->SetPassword(*PS, Arg(0).S);
+		}
+	}
+	else if (Name == TEXT("ServerRequestBanInfo"))
+	{
+		TellPlayerIds(*P, Arg(0).I);
+	}
+	else if (Name == TEXT("ServerChatRestriction"))
+	{
+		const AGameStateBase* const GS = World.IsValid() ? World->GetGameState() : nullptr;
+		for (const APlayerState* const Other : GS ? GS->PlayerArray : TArray<TObjectPtr<APlayerState>>())
+		{
+			if (Other && Other->GetPlayerId() == Arg(0).I)
+			{
+				ArenaChatBans::SetFor(Conn.PlayerHashId, ArenaChatBans::GetId(Other), uint8(Arg(1).I));
+				AArenaPlayerState* const Own = C ? C->GetPlayerState<AArenaPlayerState>() : nullptr;
+				const AArenaPlayerState* const Whom = Cast<AArenaPlayerState>(Other);
+				if (Own && Whom)
+				{
+					Voice->Restricted(*Own, *Whom, uint8(Arg(1).I));
+				}
+			}
+		}
+	}
 	else if (Name == TEXT("ServerSay") || Name == TEXT("ServerTeamSay"))
 	{
 		OnChat(C ? C->PlayerState : nullptr, Arg(0).S.Left(128), Name == TEXT("ServerTeamSay"));
@@ -2907,11 +3586,25 @@ void FUE2ServerWorld::ClientFunction(FUE2ServerConnection& Conn, int32 ActorId, 
 			CallPC(P->ConnId, TEXT("ClientSwitchToBestWeapon"), {});
 		}
 	}
+	else if (Name == TEXT("ServerNoTranslocator"))
+	{
+		if (UArenaGameRules* const Rules = C ? RulesOf(World.Get()) : nullptr)
+		{
+			Rules->OnNoTranslocator(*C);
+		}
+	}
 	else if (Name == TEXT("ServerDropFlag"))
 	{
 		if (C)
 		{
 			ArenaCommands::DropFlag(*C);
+		}
+	}
+	else if (Name == TEXT("ServerShowPathToBase"))
+	{
+		if (C)
+		{
+			ArenaCommands::ShowPath(*C, Arg(0).I);
 		}
 	}
 	else if (Name == TEXT("ServerPlayVehicleHorn"))
@@ -3062,10 +3755,9 @@ void FUE2ServerWorld::ClientFunction(FUE2ServerConnection& Conn, int32 ActorId, 
 			From = AsSeat->GetSeatIndex();
 		}
 		const int32 To = int32(Arg(0).I) - 1;
-		if (V && From >= 0 && To >= 0 && To != From && To < V->GetNumSeats() && !V->GetSeatCharacter(To))
+		if (V && From >= 0 && To >= 0 && To != From && To < V->GetNumSeats())
 		{
-			AArenaCharacter* Rider = V->LeaveSeat(From, true);
-			const bool bIn = Rider && V->EnterSeat(Rider, To);
+			const bool bIn = V->ChangeSeat(From, To);
 			UE_LOG(LogUE2Net, Log, TEXT("UE2Server: %s changes seat %d -> %d in %s: %s"), C->PlayerState ? *C->PlayerState->GetPlayerName() : TEXT("?"),
 				From, To, *V->GetVehicleName(), bIn ? TEXT("done") : TEXT("refused"));
 		}
@@ -3073,6 +3765,32 @@ void FUE2ServerWorld::ClientFunction(FUE2ServerConnection& Conn, int32 ActorId, 
 	else if (Name == TEXT("VehicleFire") || Name == TEXT("VehicleCeaseFire"))
 	{
 		P->bVehicleFire[Arg(0).I != 0 ? 1 : 0] = Name == TEXT("VehicleFire");
+	}
+	else if (Name == TEXT("ServerVerifyVehicleWeapon"))
+	{
+		// (the gun's channel wasn't open yet)
+		AArenaONS_Vehicle* const V = C ? Cast<AArenaONS_Vehicle>(C->GetPawn()) : nullptr;
+		const int32* const Its = V ? NativeActors.Find(V) : nullptr;
+		const TArray<int32>* const Guns = Its ? VehicleGuns.Find(*Its) : nullptr;
+		if (const int32 Index = int32(Arg(0).I); Guns && Guns->IsValidIndex(Index))
+		{
+			CallActor(P->ConnId, *Its, TEXT("ClientRegisterVehicleWeapon"), { UE2Codec::Actor((*Guns)[Index]), UE2Codec::Int(Index) });
+		}
+	}
+	else if (Name == TEXT("ServerAim") || Name == TEXT("ServerSetWeaponCharge"))
+	{
+		// ONSArtillery, ONSArtilleryCannon: while its camera is out
+		if (AArenaONS_Vehicle* const V = C ? Cast<AArenaONS_Vehicle>(C->GetPawn()) : nullptr)
+		{
+			if (Name == TEXT("ServerAim"))
+			{
+				V->AimMortar(FRotator::NormalizeAxis(double(Arg(0).I) * 360.0 / 65536.0));
+			}
+			else if (FMath::IsFinite(ArgF(0)))
+			{
+				V->SetMortarPower(ArgF(0));
+			}
+		}
 	}
 	else if (Name == TEXT("ServerValidationResponse"))
 	{
@@ -3486,6 +4204,7 @@ bool FUE2ServerWorld::TravelToNextMap(AArenaGameMode* GM)
 	{
 		return false;
 	}
+	ArenaAdmin::ApplyNextOptions(*GM);
 	const FString Options = GM->GetMatchOptions();
 	// the rotation: ?MapList=A,B,C (the Host Game map list), else every map of this game type, in name order
 	TArray<FString> Rotation;
@@ -3569,12 +4288,56 @@ AArenaONS_PowerNode* FUE2ServerWorld::FindNode(const FUE2ObjectRef& Ref)
 	return nullptr;
 }
 
-void FUE2ServerWorld::OnHorn(const AActor& Vehicle, const FString& Sound, float Volume, float Radius)
+void FUE2ServerWorld::OnVehicleShot(const AArenaONS_Vehicle& Vehicle, int32 Gun, int32 Mode, float Pitch)
+{
+	const int32* const Id = NativeActors.Find(const_cast<AArenaONS_Vehicle*>(&Vehicle));
+	const FUE2SvActor* const A = Id ? Server.FindActor(*Id) : nullptr;
+	if (!A || !Vehicle.GetArms().Guns.IsValidIndex(Gun))
+	{
+		return;
+	}
+	const FArenaVehicleGun& Its = Vehicle.GetArms().Guns[Gun];
+	const bool bAlt = Mode == 1 && !ArenaSP::GetStockValue(Its.Class, TEXT("AltFireSoundClass")).IsEmpty() && ArenaSP::GetStockValue(Its.Class, TEXT("AltFireSoundClass")) != TEXT("None");
+	const FString Sound = ArenaSP::GetStockValue(Its.Class, bAlt ? TEXT("AltFireSoundClass") : TEXT("FireSoundClass"));
+	const auto Number = [&Its](const TCHAR* Name, float Default) { const FString Text = ArenaSP::GetStockValue(Its.Class, Name); return Text.IsEmpty() ? Default : FCString::Atof(*Text); };
+	const FRemotePlayer* const Shooter = FindPlayerByController(Vehicle.GetSeatController(Its.Seat));
+	// (PlayOwnedSound)
+	HearSound(Server.FindStatic(Sound), UU(Vehicle.GetFirePlace(Gun)), Number(TEXT("FireSoundVolume"), 160.f) / 255.f, Number(bAlt ? TEXT("AltFireSoundRadius") : TEXT("FireSoundRadius"), 300.f),
+		Shooter ? Shooter->ConnId : 0, A->Id * 16, true);
+}
+
+void FUE2ServerWorld::OnBeam(const AActor& From, const FString& Class, const FVector& Location, const FRotator& Rotation, const TCHAR* EndProperty, const FVector& End, float Scale, const FVector* HitNormal)
+{
+	FUE2SvActor* const Beam = Class.IsEmpty() ? nullptr : Server.CreateActor(Class, TEXT("Effect"));
+	if (!Beam)
+	{
+		return;
+	}
+	Beam->Location = UU(Location);
+	Beam->Rotation = FIntVector(RotUU(Rotation.Pitch), RotUU(Rotation.Yaw), RotUU(Rotation.Roll));
+	Beam->UpdateInterval = 0.f;
+	Beam->NetPriority = 3.f;
+	if (EndProperty)
+	{
+		Beam->Set(EndProperty, UE2Codec::Vec(FVector3f(End)));
+	}
+	if (HitNormal)
+	{
+		Beam->Set(TEXT("HitNormal"), UE2Codec::Vec(FVector3f(*HitNormal)));
+	}
+	if (Scale != 1.f)
+	{
+		Beam->Set(TEXT("DrawScale"), UE2Codec::Float(Scale));
+	}
+	TempActors.Add(Beam->Id, FPlatformTime::Seconds());
+}
+
+void FUE2ServerWorld::OnHorn(const AActor& Vehicle, const FString& Sound, float Volume, float Radius, int32 Slot)
 {
 	if (const FUE2SvActor* const A = Server.FindActor(NativeActors.FindRef(const_cast<AActor*>(&Vehicle))))
 	{
-		UE_CLOG(Server.bTrace, LogUE2Net, Log, TEXT("UE2ServerTrace: horn %s of actor %d"), *Sound, A->Id);
-		HearSound(FindShared(Sound), A->Location, Volume, Radius, 0, A->Id * 16 + int32(ArenaSounds::ESlot::Interact) * 2, true);
+		UE_CLOG(Server.bTrace, LogUE2Net, Log, TEXT("UE2ServerTrace: sound %s of actor %d"), *Sound, A->Id);
+		HearSound(FindShared(Sound), A->Location, Volume, Radius, 0, A->Id * 16 + Slot * 2, true);
 	}
 }
 
@@ -3585,6 +4348,46 @@ void FUE2ServerWorld::OnWeaponThrown(const AArenaCharacter& Figure, const AArena
 	{
 		P->WeaponsSet.Remove(Id);
 		CallActor(P->ConnId, Id, TEXT("ClientWeaponThrown"), {});
+	}
+}
+
+void FUE2ServerWorld::TellPlayerIds(const FRemotePlayer& P, int32 PlayerId)
+{
+	// xPlayer.ServerRequestBanInfo
+	const AGameStateBase* const GS = World.IsValid() ? World->GetGameState() : nullptr;
+	const APlayerState* const Own = P.Controller.IsValid() ? P.Controller->PlayerState : nullptr;
+	for (const APlayerState* const Other : GS ? GS->PlayerArray : TArray<TObjectPtr<APlayerState>>())
+	{
+		const FString Id = Other && Other != Own && (PlayerId == -1 || Other->GetPlayerId() == PlayerId) ? ArenaChatBans::GetId(Other) : FString();
+		if (!Id.IsEmpty())
+		{
+			CallPC(P.ConnId, TEXT("ClientReceiveBan"), { UE2Codec::Str(FString::Printf(TEXT("%d\x1b%s\x1b") TEXT("0"), Other->GetPlayerId(), *Id)) });
+		}
+	}
+}
+
+void FUE2ServerWorld::RunAdmin(APlayerState& Player, FName Function, const FString& InLine)
+{
+	FString Line = InLine.TrimStartAndEnd();
+	const bool bPage = Function == TEXT("AdminCommand"); // (GUI2K4.RemoteAdmin asks with it, and is told what its page shows)
+	const bool bLogin = Function == TEXT("ServerAdminLogin") || (bPage && Line.RemoveFromStart(TEXT("AdminLogin "), ESearchCase::IgnoreCase));
+	const bool bLogout = Function == TEXT("AdminLogout") || (bPage && Line.StartsWith(TEXT("AdminLogout"), ESearchCase::IgnoreCase));
+	if (bLogin)
+	{
+		ArenaAdmin::Login(Player, Line);
+	}
+	else if (bLogout)
+	{
+		ArenaAdmin::Logout(Player);
+	}
+	else
+	{
+		ArenaAdmin::Command(Player, Line);
+	}
+	if (const AController* const C = bPage && (bLogin || bLogout) ? Player.GetOwningController() : nullptr)
+	{
+		const FString Own = ArenaAdmin::IsAdmin(&Player) ? TEXT("name=Admin;") : TEXT("");
+		ArenaMessages::Call(World.Get(), ArenaMessages::FTo::One(C), TEXT("AdminReply"), { ArenaMessages::FValue::Text(bLogin ? Own + TEXT("adv=True") : FString()) });
 	}
 }
 
@@ -3603,16 +4406,25 @@ void FUE2ServerWorld::OnChat(APlayerState* From, const FString& Text, bool bTeam
 	const AArenaPlayerState* FromPS = Cast<AArenaPlayerState>(From);
 	const int32 Team = FromPS ? FromPS->Team : -1;
 	++ChatLines;
+	{
+		// (UTServerAdminSpectator.TeamMessage)
+		const FString Who = From ? From->GetPlayerName() : FString(TEXT("WebAdmin"));
+		ArenaWebAdmin::Note((bTeam ? TEXT("[") + Who + TEXT("]: ") : Who + TEXT(": ")) + Text);
+	}
 	UE_LOG(LogUE2Net, Log, TEXT("UE2Server chat: %s%s: %s"), From ? *From->GetPlayerName() : TEXT("?"), bTeam ? TEXT(" (team)") : TEXT(""), *Text);
 	for (const TPair<int32, FRemotePlayer>& P : Players)
 	{
 		const AUE2RemoteController* C = P.Value.Controller.Get();
 		const AArenaPlayerState* PS = C ? C->GetPlayerState<AArenaPlayerState>() : nullptr;
-		if (bTeam && (!PS || PS->Team != Team))
+		if ((bTeam && (!PS || PS->Team != Team)) || !ArenaChatBans::Hears(PS, From, ArenaChatBans::Text))
 		{
 			continue;
 		}
 		CallPC(P.Key, TEXT("TeamMessage"), { UE2Codec::Actor(PRIActorOf(From)), UE2Codec::Str(Text), UE2Codec::Name(bTeam ? TEXT("TeamSay") : TEXT("Say")) });
+	}
+	if (DemoConn && !bTeam)
+	{
+		CallActor(DemoConn, DemoActor, TEXT("TeamMessage"), { UE2Codec::Actor(PRIActorOf(From)), UE2Codec::Str(Text), UE2Codec::Name(TEXT("Say")) });
 	}
 	// the listen server's own players see remote players' chat in their console
 	if (UWorld* W = World.Get())
@@ -3624,7 +4436,7 @@ void FUE2ServerWorld::OnChat(APlayerState* From, const FString& Text, bool bTeam
 			{
 				AArenaPlayerController* LocalPC = Cast<AArenaPlayerController>(It->Get());
 				const AArenaPlayerState* LocalPS = LocalPC ? LocalPC->GetPlayerState<AArenaPlayerState>() : nullptr;
-				if (LocalPC && (!bTeam || (LocalPS && LocalPS->Team == Team)))
+				if (LocalPC && (!bTeam || (LocalPS && LocalPS->Team == Team)) && ArenaChatBans::Hears(LocalPS, From, ArenaChatBans::Text))
 				{
 					ArenaChat::ShowChat(LocalPC, From, Text, bTeam);
 				}
@@ -3658,9 +4470,29 @@ FString FUE2ServerWorld::DescribeSummary() const
 bool UE2ServerHooks::IsHosting()
 {
 #if OPENUT2K4_UE2SERVER_BUILD
-	return FUE2Server::Get() != nullptr;
+	return FUE2Server::IsRunning();
 #else
 	return false;
+#endif
+}
+
+void UE2ServerHooks::ShowMap(const AController& Player)
+{
+#if OPENUT2K4_UE2SERVER_BUILD
+	if (FUE2ServerWorld* const W = FUE2Server::Get() ? FUE2Server::Get()->GetServerWorld() : nullptr)
+	{
+		W->ShowMap(Player);
+	}
+#endif
+}
+
+void UE2ServerHooks::ShowWay(const AController& Player, const FString& Class, const FVector& From, const FVector& Velocity, TConstArrayView<FVector> Places)
+{
+#if OPENUT2K4_UE2SERVER_BUILD
+	if (FUE2ServerWorld* const W = FUE2Server::Get() ? FUE2Server::Get()->GetServerWorld() : nullptr)
+	{
+		W->ShowWay(Player, Class, From, Velocity, Places);
+	}
 #endif
 }
 
@@ -3669,7 +4501,37 @@ void UE2ServerHooks::Horn(const AActor& Vehicle, const FString& Sound, float Vol
 #if OPENUT2K4_UE2SERVER_BUILD
 	if (FUE2ServerWorld* const W = FUE2Server::Get() ? FUE2Server::Get()->GetServerWorld() : nullptr)
 	{
-		W->OnHorn(Vehicle, Sound, Volume, Radius);
+		W->OnHorn(Vehicle, Sound, Volume, Radius, int32(ArenaSounds::ESlot::Interact));
+	}
+#endif
+}
+
+void UE2ServerHooks::VehicleSound(const AActor& Vehicle, const FString& Sound, float Volume, float Radius)
+{
+#if OPENUT2K4_UE2SERVER_BUILD
+	if (FUE2ServerWorld* const W = FUE2Server::Get() ? FUE2Server::Get()->GetServerWorld() : nullptr)
+	{
+		W->OnHorn(Vehicle, Sound, Volume, Radius, int32(ArenaSounds::ESlot::None));
+	}
+#endif
+}
+
+void UE2ServerHooks::VehicleShot(const AArenaONS_Vehicle& Vehicle, int32 Gun, int32 Mode, float Pitch)
+{
+#if OPENUT2K4_UE2SERVER_BUILD
+	if (FUE2ServerWorld* const W = FUE2Server::Get() ? FUE2Server::Get()->GetServerWorld() : nullptr)
+	{
+		W->OnVehicleShot(Vehicle, Gun, Mode, Pitch);
+	}
+#endif
+}
+
+void UE2ServerHooks::Beam(const AActor& From, const FString& Class, const FVector& Location, const FRotator& Rotation, const TCHAR* EndProperty, const FVector& End, float Scale, const FVector* HitNormal)
+{
+#if OPENUT2K4_UE2SERVER_BUILD
+	if (FUE2ServerWorld* const W = FUE2Server::Get() ? FUE2Server::Get()->GetServerWorld() : nullptr)
+	{
+		W->OnBeam(From, Class, Location, Rotation, EndProperty, End, Scale, HitNormal);
 	}
 #endif
 }
@@ -3726,10 +4588,20 @@ void UE2ServerHooks::Call(const AController& Player, const TCHAR* Function, cons
 #endif
 }
 
+void UE2ServerHooks::Record(const UWorld* World, const AController* Player, const TCHAR* Function, const TArray<ArenaMessages::FValue>& Values)
+{
+#if OPENUT2K4_UE2SERVER_BUILD
+	if (FUE2Server* const Srv = FUE2Server::IsRecording() ? FUE2Server::Get() : nullptr; Srv && Srv->GetWorld() == World)
+	{
+		Srv->GetServerWorld()->Record(Player, Function, Values);
+	}
+#endif
+}
+
 bool UE2ServerHooks::TravelToNextMap(AArenaGameMode* GM)
 {
 #if OPENUT2K4_UE2SERVER_BUILD
-	if (FUE2Server* Srv = FUE2Server::Get())
+	if (FUE2Server* Srv = FUE2Server::IsRunning() ? FUE2Server::Get() : nullptr)
 	{
 		if (FUE2ServerWorld* W = Srv->GetServerWorld())
 		{
@@ -3743,7 +4615,7 @@ bool UE2ServerHooks::TravelToNextMap(AArenaGameMode* GM)
 bool UE2ServerHooks::TravelToMap(AArenaGameMode* GM, const FString& MapName)
 {
 #if OPENUT2K4_UE2SERVER_BUILD
-	if (FUE2Server* Srv = FUE2Server::Get())
+	if (FUE2Server* Srv = FUE2Server::IsRunning() ? FUE2Server::Get() : nullptr)
 	{
 		if (FUE2ServerWorld* W = Srv->GetServerWorld())
 		{
@@ -3752,6 +4624,17 @@ bool UE2ServerHooks::TravelToMap(AArenaGameMode* GM, const FString& MapName)
 	}
 #endif
 	return false;
+}
+
+bool UE2ServerHooks::CanServe(const FString& MapName)
+{
+#if OPENUT2K4_UE2SERVER_BUILD
+	if (const FUE2Server* const Srv = FUE2Server::Get())
+	{
+		return Srv->HasPackageFile(MapName);
+	}
+#endif
+	return true;
 }
 
 void UE2ServerHooks::Chat(APlayerState* From, const FString& Text, bool bTeam)

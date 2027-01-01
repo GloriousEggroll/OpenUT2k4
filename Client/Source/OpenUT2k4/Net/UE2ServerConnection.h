@@ -60,6 +60,15 @@ public:
 	/** Closes the control channel (kick / server shutdown / map change), with an optional FAILURE text first. */
 	void Close(const FString& Reason, const FString& FailCode = FString(), const FString& FailText = FString());
 	void SendControl(const FString& Text);
+	/** Voice chat (UE2ServerVoice.h): its channel, once this client has asked for one, and what goes out on it. */
+	int32 VoiceChannel = 0;
+	void OpenVoiceChannel(TConstArrayView<uint8> Hello);
+	void SendVoice(TConstArrayView<uint8> Data, bool bControl);
+
+	/** Nobody is there: what it is sent is written as a demo, frame by frame (FUE2Server::RecordDemo). */
+	void Record(TUniquePtr<class FUE2DemoStream> InStream);
+	bool IsDemo() const { return Stream.IsValid(); }
+	bool IsFrameDue(double Now) const;
 
 	// ---- login data ----
 	FString PlayerName;
@@ -68,6 +77,7 @@ public:
 	bool bSpectatorOnly = false;
 	/** AUTH: the player id the stock server derives from HASH (MD5 of the salt + HASH), for kick / ban lists. Never logged. */
 	FString PlayerHashId;
+	static FString MakePlayerId(const FString& AuthHash);
 	/** AUTH HASH as the client sent it (the master server uplink's client checks send it back to the master). Never logged. */
 	FString AuthHash;
 	int32 NetSpeed = 10000;
@@ -191,6 +201,8 @@ private:
 	/** Encodes one property element; false when it cannot be written. */
 	bool EncodeProperty(FUE2BitWriter& W, FUSProperty* Prop, const FUE2NetValue* Value);
 
+	TUniquePtr<class FUE2DemoStream> Stream;
+	double LastFrame = 0.0;
 	FUE2Server& Server;
 	TSharedRef<FInternetAddr> Addr;
 	int32 Id = 0;

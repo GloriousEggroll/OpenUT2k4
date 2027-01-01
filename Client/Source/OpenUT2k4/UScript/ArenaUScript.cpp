@@ -107,7 +107,7 @@ namespace
 			}
 			if (F->FunctionFlags & USFlags::FUNC_Native)
 			{
-				if (!F->Func && !MissingSeen.Contains(F))
+				if ((!F->Func || USNatives::IsOnlyOnServers(F->Func)) && !MissingSeen.Contains(F))
 				{
 					MissingSeen.Add(F);
 					FUSClass* Owner = F->GetOwnerClass();
@@ -402,6 +402,70 @@ bool ArenaUScript::CanRun(const FString& PackageOrClass, FString* OutReason)
 	return bOk;
 }
 
+FString ArenaUScript::FindBase(const FString& ClassPath, const TArray<FString>& Bases, FString* OutReason)
+{
+	FString Reason, Found;
+	if (EnsureRuntime(&Reason))
+	{
+		FUSRuntime& RT = FUSRuntime::Get();
+		FUSClass* const Its = RT.FindClass(ClassPath, &Reason);
+		if (Its && !Its->EnsureLoaded())
+		{
+			Reason = Its->LoadError;
+		}
+		else if (Its)
+		{
+			for (const FString& Base : Bases)
+			{
+				FUSClass* const Kind = RT.FindClass(Base);
+				if (Kind && Its->IsChildOf(Kind))
+				{
+					Found = Base;
+					Reason.Reset();
+					break;
+				}
+			}
+		}
+	}
+	if (OutReason)
+	{
+		*OutReason = Reason;
+	}
+	return Found;
+}
+
+bool ArenaUScript::HasOwnKinds(const FString& Package)
+{
+	FUSLinker* const Linker = EnsureRuntime() ? FUSRuntime::Get().LoadPackage(FName(*Package)) : nullptr;
+	for (int32 i = 0; Linker && i < Linker->NumExports(); ++i)
+	{
+		FUSClass* const Its = Linker->IsTopLevelClass(i) ? static_cast<FUSClass*>(Linker->GetExport(i)) : nullptr;
+		FString Why;
+		if (Its && Its->EnsureLoaded() && USGetClassSupport(Its, Why) == EUSClassSupport::NotSupported)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+TArray<FString> ArenaUScript::ListClasses(const FString& Package, const FString& Base)
+{
+	TArray<FString> Found;
+	FUSRuntime& RT = FUSRuntime::Get();
+	FUSClass* const Kind = EnsureRuntime() ? RT.FindClass(Base) : nullptr;
+	FUSLinker* const Linker = Kind ? RT.LoadPackage(FName(*Package)) : nullptr;
+	for (int32 i = 0; Linker && i < Linker->NumExports(); ++i)
+	{
+		FUSClass* const Its = Linker->IsTopLevelClass(i) ? static_cast<FUSClass*>(Linker->GetExport(i)) : nullptr;
+		if (Its && Its->EnsureLoaded() && Its->IsChildOf(Kind) && !(Its->ClassFlags & USFlags::CLASS_Abstract))
+		{
+			Found.Add(Its->GetPathName());
+		}
+	}
+	return Found;
+}
+
 void ArenaUScript::RunSelfTests(int32& OutPassed, int32& OutFailed)
 {
 	USRunSelfTests(OutPassed, OutFailed);
@@ -465,6 +529,9 @@ TArray<FString> ArenaUScript::FindReachableMissingNatives(const FString& ClassPa
 bool ArenaUScript::IsAvailable() { return false; }
 bool ArenaUScript::EnsureRuntime(FString* OutError) { if (OutError) { *OutError = TEXT("the script runtime is not part of this build"); } return false; }
 bool ArenaUScript::CanRun(const FString& PackageOrClass, FString* OutReason) { if (OutReason) { *OutReason = TEXT("the script runtime is not part of this build"); } return false; }
+FString ArenaUScript::FindBase(const FString&, const TArray<FString>&, FString* OutReason) { if (OutReason) { *OutReason = TEXT("the script runtime is not part of this build"); } return FString(); }
+bool ArenaUScript::HasOwnKinds(const FString&) { return false; }
+TArray<FString> ArenaUScript::ListClasses(const FString&, const FString&) { return {}; }
 void ArenaUScript::RunSelfTests(int32& OutPassed, int32& OutFailed) { OutPassed = 0; OutFailed = 0; }
 void ArenaUScript::LogMutatorSupport() {}
 TArray<FString> ArenaUScript::FindReachableMissingNatives(const FString&, const TArray<FString>&) { return {}; }

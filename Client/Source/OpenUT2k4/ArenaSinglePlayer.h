@@ -84,6 +84,7 @@ private:
 	/** PLAY on a ladder: requirements, team roles, then StartMatch. */
 	void PlaySelectedMatch();
 	void StartMatch();
+	void StartTutorial(const FString& Map, const FString& GameType);
 	bool CreateProfile();
 
 	void DrawProfileTab(const ArenaGUI2K4::FRect& P);

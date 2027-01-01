@@ -556,6 +556,8 @@ bool FUSProperty::ImportText(const TCHAR*& In, void* Value) const
 		TArray<uint8> Elem;
 		while (*In && *In != TEXT(')'))
 		{
+			// (each one anew: what the last one had now belongs to the array)
+			Elem.Reset();
 			Elem.SetNumZeroed(Inner->ElementSize);
 			Inner->ImportText(In, Elem.GetData());
 			const int32 N = A->Num + 1;
@@ -905,6 +907,8 @@ uint8* FUSParms::ParmAddr(int32 Index) const
 
 int32 FUSParms::GetInt(int32 Index) const { const uint8* A = ParmAddr(Index); return A ? *reinterpret_cast<const int32*>(A) : 0; }
 float FUSParms::GetFloat(int32 Index) const { const uint8* A = ParmAddr(Index); return A ? *reinterpret_cast<const float*>(A) : 0.f; }
+FUSVector FUSParms::GetVector(int32 Index) const { const uint8* A = ParmAddr(Index); return A ? *reinterpret_cast<const FUSVector*>(A) : FUSVector(0.f, 0.f, 0.f); }
+FUSRotator FUSParms::GetRotator(int32 Index) const { const uint8* A = ParmAddr(Index); return A ? *reinterpret_cast<const FUSRotator*>(A) : FUSRotator(0, 0, 0); }
 bool FUSParms::GetBool(int32 Index) const { const uint8* A = ParmAddr(Index); return A ? *reinterpret_cast<const uint32*>(A) != 0 : false; }
 uint8 FUSParms::GetByte(int32 Index) const { const uint8* A = ParmAddr(Index); return A ? *A : 0; }
 FUSObject* FUSParms::GetObject(int32 Index) const { const uint8* A = ParmAddr(Index); return A ? *reinterpret_cast<FUSObject* const*>(A) : nullptr; }

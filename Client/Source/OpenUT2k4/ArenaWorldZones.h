@@ -53,6 +53,8 @@ struct OPENUT2K4_API FArenaBrushShape
 	bool LineCheck(const FVector& From, const FVector& To, double& OutTime, FVector& OutNormal) const;
 	/** Collision mesh of the faces (no material), or null. */
 	UStaticMesh* BuildMesh(const FString& Name) const;
+	/** The faces around what is really solid of it (as many as Planes, some may be empty), or none. */
+	TArray<TArray<FVector>> GetSolidFaces() const;
 
 private:
 	bool Reaches(const FVector& Point, const FVector& Extent, bool bRound) const;
@@ -267,8 +269,15 @@ public:
 	FString UE2Name;
 	FArenaBrushShape Shape;
 
-	/** True when only vehicles are blocked (bClassBlocker with vehicle classes). */
-	bool BlocksOnlyVehicles() const;
+	/**
+	 * It keeps back one of that class of UT2004: anybody, with bClassBlocker only those of BlockedClasses and what is derived from them, and
+	 * nobody who doesn't say what he is.
+	 */
+	bool Blocks(const FString& Class) const;
+	/** The list by which the volumes of a map are sorted that keep back some vehicles and let others through; empty: it is none of those. */
+	FString GetVehicleGroup() const;
+	/** The channels of those volumes (one for each such list) that don't keep a vehicle of that class back, and the volumes. */
+	static void GetPassing(const UWorld& World, const FString& Class, TArray<ECollisionChannel>& OutChannels, TArray<AActor*>& OutVolumes);
 	/** Applies the collision responses for the UE2 flags (call after the mesh is set). */
 	void ApplyCollision();
 
@@ -341,11 +350,14 @@ public:
 		/** It parts solid space (behind it) from open space (in front). */
 		bool bParts = false;
 	};
+	bool IsOpen(int32 Node, const FVector& From, const FVector& To, int32 Depth) const;
 	const TArray<FNode>& GetNodes() const { return Nodes; }
 	/** The ends of the tree a box touches (see GetZonesIn): the last node and the side of it. */
 	void VisitLeavesIn(const FBox& Box, TFunctionRef<void(const FNode&, int32 Side)> Visit) const;
 	/** UE2 PointRegion: BSP zone number at a point (-1 without a tree). */
 	int32 GetZoneNumberAt(const FVector& Point) const;
+	/** Nothing solid of the BSP lies between two points; meshes, terrain and movers do not count. True without a tree. */
+	bool IsOpen(const FVector& From, const FVector& To) const { return Nodes.Num() == 0 || IsOpen(0, From, To, 0); }
 	/** Zone actor at a point (null for zones without one). */
 	AArenaZoneInfo* GetZoneAt(const FVector& Point) const;
 	/** Zone actor by BSP zone number. */
@@ -357,6 +369,8 @@ public:
 	void SetLevelKillZ(float Z, bool bSoft);
 	/** LevelInfo.DustColor (black: what raises dust there takes a colour of its own), WaterDustColor. */
 	FColor DustColor = FColor(0, 0, 0), WaterDustColor = FColor(255, 255, 255);
+	/** LevelInfo.StallZ (cm): no aircraft gets higher. */
+	float StallZ = 20000.f;
 	/** True when the BSP zone at Point is a SkyZoneInfo's. */
 	bool IsInSkyZone(const FVector& Point) const { return IsSkyZone(GetZoneNumberAt(Point)); }
 	bool IsSkyZone(int32 ZoneNumber) const { return ZoneIsSky.IsValidIndex(ZoneNumber) && ZoneIsSky[ZoneNumber]; }
@@ -384,6 +398,7 @@ public:
 		FArenaBrushShape Shape;
 	};
 	void AddPlace(FPlace&& Place) { Places.Add(MoveTemp(Place)); }
+	const TArray<FPlace>& GetPlaces() const { return Places; }
 	/** The first one of the highest priority that a point lies in, or null. */
 	const FPlace* GetPlaceAt(const FVector& Point) const;
 	/** Location name for the HUD (volume, else zone), empty if none. */

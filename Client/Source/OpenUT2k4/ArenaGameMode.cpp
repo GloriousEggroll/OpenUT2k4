@@ -1,4 +1,5 @@
 #include "ArenaGameMode.h"
+#include "WebAdmin/ArenaWebAdmin.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "ArenaTranslocator.h"
 #include "ArenaArtItems.h"
@@ -19,6 +20,8 @@
 #include "ArenaONS_Vehicle.h"
 #include "ArenaWeaponActors.h"
 #include "ArenaSPData.h"
+#include "ArenaScenes.h"
+#include "AudioDevice.h"
 #include "ArenaContent.h"
 #include "ArenaRuntimeMap.h"
 #include "ArenaUserContent.h"
@@ -51,7 +54,7 @@
 
 namespace
 {
-	// Original bot callsigns
+	// Bots of a game without UT2004's lists of players
 	const TCHAR* BotNames[] = {
 		TEXT("Vexa"), TEXT("Korrin"), TEXT("Dace"), TEXT("Mirel"), TEXT("Tavik"), TEXT("Sorn"), TEXT("Quill"), TEXT("Brannoc"),
 		TEXT("Ilsa"), TEXT("Rook"), TEXT("Kestrel"), TEXT("Juno"), TEXT("Malak"), TEXT("Oryn"), TEXT("Petra"), TEXT("Zeph"),
@@ -288,7 +291,6 @@ void AArenaGameMode::InitGameState()
 	if (AWorldSettings* const Settings = GetWorldSettings(); Settings && !GetWorld()->URL.HasOption(TEXT("UE2Net")))
 	{
 		// UT2004's games run a little faster than the clock on the wall (GameInfo.SetGameSpeed: Level.TimeDilation)
-		constexpr float GameSpeed = 1.1f;
 		Settings->SetTimeDilation(GameSpeed);
 		Settings->MaxUndilatedFrameTime = 0.4f / GameSpeed; // (a frame, however long, counts as 0.4 of its seconds at most)
 	}
@@ -311,7 +313,8 @@ void AArenaGameMode::InitGameState()
 		GS->TimeLimit = TimeLimitMinutes * 60;
 		GS->RemainingTime = GS->TimeLimit;
 		GS->Phase = EArenaMatchPhase::Countdown;
-		GS->CountdownRemaining = 3;
+		// (?QuickStart=true: DeathMatch.InitGame)
+		GS->CountdownRemaining = UGameplayStatics::ParseOption(TEXT("?") + MatchOptions, TEXT("QuickStart")).ToBool() ? 0 : 3;
 		GS->LayoutName = LayoutId;
 		for (const FArenaLayoutInfo& Info : AArenaLevelBuilder::GetLayouts())
 		{
@@ -326,6 +329,77 @@ void AArenaGameMode::InitGameState()
 			const FString Options = TEXT("?") + MatchOptions;
 			bForceRespawn = UGameplayStatics::HasOption(Options, TEXT("ForceRespawn")) ? UGameplayStatics::GetIntOption(Options, TEXT("ForceRespawn"), 0) != 0 : Rules->ForcesRespawn();
 		}
+	}
+}
+
+void AArenaGameMode::AddBots()
+{
+	for (int32 i = 0; i < NumBots; ++i)
+	{
+		AddBot(i);
+	}
+}
+
+void AArenaGameMode::StartIntro()
+{
+	// ASGameInfo.Login
+	UArenaEventSubsystem* const Events = UArenaEventSubsystem::Get(this);
+	if (!Events || GetModeId() != TEXT("AS") || GetWorld()->GetNetMode() != NM_Standalone || ArenaUE2World::IsUE2NetWorld(GetWorld())
+		|| UGameplayStatics::ParseOption(TEXT("?") + MatchOptions, TEXT("QuickStart")).ToBool())
+	{
+		return;
+	}
+	static const FName Film(TEXT("IntroScene"));
+	for (AActor* const It : Events->GetTaggedActors(Film))
+	{
+		const AArenaSceneManager* const Scene = Cast<AArenaSceneManager>(It);
+		bIntro |= Scene && Scene->CanRun();
+	}
+	if (bIntro)
+	{
+		Events->TriggerEvent(Film, this, nullptr);
+		Events->TriggerEvent(TEXT("StartRound"), this, nullptr); // (SPIntroCinematic.BeginState)
+	}
+}
+
+void AArenaGameMode::TickIntro()
+{
+	const UArenaScenes* const Scenes = UArenaScenes::Get(this);
+	if (Scenes && Scenes->GetShown())
+	{
+		return;
+	}
+	UArenaEventSubsystem* const Events = UArenaEventSubsystem::Get(this);
+	for (AActor* const It : Events->GetTaggedActors(TEXT("IntroScene")))
+	{
+		if (const AArenaSceneManager* const Scene = Cast<AArenaSceneManager>(It); Scene && Scene->IsRunning())
+		{
+			return; // (it is about to begin)
+		}
+	}
+	bIntro = false;
+	if (UArenaScenes* const All = UArenaScenes::Get(this))
+	{
+		All->ResetSubTitles();
+	}
+	UE_LOG(LogOpenUT2k4, Log, TEXT("Arena: the opening film is over"));
+	if (Rules)
+	{
+		Rules->OnRoundReset(1);
+	}
+	AddBots();
+}
+
+void AArenaGameMode::SkipIntro()
+{
+	const UArenaScenes* const Scenes = UArenaScenes::Get(this);
+	if (AArenaSceneManager* const Scene = bIntro && Scenes ? Scenes->GetShown() : nullptr)
+	{
+		if (FAudioDevice* const Device = GetWorld()->GetAudioDeviceRaw())
+		{
+			Device->StopAllSounds(true);
+		}
+		Scene->Abort();
 	}
 }
 
@@ -380,9 +454,10 @@ void AArenaGameMode::StartPlay()
 	}
 #endif
 
-	for (int32 i = 0; i < NumBots; ++i)
+	StartIntro();
+	if (!bIntro)
 	{
-		AddBot(i);
+		AddBots();
 	}
 
 	PhaseTimer = 0.f;
@@ -403,13 +478,82 @@ void AArenaGameMode::PostLogin(APlayerController* NewPlayer)
 		const FString Name = UArenaUserSettings::Get()->PlayerName;
 		PS->VoiceName = NewPlayer->IsLocalController() ? UArenaUserSettings::Get()->VoiceType : FString();
 		ChangeName(NewPlayer, Name.IsEmpty() ? TEXT("Player") : Name, false);
-		BalanceTeam(PS, PreferredHumanTeam);
+		// (UnrealPawn.PostNetBeginPlay: the players that a map has placed are counted in a team before anybody logs in. Measured in the
+		// tutorials: beside one of them the player is red, beside two or four of them blue)
+		const UArenaScenes* const Scenes = UArenaScenes::Get(this);
+		const bool bBeside = Scenes && Scenes->GetNumPlaced() > 1 && !UGameplayStatics::HasOption(MatchOptions, TEXT("Team"));
+		if (!PS->IsOnlyASpectator())
+		{
+			BalanceTeam(PS, bBeside ? 1 : PreferredHumanTeam);
+		}
 	}
 	Super::PostLogin(NewPlayer);
-	if (Rules && NewPlayer)
+	if (Rules && NewPlayer && !(NewPlayer->PlayerState && NewPlayer->PlayerState->IsOnlyASpectator()))
 	{
 		Rules->OnPlayerJoined(NewPlayer);
 	}
+}
+
+bool AArenaGameMode::SetWatching(AArenaPlayerController& Player, bool bWatches)
+{
+	AArenaPlayerState* const PS = Player.GetPlayerState<AArenaPlayerState>();
+	const AArenaGameState* const GS = GetArenaGameState();
+	const FString Messages = TEXT("Engine.GameMessage");
+	const bool bLives = GetModeId() == TEXT("LMS") || FCString::Atoi(*ArenaMessages::GetGameValue(GetWorld(), TEXT("MaxLives"))) > 0;
+	if (!PS || !GS || GS->Phase != EArenaMatchPhase::Playing || PS->IsOnlyASpectator() == bWatches || (!bWatches && bLives))
+	{
+		ArenaMessages::Send(GetWorld(), *Messages, bWatches ? 12 : 13, nullptr, nullptr, ArenaMessages::FValue(), ArenaMessages::FTo::One(&Player));
+		return false;
+	}
+	if (bWatches)
+	{
+		// PlayerController.BecomeSpectator: the pawn dies, and be it the vehicle that he drives
+		if (AArenaONS_Vehicle* const Driven = Cast<AArenaONS_Vehicle>(Player.GetPawn()))
+		{
+			Driven->Explode(&Player, FString());
+		}
+		else if (AArenaONS_Vehicle* const Ridden = ArenaONS::GetControlledVehicle(&Player))
+		{
+			Ridden->LeaveSeat(ArenaONS::GetControlledSeat(&Player), true);
+		}
+		if (AArenaCharacter* const Body = Cast<AArenaCharacter>(Player.GetPawn()); Body && !Body->IsDead())
+		{
+			Body->Suicide(TEXT("Engine.DamageType"));
+		}
+		if (Rules)
+		{
+			Rules->OnPlayerLeft(&Player);
+		}
+		CancelRespawn(&Player);
+	}
+	PS->SetIsSpectator(bWatches);
+	PS->SetIsOnlyASpectator(bWatches);
+	PS->Reset();
+	PS->KeptAdrenaline = 0.f;
+	if (bWatches)
+	{
+		SetPlayerTeam(&Player, -1);
+		if (Player.GetPawn())
+		{
+			Player.UnPossess();
+		}
+		Player.LookFreely();
+		ArenaMessages::Send(GetWorld(), *Messages, 14, PS);
+		return true;
+	}
+	Player.ChangeState(NAME_Playing);
+	ArenaMessages::Send(GetWorld(), *Messages, 1, PS);
+	if (GS->IsTeamGame())
+	{
+		BalanceTeam(PS, PreferredHumanTeam);
+		ArenaMessages::Send(GetWorld(), *Messages, 3, PS, nullptr, ArenaMessages::FValue::Team(PS->Team));
+	}
+	if (Rules)
+	{
+		Rules->OnPlayerJoined(&Player);
+	}
+	RestartPlayer(&Player);
+	return true;
 }
 
 FString AArenaGameMode::InitNewPlayer(APlayerController* NewPlayerController, const FUniqueNetIdRepl& UniqueId, const FString& Options, const FString& Portal)
@@ -472,7 +616,66 @@ int32 AArenaGameMode::GetTeamSide(int32 Team) const
 	return Team;
 }
 
-AArenaBotController* AArenaGameMode::AddBot(int32 Index, int32 PreferredTeam)
+void AArenaGameMode::SetMatchOption(const TCHAR* Key, const FString& Value)
+{
+	TArray<FString> Parts;
+	MatchOptions.ParseIntoArray(Parts, TEXT("?"));
+	const FString Start = FString(Key) + TEXT("=");
+	Parts.RemoveAll([&Start](const FString& Part) { return Part.StartsWith(Start, ESearchCase::IgnoreCase); });
+	if (!Value.IsEmpty())
+	{
+		Parts.Add(Start + Value);
+	}
+	MatchOptions = FString::Join(Parts, TEXT("?"));
+}
+
+FString AArenaGameMode::ChooseBotName()
+{
+	const TArray<ArenaSP::FPlayerRecord>& Records = ArenaSP::Get().Players;
+	if (Records.Num() == 0)
+	{
+		const int32 Index = BotRoster.Num(), Num = UE_ARRAY_COUNT(BotNames);
+		return Index < Num ? FString(BotNames[Index]) : FString::Printf(TEXT("%s%d"), BotNames[Index % Num], Index / Num + 1);
+	}
+	int32 Max = 0, Total = 0, First = 0;
+	for (const ArenaSP::FPlayerRecord& One : Records)
+	{
+		Max += One.BotUse;
+	}
+	const int32 Rand = FMath::RandHelper(Max);
+	for (; First < Records.Num() - 1; ++First)
+	{
+		Total += Records[First].BotUse;
+		if (Total >= Rand)
+		{
+			break;
+		}
+	}
+	for (int32 i = 0; i < Records.Num(); ++i)
+	{
+		const ArenaSP::FPlayerRecord& One = Records[(First + i) % Records.Num()];
+		const bool bAvailable = One.Menu.IsEmpty() || One.Menu.Equals(TEXT("DUP"), ESearchCase::IgnoreCase) || One.Menu.Equals(TEXT("SP"), ESearchCase::IgnoreCase) || One.Menu.Equals(TEXT("UNLOCK"), ESearchCase::IgnoreCase);
+		if (bAvailable && (i == 0 || One.BotUse > 0) && !BotRoster.Contains(One.DefaultName))
+		{
+			return One.DefaultName;
+		}
+	}
+	return TEXT("Jakob");
+}
+
+bool AArenaGameMode::RemoveBot(AController& Bot)
+{
+	if (!Bots.Contains(&Bot))
+	{
+		return false;
+	}
+	RemovePawn(&Bot);
+	Logout(&Bot);
+	Bot.Destroy();
+	return true;
+}
+
+AArenaBotController* AArenaGameMode::AddBot(int32 Index, int32 PreferredTeam, const FString& Character)
 {
 	FActorSpawnParameters Params;
 	Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
@@ -499,18 +702,13 @@ AArenaBotController* AArenaGameMode::AddBot(int32 Index, int32 PreferredTeam)
 		}
 		PS->SetIsABot(true);
 		PS->BotSkill = Skill;
-		const int32 NumNames = UE_ARRAY_COUNT(BotNames);
-		FString Name = BotNames[Index % NumNames];
-		if (Index >= NumNames)
-		{
-			Name += FString::Printf(TEXT("%d"), Index / NumNames + 1);
-		}
+		FString Name = Character;
 		// named rosters (single player ladders, ArenaSinglePlayer.cpp): ?BotNames=A,B,C?BotTeams=1,0,0 (-1 = no team)
 		{
 			TArray<FString> Names, Teams;
 			UGameplayStatics::ParseOption(TEXT("?") + MatchOptions, TEXT("BotNames")).ParseIntoArray(Names, TEXT(","));
 			UGameplayStatics::ParseOption(TEXT("?") + MatchOptions, TEXT("BotTeams")).ParseIntoArray(Teams, TEXT(","));
-			if (Names.IsValidIndex(Index))
+			if (Name.IsEmpty() && Names.IsValidIndex(Index))
 			{
 				Name = Names[Index];
 			}
@@ -519,7 +717,15 @@ AArenaBotController* AArenaGameMode::AddBot(int32 Index, int32 PreferredTeam)
 				PreferredTeam = FCString::Atoi(*Teams[Index]);
 			}
 		}
+		// (RosterEntry.InitBot)
+		Name = Name.IsEmpty() ? ChooseBotName() : Name;
+		BotRoster.Add(Name);
 		PS->SetPlayerName(Name);
+		if (const ArenaSP::FPlayerRecord* const Record = ArenaSP::FindPlayer(Name))
+		{
+			PS->CharacterName = Record->DefaultName;
+			Bot->TakeAfter(*Record);
+		}
 		// Human team is filled first so bots balance around the player
 		BalanceTeam(PS, PreferredTeam);
 	}
@@ -604,6 +810,11 @@ void AArenaGameMode::RestartPlayer(AController* NewPlayer)
 	{
 		return;
 	}
+	// a script game (?UE2Script=, ScriptServer/) has pawns of its own; this level only holds its walls
+	if (UGameplayStatics::HasOption(OptionsString, TEXT("UE2Script")))
+	{
+		return;
+	}
 	// spectator-only players (?SpectatorOnly=1, e.g. watching a UT2004 server's map) never get a pawn
 	if (NewPlayer->PlayerState && NewPlayer->PlayerState->IsOnlyASpectator())
 	{
@@ -634,6 +845,10 @@ void AArenaGameMode::RestartPlayer(AController* NewPlayer)
 			Rules->OnPawnSpawned(C);
 		}
 		ArenaUScriptHooks::PawnSpawned(C);
+		if (const UArenaScenes* const Scenes = UArenaScenes::Get(this))
+		{
+			Scenes->PlayerStarted(*C, NewPlayer->StartSpot.Get());
+		}
 	}
 }
 
@@ -844,6 +1059,7 @@ void AArenaGameMode::CountKill(AController* Killer, AController* Victim, const A
 		KillerPS->MultiKillCount = bAnother ? KillerPS->MultiKillCount + 1 : 1;
 		if (bAnother)
 		{
+			++KillerPS->NumMultiKills;
 			Award(Killer, 10.f);
 		}
 		if (bEnemyKill)
@@ -877,6 +1093,7 @@ void AArenaGameMode::CountKill(AController* Killer, AController* Victim, const A
 	if (Pawn && (!Figure || !Figure->IsDead()) && ++KillerPS->Spree % 5 == 0 && KillerPS->Spree <= 30)
 	{
 		Award(Killer, 10.f);
+		++KillerPS->NumSprees;
 		TellSpree(KillerPS->Spree / 5 - 1, KillerPS, nullptr);
 	}
 }
@@ -1149,6 +1366,7 @@ void AArenaGameMode::EndMatch(const FString& Winner, int32 WinTeam, APlayerState
 	BroadcastCenterMessage(Winner, WinTeam >= 0 ? ArenaTeam::Color(WinTeam) : FLinearColor(1.f, 0.85f, 0.2f), 8.f, TEXT("S_Flag_Captured"));
 
 	FreezeAll();
+	ArenaWebAdmin::Note(TEXT("GAME HAS ENDED"));
 	ShowEnd(WinTeam, WinPlayer);
 	UE_LOG(LogOpenUT2k4, Log, TEXT("Arena: match ended - %s"), *Winner);
 	if (Rules)
@@ -1466,6 +1684,12 @@ void AArenaGameMode::Tick(float DeltaSeconds)
 	if (bSecondTick)
 	{
 		SecondAccum -= 1.f;
+	}
+
+	if (bIntro)
+	{
+		TickIntro();
+		return;
 	}
 
 	if (Rules)

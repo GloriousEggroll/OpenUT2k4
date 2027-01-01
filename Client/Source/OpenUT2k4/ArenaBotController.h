@@ -9,6 +9,7 @@
 
 class AArenaCharacter;
 class AArenaWeapon;
+namespace ArenaSP { struct FPlayerRecord; }
 
 /** What the bot is currently moving towards (internal). */
 enum class EArenaBotGoal : uint8
@@ -77,6 +78,16 @@ public:
 	FVector GetGoalLocation() const { return GoalLocation; }
 	/** True if the bot reached its goal location in the last goal evaluation. */
 	bool HasReachedGoal() const { return bGoalReached; }
+	/** It has been there for as long as FArenaBotObjective.Stay says. */
+	bool HasStayed() const;
+	void StayOn() { ReachedSince = GetWorld()->GetTimeSeconds(); }
+	bool HasNoPath() const { return bPathFailed; }
+	/** The point it defends its goal from (FArenaDefense), INDEX_NONE: none. */
+	int32 GetDefensePoint() const { return DefensePoint; }
+	void SetDefensePoint(int32 Index) { DefensePoint = Index; }
+	/** Bot.IsSniping: it is at a point for that, with a weapon for that. */
+	bool IsSniping() const;
+	bool IsFavoriteWeaponUE2(const FString& UE2Class) const;
 	/** Force an objective now (replaces the current goal; normal evaluation resumes after ~1 s). */
 	void SetGoal(const FArenaBotObjective& Objective);
 	/** Re-evaluate goals on the next tick. */
@@ -144,10 +155,14 @@ public:
 	void SetReactionTime(float V) { ReactionTimeAdjust = FMath::Clamp(V, -1.f, 1.f); }
 	void SetJumpiness(float V) { Jumpiness = FMath::Clamp(V, -1.f, 1.f); }
 	void SetStrafingAbility(float V) { StrafingAbility = FMath::Clamp(V, -1.f, 1.f); }
+	float GetAggressiveness() const { return Aggressiveness; }
 	void SetAggressiveness(float V) { Aggressiveness = FMath::Clamp(V, -1.f, 1.f); }
 	void SetCombatStyle(float V) { CombatStyle = FMath::Clamp(V, -1.f, 1.f); }
 	void SetTactics(float V) { Tactics = FMath::Clamp(V, -1.f, 1.f); }
+	static UClass* FindWeaponUE2(const FString& UE2Class);
 	void SetFavoriteWeapon(TSubclassOf<class AArenaWeapon> W) { FavoriteWeapon = W; }
+	/** xRosterEntry.InitBot: the ways of that character. */
+	void TakeAfter(const ArenaSP::FPlayerRecord& Record);
 	/** The .upl FavoriteWeapon string ("XWeapons.ShockRifle", "Onslaught.ONSAVRiL" ...) mapped to our weapon; false if unknown. */
 	bool SetFavoriteWeaponUE2(const FString& UE2Class);
 	bool IsFavoriteWeapon(const class AArenaWeapon* W) const;
@@ -243,6 +258,9 @@ protected:
 	/** Valid when GoalKind == Objective. */
 	FArenaBotObjective CurrentObjective;
 	bool bGoalReached = false;
+	/** Since when it is there (negative: it isn't). */
+	float ReachedSince = -1.f;
+	int32 DefensePoint = INDEX_NONE;
 	float GoalScore = 0.f;
 	FVector PathGoal = FVector::ZeroVector;
 	FVector PrevPathPoint = FVector::ZeroVector;
@@ -343,6 +361,9 @@ public:
 	void NotifyTranslocated();
 	/** TransLauncher.DrainCharges: NextTranslocTime = now + 3.5. */
 	void NotifyTranslocatorDrained();
+	/** SquadAI.ClearEnemies */
+	void ForgetEnemy() { Enemy = nullptr; LastSeenEnemyTime = -100.f; }
+	float GetTactics() const { return Tactics; }
 	/** TransRecall.BotTranslocation: the RealTranslocationTarget while preparing a move. */
 	bool GetRealTranslocationTarget(FVector& OutLocation) const;
 	/** MonitoringThrow.Tick's checks: the target is still where the bot is going. */

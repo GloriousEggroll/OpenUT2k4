@@ -1,5 +1,10 @@
 #include "ArenaBR_Goal.h"
 #include "OpenUT2k4.h"
+#include "ArenaRuntimeContent.h"
+#include "ArenaScriptEffects.h"
+#include "ArenaSounds.h"
+#include "ArenaUE2World.h"
+#include "TimerManager.h"
 #include "ArenaAssets.h"
 #include "ArenaArtItems.h"
 #include "ArenaTypes.h"
@@ -163,31 +168,75 @@ void AArenaBR_Goal::BuildVisuals()
 	Light->SetLightColor(Col);
 }
 
-bool AArenaBR_Goal::IsCharacterInside(const FVector& CharacterLocation) const
+void AArenaBR_Goal::SetMapPlace(const FRotator& InTurn, FName InEvent, const FString& InName, float InDifficulty)
 {
-	// A sphere around the ring, plus (for hoops that can be walked into) the column above the base plate
-	if (FVector::Dist(CharacterLocation, HoopCenter) < HoopRadius + 80.f)
-	{
-		return true;
-	}
-	if (!IsElevated())
-	{
-		const float Z = CharacterLocation.Z - FloorLocation.Z;
-		return FVector::Dist2D(CharacterLocation, FloorLocation) < HoopRadius + 60.f && Z > -60.f && Z < FMath::Max(500.f, HoopCenter.Z - FloorLocation.Z + HoopRadius);
-	}
-	return false;
+	Turn = InTurn;
+	bTurned = true;
+	Event = InEvent;
+	UE2Name = InName;
+	Difficulty = InDifficulty;
 }
 
-bool AArenaBR_Goal::SegmentPassesThrough(const FVector& From, const FVector& To) const
+bool AArenaBR_Goal::Touches(const FVector& From, const FVector& To, const FVector& Half) const
 {
-	const FVector Closest = FMath::ClosestPointOnSegment(HoopCenter, From, To);
-	return FVector::Dist(Closest, HoopCenter) < HoopRadius;
+	// XGame_StaticMeshes.GameObjects.BombGateCol (cm): flat, 480 wide and 456 high, its corners cut from (240, 84) to (116, 228)
+	const double Size = bTurned ? 1.0 : HoopRadius / 240.0;
+	const FRotationMatrix Axes(bTurned ? Turn : FRotator(0.f, Facing - 90.f, 0.f));
+	const FVector X = Axes.GetUnitAxis(EAxis::X), Y = Axes.GetUnitAxis(EAxis::Y), Z = Axes.GetUnitAxis(EAxis::Z);
+	const FVector Cut = X * 144.0 + Z * 124.0, OtherCut = X * 144.0 - Z * 124.0;
+	const TPair<FVector, double> Sides[] = { { Y, 0.0 }, { X, 240.0 * Size }, { Z, 228.0 * Size }, { Cut, 44976.0 * Size }, { OtherCut, 44976.0 * Size } };
+	double Begin = 0.0, End = 1.0;
+	for (const TPair<FVector, double>& Side : Sides)
+	{
+		const FVector& N = Side.Key;
+		const double Far = Side.Value + FMath::Abs(N.X) * Half.X + FMath::Abs(N.Y) * Half.Y + FMath::Abs(N.Z) * Half.Z;
+		const double A = (From - HoopCenter) | N, Way = (To - From) | N;
+		if (FMath::Abs(Way) < UE_KINDA_SMALL_NUMBER)
+		{
+			if (FMath::Abs(A) > Far)
+			{
+				return false;
+			}
+			continue;
+		}
+		const double T1 = (-Far - A) / Way, T2 = (Far - A) / Way;
+		Begin = FMath::Max(Begin, FMath::Min(T1, T2));
+		End = FMath::Min(End, FMath::Max(T1, T2));
+	}
+	return Begin <= End;
 }
 
 void AArenaBR_Goal::PlayScoreEffect()
 {
 	FlashUntil = GetWorld()->GetTimeSeconds() + 2.f;
-	ArenaAssets::PlaySoundAt(this, TEXT("S_ExplosionBig"), HoopCenter, 1.f);
+	++NumScored;
+	NumExplosions = 0;
+	Explode();
+	GetWorldTimerManager().SetTimer(ExplodeTimer, this, &AArenaBR_Goal::Explode, 0.25f, true);
+}
+
+void AArenaBR_Goal::SetNetScored(int32 Count)
+{
+	if (Count != NumScored)
+	{
+		PlayScoreEffect();
+	}
+	NumScored = Count;
+}
+
+void AArenaBR_Goal::Explode()
+{
+	// (VRand() * vect(50,50,50))
+	const FVector At = HoopCenter + FMath::VRand() * (50.0 * ArenaUE2World::Scale);
+	ArenaSounds::Play(GetWorld(), ArenaRuntimeContent::LoadSoundByObjectPath(TEXT("WeaponSounds.BExplosion3")), HoopCenter, 1.f, 300.f);
+	if (!UArenaScriptEffects::SpawnAt(this, TEXT("XEffects.NewExplosionA"), At, FRotator::ZeroRotator))
+	{
+		ArenaAssets::PlaySoundAt(this, TEXT("S_ExplosionBig"), HoopCenter, 1.f);
+	}
+	if (++NumExplosions > 5)
+	{
+		GetWorldTimerManager().ClearTimer(ExplodeTimer);
+	}
 }
 
 void AArenaBR_Goal::Tick(float DeltaSeconds)

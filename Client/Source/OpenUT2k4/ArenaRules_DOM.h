@@ -36,6 +36,7 @@ public:
 	virtual void Tick(float DeltaSeconds) override;
 
 	// bots
+	virtual TOptional<FWayGoal> GetWayGoal(const AController& Player, int32 Team) const override;
 	virtual void GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBotObjective>& OutGoals) override;
 	virtual bool UpdateBotObjective(AArenaBotController* Bot, FArenaBotObjective& Objective) override;
 	virtual float GetBotEnemyWeight(AArenaBotController* Bot, AArenaCharacter* Candidate) const override;

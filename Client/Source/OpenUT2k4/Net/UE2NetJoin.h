@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 
 class UWorld;
+namespace UE2Demo { struct FHeader; }
 class FUE2NetMapVote;
 class FUE2NetPlayerAgreement;
 
@@ -20,11 +21,31 @@ namespace ArenaNet
 	 */
 	OPENUT2K4_API bool JoinServer(const FString& Address);
 
+	/** Plays a UT2004 demo (its file, or its name in one of the Demos folders). False: there is none, or it can't be read. */
+	OPENUT2K4_API bool PlayDemo(const FString& Name);
+	/** What a demo needs and we haven't got (each with what is wrong with it). */
+	OPENUT2K4_API TArray<FString> GetMissingPackages(const UE2Demo::FHeader& Header);
+
+	/**
+	 * UT2004's "demorec" and "stopdemo": records the game that runs in this world, what a server of others sends us or our own. An empty name
+	 * takes the next free one. OutText: what the console says to it.
+	 */
+	OPENUT2K4_API bool RecordDemo(UWorld* World, const FString& Name, FString& OutText);
+	OPENUT2K4_API bool StopDemo(FString& OutText);
+	OPENUT2K4_API bool IsRecordingDemo();
+
+	/** Whether a demo is being played. */
+	OPENUT2K4_API bool IsPlayingDemo();
+	/** Escape in a demo: its playback bar. False: there is none (no demo, or its scripts aren't there). */
+	OPENUT2K4_API bool OpenDemoMenu();
+
 	/** Closes the current UE2 server connection, if any (sends a clean close). */
 	OPENUT2K4_API void LeaveServer();
 
 	/** True while a UE2 server connection exists (connecting or connected). */
 	OPENUT2K4_API bool IsConnectedToServer();
+	/** The same of the server that JoinServer was given as Address, also while it changes maps. */
+	OPENUT2K4_API bool IsOnServer(const FString& Address);
 
 	/**
 	 * Text for the HUD's spectator bar while the world shows a UT2004 server's map (until the game state drives the

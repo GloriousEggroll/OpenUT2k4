@@ -1,6 +1,10 @@
 #include "UE2ServerConnection.h"
+#include "../ScriptServer/ArenaScriptReplication.h"
+#include "UE2Voice.h"
 
+#include "UE2DemoRecorder.h"
 #include "UE2Server.h"
+#include "UE2ServerWorld.h"
 #include "UE2NetLog.h"
 #include "UE2ServerValidator.h"
 #include "../UScript/UScriptCore.h"
@@ -25,6 +29,7 @@ namespace UE2ServerConnectionLocal
 	constexpr uint8 ChControl = 1;
 	constexpr uint8 ChActor = 2;
 	constexpr uint8 ChFile = 3;
+	constexpr uint8 ChVoice = UE2Voice::ChannelType;
 	constexpr uint32 UE2FuncNetReliable = 0x00000080;
 	/** Reliable bunches in flight on one channel before property updates wait (UE2 RELIABLE_BUFFER is 128). */
 	constexpr int32 MaxOutstandingReliable = 48;
@@ -73,6 +78,11 @@ namespace UE2ServerConnectionLocal
 
 using namespace UE2ServerConnectionLocal;
 
+FString FUE2ServerConnection::MakePlayerId(const FString& InAuthHash)
+{
+	return FMD5::HashAnsiString(*(FString(CDKeySalt) + InAuthHash));
+}
+
 FUE2ServerConnection::FUE2ServerConnection(FUE2Server& InServer, const TSharedRef<FInternetAddr>& InAddr, int32 InId)
 	: Server(InServer)
 	, Addr(InAddr)
@@ -84,6 +94,34 @@ FUE2ServerConnection::FUE2ServerConnection(FUE2Server& InServer, const TSharedRe
 }
 
 FUE2ServerConnection::~FUE2ServerConnection() = default;
+
+void FUE2ServerConnection::Record(TUniquePtr<FUE2DemoStream> InStream)
+{
+	Stream = MoveTemp(InStream);
+	PlayerName = TEXT("DemoRecSpectator");
+	bSpectatorOnly = true;
+	NetSpeed = 100000000;
+	for (const FString& Line : Server.GetUsesLines())
+	{
+		SendControl(Line);
+		PackageMap.AddUses(Line.Mid(5));
+	}
+	SendControl(FString::Printf(TEXT("WELCOME LEVEL=%s GAME=%s LONE=0 CLIENTDEMO TICKRATE=30"), *Server.GetMapName(), *Server.GetGameClass()));
+	Stream->EndFrame(0.f);
+	PackageMap.MatchLocalPackages();
+	PackageMap.Compute();
+	for (const FUE2PackageInfo& Info : Server.GetMasterMap().GetList())
+	{
+		MasterToLocal.Add(PackageMap.FindPackage(Info.Name));
+	}
+	State = EState::Joined;
+	JoinTime = LastFrame = Server.GetTime();
+}
+
+bool FUE2ServerConnection::IsFrameDue(double Now) const
+{
+	return Now - LastFrame >= 1.0 / 30.0;
+}
 
 FString FUE2ServerConnection::GetAddrString() const
 {
@@ -233,7 +271,10 @@ void FUE2ServerConnection::ReceivedNak(int32 NakId)
 			{
 				for (const FString& Key : L.Value)
 				{
-					AC->Shadow.Remove(Key);
+					// (what it was before is not known any more, either)
+					FShadow& Sent = AC->Shadow.FindOrAdd(Key);
+					Sent.Bits.Reset();
+					Sent.NumBits = -1;
 				}
 			}
 		}
@@ -242,6 +283,24 @@ void FUE2ServerConnection::ReceivedNak(int32 NakId)
 
 void FUE2ServerConnection::QueueBunch(FOutBunch&& Bunch)
 {
+	if (Stream)
+	{
+		if (Bunch.ChType == ChControl)
+		{
+			// (one text each: their data is the text as it is)
+			Stream->Bunch(Bunch.Channel, ChControl, Bunch.Data, !Channels.Contains(0), Bunch.bClose);
+			Channels.FindOrAdd(0).ChType = ChControl;
+			return;
+		}
+		Stream->Actor(Bunch.Channel, Bunch.Data, Bunch.bOpen, Bunch.bClose);
+		// nothing gets lost on the way
+		if (FActorChannel* const AC = ChannelsByActor.Find(ActorOfChannel(Bunch.Channel)))
+		{
+			AC->bOpenAcked = true;
+			AC->OutstandingReliable = 0;
+		}
+		return;
+	}
 	QueuedBytes += 3 + (Bunch.Data.GetNumBits() + 7) / 8;
 	if (Bunch.bReliable)
 	{
@@ -277,6 +336,22 @@ void FUE2ServerConnection::Tick(double Now)
 {
 	if (State == EState::Closed)
 	{
+		return;
+	}
+	if (Stream)
+	{
+		if (IsFrameDue(Now))
+		{
+			Stream->EndFrame(float(Now - LastFrame));
+			LastFrame = Now;
+			for (auto It = RecentlyClosed.CreateIterator(); It; ++It)
+			{
+				if (Now - It.Value() > 1.0)
+				{
+					It.RemoveCurrent();
+				}
+			}
+		}
 		return;
 	}
 	if (Now - LastReceiveTime > ConnectionTimeout)
@@ -503,6 +578,17 @@ void FUE2ServerConnection::ProcessBunch(FInBunch& Bunch)
 		}
 		return;
 	}
+	if (Type == ChVoice)
+	{
+		TArray<uint8> Bytes;
+		Bytes.SetNumUninitialized(int32(Bunch.Data.GetNumBits() / 8));
+		if (Bytes.Num() > 0)
+		{
+			Bunch.Data.ReadBytes(Bytes.GetData(), Bytes.Num());
+			Server.VoiceReceived(*this, Bytes, Bunch.bReliable);
+		}
+		return;
+	}
 	if (Type == ChFile)
 	{
 		// package downloads are not offered (every package is the player's own install): refuse with an empty close
@@ -540,6 +626,37 @@ void FUE2ServerConnection::ProcessBunch(FInBunch& Bunch)
 // =================================================================================================
 // Control channel: the login handshake (server side of UNetPendingLevel / ULevel::NotifyReceivedText)
 // =================================================================================================
+
+void FUE2ServerConnection::OpenVoiceChannel(TConstArrayView<uint8> Hello)
+{
+	VoiceChannel = VoiceChannel ? 0 : AllocateChannel();
+	if (!VoiceChannel)
+	{
+		return;
+	}
+	Channels.Add(VoiceChannel).ChType = ChVoice;
+	FOutBunch B;
+	B.Channel = VoiceChannel;
+	B.ChType = ChVoice;
+	B.bOpen = true;
+	B.bReliable = true;
+	B.Data.WriteBytes(Hello.GetData(), Hello.Num());
+	QueueBunch(MoveTemp(B));
+}
+
+void FUE2ServerConnection::SendVoice(TConstArrayView<uint8> Data, bool bControl)
+{
+	if (!VoiceChannel || State != EState::Joined)
+	{
+		return;
+	}
+	FOutBunch B;
+	B.Channel = VoiceChannel;
+	B.ChType = ChVoice;
+	B.bReliable = bControl;
+	B.Data.WriteBytes(Data.GetData(), Data.Num());
+	QueueBunch(MoveTemp(B));
+}
 
 void FUE2ServerConnection::SendControl(const FString& Text)
 {
@@ -601,7 +718,7 @@ void FUE2ServerConnection::ReceivedText(const FString& Text)
 		FParse::Value(Str, TEXT("HASH="), Hash);
 		if (!Hash.IsEmpty())
 		{
-			PlayerHashId = FMD5::HashAnsiString(*(FString(CDKeySalt) + Hash));
+			PlayerHashId = MakePlayerId(Hash);
 			AuthHash = Hash.Left(64);
 		}
 		Hash.Empty();
@@ -670,6 +787,13 @@ void FUE2ServerConnection::ReceivedText(const FString& Text)
 		if (I != INDEX_NONE)
 		{
 			SkippedPackages.AddUnique(PackageMap.GetList()[I].Name);
+		}
+	}
+	else if (FParse::Command(&Str, TEXT("OPENVOICE")))
+	{
+		if (State == EState::Joined && !VoiceChannel)
+		{
+			Server.VoiceAsked(*this, FCString::Atoi(Str));
 		}
 	}
 	else if (FParse::Command(&Str, TEXT("JOIN")))
@@ -777,7 +901,13 @@ FUE2WireContext FUE2ServerConnection::MakeContext()
 {
 	FUE2WireContext Ctx;
 	Ctx.Map = &PackageMap;
-	Ctx.ActorToChannel = [this](int32 ActorId) { return ChannelOfActor(ActorId); };
+	Ctx.ActorToChannel = [this](int32 ActorId)
+	{
+		// (a demo has players' controllers of its own)
+		const FUE2ServerWorld* const W = Stream ? Server.GetServerWorld() : nullptr;
+		return ChannelOfActor(W ? W->GetDemoActor(ActorId) : ActorId);
+	};
+	Ctx.bWhole = Stream.IsValid();
 	Ctx.PackageToMap = [this](int32 MasterIndex) { return MasterToLocal.IsValidIndex(MasterIndex) ? MasterToLocal[MasterIndex] : INDEX_NONE; };
 	Ctx.ChannelToActor = [this](int32 Channel) { return ActorOfChannel(Channel); };
 	return Ctx;
@@ -839,7 +969,7 @@ bool FUE2ServerConnection::ReplicateActor(FUE2SvActor& Actor, double Now, bool b
 	if (AC)
 	{
 		AC->LastRelevant = Now;
-		if (Now - AC->LastUpdate < Actor.UpdateInterval || AC->OutstandingReliable >= MaxOutstandingReliable)
+		if ((Actor.bByScript ? AC->LastUpdate >= Actor.DueAt : Now - AC->LastUpdate < Actor.UpdateInterval) || AC->OutstandingReliable >= MaxOutstandingReliable)
 		{
 			return true;
 		}
@@ -901,7 +1031,7 @@ bool FUE2ServerConnection::ReplicateActor(FUE2SvActor& Actor, double Now, bool b
 	for (const TPair<FString, FUE2SvProp>& P : Actor.Props)
 	{
 		const FUE2SvProp& V = P.Value;
-		if ((V.Cond == FUE2SvProp::OwnerOnly && !bOwner) || (V.Cond == FUE2SvProp::NotOwner && bOwner) || (V.Cond == FUE2SvProp::InitialOnly && !bOpening))
+		if ((V.Cond == FUE2SvProp::OwnerAndDemo && !bOwner && !Stream) || (V.Cond == FUE2SvProp::OwnerOnly && !bOwner) || (V.Cond == FUE2SvProp::NotOwner && bOwner) || (V.Cond == FUE2SvProp::InitialOnly && !bOpening))
 		{
 			continue;
 		}
@@ -917,6 +1047,27 @@ bool FUE2ServerConnection::ReplicateActor(FUE2SvActor& Actor, double Now, bool b
 			continue;
 		}
 		Items.Add({ &P.Key, Prop, Element, RepIndex, (bOwner && V.bOwnerValue) ? &V.OwnerValue : &V.Value, V.bUnreliable });
+	}
+	TArray<FArenaScriptReplication::FItem> Its;
+	if (Actor.bByScript && Server.GetScriptNet())
+	{
+		Server.GetScriptNet()->Collect(Actor, *this, bOpening, [AC](const FString& Key) { return AC->Shadow.Contains(Key); }, Its);
+		for (const FArenaScriptReplication::FItem& Value : Its)
+		{
+			const int32 RepIndex = NetCache->GetIndexOf(Value.Prop);
+			if (RepIndex == INDEX_NONE)
+			{
+				continue;
+			}
+			FUE2BitWriter W;
+			if (Value.bHasUsual && EncodeProperty(W, Value.Prop, &Value.Usual))
+			{
+				FShadow& Known = AC->Shadow.Add(*Value.Key);
+				Known.Bits = W.GetData();
+				Known.NumBits = int32(W.GetNumBits());
+			}
+			Items.Add({ Value.Key, Value.Prop, Value.Element, RepIndex, &Value.Value, Value.bMoves });
+		}
 	}
 	Items.Sort([](const FItem& A, const FItem& B) { return A.RepIndex != B.RepIndex ? A.RepIndex < B.RepIndex : A.Element < B.Element; });
 
@@ -976,8 +1127,22 @@ bool FUE2ServerConnection::ReplicateActor(FUE2SvActor& Actor, double Now, bool b
 		{
 			continue;
 		}
+		// (measured with CamSim: an animation is sent when another begins or its rate changes, not for being further on)
+		FUE2BitWriter Told;
+		static const FString Shown(TEXT("SimAnim"));
+		const bool bAnim = *It.Key == Shown && It.Value->Kind == FUE2NetValue::EKind::Struct;
+		if (bAnim)
+		{
+			FUE2NetValue Still = *It.Value;
+			for (TPair<FName, FUE2NetValue>& M : Still.Members)
+			{
+				M.Value.I = M.Key == TEXT("AnimFrame") ? 0 : M.Value.I;
+			}
+			EncodeProperty(Told, It.Prop, &Still);
+		}
+		const FUE2BitWriter& Its1 = bAnim ? Told : W;
 		FShadow* S = AC->Shadow.Find(*It.Key);
-		if (S && S->NumBits == int32(W.GetNumBits()) && S->Bits == W.GetData())
+		if (S && S->NumBits == int32(Its1.GetNumBits()) && S->Bits == Its1.GetData())
 		{
 			continue;
 		}
@@ -1012,8 +1177,8 @@ bool FUE2ServerConnection::ReplicateActor(FUE2SvActor& Actor, double Now, bool b
 			bAnyReliable = true;
 		}
 		FShadow& NewShadow = AC->Shadow.FindOrAdd(*It.Key);
-		NewShadow.Bits = W.GetData();
-		NewShadow.NumBits = int32(W.GetNumBits());
+		NewShadow.Bits = Its1.GetData();
+		NewShadow.NumBits = int32(Its1.GetNumBits());
 		if (Server.bTrace && !It.bUnreliable)
 		{
 			UE_LOG(LogUE2Net, VeryVerbose, TEXT("UE2ServerTrace: [%d] ch %d %s"), Id, AC->Channel, **It.Key);

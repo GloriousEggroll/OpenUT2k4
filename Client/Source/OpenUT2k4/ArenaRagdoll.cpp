@@ -663,6 +663,12 @@ void ArenaRagdoll::Strike(USkeletalMeshComponent& Body, const FString& DamageTyp
 		ArenaRagdollPrivate::SetSpeed(Body, Shot * 200.0 + FVector(0.0, 0.0, 250.0), (Shot ^ FVector::UpVector).GetSafeNormal() * -18000.0, TimeScale, Location);
 		return;
 	}
+	if (ArenaSP::GetStockValue(DamageType, TEXT("bRagdollBullet")).ToBool() && FMath::FRand() < 0.65f)
+	{
+		const FBodyInstance* const Root = Body.GetBodyInstance();
+		const bool bRises = Root && Root->GetUnrealWorldVelocity().Z > 0.0;
+		ArenaRagdollPrivate::SetSpeed(Body, FVector(0.0, 0.0, bRises ? 0.0 : 40.0), (Shot ^ FVector::UpVector).GetSafeNormal() * -4000.0, TimeScale, Location);
+	}
 	FBodyInstance* Hit = nullptr;
 	for (FBodyInstance* Part : Body.Bodies)
 	{
@@ -688,7 +694,15 @@ bool ArenaRagdoll::Drop(USkeletalMeshComponent& Body, const FVector& Center, con
 	{
 		Body.SetCollisionResponseToChannel(Through, ECR_Ignore);
 	}
-	Body.SetCollisionEnabled(ECollisionEnabled::PhysicsOnly);
+	// (measured: a line, and a shell without a size, meets its limbs; see AArenaProjectile::MeetBodies for the others)
+	const bool bStopsShots = !ArenaUE2World::IsUE2NetWorld(Body.GetWorld());
+	Body.SetCollisionResponseToChannel(ECC_Weapon, bStopsShots ? ECR_Block : ECR_Ignore);
+	for (const ECollisionChannel Through : { ECC_Visibility, ECC_Projectile })
+	{
+		Body.SetCollisionResponseToChannel(Through, ECR_Ignore);
+	}
+	Body.SetCollisionEnabled(bStopsShots ? ECollisionEnabled::QueryAndPhysics : ECollisionEnabled::PhysicsOnly);
+	Body.SetGenerateOverlapEvents(false);
 	if (Body.GetPhysicsAsset() != Asset)
 	{
 		Body.SetPhysicsAsset(Asset, true);

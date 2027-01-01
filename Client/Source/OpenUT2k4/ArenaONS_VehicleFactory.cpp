@@ -11,8 +11,6 @@
 #include "ArenaArtVehicles.h"
 #include "ArenaArt.h"
 #include "Engine/StaticMesh.h"
-#include "Components/SkeletalMeshComponent.h"
-#include "Engine/SkeletalMesh.h"
 #include "Components/SceneComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Materials/MaterialInstanceDynamic.h"
@@ -71,32 +69,6 @@ void AArenaONS_VehicleFactory::BeginPlay()
 		Pad = Make(FVector(0.f, 0.f, 3.f), Size - FVector(24.f, 24.f, 0.f), ArenaAssets::MakeSurface(this, FLinearColor(0.08f, 0.08f, 0.09f), 0.8f));
 	}
 
-	// With an imported / replacement model: a translucent hologram of the vehicle marks the bay while it rebuilds.
-	if (USkeletalMesh* Model = ArenaArtVehicles::IsAvailable(VehicleType) ? ArenaArtVehicles::LoadChassis(VehicleType) : nullptr)
-	{
-		const ArenaArtVehicles::FVehicleArt* Art = ArenaArtVehicles::Find(VehicleType);
-		// Height of the vehicle's centre above the floor at rest.
-		float Height = S.HalfExtent.Z;
-		for (const FVector& P : S.SuspensionPoints)
-		{
-			Height = FMath::Max(Height, S.RestLength * (1.f - S.RestCompression) + S.WheelRadius - P.Z);
-		}
-		Hologram = NewObject<USkeletalMeshComponent>(this);
-		Hologram->SetSkeletalMeshAsset(Model);
-		Hologram->SetupAttachment(RootComponent);
-		Hologram->SetRelativeLocation(FVector(0.f, 0.f, Height + (Art ? Art->MeshOffset.Z : 0.0)));
-		Hologram->SetRelativeScale3D(FVector(Art ? Art->Scale : 1.f));
-		Hologram->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-		Hologram->SetCanEverAffectNavigation(false);
-		Hologram->SetCastShadow(false);
-		HologramMat = ArenaAssets::MakeGlow(this, FLinearColor(0.5f, 0.5f, 0.5f), 1.f, 0.22f);
-		for (int32 i = 0; i < Hologram->GetNumMaterials(); ++i)
-		{
-			Hologram->SetMaterial(i, HologramMat);
-		}
-		Hologram->SetVisibility(false);
-		Hologram->RegisterComponent();
-	}
 	NextSpawnTime = 0.f;
 }
 
@@ -122,77 +94,17 @@ void AArenaONS_VehicleFactory::UpdateLook()
 	{
 		RingMat->SetVectorParameterValue(TEXT("Color"), (T == 0 || T == 1) ? ArenaTeam::Color(T) : FLinearColor(0.25f, 0.25f, 0.25f));
 	}
-	if (HologramMat && (T == 0 || T == 1))
-	{
-		HologramMat->SetVectorParameterValue(TEXT("Color"), ArenaTeam::Color(T));
-	}
-}
-
-void AArenaONS_VehicleFactory::UpdateHologram()
-{
-	if (!Hologram)
-	{
-		return;
-	}
-	// Shown while the bay is active and its vehicle is being rebuilt.
-	const bool bShow = GetActiveTeam() >= 0 && !Vehicle.IsValid();
-	if (Hologram->IsVisible() != bShow)
-	{
-		Hologram->SetVisibility(bShow);
-	}
-}
-
-bool AArenaONS_VehicleFactory::FindSpawnTransform(FTransform& Out) const
-{
-	UWorld* World = GetWorld();
-	if (!World)
-	{
-		return false;
-	}
-	const FArenaONS_VehicleSpec& S = AArenaONS_Vehicle::GetSpec(VehicleType);
-	const FVector Base = GetActorLocation();
-	const FRotator Rot(0.f, GetActorRotation().Yaw, 0.f);
-	const float Lift = S.HalfExtent.Z + S.RestLength * (1.f - S.RestCompression) + S.WheelRadius + 15.f;
-	FCollisionQueryParams QP(SCENE_QUERY_STAT(ArenaONSFactory), false, this);
-	const FCollisionShape Box = FCollisionShape::MakeBox(S.HalfExtent + FVector(10.f, 10.f, 5.f));
-	// UT2004 puts the origin of the vehicle's mesh here; ours is the middle of its box
-	const ArenaArtVehicles::FVehicleArt* Art = ArenaArtVehicles::IsAvailable(VehicleType) ? ArenaArtVehicles::Find(VehicleType) : nullptr;
-	const FVector Middle = Art ? FVector(-Art->MeshOffset.X, -Art->MeshOffset.Y, 0.0) : FVector::ZeroVector;
-
-	// Spiral of candidates around the bay
-	TArray<FVector> Offsets = { FVector::ZeroVector };
-	for (int32 RingIdx = 1; RingIdx <= 3; ++RingIdx)
-	{
-		const float R = RingIdx * 220.f;
-		for (int32 i = 0; i < 8; ++i)
-		{
-			const float A = FMath::DegreesToRadians(45.f * i);
-			Offsets.Add(FVector(FMath::Cos(A) * R, FMath::Sin(A) * R, 0.f));
-		}
-	}
-	for (const FVector& Off : Offsets)
-	{
-		const FVector P = Base + Rot.RotateVector(Off + Middle);
-		FHitResult Floor;
-		if (!World->LineTraceSingleByChannel(Floor, P + FVector(0.f, 0.f, 300.f), P - FVector(0.f, 0.f, 800.f), ECC_Visibility, QP) || Floor.ImpactNormal.Z < 0.7f)
-		{
-			continue;
-		}
-		const FVector Center = FVector(P.X, P.Y, Floor.ImpactPoint.Z + Lift);
-		if (World->OverlapBlockingTestByChannel(Center, Rot.Quaternion(), ECC_Pawn, Box, QP))
-		{
-			continue;
-		}
-		Out = FTransform(Rot, Center);
-		return true;
-	}
-	return false;
 }
 
 bool AArenaONS_VehicleFactory::ShowBuild(int32 Team) const
 {
 	// ONSVehicleFactory.SpawnBuildEffect
 	const ArenaArtVehicles::FVehicleArt* Art = ArenaArtVehicles::IsAvailable(VehicleType) ? ArenaArtVehicles::Find(VehicleType) : nullptr;
+	const FString Own = Class.IsEmpty() ? FString() : ArenaSP::GetStockValue(Class, Team == 0 ? TEXT("RedBuildEffectClass") : TEXT("BlueBuildEffectClass"));
+	if (Art && !Own.IsEmpty())
+	{
+		return UArenaScriptEffects::SpawnAt(this, Own, GetActorLocation(), FRotator(0.f, GetActorRotation().Yaw, 0.f));
+	}
 	return Art && Art->BuildEffect && UArenaScriptEffects::SpawnAt(this, FString(Art->BuildEffect) + (Team == 0 ? TEXT("Red") : TEXT("Blue")), GetActorLocation(),
 		FRotator(0.f, GetActorRotation().Yaw, 0.f));
 }
@@ -222,17 +134,8 @@ AArenaONS_Vehicle* AArenaONS_VehicleFactory::SpawnVehicle()
 		NextSpawnTime = World->GetTimeSeconds() + 1.f;
 		return nullptr;
 	}
-	FTransform Xf;
-	if (!FindSpawnTransform(Xf))
-	{
-		if (++SpawnFailures == 3)
-		{
-			UE_LOG(LogOpenUT2k4, Warning, TEXT("ONS: factory for %s at %s has no clear spot"), *AArenaONS_Vehicle::GetTypeName(VehicleType), *GetActorLocation().ToCompactString());
-		}
-		NextSpawnTime = World->GetTimeSeconds() + 3.f;
-		return nullptr;
-	}
-	SpawnFailures = 0;
+	const AArenaGameState* const Match = World->GetGameState<AArenaGameState>();
+	const FTransform Xf = AArenaONS_Vehicle::GetSpawnPlace(*World, VehicleType, FTransform(GetActorRotation() + FRotator(0.f, bTurnsForBlue && T == (Match && Match->bSidesSwapped ? 0 : 1) ? 180.f : 0.f, 0.f), GetActorLocation()));
 	AArenaONS_Vehicle* V = World->SpawnActorDeferred<AArenaONS_Vehicle>(AArenaONS_Vehicle::StaticClass(), Xf, nullptr, nullptr,
 		ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
 	if (!V)
@@ -276,7 +179,6 @@ void AArenaONS_VehicleFactory::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
 	UpdateLook();
-	UpdateHologram();
 	if (!HasAuthority())
 	{
 		return;

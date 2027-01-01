@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "UObject/Object.h"
+#include "ArenaRoads.h"
 #include "ArenaTypes.h"
 #include "ArenaGameRules.generated.h"
 
@@ -65,6 +66,9 @@ struct FArenaBotObjective
 	bool bTrackActor = false;
 	/** When the bot reaches Location (100 cm 2D, 150 cm Z) the goal is re-evaluated (false: stay on it). */
 	bool bCompleteOnReach = true;
+	/** How long the bot stays there before that (seconds), and where it looks meanwhile. */
+	float Stay = 0.f;
+	FRotator Face = FRotator::ZeroRotator;
 	/** Free tag for the mode (e.g. which kind of objective this is). */
 	int32 Tag = 0;
 
@@ -186,6 +190,8 @@ public:
 	 * May return any actor (its transform is used). Default: PickBestStart with own-side filtering in team games.
 	 */
 	virtual AActor* ChoosePlayerStart(AController* Player, const TArray<APlayerStart*>& Candidates);
+	/** What a start is worth on top of what PickBestStart says (GameInfo.RatePlayerStart), in its measure: chance alone makes up to 1200 there. */
+	virtual double RateStart(const APlayerStart& Start) const { return 0.0; }
 	/** May this controller respawn now/at all? false keeps it dead (spectating). Lives-based modes. */
 	virtual bool CanRespawn(AController* Controller) const { return true; }
 	/** Seconds after death before the controller may respawn (humans press fire, bots respawn at once). */
@@ -209,6 +215,10 @@ public:
 	virtual float GetSpawnProtectionTime() const { return 2.f; }
 	/** Controller.bAdrenalineEnabled: the default mutators of Onslaught and Assault switch it off. */
 	virtual bool HasAdrenaline() const { return true; }
+	/** xPlayer.ComboNameList: whether players may do that combo here. */
+	virtual bool AllowsCombo(EArenaCombo Combo) const { return true; }
+	/** GameInfo.WantsPickups: whether a bot looks for pickups at all. */
+	virtual bool WantsPickups(const AController* Bot) const { return true; }
 	/** UE2 ADR_Kill: adrenaline for a kill (DeathMatch 5; CTF, Bombing Run, Double Domination, Onslaught, Assault 2). */
 	virtual float GetKillAdrenaline() const { return 5.f; }
 	/** Spawn filter for one pickup (default: instagib keeps adrenaline only). */
@@ -241,8 +251,22 @@ public:
 	virtual void OnTimeLimitReached();
 	/** The player pressed Use (E) or a bot called RequestUse(). Return true if something happened. */
 	virtual bool OnPlayerUse(AController* Controller) { return false; }
+	/** What a script of the map asks of the game (its objectives, spawn areas and sentinels). False: not here. */
+	virtual bool DoScriptAction(const struct FArenaScriptedAction& Action, APawn* Cause) { return false; }
+	/** GameInfo.NoTranslocatorKeyPressed: the key of the translocator of a player who has none. */
+	virtual void OnNoTranslocator(AController& Player) {}
+	/** Where a player who asks for the way is shown to, and the team whose wisp shows it. */
+	struct FWayGoal
+	{
+		FVector Place = FVector::ZeroVector;
+		int32 Team = 0;
+	};
+	/** UnrealMPGameInfo.ShowPathTo: the way to a team's base. Unset: there is none to show. */
+	virtual TOptional<FWayGoal> GetWayGoal(const AController& Player, int32 Team) const { return {}; }
+	/** What the announcer says to it (ASGameInfo.ShowPathTo). */
+	virtual void TellWay(const AController& Player, int32 Team) const {}
 	/** Where a bot drives one of our vehicles (AArenaONS_Vehicle AI) on a map that is not Onslaught. False: no idea. */
-	virtual bool GetVehicleDriveDestination(AController* Driver, const FVector& From, FVector& OutDestination) { return false; }
+	virtual bool GetVehicleDriveDestination(AController* Driver, const FVector& From, FArenaDriveGoal& Out) { return false; }
 	/** Something a bot-driven vehicle of Team should shoot when no enemy is in sight (Assault: destroy objectives, turrets). */
 	virtual bool GetVehicleSiegeTarget(int32 Team, const FVector& Eye, float Range, AActor*& OutTarget, FVector& OutPoint) { return false; }
 

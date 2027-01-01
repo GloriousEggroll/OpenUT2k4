@@ -1,9 +1,13 @@
 #include "ArenaProjectile.h"
+#include "ArenaRagdoll.h"
+#include "EngineUtils.h"
 #include "OpenUT2k4.h"
+#include "ArenaBreakable.h"
 #include "ArenaAS_Turret.h"
 #include "ArenaAssets.h"
 #include "ArenaCharacter.h"
 #include "ArenaDamage.h"
+#include "ArenaCarryable.h"
 #include "ArenaFX.h"
 #include "ArenaHitBoxes.h"
 #include "ArenaONS_Vehicle.h"
@@ -11,6 +15,8 @@
 #include "ArenaArtFX.h"
 #include "ArenaProjectileLook.h"
 #include "ArenaUE2Effects.h"
+#include "ArenaSPData.h"
+#include "Net/UE2ServerWorld.h"
 #include "ArenaUE2World.h"
 #include "Animation/AnimSequence.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -246,6 +252,7 @@ bool AArenaProjectile::Show(UArenaScriptEffects::EHappens What, const FVector& P
 	default:
 		break;
 	}
+	AddValues(It);
 	UArenaScriptEffects::FAfter After;
 	if (!Effects->RunProjectile(It, What, Normal, Other, bGoesOn, Script, &After))
 	{
@@ -326,10 +333,88 @@ void AArenaProjectile::BuildArt()
 	}
 }
 
+void AArenaProjectile::MeetBodies()
+{
+	const FVector To = GetActorLocation(), From = LastWay.Get(To);
+	LastWay = To;
+	if (bStuck || bExploded || From.Equals(To, 0.1) || ArenaUE2World::IsUE2NetWorld(GetWorld()))
+	{
+		return;
+	}
+	const double Radius = Collision->GetScaledSphereRadius();
+	const bool bLine = Params.CollisionRadius >= 0.f && Params.CollisionRadius < 0.1f; // (0: it meets what a line does)
+	for (TActorIterator<AArenaCharacter> It(GetWorld()); It; ++It)
+	{
+		AArenaCharacter* const Body = *It;
+		USkeletalMeshComponent* const Mesh = Body->GetMesh();
+		if (!Body->IsDead() || !Mesh || Body->IsHidden() || !Mesh->IsVisible() || !Mesh->IsQueryCollisionEnabled() || Body->GetCorpse().IsDissolving() || !ArenaRagdoll::IsLimp(*Mesh))
+		{
+			continue;
+		}
+		FHitResult Hit(From, To);
+		if (bLine)
+		{
+			if (!Mesh->LineTraceComponent(Hit, From, To, FCollisionQueryParams(SCENE_QUERY_STAT(ArenaBody), false, this)))
+			{
+				continue;
+			}
+		}
+		else
+		{
+			// (its cylinder stands upright about its place, however it lies)
+			const FVector Middle = Body->GetPlace(), Way = To - From;
+			const double Reach = Body->GetHalfWidth() + Radius, Height = Body->GetHalfHeight() + Radius;
+			const FVector2D Flat(Way), Off(From - Middle);
+			const double A = Flat.SizeSquared(), B = Flat | Off, C = Off.SizeSquared() - Reach * Reach;
+			double In = 0.0, Out = 1.0;
+			if (A > UE_DOUBLE_SMALL_NUMBER)
+			{
+				const double Root = B * B - A * C;
+				if (Root < 0.0)
+				{
+					continue;
+				}
+				In = (-B - FMath::Sqrt(Root)) / A;
+				Out = (-B + FMath::Sqrt(Root)) / A;
+			}
+			else if (C > 0.0)
+			{
+				continue;
+			}
+			if (FMath::Abs(Way.Z) > UE_DOUBLE_SMALL_NUMBER)
+			{
+				const double Low = (Middle.Z - Height - From.Z) / Way.Z, High = (Middle.Z + Height - From.Z) / Way.Z;
+				In = FMath::Max(In, FMath::Min(Low, High));
+				Out = FMath::Min(Out, FMath::Max(Low, High));
+			}
+			else if (FMath::Abs(From.Z - Middle.Z) > Height)
+			{
+				continue;
+			}
+			// (one that is in there already has met it before)
+			if (In > Out || In < 0.0 || In > 1.0)
+			{
+				continue;
+			}
+			Hit.Time = float(In);
+			Hit.Location = Hit.ImpactPoint = From + Way * In;
+			Hit.Normal = Hit.ImpactNormal = (Hit.Location - Middle).GetSafeNormal2D();
+			Hit.bBlockingHit = true;
+		}
+		OnCollisionHit(Collision, Body, Mesh, FVector::ZeroVector, Hit);
+		return;
+	}
+}
+
 void AArenaProjectile::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
 	FlightTime += DeltaSeconds;
+	MeetBodies();
+	if (!IsValid(this) || IsActorBeingDestroyed())
+	{
+		return;
+	}
 	TickBehaviour(DeltaSeconds);
 	if (bStuck)
 	{
@@ -489,7 +574,7 @@ void AArenaProjectile::TickBehaviour(float DeltaSeconds)
 			if (FVector::DotProduct(ForceDir, InitialDir) > 0.f)
 			{
 				const float VelMag = V.Size();
-				const FVector NewDir = (ForceDir * 0.5f * VelMag + V).GetSafeNormal();
+				const FVector NewDir = (ForceDir * Params.SteerShare * VelMag + V).GetSafeNormal();
 				V = VelMag * NewDir;
 				Accel += 10.f * NewDir;
 			}
@@ -600,7 +685,7 @@ void AArenaProjectile::OnCollisionHit(UPrimitiveComponent* HitComp, AActor* Othe
 	const FVector HitLoc = Hit.bBlockingHit ? FVector(Hit.Location) : GetActorLocation();
 	const FVector HitNormal = Hit.bBlockingHit ? FVector(Hit.ImpactNormal) : FVector::UpVector;
 
-	if (Cast<APawn>(OtherActor) || ArenaHitBoxes::IsWall(OtherActor))
+	if (Cast<APawn>(OtherActor) || ArenaHitBoxes::IsWall(OtherActor) || AArenaBreakable::Of(OtherActor) || Cast<AArenaCarryable>(OtherActor))
 	{
 		if ((Params.Kind == EArenaProjKind::ShockBall || Params.Kind == EArenaProjKind::LinkBolt) && TryShieldReflect(OtherActor, HitLoc))
 		{
@@ -642,7 +727,7 @@ void AArenaProjectile::OnCollisionHit(UPrimitiveComponent* HitComp, AActor* Othe
 			return;
 		default:
 			// Direct pawn hit: always detonate (goo too).
-			Explode(HitLoc, HitNormal, OtherActor);
+			Explode(Params.bBlastInside && Hit.bBlockingHit ? FVector(Hit.TraceEnd) : HitLoc, HitNormal, OtherActor);
 			return;
 		}
 	}
@@ -710,7 +795,11 @@ void AArenaProjectile::OnCollisionOverlap(UPrimitiveComponent* OverlappedComp, A
 		if (OtherProj->GetParams().bProjTarget && !bStuck && Params.Kind != EArenaProjKind::BioGlob && Params.Kind != EArenaProjKind::FlakChunk)
 		{
 			const FVector Loc = GetActorLocation();
-			if (Params.Kind == EArenaProjKind::ShockBall)
+			if (OtherProj->IsHurtByBlasts())
+			{
+				OtherProj->TakeProjectileDamage(InstigatorController.Get(), false);
+			}
+			else if (Params.Kind == EArenaProjKind::ShockBall)
 			{
 				OtherProj->Explode(OtherProj->GetActorLocation(), (OtherProj->GetActorLocation() - Loc).GetSafeNormal(), nullptr);
 			}
@@ -980,23 +1069,29 @@ void AArenaProjectile::Explode(const FVector& HitLocation, const FVector& HitNor
 			ArenaAssets::PlaySoundAt(this, Snd, Loc, 0.6f, FMath::FRandRange(0.9f, 1.15f));
 		}
 	}
+	// (a grenade has a HitWall of its own)
+	AActor* const Wall = Params.DamageRadius > 0.f && Params.BlastShare <= 0.f && Params.Kind != EArenaProjKind::Grenade && ArenaHitBoxes::IsWall(DirectHitActor) ? DirectHitActor : nullptr;
+	if (Wall)
+	{
+		ArenaDamage::StrikeWall(*Wall, Dmg, Params.DamageRadius, Params.Momentum, Movement ? Movement->Velocity : FVector::ZeroVector, Ctrl, *this, Params.WeaponName);
+	}
 	if (Params.DamageRadius > 0.f)
 	{
 		HurtRadiusAt(Loc, N, Params.BlastShare > 0.f ? Dmg * Params.BlastShare : Dmg, Params.DamageRadius, Params.Momentum * (1.f + (Params.BlastShare > 0.f ? 0.15f * float(Params.Links) : 0.f)),
-			Params.WeaponName, !bShown);
+			Params.WeaponName, !bShown, Wall, ArenaHitBoxes::IsWall(DirectHitActor) ? nullptr : DirectHitActor);
 	}
 
 	Destroy();
 }
 
-void AArenaProjectile::HurtRadiusAt(const FVector& Loc, const FVector& N, float Damage, float Radius, float Momentum, const FString& Name, bool bShow)
+void AArenaProjectile::HurtRadiusAt(const FVector& Loc, const FVector& N, float Damage, float Radius, float Momentum, const FString& Name, bool bShow, AActor* Spared, AActor* Touched)
 {
 	UWorld* World = GetWorld();
 	if (!World)
 	{
 		return;
 	}
-	ArenaDamage::ApplyRadialDamage(World, Loc, Damage, Radius, Momentum, InstigatorController.Get(), this, Name, 1.f, nullptr, FString(), Params.OnVehicles);
+	ArenaDamage::ApplyRadialDamage(World, Loc, Damage, Radius, Momentum, InstigatorController.Get(), this, Name, 1.f, Spared, FString(), Params.OnVehicles, -1, 1.f, Touched);
 	if (!bShow)
 	{
 		return;
@@ -1217,7 +1312,39 @@ void AArenaProjectile::TakeProjectileDamage(AController* DamageInstigator, bool 
 	}
 }
 
-bool AArenaProjectile::TriggerCombo(AController* ComboInstigator)
+void AArenaProjectile::SetOffNext(AController* By)
+{
+	AArenaProjectile* Next = nullptr;
+	double Nearest = Params.ChainReach;
+	for (const TWeakObjectPtr<AArenaProjectile>& Mate : *LaidMines)
+	{
+		if (const double Dist = Mate.IsValid() && Mate.Get() != this && !Mate->bExploded ? FVector::Dist(Mate->GetActorLocation(), GetActorLocation()) : TNumericLimits<double>::Max(); Dist < Nearest)
+		{
+			Next = Mate.Get();
+			Nearest = Dist;
+		}
+	}
+	if (Next)
+	{
+		const FVector Way = (Next->GetActorLocation() - GetActorLocation()).GetSafeNormal();
+		UArenaScriptEffects::FActor Beam;
+		Beam.Class = ArenaSP::GetStockValue(GetUE2Class(), TEXT("BeamEffectClass"));
+		Beam.Location = GetActorLocation();
+		Beam.Rotation = Way.Rotation();
+		UArenaScriptEffects::FCall AimAt;
+		AimAt.Function = TEXT("AimAt");
+		AimAt.Vectors = { Next->GetActorLocation() / ArenaUE2World::Scale, Way };
+		if (UArenaScriptEffects* const Effects = UArenaScriptEffects::Get(this))
+		{
+			Effects->Spawn(Beam, MakeConstArrayView(&AimAt, 1));
+		}
+		UE2ServerHooks::Beam(*this, Beam.Class, Beam.Location, Beam.Rotation, TEXT("mSpawnVecA"), AimAt.Vectors[0], 1.f);
+		Next->TriggerCombo(By, true);
+	}
+	Destroy();
+}
+
+bool AArenaProjectile::TriggerCombo(AController* ComboInstigator, bool bChain)
 {
 	if (!Params.bComboCore || bExploded)
 	{
@@ -1234,7 +1361,7 @@ bool AArenaProjectile::TriggerCombo(AController* ComboInstigator)
 	{
 		// ShockProjectile.SuperExplosion: HurtRadius(ComboDamage, ComboRadius, ComboMomentumTransfer)
 		ArenaDamage::ApplyRadialDamage(World, Loc, Params.ComboDamage * DamageScale, Params.ComboRadius,
-			Params.ComboMomentum > 0.f ? Params.ComboMomentum : FMath::Max(Params.Momentum * 2.f, 900.f), Ctrl, this, ComboName, 1.f, nullptr, TEXT("XWeapons.DamTypeShockCombo"));
+			Params.ComboMomentum > 0.f ? Params.ComboMomentum : FMath::Max(Params.Momentum * 2.f, 900.f), Ctrl, this, ComboName, 1.f, nullptr, Params.ComboType.IsEmpty() ? FString(TEXT("XWeapons.DamTypeShockCombo")) : Params.ComboType);
 		if (!Show(UArenaScriptEffects::EHappens::Combo, Loc, FVector::UpVector))
 		{
 			if (!ArtDesc || !ArenaArtFX::SpawnEffect(World, TEXT("Explosion.ShockCombo"), Loc, FRotator::ZeroRotator, Params.ComboRadius / 550.f))
@@ -1248,6 +1375,20 @@ bool AArenaProjectile::TriggerCombo(AController* ComboInstigator)
 	if (Look)
 	{
 		Look->SetGoesAtOnce();
+	}
+	if (bChain && LaidMines.IsValid() && Params.ChainReach > 0.f)
+	{
+		Movement->StopMovementImmediately();
+		SetActorEnableCollision(false);
+		if (Look)
+		{
+			Look->DestroyComponent();
+			Look = nullptr;
+		}
+		SetActorHiddenInGame(true);
+		SetLifeSpan(0.f);
+		GetWorldTimerManager().SetTimer(KindTimer, FTimerDelegate::CreateWeakLambda(this, [this, By = TWeakObjectPtr<AController>(Ctrl)]() { SetOffNext(By.Get()); }), FMath::Max(Params.ChainDelay, 0.01f), false);
+		return true;
 	}
 	Destroy();
 	return true;

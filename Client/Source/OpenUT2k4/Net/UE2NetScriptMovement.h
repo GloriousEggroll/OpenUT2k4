@@ -23,6 +23,13 @@ namespace UE2NetScriptMovement
 	 */
 	void Move(FUSObject* Actor, float DeltaSeconds, const UWorld* World, FUSObject* Level, bool bThrough = false);
 
+	/** PHYS_Projectile, PHYS_Falling: how fast it goes after that time. Returns how fast it was on the way, units per second. */
+	FVector Speed(FUSObject* Actor, float DeltaSeconds, FUSObject* Level);
+	/** PHYS_MovingBrush of one that is on its way. bOutArrived: it is there now, and nobody has been told. */
+	void ToKey(FUSObject* Mover, float DeltaSeconds, bool& bOutArrived);
+	/** bFixedRotationDir, bRotateToDesired: it turns by its RotationRate. */
+	void Turn(FUSObject* Actor, float DeltaSeconds);
+
 	/**
 	 * A pawn flies (PHYS_Flying): its Acceleration turns it and makes it faster, up to its AirSpeed, and the air holds it back. The level lets
 	 * it go along what is in its way.
@@ -42,4 +49,7 @@ namespace UE2NetScriptMovement
 	 * whether it goes on. False: it met nothing, or it has ended.
 	 */
 	bool Slide(FFeel Feel, FVector& Place, const FVector& Way, TFunctionRef<bool(const FVector& Normal)> Meets);
+
+	/** A pawn flies where others have a say in it: what it feels, and who is told that it has met something (it may be gone after that). */
+	void Fly(FUSObject* Pawn, float DeltaSeconds, FFeel Feel, TFunctionRef<void(const FVector& Normal)> Tell);
 }

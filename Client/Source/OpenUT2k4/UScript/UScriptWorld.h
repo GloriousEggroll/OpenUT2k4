@@ -3,6 +3,11 @@
 #include "CoreMinimal.h"
 #include "UScriptCore.h"
 
+namespace USPresentation
+{
+	class IBody;
+}
+
 /**
  * A set of live script object instances (one per map, plus a transient world for tests and non-world objects).
  * Owns every instance it creates; destroying the world frees them. Actor support (spawning, ticking, timers,
@@ -42,6 +47,8 @@ public:
 
 	/** The game world (FUSGameWorld) when this world is one; other worlds (Transient, the UE2 client mirror) return null. */
 	virtual class FUSGameWorld* AsGameWorld() { return nullptr; }
+	/** The game server that runs UT2004's own code (ScriptServer/ArenaScriptServer.h), when this world is one. */
+	virtual class FUSServerGame* AsServerGame() { return nullptr; }
 	/** LevelInfo.GetLocalPlayerController of worlds that are not game worlds (the UE2 client mirror). */
 	virtual FUSObject* GetLocalPlayerController() { return nullptr; }
 	/** References serialized by native objects in addition to their script properties. */
@@ -84,8 +91,12 @@ public:
 	virtual bool IsRemoteCall(FUSObject* Actor, FUSFunction* Function) { return false; }
 	/** Sends it; Parms is the function's parameter block. */
 	virtual void CallRemote(FUSObject* Actor, FUSFunction* Function, uint8* Parms) {}
+	/** Whether IsRemoteCall also counts for native functions: a server's (PlayerController.ClientTravel). */
+	virtual bool SendsNatives() const { return false; }
 	/** Actor.HasAnim: the actor's mesh has that animation (its converted animation set). */
 	virtual bool HasPresentationAnim(FUSObject* Actor, FName Sequence) { return false; }
+	/** What plays an actor's animations where nobody shows it, but the game goes by them. */
+	virtual USPresentation::IBody* GetAnimBody(FUSObject* Actor) { return nullptr; }
 	/** A bone (or attach socket) of what shows an actor of such a world, world space (UE coordinates; ArenaRuntimeSkeletal::GetBoneFrame). */
 	virtual bool GetPresentationBone(FUSObject* Actor, FName Bone, FTransform& OutTransform) { return false; }
 	/** Actor.SetBoneScale: how large that bone of what shows it is drawn (0: not at all, nor what hangs on it). */
@@ -113,6 +124,11 @@ public:
 	virtual bool HearsUpClose(const FUSObject& Actor, bool bAttenuate = false) const;
 	/** A Mover on its way to its next key, which this world moves (UE2NetScriptMovement): FinishInterpolation waits for it. */
 	virtual bool IsInterpolating(const FUSObject* Mover) const { return false; }
+	/** A latent function of a controller (Controller.MoveTo ...; Action: its number) that its state code waits for. True: it is over. */
+	virtual bool IsLatentOver(FUSObject* Controller, int32 Action, float DeltaSeconds) { return true; }
+	/** Actor.PlayMusic: a song by its name, and its number (0: none plays). StopMusic, StopAllMusic (Song 0). */
+	virtual int32 PlayMusic(const FString& Song, float FadeSeconds) { return 0; }
+	virtual void StopMusic(int32 Song, float FadeSeconds) {}
 
 	/** Seconds since the world started (Level.TimeSeconds). */
 	float TimeSeconds = 0.f;

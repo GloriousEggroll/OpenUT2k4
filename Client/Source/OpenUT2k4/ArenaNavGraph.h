@@ -77,7 +77,13 @@ public:
 	 * bDoorsOpen: plan through the doors the map's script opens (ScriptedDoors) even while they are shut.
 	 */
 	bool FindPath(const FVector& Start, const FVector& End, TArray<FVector>& OutPath, TArray<EArenaNavLinkType>& OutLinkTypes,
-		bool bCanTranslocate = false, bool bDoorsOpen = false) const;
+		bool bCanTranslocate = false, bool bDoorsOpen = false, int32 Team = INDEX_NONE) const;
+	/**
+	 * Where a team must not pass: tells of a line whether it goes through there. UT2004's ways end at a goal of Bombing Run
+	 * (NavigationPoint.bDestinationOnly) and never lead through it, for one's own kills.
+	 */
+	void SetForbidden(int32 Team, TFunction<bool(const FVector&, const FVector&)>&& Crosses);
+	bool IsForbidden(int32 Team, const FVector& From, const FVector& To) const { return (Team == 0 || Team == 1) && Forbidden[Team] && Forbidden[Team](From, To); }
 
 	/** A Translocate link's JumpSpot (ArenaTranslocatorNav.cpp): where the beacon goes (JumpSpot.TranslocZOffset above it). */
 	struct FTranslocLink
@@ -138,6 +144,7 @@ protected:
 	void SaveCache(const FString& File, const TArray<FString>& DoorNames) const;
 	/** Doors opened by the map's script / objectives (UE2 BlockedPath): links through them only count while open. */
 	TArray<TWeakObjectPtr<class AArenaMover>> ScriptedDoors;
+	TFunction<bool(const FVector&, const FVector&)> Forbidden[2];
 	/** Translocator links (ArenaTranslocatorNav.cpp): ForcedPaths to JumpSpots; nodes are added with the special nodes,
 	 *  links after the forced jumps. */
 	void CollectTranslocatorSpots(TFunctionRef<int32(const FVector&)> AddNode);

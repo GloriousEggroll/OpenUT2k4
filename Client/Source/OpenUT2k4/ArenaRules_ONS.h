@@ -62,7 +62,11 @@ public:
 	virtual void ModifyDefaultInventory(AController* Controller, TArray<TSubclassOf<AArenaWeapon>>& Weapons) const override;
 	virtual void CheckEndConditions() override;
 	virtual void OnTimeLimitReached() override;
+	virtual TOptional<FWayGoal> GetWayGoal(const AController& Player, int32 Team) const override;
 	virtual bool OnPlayerUse(AController* Controller) override;
+	virtual void OnKilled(AController* Killer, AController* Victim, AArenaCharacter* VictimPawn, const FString& WeaponName, bool bHeadshot) override;
+	/** ONSPlayerReplicationInfo.GetCurrentNode: a node of the team is where they stand, or they are within its ONSPCTeleportTrigger. */
+	bool IsAtNode(const AArenaCharacter& Its, int32 Team) const;
 
 	// ---- bots ----
 	virtual void GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBotObjective>& OutGoals) override;
@@ -152,6 +156,9 @@ protected:
 		/** Explicit owner node name (from the importer) or empty. */
 		FString OwnerName;
 		FString SourceClass;
+		/** AArenaONS_VehicleFactory::Class, bTurnsForBlue. */
+		FString Factory;
+		bool bTurnsForBlue = false;
 	};
 
 	bool ParseImported(AArenaLevelBuilder* Builder, TArray<FONSNodeDef>& OutNodes, TArray<TPair<FString, FString>>& OutLinks, TArray<FONSFactoryDef>& OutFactories);
@@ -171,7 +178,7 @@ protected:
 	void TickDebugView();
 	/** Best node objective for a team member at Location. */
 	bool ChooseNodeObjective(int32 Team, const FVector& Location, uint32 Seed, bool bDefender, FArenaBotObjective& Out) const;
-	AArenaONS_Vehicle* FindVehicleForBot(AArenaBotController* Bot, const FVector& Location, float MaxDist, const FVector& Destination) const;
+	AArenaONS_Vehicle* FindVehicleForBot(AArenaBotController* Bot, const FVector& Location, float MaxDist, bool bDefends, const AArenaONS_PowerNode* Defended) const;
 	AArenaONS_Vehicle* FindUsableVehicle(AArenaCharacter* Char, float MaxDist) const;
 	void EndWithCoreDestroyed(int32 WinnerTeam, AArenaONS_PowerNode* Core);
 	/** Core team after side swaps: the team that plays on the core's side. */
@@ -204,8 +211,6 @@ protected:
 	TArray<FPendingEntry> PendingEntries;
 	/** Vehicle -> reserving bot and expiry time. */
 	TMap<TWeakObjectPtr<AArenaONS_Vehicle>, TPair<TWeakObjectPtr<AController>, float>> Reservations;
-	/** Bot -> time until which it walks. */
-	TMap<TWeakObjectPtr<AController>, float> NoVehicleUntil;
 	/** Bots currently firing at a node: last siege tick. */
 	TMap<TWeakObjectPtr<AArenaBotController>, float> SiegeBots;
 	float NextStatusTime = 0.f;

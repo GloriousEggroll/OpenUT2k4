@@ -2,6 +2,7 @@
 #include "OpenUT2k4.h"
 #include "ArenaAssets.h"
 #include "ArenaONS_Vehicle.h"
+#include "ArenaVehicleShots.h"
 #include "ArenaRuntimeContent.h"
 #include "ArenaRuntimeSkeletal.h"
 #include "ArenaUE2World.h"
@@ -117,21 +118,23 @@ bool ArenaHitBoxes::IsPart(const UPrimitiveComponent& Component)
 bool ArenaHitBoxes::IsWall(const AActor* Other)
 {
 	const AUE2NetVehicle* Net = Cast<AUE2NetVehicle>(Other);
-	return Net ? Net->bKarma : Other && (Other->IsA<AArenaONS_Vehicle>() || Other->IsA<AArenaONS_VehicleWreck>());
+	return Net ? Net->bKarma : Other && (Other->IsA<AArenaONS_Vehicle>() || Other->IsA<AArenaONS_VehicleWreck>() || Other->IsA<AArenaVehicleShield>());
 }
 
 bool ArenaHitBoxes::Find(TConstArrayView<UPrimitiveComponent*> Parts, const FVector& From, const FVector& To, const FVector& Extent, double& OutTime, FVector& OutNormal)
 {
 	double Way = 0.0;
-	if (!Touch(Parts, From, To, Extent, Way, OutNormal))
+	const UPrimitiveComponent* Part = nullptr;
+	if (!Touch(Parts, From, To, Extent, Way, OutNormal, &Part))
 	{
 		return false;
 	}
-	OutTime = FMath::Max(0.0, Way - (Extent.IsZero() ? 0.5 : 4.0) * ArenaUE2World::Scale) / FVector::Dist(From, To);
+	OutTime = FMath::Max(0.0, Way - (Extent.IsZero() && !Part->IsA<UStaticMeshComponent>() ? 0.5 : 4.0) * ArenaUE2World::Scale) / FVector::Dist(From, To);
 	return true;
 }
 
-bool ArenaHitBoxes::Touch(TConstArrayView<UPrimitiveComponent*> Parts, const FVector& From, const FVector& To, const FVector& Extent, double& OutWay, FVector& OutNormal)
+bool ArenaHitBoxes::Touch(TConstArrayView<UPrimitiveComponent*> Parts, const FVector& From, const FVector& To, const FVector& Extent, double& OutWay, FVector& OutNormal,
+	const UPrimitiveComponent** OutPart)
 {
 	const double Length = FVector::Dist(From, To);
 	bool bHit = false;
@@ -155,6 +158,10 @@ bool ArenaHitBoxes::Touch(TConstArrayView<UPrimitiveComponent*> Parts, const FVe
 			bHit = true;
 			OutWay = Hit.Time * Length;
 			OutNormal = Hit.ImpactNormal;
+			if (OutPart)
+			{
+				*OutPart = Part;
+			}
 		}
 	}
 	return bHit;

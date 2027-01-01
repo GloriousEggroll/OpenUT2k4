@@ -64,6 +64,9 @@ private:
 	void DrawServerList(ArenaGUI2K4::FGUI& G, const ArenaGUI2K4::FRect& R, ArenaServerBrowser::FBrowser& B, bool& bOutActivated);
 	void DrawDetails(ArenaGUI2K4::FGUI& G, const ArenaGUI2K4::FRect& RulesR, const ArenaGUI2K4::FRect& PlayersR, const ArenaServerBrowser::FServer* S);
 	void DrawOpenIP(ArenaGUI2K4::FGUI& G);
+	/** UT2K4Browser_ServerListPageBuddy: the names, and the box that asks for one ("Add Buddy") */
+	void DrawBuddies(ArenaGUI2K4::FGUI& G, const ArenaGUI2K4::FRect& R);
+	void DrawAddBuddy(ArenaGUI2K4::FGUI& G);
 	void DrawMessage(ArenaGUI2K4::FGUI& G);
 	/** UT2K4GetPassword: the server rejected the join with NEEDPW / WRONGPW. */
 	void DrawPassword(ArenaGUI2K4::FGUI& G);
@@ -107,6 +110,9 @@ private:
 
 	int32 RulesSel = -1;
 	int32 PlayersSel = -1;
+	int32 BuddySel = -1;
+	bool bAddBuddy = false;
+	FString BuddyText;
 
 	// Open IP box (UT2K4Browser_OpenIP)
 	bool bOpenIP = false;

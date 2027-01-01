@@ -1812,6 +1812,7 @@ TArray<ArenaSP::FMenuRequest> ArenaSP::FProfile::HandleSpecialEvents()
 				else if (Arg == TEXT("TEAM"))
 				{
 					Add(FMenuRequest::Message, 3);
+					Add(FMenuRequest::Tutorial, 0, TEXT("TDM"));
 					// won every match so far: the secret phantom team
 					if (Matches == Wins)
 					{
@@ -1844,6 +1845,7 @@ TArray<ArenaSP::FMenuRequest> ArenaSP::FProfile::HandleSpecialEvents()
 			}
 			else if (Cmd == TEXT("COMPLETED"))
 			{
+				Add(FMenuRequest::Tutorial, 0, Arg);
 				if (Arg == TEXT("CHAMP"))
 				{
 					if (!bCompleted)

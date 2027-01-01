@@ -252,6 +252,58 @@ Game hooks (one line each, no-ops without script): `AArenaGameMode::InitGame` (`
 `GetDefaultInventory`, `RestartPlayer` (`PawnSpawned`), `ModifyDamage`, `Killed`; `AArenaLevelBuilder::AddPickup`
 (`FilterPickup`). Compile switch: `OPENUT2K4_USCRIPT_ENABLED` in `UScriptCore.h`.
 
+## Script game server
+
+Mods in one's own games (`ScriptServer/`): a program without a window runs UT2004's own game code (the game type, its bots, weapons, pickups,
+monsters, vehicles, mutators) in the VM and is a server like any other. Our client or an original one joins it. What a server of
+UT2004 has from the closed engine is ours, and its rules were measured on the original with the mutators of `UE2LookRig`.
+
+**When it runs.** Instant Action and Host Game start it (`ArenaScriptHost`) when our own game can't do what was chosen: a game type or a
+mutator of a mod, Vehicle CTF, Instagib CTF, a map with creatures of its own (AS-BP2-Outback). "UT2004 Game Code" among the rules always does.
+A match for oneself answers on 127.0.0.1 alone, sends nothing to server lists and ends with its player. The dedicated server: `ScriptGame=`
+(`Server/Docs/DedicatedServer.md`). By hand:
+
+```
+/Game/Maps/Arena?Mode=DM?Layout=<Map>?UE2Net?UE2Script=<Package.GameClass>?UE2Host=1?UE2Port=7777?UE2Dedicated=1?Mutator=..?MinPlayers=..
+```
+
+`?UE2MapList=a,b` is the map rotation, `?UE2FinalWave=` the last wave of Invasion, `?UE2Private=1` answers no queries. Passwords come by the
+environment (`OPENUT2K4_GAME_PASSWORD`, `OPENUT2K4_ADMIN_PASSWORD`); the script gets them through `AccessControl`, not in its options, which it logs.
+
+| Files | What |
+|---|---|
+| `ArenaScriptServer.*` | the level, the order of events at its start, each frame, touching, triggers, the next map |
+| `ArenaScriptReplication.*`, `ArenaScriptVoice.*` | who has joined, what each of them is sent, remote functions, sounds, voice chat |
+| `ArenaScriptMinds.*`, `ArenaScriptPaths.*` | latent moves, sight, hearing, the map's roads |
+| `ArenaScriptPhysics*`, `ArenaScriptCollision.*`, `ArenaScriptHull.*` | walking, falling, flying, swimming, projectiles; lines and boxes |
+| `ArenaScriptBody*` | bones, animations and hit boxes without a picture |
+| `ArenaScriptVehicles.*`, `ArenaScriptWeapons.*` | Karma vehicles and wrecks; what weapons need of the engine |
+| `ArenaScriptCommands.cpp`, `ArenaScriptServerNatives.cpp` | console commands; the other natives |
+
+Measured rules that are easy to get wrong:
+
+- **Radius iterators.** `RadiusActors` and `VisibleActors` add the cylinder's radius to the distance, `CollidingActors` and
+  `VisibleCollidingActors` don't. The latter also find static meshes and volumes, by the middle of their bounding box. `VisibleActors` without a
+  radius finds all that is in sight.
+- **Animations.** `AnimEnd` reaches the actor and, for a pawn, its controller. Blending in takes its time as a share of the sequence.
+- **`SimAnim`** (`bReplicateAnimations`) is overwritten by what channel 0 plays: `AnimRate` 124 + 31 x rate (124: it stands), `AnimFrame`
+  127 + 127 x share, `TweenRate` 4 / (frames x seconds). Sent when the name, the loop, the rate or the tweening changes, not for the frame alone.
+- **`ignores` and `Disable`** switch events off by name until the state changes; `Enable` brings them back.
+- **Karma bodies sleep** below 7 units/s, 0.03 rad/s and 12 units/s². Friction is half of `KFriction`. Inertia is a ball's without
+  `bKNonSphericalInertia`. Water harms vehicles only with `bDamagesVehicles`.
+- **`ConsoleCommand`** looks for an exec function in the game, then, for a player, in `AdminManager` and the player. Nothing else is asked. The last
+  text parameter takes the rest of the line. `set` changes the class default and every living object of the class and its subclasses,
+  not the defaults of those. Ours doesn't write it to the `.ini`.
+
+Compared with the original's server: bots' speed, scores and weapons in the stock game types, seven mods, monsters, vehicles driven by
+the same inputs. Not there:
+
+- savegames, data objects, `PlayInfo` settings changed in the running game, scripted textures on the server, warp zones, splines;
+- map voting of `xVoting`; `set` into the `.ini`; the debug outputs of `sockets`, `mem` and the like;
+- the player of a private match has no pause, no cheats and no administrator's rights: it is a server, and they are its guest;
+- vehicles: an impulse acts one step later than in the original, loose bodies always have a ball's inertia, wrecks sink at half the speed,
+  a bike or tank on its back can come to rest another way.
+
 ## Status (what runs, what is verified)
 
 **M0/M1 — package reader and VM core: done.**
@@ -308,20 +360,15 @@ mutators have nothing to act on yet). Re-verified in DM-Rankin bot matches: `?Mu
 **M3 — custom packages:** custom mutators (from `.u` files in the install or UserContent) and map-embedded classes run
 when their kind is supported (see the policy in `USGetClassSupport`); the user content browser asks `CanRun()` for
 every custom class, so maps whose script classes all run are no longer marked unsupported.
+A placed actor of such a class (`AArenaScriptActor`) looks like its script says, frame by frame: static or animated mesh, skins, size,
+turn, `PrePivot`, lighting, and what it plays (`LoopAnim`, `PlayAnim`), with `AnimEnd` and the notifies of the animation going back to
+the script. The crowd in the bar of AS-BP2-Outback is such a case.
 
-## Not supported yet (roadmap, roughly in order of value / effort)
+## Not supported yet
 
-1. **Script weapons, inventory, projectiles** (most "weapon mods"): need a script-driven `AArenaWeapon` (firing modes,
-   ammo, `Instigator.Weapon` chain, `WeaponFire` classes, hit scan/projectile spawning with our effects). Large.
-2. **Script pawns, monsters, vehicles, AI controllers** (Invasion monster packs, vehicle mods): need physics
-   (`PHYS_Walking/Falling/Karma`), animation natives and the path-finding natives (`FindPathToward` ...). Large.
-3. **HUDs, scoreboards, GUI/menus**: the Canvas bridge exists (`UScriptCanvas.h`, `UScriptNativesCanvas.cpp`, see
-   "Canvas bridge" above) and runs UT2004 servers' mod HUDs and scoreboards (`Net/UE2NetScriptHUD`). Script HUDs in our
-   own matches and the GUI (`GUIController`, menus) are not done; full GUI is large.
-4. **Game types written in script** (a whole `GameInfo` subclass): would replace our C++ game mode; needs 1-3.
-5. Smaller items: `GameRules.PreventDeath` (needs a hook in `AArenaCharacter::Die`), `Mutate` console command,
-   `bAdrenalineEnabled`, head scaling on the character model, `ignores`/probe masks (UE2 probe name indices),
-   script movers/emitters/pickup bases (they currently fall back to the stock native version), static meshes that
-   only exist inside a map package (the converter does not export ones referenced only by script class defaults),
-   replication (script runs on the server only; fine for single player / listen server), savegame/data objects.
-6. Per-mutator config pages (`FillPlayInfo`); the mutator menu itself exists and selects what `CanRun()` accepts.
+Weapons, monsters, vehicles and game types of mods run on the script game server above. In our own matches, without it:
+
+1. HUDs, scoreboards and menus of mods: only on servers (and so on the script game server), see "Canvas bridge".
+2. `GameRules.PreventDeath` (needs a hook in `AArenaCharacter::Die`), the `Mutate` console command, `bAdrenalineEnabled`, head scaling on the
+   character model, static meshes that only exist inside a map package and are named by nothing but class defaults, savegames and data objects.
+3. Per-mutator config pages (`FillPlayInfo`); the mutator menu itself exists.

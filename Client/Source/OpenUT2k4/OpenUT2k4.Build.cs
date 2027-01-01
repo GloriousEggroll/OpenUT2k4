@@ -73,10 +73,13 @@ public class OpenUT2k4 : ModuleRules
 		if (Target.Platform == UnrealTargetPlatform.Win64)
 		{
 			PublicSystemLibraries.AddRange(new string[] { "ole32.lib", "shell32.lib", "pdh.lib" });
+			// ArenaMicrophone (on Linux it is SDL)
+			PrivateDependencyModuleNames.AddRange(new string[] { "AudioCaptureCore", "AudioCaptureWasapi", "AudioCaptureRtAudio" });
 		}
 		else if (Target.Platform == UnrealTargetPlatform.Mac)
 		{
 			PublicFrameworks.Add("AppKit");
+			PrivateDependencyModuleNames.AddRange(new string[] { "AudioCaptureCore", "AudioCaptureRtAudio" });
 		}
 
 		// ArenaHDR: probes the game window's Vulkan surface for HDR10 colour spaces (Vulkan RHI on Linux and Windows; Mac uses Metal).

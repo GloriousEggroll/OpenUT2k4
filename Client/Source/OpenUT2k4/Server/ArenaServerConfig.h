@@ -58,6 +58,11 @@ struct OPENUT2K4_API FArenaServerConfig
 	/** UE2 game class ("XGame.xDeathMatch") as given; ModeId is ours ("DM"). */
 	FString GameClass = TEXT("XGame.xDeathMatch");
 	FString ModeId = TEXT("DM");
+	/**
+	 * UT2004's own code runs the game (Client/Docs/UnrealScript.md "Script game server"). Unset: when it has to, for a game type or a mutator
+	 * that ours doesn't know. [OpenUT2k4.Server] ScriptGame=, ?ScriptGame=. ResolveGame() decides.
+	 */
+	TOptional<bool> ScriptGame;
 	/** First map; empty: the first of the rotation. */
 	FString Map;
 	/** Map rotation (map names, no extension). */
@@ -93,6 +98,13 @@ struct OPENUT2K4_API FArenaServerConfig
 	FString AdminPassword;
 	/** "id|name" entries from the ini ([Engine.AccessControl] BannedIDs=<id> <name>). */
 	TArray<FString> BannedIDs;
+	/** [Engine.AccessControl] IPPolicies=ACCEPT;* or DENY;10.0.0.*: until somebody changes them on the web page. */
+	TArray<FString> IPPolicies;
+
+	// ---- [UWeb.WebServer]: the web page for administrators (ArenaWebAdmin) ----
+	bool bWebAdmin = false;
+	FString WebAdminAddress;
+	int32 WebAdminPort = 80;
 
 	// ---- [Engine.GameReplicationInfo] ----
 	FString ServerName = TEXT("OpenUT2k4 Server");
@@ -141,6 +153,9 @@ struct OPENUT2K4_API FArenaServerConfig
 	void ApplyIni(const FArenaIniFile& Ini);
 	/** Applies UCC style URL options ("DM-Rankin?game=XGame.xDeathMatch?MaxPlayers=8"). */
 	void ApplyURL(const FString& Url);
+
+	/** Whether ScriptGame is needed, and which of our modes a game type of a mod is like. Reads the packages: once the content is there. */
+	void ResolveGame();
 
 	/** Fills Maps from the install's stock map list when no layer gave one; keeps only maps the content cache has. */
 	void ResolveMaps();

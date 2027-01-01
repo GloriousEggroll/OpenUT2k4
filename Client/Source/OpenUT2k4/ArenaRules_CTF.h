@@ -37,6 +37,7 @@ public:
 	virtual void GetNavHints(TArray<FVector>& OutPoints) const override;
 
 	// bots
+	virtual TOptional<FWayGoal> GetWayGoal(const AController& Player, int32 Team) const override;
 	virtual void GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBotObjective>& OutGoals) override;
 	virtual bool UpdateBotObjective(AArenaBotController* Bot, FArenaBotObjective& Objective) override;
 	virtual float GetBotEnemyWeight(AArenaBotController* Bot, AArenaCharacter* Candidate) const override;

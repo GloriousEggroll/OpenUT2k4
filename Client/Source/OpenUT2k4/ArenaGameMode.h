@@ -73,6 +73,15 @@ public:
 	const FString& GetLayoutId() const { return LayoutId; }
 	/** The URL options of this match (without the leading '?'). */
 	const FString& GetMatchOptions() const { return MatchOptions; }
+	/** Changes an option that the next map gets, too (empty: takes it out). */
+	void SetMatchOption(const TCHAR* Key, const FString& Value);
+	/** GameInfo.SetGameSpeed: LevelInfo.TimeDilation of a game at its usual speed. */
+	static constexpr float GameSpeed = 1.1f;
+	/** ASGameInfo.SceneAbort: Fire ends the opening film. */
+	void SkipIntro();
+	/** GameInfo.BecomeSpectator, AllowBecomeActivePlayer: the player at this computer goes to watch, or comes back to play. False: not now. */
+	bool SetWatching(class AArenaPlayerController& Player, bool bWatches);
+	bool IsIntroOn() const { return bIntro; }
 	const TArray<TObjectPtr<AController>>& GetBots() const { return Bots; }
 	/** Current round (1-based). */
 	int32 GetRound() const;
@@ -123,8 +132,17 @@ public:
 	void SetPlayerTeam(AController* Controller, int32 Team);
 	/** Side (0 = red base, 1 = blue base) a team currently plays on; differs from Team after a side swap. */
 	int32 GetTeamSide(int32 Team) const;
-	/** Add a bot (Index selects the name). PreferredTeam -1 = balance. Returns the new bot (already spawned). */
-	AArenaBotController* AddBot(int32 Index, int32 PreferredTeam = -1);
+	/**
+	 * Add a bot. Index: which of ?BotNames= it is (single player); else the character of that name, or one that UT2004's rosters would choose.
+	 * PreferredTeam -1 = balance. Returns the new bot (already spawned).
+	 */
+	AArenaBotController* AddBot(int32 Index, int32 PreferredTeam = -1, const FString& Character = FString());
+	/** DeathMatch.KillBot */
+	bool RemoveBot(AController& Bot);
+	/** xTeamRoster.GetRandomPlayer: a character that hasn't been here in this match, by how often its record wants to be chosen (BotUse). */
+	FString ChooseBotName();
+	/** UnrealTeamInfo.Roster of both teams: they stay in there when a bot leaves. */
+	TSet<FString> BotRoster;
 	/** Respawn timer: may respawn after DelaySeconds (bots, and humans after the forced delay, respawn automatically). */
 	void ScheduleRespawn(AController* Controller, float DelaySeconds);
 	/** Drop a pending respawn (e.g. eliminated players). */
@@ -196,6 +214,11 @@ protected:
 	float EndTime = 0.f;
 	float RoundOverEndTime = 0.f;
 	bool bMatchStarted = false;
+	/** ASGameInfo.SPIntroCinematic: the map's opening film is on; the match waits for its end. */
+	bool bIntro = false;
+	void StartIntro();
+	void TickIntro();
+	void AddBots();
 
 	UPROPERTY() TObjectPtr<AArenaLevelBuilder> LevelBuilder;
 	UPROPERTY() TObjectPtr<AArenaNavGraph> NavGraph;

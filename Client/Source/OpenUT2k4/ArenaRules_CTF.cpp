@@ -1,4 +1,5 @@
 #include "ArenaRules_CTF.h"
+#include "ArenaDefense.h"
 #include "OpenUT2k4.h"
 #include "ArenaGameMode.h"
 #include "ArenaGameState.h"
@@ -294,6 +295,12 @@ void UArenaRules_CTF::GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBo
 			if (bDefender)
 			{
 				const FVector Home = OwnFlag->GetHomeLocation();
+				FArenaDefense* const Defense = FArenaDefense::Get(GetWorld());
+				if (FArenaBotObjective Place(FVector::ZeroVector, OwnFlag, 0.7f, EArenaBotAction::Defend, Tag_Defend); Defense && Defense->Choose(*Bot, Home, Place))
+				{
+					OutGoals.Add(Place);
+					break;
+				}
 				FVector DefendSpot = Home;
 				const FArenaBotObjective* Current = Bot->GetCurrentObjective();
 				if (Current && Current->Tag == Tag_Defend && FVector::Dist2D(Bot->GetGoalLocation(), Home) < 1200.f && !Bot->HasReachedGoal())
@@ -577,4 +584,10 @@ bool UArenaRules_CTF::DrawScoreInfo(AArenaHUD* HUD, UCanvas* Canvas)
 		D.TextMid(State, X + BW - D.S(12.f), FY + D.S(8.f), SC, D.S(15.f), EArenaAlign::Right);
 	}, GetGoalText(GS->GoalScore));
 	return true;
+}
+
+TOptional<UArenaGameRules::FWayGoal> UArenaRules_CTF::GetWayGoal(const AController& Player, int32 Team) const
+{
+	const AArenaFlag* const Flag = GetFlag(Team);
+	return Flag ? FWayGoal{ Flag->GetHomeLocation(), Team } : TOptional<FWayGoal>();
 }

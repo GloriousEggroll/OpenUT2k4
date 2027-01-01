@@ -419,7 +419,7 @@ void AWeap_Translocator::StartFire(uint8 Mode)
 		return;
 	}
 	// bots use BotThrow / Translocate (TransLauncher.BotFire returns false)
-	if (!ArenaOwner->IsPlayerControlled())
+	if (Cast<AArenaBotController>(ArenaOwner->GetController()))
 	{
 		return;
 	}
@@ -770,6 +770,12 @@ void AWeap_Translocator::ReduceAmmo()
 	{
 		Bot->NotifyTranslocated();
 	}
+}
+
+void AWeap_Translocator::FillCharges()
+{
+	bDrained = false;
+	SetCharge(ArenaTranslocator::AmmoChargeMax);
 }
 
 void AWeap_Translocator::DrainCharges()

@@ -59,8 +59,31 @@ TMap<int32, FUSObject*> USMap::LoadActors(FUSWorld& World, FUSObject& Level, FUS
 	// they refer to each other in any order, so all of them have to be there before the first one gets its values
 	FUSObject* const Volume = P.PhysicsVolume.Get<FUSObject*>(&Level);
 	Actors.Add(Levels[0], XLevel);
+	TSet<int32> Things;
 	int64 Room = 128 * 1024 * 1024;
-	for (const int32 Ei : Indices)
+	// (a server that nobody plays on has no use for what is only there to be seen)
+	const bool bServer = P.NetMode.Get<uint8>(&Level) == 1;
+	const uint32 LoadFor = bServer ? USFlags::RF_LoadForServer : USFlags::RF_LoadForClient, NotFor = bServer ? USFlags::RF_NotForServer : USFlags::RF_NotForClient;
+	TArray<int32> All = Indices;
+	if (bServer)
+	{
+		// what its actors have that is no actor, and that script asks: the steps of scripted sequences, the ways between the points of its paths
+		FUSRuntime& Runtime = FUSRuntime::Get();
+		const FUSClass* const Kinds[] = { Runtime.FindClass(TEXT("Gameplay.ScriptedAction")), Runtime.FindClass(TEXT("Engine.ReachSpec")) };
+		for (int32 Ei = 0; Ei < Map.Exports.Num(); ++Ei)
+		{
+			const FUSClass* const Class = Linker.GetExportClass(Ei);
+			for (const FUSClass* const Kind : Kinds)
+			{
+				if (Class && Kind && Class->IsChildOf(Kind))
+				{
+					Things.Add(Ei);
+				}
+			}
+		}
+		All.Append(Things.Array());
+	}
+	for (const int32 Ei : All)
 	{
 		if (Actors.Contains(Ei))
 		{
@@ -68,8 +91,8 @@ TMap<int32, FUSObject*> USMap::LoadActors(FUSWorld& World, FUSObject& Level, FUS
 		}
 		FUSObject*& Actor = Actors.Add(Ei, nullptr);
 		const FConvExport& Export = Map.Exports[Ei];
-		FUSClass* const Class = (Export.Flags & (USFlags::RF_LoadForClient | USFlags::RF_NotForClient)) == USFlags::RF_LoadForClient ? Linker.GetExportClass(Ei) : nullptr;
-		if (!Class || !Wanted(*Class) || !Class->EnsureLoaded() || !Class->IsChildOf(RT.ActorClass))
+		FUSClass* const Class = (Export.Flags & (LoadFor | NotFor)) == LoadFor ? Linker.GetExportClass(Ei) : nullptr;
+		if (!Class || !Wanted(*Class) || !Class->EnsureLoaded() || (!Class->IsChildOf(RT.ActorClass) && !Things.Contains(Ei)))
 		{
 			continue;
 		}
@@ -114,6 +137,14 @@ TMap<int32, FUSObject*> USMap::LoadActors(FUSWorld& World, FUSObject& Level, FUS
 			continue;
 		}
 		const bool bLoaded = Linker.LoadInstanceProperties(Item.Key, Actor, &Actors);
+		if (Things.Contains(Item.Key))
+		{
+			continue;
+		}
+		if (!bLoaded)
+		{
+			UE_LOG(LogUScript, Warning, TEXT("%s of the map cannot be read, it is left out"), *Actor->GetPathName());
+		}
 		if (!bLoaded || (bOnServer && !P.bStatic.Get<uint32>(Actor) && !P.bNoDelete.Get<uint32>(Actor) && !Actor->IsA(TEXT("xEmitter"))))
 		{
 			World.MarkPendingKill(Actor);

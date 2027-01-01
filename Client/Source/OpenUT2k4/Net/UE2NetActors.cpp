@@ -67,6 +67,8 @@
 #include "Sound/SoundBase.h"
 #include "UE2NetLog.h"
 #include "UE2NetModWeapons.h"
+#include "UE2NetModContent.h"
+#include "../UScript/UScriptBridge.h"
 #include "UE2NetScriptHUD.h"
 
 bool AUE2NetPawn::bBehindView = false;
@@ -538,6 +540,154 @@ void AUE2NetPawn::LookLike(const FString& CharacterName, int32 PlayerId)
 	}
 }
 
+void AUE2NetPawn::SetKind(const FKindLook& InLook)
+{
+	Kind = InLook;
+	bCharacterKnown = true;
+	bModelApplied = false;
+	if (HasActorBegunPlay())
+	{
+		ApplyModel();
+	}
+}
+
+void AUE2NetPawn::SetKindPlace(const FVector& PrePivot, const FVector& Scale)
+{
+	KindPivot = PrePivot;
+	KindScale = Scale;
+	if (!Kind.Mesh.IsEmpty())
+	{
+		GetMesh()->SetRelativeLocation(FVector(0.0, 0.0, GetMeshHeight()));
+		GetMesh()->SetRelativeScale3D(KindScale);
+	}
+}
+
+double AUE2NetPawn::GetMeshHeight() const
+{
+	// (UE2 draws a mesh at Location + PrePivot, along the axes of the world and not scaled)
+	return Kind.Mesh.IsEmpty() ? Super::GetMeshHeight() : KindPivot.Z * ArenaUE2World::Scale;
+}
+
+FString AUE2NetPawn::GetGibGroup() const
+{
+	const FString Its = IsOfOwnKind() ? ArenaSP::GetStockValue(Kind.Class, TEXT("GibGroupClass")) : FString();
+	return Its.IsEmpty() ? Super::GetGibGroup() : Its;
+}
+
+void AUE2NetPawn::SetNetAnim(const FSimAnim& Anim)
+{
+	if (BodyAnim && bModelApplied)
+	{
+		BodyAnim->Take(Anim.Sequence, Anim.bLoop, Anim.Rate, Anim.Frame, Anim.TweenRate);
+	}
+	else
+	{
+		FirstAnim = Anim;
+	}
+}
+
+bool AUE2NetPawn::ApplyKind()
+{
+	if (Kind.Mesh.IsEmpty())
+	{
+		return false;
+	}
+	UE2NetModContent::EnsureConverted(Kind.Mesh, TEXT("SkeletalMesh"));
+	USkeletalMesh* const Its = ArenaArt::Load<USkeletalMesh>(UE2NetModWeapons::ArtPathOf(TEXT("SkeletalMeshes"), Kind.Mesh));
+	USkeletalMeshComponent* const Body = GetMesh();
+	if (!Its)
+	{
+		UE_LOG(LogUE2Net, Warning, TEXT("UE2NetWorld: no mesh %s for %s"), *Kind.Mesh, *UE2Class);
+		return false;
+	}
+	Body->EmptyOverrideMaterials();
+	Body->SetOverlayMaterial(nullptr);
+	BodySkinMaterial = nullptr;
+	Body->SetSkeletalMeshAsset(Its);
+	if (!Animate(UE2NetModWeapons::AnimPrefixForMesh(Kind.Mesh), Kind.Class))
+	{
+		// (it is there all the same, and stands as it was modelled)
+		Body->SetSkeletalMeshAsset(Its);
+		UE_LOG(LogUE2Net, Log, TEXT("UE2NetWorld: %s (%s) has no animations"), *UE2Class, *Kind.Mesh);
+	}
+	Body->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	Body->SetCanEverAffectNavigation(false);
+	Body->SetGenerateOverlapEvents(false);
+	Body->SetCastShadow(true);
+	Body->SetBoundsScale(1.5f); // (the bounds of a vertex mesh are those of its first pose)
+	Body->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::OnlyTickPoseWhenRendered;
+	Body->SetVisibility(true);
+	for (UStaticMeshComponent* Part : BodyParts)
+	{
+		if (Part)
+		{
+			Part->SetHiddenInGame(true);
+		}
+	}
+	bSkeletalBody = bModelApplied = true;
+	bScriptSkinsApplied = false;
+	LastTeam = GetTeam();
+	GibKindValue = uint8(ArenaRagdoll::GetGibKind(*Kind.Mesh));
+	const TArray<UMaterialInterface*> Skins = UE2NetModWeapons::LoadSkins(Kind.Skins);
+	for (int32 i = 0; i < Skins.Num() && i < Body->GetNumMaterials(); ++i)
+	{
+		if (Skins[i])
+		{
+			Body->SetMaterial(i, Skins[i]);
+		}
+	}
+	SetKindPlace(KindPivot, KindScale);
+	UE_LOG(LogUE2Net, Verbose, TEXT("UE2NetWorld: %s is a %s, %s"), *GetName(), *UE2Class, *Kind.Mesh);
+	if (!FirstAction.IsNone())
+	{
+		NetAnimAction(FName(FirstAction));
+	}
+	if (FirstAnim)
+	{
+		const FSimAnim First = *FirstAnim;
+		FirstAnim.Reset();
+		SetNetAnim(First);
+	}
+	return true;
+}
+
+bool AUE2NetPawn::PlayKindDeath(const FString& DamageType, const FVector& Place, const FVector& Velocity)
+{
+	UArenaScriptEffects* const Effects = UArenaScriptEffects::Get(this);
+	FUSObject* const Its = Effects && BodyAnim ? Effects->GetPawn(*this) : nullptr;
+	if (!Its)
+	{
+		return false;
+	}
+	// (Monster.PlayDying falls and plays a death by where it was hit; Skaarj and Krall, and what mods have made, bring their own way)
+	USProps().Physics.Set<uint8>(Its, Sim.Physics == FUE2NetSimulatedPawn::PHYS_Flying ? 4 : 2);
+	USProps().Velocity.Set<FUSVector>(Its, USUnits::ToUE2(Velocity));
+	FUSClass* const Monster = FUSRuntime::Get().FindClass(TEXT("SkaarjPack.Monster"));
+	const FUSFunction* const Dies = USVM::FindFunction(Its, TEXT("PlayDying"));
+	const bool bOwnWay = !Monster || !Its->Class->IsChildOf(Monster) || !Dies || Dies != USVM::FindFunction(Monster->GetDefaultObject(), TEXT("PlayDying"));
+	FUSClass* const Damage = FUSRuntime::Get().FindClass(DamageType);
+	const uint32 Before = BodyAnim->GetChannel(0).Serial;
+	Effects->RunPawnAsGame(*this, bOwnWay ? TEXT("PlayDying") : TEXT("PlayDirectionalDeath"), [&](FUSParms& Parms)
+	{
+		if (bOwnWay)
+		{
+			Parms.Object(Damage);
+		}
+		Parms.Vector(USUnits::ToUE2(Place));
+	});
+	if (!BodyAnim || BodyAnim->GetChannel(0).Serial == Before)
+	{
+		return false;
+	}
+	BodyAnim->End();
+	bFalls = true;
+	Sim.Velocity = Velocity / ArenaUE2World::Scale;
+	Sim.Physics = FUE2NetSimulatedPawn::PHYS_Falling;
+	Sim.bGravity = true;
+	GetMesh()->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPose;
+	return true;
+}
+
 void AUE2NetPawn::WearModel()
 {
 	if (!bModelApplied && !bCharacterKnown && !bNetMonster)
@@ -559,6 +709,10 @@ void AUE2NetPawn::ApplyModel()
 		SetBodyShown(true);
 		UE_LOG(LogUE2Net, Verbose, TEXT("UE2NetWorld: %s shown %.0f ms after it spawned (%s)"), *GetName(), GetGameTimeSinceCreation() * 1000.f,
 			bCharacterKnown ? TEXT("its character") : TEXT("a stock pick"));
+	}
+	if (ApplyKind())
+	{
+		return;
 	}
 	const ArenaArt::FCharacterModel* M = Model ? Model : ArenaArt::PickCharacterModel(ModelPlayerId);
 	USkeletalMesh* BodyMesh = M ? ArenaArt::Load<USkeletalMesh>(M->Mesh) : nullptr;
@@ -716,7 +870,7 @@ void AUE2NetPawn::Take(const FNetWord& Word)
 	{
 		bIsCrouched = Word.bCrouched;
 		CollisionHalfHeight = *Word.Height * S;
-		GetMesh()->SetRelativeLocation(FVector(0.0, 0.0, GetBodyOffset(CollisionHalfHeight)));
+		GetMesh()->SetRelativeLocation(FVector(0.0, 0.0, GetMeshHeight()));
 		BodyRoot->SetRelativeLocation(FVector(0.f, 0.f, -CollisionHalfHeight));
 	}
 	Sim.Half = FVector(GetHalfWidth(), GetHalfWidth(), GetHalfHeight()) / S;
@@ -956,7 +1110,7 @@ void AUE2NetPawn::NetDie(const FVector& MomentumUU, const FVector& HitLocationUU
 	const FVector Velocity = Sim.Velocity * S;
 	const FVector HitLoc = HitLocationUU * S;
 	const FVector FromHit = (GetActorLocation() - HitLoc).GetSafeNormal2D();
-	if (BodyAnim)
+	if (BodyAnim && !IsOfOwnKind())
 	{
 		BodyAnim->Stop(false);
 	}
@@ -974,6 +1128,10 @@ void AUE2NetPawn::NetDie(const FVector& MomentumUU, const FVector& HitLocationUU
 		Blow.Velocity = Velocity;
 		Blow.Momentum = Momentum;
 		Blow.Location = HitLoc;
+		if (IsOfOwnKind() && PlayKindDeath(DamageType, HitLoc, Velocity + Momentum))
+		{
+			return;
+		}
 		if (!ArenaRagdoll::Drop(*SkelMesh, GetActorLocation(), Blow) && BodyAnim)
 		{
 			// (the death animation, which holds its last frame)
@@ -1151,7 +1309,7 @@ void AUE2NetPawn::Tick(float DeltaSeconds)
 		WearModel();
 	}
 	const int32 Team = GetTeam();
-	if (Team != LastTeam && bModelApplied)
+	if (Team != LastTeam && bModelApplied && Kind.Mesh.IsEmpty())
 	{
 		LastTeam = Team;
 		bScriptSkinsApplied = false;
@@ -1179,8 +1337,8 @@ void AUE2NetPawn::Tick(float DeltaSeconds)
 		const float Left = FRotator::NormalizeAxis(To - From);
 		return FRotator::NormalizeAxis(FMath::Abs(Left) > 22.5f ? To : From + Left * FMath::Min(1.f, DeltaSeconds * 24.f));
 	};
-	SmoothPitch = Blend(SmoothPitch, float(ViewPitchByte) * 256.f * 360.f / 65536.f);
-	SmoothYaw = Blend(SmoothYaw, NetYaw);
+	SmoothPitch = Blend(SmoothPitch, DemoLook ? float(DemoLook->Pitch) : float(ViewPitchByte) * 256.f * 360.f / 65536.f);
+	SmoothYaw = Blend(SmoothYaw, DemoLook ? float(DemoLook->Yaw) : NetYaw);
 	AActor* Vehicle = NetVehicle.Get();
 	if (Vehicle && !bNetDead)
 	{
@@ -1196,7 +1354,7 @@ void AUE2NetPawn::Tick(float DeltaSeconds)
 		SmoothYaw = NetYaw = SeatRotation.Yaw;
 		return;
 	}
-	if (bNetDead || !bHasNetPosition)
+	if ((bNetDead && !bFalls) || !bHasNetPosition)
 	{
 		return;
 	}
@@ -1241,6 +1399,16 @@ void AUE2NetPawn::Tick(float DeltaSeconds)
 	}
 	Words.Reset();
 	ShowWhereHeIs();
+	if (bFalls && Sim.Physics != FUE2NetSimulatedPawn::PHYS_Falling)
+	{
+		// (Monster's state Dying: it stays where it has landed)
+		bFalls = false;
+		Sim.Velocity = FVector::ZeroVector;
+		if (UArenaScriptEffects* const Effects = BodyAnim && !BodyAnim->IsPlaying(0) ? UArenaScriptEffects::Get(this) : nullptr)
+		{
+			Effects->RunPawnAsGame(*this, TEXT("LandThump"));
+		}
+	}
 }
 
 // =================================================================================================
@@ -2113,7 +2281,8 @@ void AUE2NetVehicle::Setup(const FString& InLabel, const FString& SkeletalMeshPa
 		for (int32 T = 0; T < int32(EArenaONS_VehicleType::Num) && !bRig; ++T)
 		{
 			const ArenaArtVehicles::FVehicleArt* Art = ArenaArtVehicles::Find(EArenaONS_VehicleType(T));
-			if (!Art || !Art->Mesh || !SkeletalMeshPath.Equals(Art->Mesh, ESearchCase::IgnoreCase))
+			// (a turret that stands for itself is shown by the gun that its server names, and has no rig)
+			if (!Art || !Art->Mesh || Art->Mode == EArenaONS_DriveMode::Stands || !SkeletalMeshPath.Equals(Art->Mesh, ESearchCase::IgnoreCase))
 			{
 				continue;
 			}
@@ -2467,21 +2636,15 @@ void AUE2NetVehicle::SetWeapon(int32 Key, const FString& MeshPath, FName AttachB
 		for (int32 g = 0; g < Rig.Art->Guns.Num() && g < Rig.Guns.Num(); ++g)
 		{
 			const ArenaArtVehicles::FGun& RG = Rig.Art->Guns[g];
-			if (RigGunsUsed.Contains(g) || !Rig.Guns[g] || !RG.Mesh || !MeshPath.Equals(RG.Mesh, ESearchCase::IgnoreCase))
+			if (RigGunsUsed.Contains(g) || !Rig.Guns[g] || RG.Mesh.IsEmpty() || !MeshPath.Equals(RG.Mesh, ESearchCase::IgnoreCase))
 			{
 				continue;
 			}
 			RigGunsUsed.Add(g);
-			if (RG.Aim != ArenaArtVehicles::EAim::None)
-			{
-				G.RigGun = g;
-				G.RigAim = RG.Aim == ArenaArtVehicles::EAim::Rear ? 2 : 1;
-				G.YawBone = Rig.Guns[g]->GetBoneIndex(RG.YawBone ? FName(RG.YawBone) : YawBone);
-				Guns.Add(Key, G);
-				return;
-			}
-			Rig.Guns[g]->SetVisibility(false);
-			break;
+			G.RigGun = g;
+			G.YawBone = Rig.Guns[g]->GetBoneIndex(RG.YawBone.IsNone() ? YawBone : RG.YawBone);
+			Guns.Add(Key, G);
+			return;
 		}
 	}
 	USkeletalMesh* M = MeshPath.IsEmpty() ? nullptr : ArenaArt::Load<USkeletalMesh>(MeshPath);
@@ -2637,6 +2800,19 @@ void AUE2NetVehicle::SetWeaponAim(int32 Key, const FVector& TargetUU)
 		G->bHasTarget = !TargetUU.IsNearlyZero();
 		++NumAimUpdates;
 	}
+}
+
+bool AUE2NetVehicle::GetMuzzle(int32 Key, FVector& Place, FVector& Way) const
+{
+	const FGun* const G = Guns.Find(Key);
+	const UPoseableMeshComponent* const C = G ? GetGunComponent(*G) : nullptr;
+	if (!C)
+	{
+		return false;
+	}
+	Place = !G->FireBone.IsNone() && C->DoesSocketExist(G->FireBone) ? C->GetSocketLocation(G->FireBone) : C->GetComponentLocation();
+	Way = C->GetComponentTransform().TransformVectorNoScale(FRotator(G->Pitch, G->Yaw, 0.0).Vector());
+	return true;
 }
 
 bool AUE2NetVehicle::AimAngles(const FGun& G, float& OutYaw, float& OutPitch) const
@@ -3036,6 +3212,34 @@ void AUE2NetVehicle::NetExplosion(bool bAll)
 	}
 }
 
+void AUE2NetVehicle::SetArms(bool bOut, float Share)
+{
+	constexpr double Seconds = 17.0 / 30.0;
+	const TCHAR* const Now = bOut ? TEXT("RVArmExtend") : TEXT("RVArmRetract");
+	const double Since = GetWorld()->GetTimeSeconds() - Share * Seconds;
+	// (one that runs goes on by itself; what the server says of it comes late)
+	if (!BodyAnim || FCString::Strcmp(BodyAnim, Now) != 0 || FMath::Abs(Since - BodyAnimSince) > Seconds)
+	{
+		BodyAnim = Now;
+		BodyAnimSince = Since;
+	}
+}
+
+void AUE2NetVehicle::LoseArm(int32 Side, bool bShow)
+{
+	if (bArmLost[Side])
+	{
+		return;
+	}
+	bArmLost[Side] = true;
+	if (bShow && !bByScript)
+	{
+		// ONSRV.BladeBreakOff
+		ArenaSounds::Play(GetWorld(), ArenaRuntimeContent::LoadSoundByObjectPath(ArenaSP::GetStockValue(UE2Class, TEXT("BladeBreakSound"))), GetActorLocation(), 2.f, 300.f);
+		UArenaScriptEffects::SpawnAt(this, Side == 0 ? TEXT("Onslaught.ONSRVRightBladeBreakOffEffect") : TEXT("Onslaught.ONSRVLeftBladeBreakOffEffect"), GetActorLocation(), GetActorRotation(), this);
+	}
+}
+
 void AUE2NetVehicle::SetHealth(float Share)
 {
 	UArenaScriptEffects* Effects = UArenaScriptEffects::Get(this);
@@ -3081,7 +3285,7 @@ void AUE2NetVehicle::Tick(float DeltaSeconds)
 		Sim.Velocity = NetVelocity / S;
 		Sim.Physics = FUE2NetSimulatedPawn::PHYS_Flying;
 		Sim.bGravity = false;
-		Sim.bVehicle = true;
+		Sim.Class = UE2Class;
 		Sim.Move(*GetWorld(), DeltaSeconds, [](const FVector&, const FVector&, const FVector&, FUE2NetSimulatedPawn::FMet&) { return false; });
 		for (const FFlightWord& Word : FlightWords)
 		{
@@ -3210,20 +3414,19 @@ void AUE2NetVehicle::Tick(float DeltaSeconds)
 				Pose.WheelOffsets[W.RigSuspension] = W.Offset;
 			}
 		}
+		Pose.Thrust = int32(FMath::Sign(Drive.Thrust));
 		Pose.ForwardSpeed = Forward;
 		Pose.YawRate = YawRate;
 		Pose.DeltaSeconds = DeltaSeconds;
+		Pose.Anim = BodyAnim;
+		Pose.AnimTime = float(GetWorld()->GetTimeSeconds() - BodyAnimSince);
+		Pose.Lost = { bArmLost[0] ? FName(TEXT("CARRslider")) : FName(), bArmLost[1] ? FName(TEXT("CARLslider")) : FName() };
 		for (const TPair<int32, FGun>& P : Guns)
 		{
-			if (P.Value.RigAim == 1)
+			if (P.Value.RigGun != INDEX_NONE)
 			{
-				Pose.TurretYaw = P.Value.Yaw;
-				Pose.TurretPitch = P.Value.Pitch;
-			}
-			else if (P.Value.RigAim == 2)
-			{
-				Pose.RearTurretYaw = P.Value.Yaw;
-				Pose.RearTurretPitch = P.Value.Pitch;
+				Pose.Aims.SetNumZeroed(FMath::Max(Pose.Aims.Num(), P.Value.RigGun + 1));
+				Pose.Aims[P.Value.RigGun] = FVector2D(P.Value.Yaw, P.Value.Pitch);
 			}
 		}
 		Rig.UpdatePose(Pose);

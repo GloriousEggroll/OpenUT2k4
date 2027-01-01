@@ -93,11 +93,24 @@ namespace USValues
 			*reinterpret_cast<T*>(O->Data + P->Offset) = Value;
 		}
 	}
+	template <typename T>
+	void PutAt(FUSObject* O, const TCHAR* Name, int32 Index, const T& Value)
+	{
+		const FUSProperty* P = O && O->Data ? O->FindProperty(FName(Name)) : nullptr;
+		if (P && P->ElementSize == int32(sizeof(T)) && Index >= 0 && Index < P->ArrayDim)
+		{
+			*reinterpret_cast<T*>(O->Data + P->Offset + Index * P->ElementSize) = Value;
+		}
+	}
 	/** Name: "Links", or an element of an array ("WayPoints[2]"). Text: as in a class's defaultproperties ("(X=1.0,Y=0.0)"). */
 	void PutText(FUSObject* O, FName Name, const FString& Text);
+	/** A string of it. */
+	FString ReadText(const FUSObject* O, const TCHAR* Name);
 	/** The objects in one of its dynamic arrays. */
 	TArray<FUSObject*> ReadObjects(const FUSObject* O, FName Name);
 	void PutObjects(FUSObject* O, FName Name, TConstArrayView<FUSObject*> Objects);
+	/** A dynamic array of strings gets this one for its only element. */
+	void PutLine(FUSObject* O, FName Name, const FString& Line);
 }
 
 FUSEngineProps& USProps();
@@ -266,14 +279,16 @@ namespace USActors
 		int32 NumRuns = 0;
 	};
 	/** An animation of its mesh that doesn't loop has come to its end: it is told, or its controller if that has taken over (bControlAnimations). */
-	void AnimEnd(FUSObject* Actor);
+	void AnimEnd(FUSObject* Actor, int32 Channel = 0);
 	/** An animation of its mesh has come to one of its events (AnimNotify): makes and ends effects, sounds, tells script. */
 	void AnimEvent(FUSObject* Actor, const FArenaAnimNotify& Event);
 	/**
 	 * Gives it copies of its own of the objects in one of its arrays (inline "Begin Object" defaults, e.g. an Emitter's
 	 * ParticleEmitters), or of the one that one of its properties is, with their saved properties: the class defaults hold shared shells.
 	 */
-	void InstanceSubobjects(FUSObject* Actor, FName Name);
+	void InstanceSubobjects(FUSObject* Actor, FName Name, FUSObject* Outer = nullptr);
+	/** All of them, as the original makes them on a server: they lie in the level (measured with KParams, Wheels and Actions). */
+	void InstanceSubobjects(FUSObject* Actor);
 	/** The object of its class that such a copy was made from, with its saved values. Null: it has none there. */
 	FUSObject* GetSavedSubobject(const FUSObject* Actor, FName ArrayName, int32 Index);
 	/** Actor.Base, and the list the base keeps of what is attached to it (Actor.Attached). Null when it ends, too: nobody finds it there then. */

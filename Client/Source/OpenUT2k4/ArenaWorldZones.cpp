@@ -9,6 +9,7 @@
 #include "ArenaMover.h"
 #include "ArenaProjectile.h"
 #include "ArenaRuntimeContent.h"
+#include "ArenaSPData.h"
 #include "ArenaScriptEffects.h"
 #include "ArenaSounds.h"
 #include "Camera/CameraActor.h"
@@ -264,15 +265,85 @@ bool FArenaBrushShape::LineCheck(const FVector& From, const FVector& To, double&
 		&& EnterBrush(*this, 0, From, To, 0.0, 1.0, (From - To).GetSafeNormal(), 0, OutTime, OutNormal);
 }
 
+TArray<TArray<FVector>> FArenaBrushShape::GetSolidFaces() const
+{
+	// Some brushes have been bent in the editor until some of their faces look inwards. What is solid of them is what lies behind all of their
+	// planes: a part of what their corners enclose, or nothing at all (measured: such volumes stop nobody).
+	FVector Middle = FVector::ZeroVector;
+	int32 Corners = 0;
+	bool bChain = bConvex;
+	for (int32 i = 0; i < Faces.Num(); ++i)
+	{
+		bChain &= Front.IsValidIndex(i) && Front[i] < 0;
+		for (const FVector& P : Faces[i])
+		{
+			Middle += P;
+			++Corners;
+		}
+	}
+	Middle /= FMath::Max(Corners, 1);
+	if (!bChain || !Planes.ContainsByPredicate([&Middle](const FPlane& P) { return P.PlaneDot(Middle) > 1.0; }))
+	{
+		return Faces;
+	}
+	TArray<TArray<FVector>> Out;
+	int32 Left = 0;
+	for (int32 i = 0; i < Planes.Num(); ++i)
+	{
+		FVector X, Y;
+		const FVector N = FVector(Planes[i]).GetSafeNormal();
+		N.FindBestAxisVectors(X, Y);
+		const FVector C = FVector::PointPlaneProject(Bounds.GetCenter(), Planes[i]);
+		const double Far = Bounds.GetSize().Size() * 2.0;
+		TArray<FVector> Face = { C + (X + Y) * Far, C + (X - Y) * Far, C - (X + Y) * Far, C + (Y - X) * Far };
+		const auto Cut = [&Face](const FPlane& By)
+		{
+			TArray<FVector> Kept;
+			for (int32 k = 0; k < Face.Num(); ++k)
+			{
+				const FVector &A = Face[k], &B = Face[(k + 1) % Face.Num()];
+				const double a = By.PlaneDot(A), b = By.PlaneDot(B);
+				if (a <= 0.01)
+				{
+					Kept.Add(A);
+				}
+				if ((a <= 0.01) != (b <= 0.01))
+				{
+					Kept.Add(FMath::Lerp(A, B, a / (a - b)));
+				}
+			}
+			Face = MoveTemp(Kept);
+		};
+		for (int32 k = 0; k < Planes.Num() && Face.Num(); ++k)
+		{
+			if (k != i)
+			{
+				Cut(Planes[k]);
+			}
+		}
+		for (int32 k = 0; k < 3 && Face.Num(); ++k)
+		{
+			FVector Axis(FVector::ZeroVector);
+			Axis[k] = 1.0;
+			Cut(FPlane(Axis, Bounds.Max[k]));
+			Cut(FPlane(-Axis, -Bounds.Min[k]));
+		}
+		Left += Face.Num() >= 3 ? 1 : 0;
+		Out.Add(MoveTemp(Face));
+	}
+	return Left >= 4 ? Out : TArray<TArray<FVector>>();
+}
+
 UStaticMesh* FArenaBrushShape::BuildMesh(const FString& Name) const
 {
+	const TArray<TArray<FVector>> Solid = GetSolidFaces();
 	TArray<ArenaRuntimeContent::FMeshSection> Sections;
 	ArenaRuntimeContent::FMeshSection& S = Sections.AddDefaulted_GetRef();
 	S.Material = TEXT("None");
 	S.bCollides = true;
-	for (int32 f = 0; f < Faces.Num(); ++f)
+	for (int32 f = 0; f < Solid.Num(); ++f)
 	{
-		const TArray<FVector>& Face = Faces[f];
+		const TArray<FVector>& Face = Solid[f];
 		if (Face.Num() < 3)
 		{
 			continue;
@@ -666,20 +737,41 @@ AArenaBlockingVolume::AArenaBlockingVolume()
 	SetHidden(true);
 }
 
-bool AArenaBlockingVolume::BlocksOnlyVehicles() const
+bool AArenaBlockingVolume::Blocks(const FString& Class) const
 {
-	if (!bClassBlocker)
+	return !bClassBlocker || (!Class.IsEmpty() && BlockedClasses.ContainsByPredicate([&Class](const FString& Its) { return ArenaSP::IsKindOf(Class, *Its); }));
+}
+
+FString AArenaBlockingVolume::GetVehicleGroup() const
+{
+	if (!bClassBlocker || Blocks(TEXT("Engine.Vehicle")) || Blocks(TEXT("Onslaught.ONSVehicle")))
 	{
-		return false;
+		return FString();
 	}
-	for (const FString& C : BlockedClasses)
+	TArray<FString> Those = BlockedClasses.FilterByPredicate([](const FString& Its) { return ArenaSP::IsKindOf(Its, TEXT("Engine.Vehicle")); });
+	Those.Sort();
+	return FString::Join(Those, TEXT(","));
+}
+
+namespace ArenaWorldZonesLocal
+{
+	/** Physics knows channels only: these are the object types of the volumes that let some vehicles through. */
+	constexpr ECollisionChannel GroupChannels[] = { ECC_GameTraceChannel11, ECC_GameTraceChannel12, ECC_GameTraceChannel13, ECC_GameTraceChannel14, ECC_GameTraceChannel15, ECC_GameTraceChannel16 };
+}
+
+void AArenaBlockingVolume::GetPassing(const UWorld& World, const FString& Class, TArray<ECollisionChannel>& OutChannels, TArray<AActor*>& OutVolumes)
+{
+	for (TActorIterator<AArenaBlockingVolume> It(&World); It; ++It)
 	{
-		if (!C.Contains(TEXT("Vehicle")) && !C.Contains(TEXT("ONS")) && !C.Contains(TEXT("SVehicle")))
+		if (It->bClassBlocker && !It->Blocks(Class))
 		{
-			return false;
+			OutVolumes.Add(*It);
+			if (const ECollisionChannel Its = It->Collision->GetCollisionObjectType(); Its != ECC_WorldDynamic)
+			{
+				OutChannels.AddUnique(Its);
+			}
 		}
 	}
-	return BlockedClasses.Num() > 0;
 }
 
 void AArenaBlockingVolume::InitFromUE2(const FArenaUE2ActorDesc& Desc)
@@ -736,23 +828,46 @@ void AArenaBlockingVolume::ApplyCollision()
 	// WorldDynamic object: object-type line of sight queries (bots: ECC_WorldStatic objects) see through it
 	Collision->SetCollisionObjectType(ECC_WorldDynamic);
 	Collision->SetCollisionResponseToAllChannels(ECR_Ignore);
-	const bool bVehiclesOnly = BlocksOnlyVehicles();
+	const bool bPlayers = Blocks(TEXT("XGame.xPawn")), bAllVehicles = Blocks(TEXT("Onslaught.ONSVehicle"));
+	const FString Group = GetVehicleGroup();
+	const bool bVehicles = bAllVehicles || !Group.IsEmpty();
+	if (!Group.IsEmpty())
+	{
+		TArray<FString> Groups;
+		for (TActorIterator<AArenaBlockingVolume> It(GetWorld()); It; ++It)
+		{
+			if (const FString Its = It->GetVehicleGroup(); !Its.IsEmpty())
+			{
+				Groups.AddUnique(Its);
+			}
+		}
+		Groups.Sort();
+		const int32 At = Groups.Find(Group);
+		if (At < UE_ARRAY_COUNT(ArenaWorldZonesLocal::GroupChannels))
+		{
+			Collision->SetCollisionObjectType(ArenaWorldZonesLocal::GroupChannels[At]);
+		}
+		else
+		{
+			UE_LOG(LogOpenUT2k4, Warning, TEXT("UE2World: %s keeps back all vehicles, not only %s: too many such lists on this map"), *UE2Name, *Group);
+		}
+	}
 	if (bBlockActors && bBlockNonZeroExtentTraces)
 	{
-		if (!bVehiclesOnly)
+		if (bPlayers)
 		{
 			Collision->SetCollisionResponseToChannel(ECC_Pawn, ECR_Block);
 			// floor / nav sweeps of the level builder and the nav graph
 			Collision->SetCollisionResponseToChannel(ECC_WorldStatic, ECR_Block);
 		}
-		Collision->SetCollisionResponseToChannel(ECC_Vehicle, ECR_Block);
+		Collision->SetCollisionResponseToChannel(ECC_Vehicle, bVehicles ? ECR_Block : ECR_Ignore);
 		// (the boxes that scripts and cameras send out: ArenaDamage::TraceBox)
 		Collision->SetCollisionResponseToChannel(ECC_Camera, ECR_Block);
 	}
 	if (bBlockKarma)
 	{
 		Collision->SetCollisionResponseToChannel(ECC_PhysicsBody, ECR_Block);
-		Collision->SetCollisionResponseToChannel(ECC_Vehicle, ECR_Block);
+		Collision->SetCollisionResponseToChannel(ECC_Vehicle, bVehicles ? ECR_Block : ECR_Ignore);
 		Collision->SetCollisionResponseToChannel(ECC_Destructible, ECR_Block);
 	}
 	if (bBlockZeroExtentTraces)
@@ -1034,6 +1149,22 @@ int32 UArenaWorldZoneSubsystem::GetZoneNumberAt(const FVector& Point) const
 		i = bFront ? Nodes[i].Front : Nodes[i].Back;
 	}
 	return Nodes[Parent].Zone[bFront ? 1 : 0];
+}
+
+bool UArenaWorldZoneSubsystem::IsOpen(int32 Node, const FVector& From, const FVector& To, int32 Depth) const
+{
+	const double A = Nodes[Node].Plane.PlaneDot(From), B = Nodes[Node].Plane.PlaneDot(To);
+	const auto Side = [&](bool bFront, const FVector& Start, const FVector& End)
+	{
+		const int32 Next = bFront ? Nodes[Node].Front : Nodes[Node].Back;
+		return Nodes.IsValidIndex(Next) && Depth < 4000 ? IsOpen(Next, Start, End, Depth + 1) : Nodes[Node].Zone[bFront ? 1 : 0] != 0; // (0: solid)
+	};
+	if ((A >= 0.0) == (B >= 0.0))
+	{
+		return Side(A >= 0.0, From, To);
+	}
+	const FVector Cut = From + (To - From) * (A / (A - B));
+	return Side(A >= 0.0, From, Cut) && Side(B >= 0.0, Cut, To);
 }
 
 AArenaZoneInfo* UArenaWorldZoneSubsystem::GetZone(int32 ZoneNumber) const
@@ -1397,7 +1528,8 @@ void UArenaWorldZoneSubsystem::UpdateActor(AActor* A, FTracked& T, float DeltaTi
 			{
 				PM->Velocity *= 1.0 - FMath::Min(Vol->GetFallFriction(PM->bShouldBounce) * DeltaTime, 1.0);
 			}
-			if (!PM->bShouldBounce)
+			const AArenaProjectile* const Its = Cast<AArenaProjectile>(A);
+			if (!PM->bShouldBounce && !(Its && Its->GetParams().bNoTerminalVelocity))
 			{
 				PM->Velocity = PM->Velocity.GetClampedToMaxSize(ArenaWorldZones::GetTerminalVelocityAt(A->GetWorld(), Loc));
 			}

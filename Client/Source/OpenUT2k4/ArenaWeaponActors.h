@@ -222,6 +222,14 @@ public:
 		/** The second blast's sound comes from there, as far as Radius (UU). Without a radius every player hears it. */
 		FVector SoundAt = FVector::ZeroVector;
 		float SoundRadius = 0.f;
+		/** Each of its six blasts, and how far the last one reaches (cm); the first comes so long after the beam. */
+		float Damage = 150.f, Reach = 2000.f * ArenaWeaponActors::UU, Momentum = 150000.f / 100.f * ArenaWeaponActors::UU;
+		double First = 0.5;
+		/** It hurts nobody of that team, and throws more upwards than away. */
+		int32 SparedTeam = -1;
+		float Lift = 1.f;
+		/** Everybody near feels it, and the second one has a sound of its own. */
+		bool bShakes = true;
 		/** UT2004's own effect shows it: none of ours. */
 		bool bShown = true;
 	};
@@ -270,6 +278,8 @@ protected:
 	float LeadTargetStartTime = 0.f;
 	bool bExploded = false;
 	float FlightTime = 0.f;
+	/** Whom it follows, and what that has thrown out for it to follow instead (HomingTarget, OverrideTarget). */
+	TWeakObjectPtr<AActor> Homing, Lure;
 };
 
 /** UT2004 ONSGrenadeProjectile: bounces, sticks to players and vehicles, waits for the launcher's detonation. */
