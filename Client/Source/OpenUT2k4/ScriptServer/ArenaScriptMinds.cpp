@@ -310,7 +310,7 @@ void FArenaScriptMinds::Steer(FUSObject& Mind, FUSObject& Pawn, int32 Action, fl
 	E.Acceleration.Set<FUSVector>(&Pawn, FUSVector(Way * Read<float>(Pawn, TEXT("AccelRate"))));
 	// (it comes to a place slowly enough not to run past it)
 	const double Speed = E.Velocity.Get<FUSVector>(&Pawn).ToFVector().Size();
-	if (!bAdjusting && Action == MoveTo && Speed > 200.0 && Off.Size() < 1.4 * DeltaSeconds * Speed)
+	if ((bAdjusting ? Physics == PHYS_Flying : Action == MoveTo) && Speed > 200.0 && Off.Size() < 1.4 * DeltaSeconds * Speed)
 	{
 		USValues::Put<float>(&Pawn, TEXT("DesiredSpeed"), FMath::Min(float(200.0 / Speed), Read<float>(Pawn, TEXT("MaxDesiredSpeed"), 1.f)));
 	}
@@ -647,14 +647,25 @@ void FArenaScriptMinds::Turn(FUSObject& Pawn, FUSObject& Mind, float DeltaSecond
 	}
 	const FVector Off = To - P.At(Pawn);
 	FUSRotator Is = E.Rotation.Get<FUSRotator>(&Pawn);
-	const FUSRotator Rate = Read<FUSRotator>(Pawn, TEXT("RotationRate"));
+	FUSRotator Rate = Read<FUSRotator>(Pawn, TEXT("RotationRate"));
 	const bool bTilts = !GoesOnGround(Pawn) && PhysicsOf(Pawn) != PHYS_Ladder;
-	FUSRotator Wanted = Read<FUSRotator>(Pawn, TEXT("DesiredRotation"));
-	if (!Off.IsNearlyZero() && (Focus || !To.IsZero()))
+	const bool bPilot = PhysicsOf(Pawn) == PHYS_Flying && Read<float>(Pawn, TEXT("MinFlySpeed"), 0.f) > 0.f;
+	FVector Look = Off;
+	if (const float Least = PhysicsOf(Pawn) == PHYS_Flying ? Read<float>(Pawn, TEXT("MaxRotation"), 0.f) : 0.f; Least > 0.f)
 	{
-		const FUSRotator Looks = USUnits::ToUE2(Off.Rotation());
+		// (Pawn.MaxRotation, "minimum dot product of movement direction and rotation vector": too far to the side, it points where it flies)
+		const FVector Goes = E.Velocity.Get<FUSVector>(&Pawn).ToFVector();
+		if (!Goes.IsNearlyZero() && (Off.IsNearlyZero() || (!Focus && To.IsZero()) || (Goes.GetSafeNormal() | Off.GetSafeNormal()) < Least))
+		{
+			Look = Goes;
+		}
+	}
+	FUSRotator Wanted = Read<FUSRotator>(Pawn, TEXT("DesiredRotation"));
+	if (!Look.IsNearlyZero() && (Focus || !To.IsZero() || bPilot))
+	{
+		const FUSRotator Looks = USUnits::ToUE2(Look.Rotation());
 		Wanted.Pitch = Looks.Pitch & 65535;
-		Wanted.Yaw = Off.SizeSquared2D() > 1.0 ? Looks.Yaw & 65535 : Wanted.Yaw;
+		Wanted.Yaw = Look.SizeSquared2D() > 1.0 ? Looks.Yaw & 65535 : Wanted.Yaw;
 		USValues::Put<uint8>(&Pawn, TEXT("ViewPitch"), uint8(Wanted.Pitch >> 8));
 		if (!bTilts && !Flag(Pawn, TEXT("bCrawler")))
 		{
@@ -662,12 +673,17 @@ void FArenaScriptMinds::Turn(FUSObject& Pawn, FUSObject& Mind, float DeltaSecond
 		}
 		USValues::Put<FUSRotator>(&Pawn, TEXT("DesiredRotation"), Wanted);
 	}
-	// (measured: far from where it wants to look it turns faster)
-	const auto TurnBy = [DeltaSeconds](int32 From, int32 Goal, int32 PerSecond)
+	if (bPilot && Focus && Focus == Live(Read<FUSObject*>(Mind, TEXT("Enemy"))))
+	{
+		// (by its skill. Measured; in one frame of six it was its AcquisitionYawRate, 3/4 of that. When isn't known)
+		Rate.Yaw = Rate.Pitch = Read<FUSRotator>(Mind, TEXT("RotationRate")).Yaw;
+	}
+	// (measured: far from where it wants to look it turns faster; a space fighter does not)
+	const auto TurnBy = [DeltaSeconds, bPilot](int32 From, int32 Goal, int32 PerSecond)
 	{
 		From &= 65535;
 		Goal &= 65535;
-		const int32 Most = FMath::Max(FMath::RoundToInt32(FMath::Abs(PerSecond) * DeltaSeconds), int32((FMath::Abs(From - Goal) & 32767) * 2.f * DeltaSeconds));
+		const int32 Most = FMath::Max(FMath::RoundToInt32(FMath::Abs(PerSecond) * DeltaSeconds), bPilot ? 0 : int32((FMath::Abs(From - Goal) & 32767) * 2.f * DeltaSeconds));
 		int32 Off16 = (Goal - From) & 65535;
 		Off16 = Off16 > 32768 ? Off16 - 65536 : Off16;
 		return (From + FMath::Clamp(Off16, -Most, Most)) & 65535;
@@ -678,6 +694,24 @@ void FArenaScriptMinds::Turn(FUSObject& Pawn, FUSObject& Mind, float DeltaSecond
 	{
 		Is.Roll = TurnBy(Is.Roll, Wanted.Roll, Rate.Roll);
 	}
+	E.Rotation.Set<FUSRotator>(&Pawn, Is);
+}
+
+void FArenaScriptMinds::Bank(FUSObject& Pawn, const FVector& Was, float DeltaSeconds) const
+{
+	const FUSEngineProps& E = USProps();
+	const FUSObject* const Mind = E.PawnController.Get<FUSObject*>(&Pawn);
+	if (!Mind || DeltaSeconds <= 0.f || Read<float>(Pawn, TEXT("MinFlySpeed"), 0.f) <= 0.f || Flag(Pawn, TEXT("bRollToDesired")) || FArenaServerProps::Is(*Mind, ServerProps().PlayerController))
+	{
+		return;
+	}
+	// (measured on AS-MotherShip, 18,700 frames: 14 units of roll for each unit/s^2 to the side, at most half a turn; it gets there at 5 a second)
+	FUSRotator Is = E.Rotation.Get<FUSRotator>(&Pawn);
+	const double Yaw = FMath::DegreesToRadians(Is.Yaw * 360.0 / 65536.0);
+	const FVector Gains = (E.Velocity.Get<FUSVector>(&Pawn).ToFVector() - Was) / DeltaSeconds;
+	const double Leans = FMath::Clamp(14.0 * (Gains | FVector(-FMath::Sin(Yaw), FMath::Cos(Yaw), 0.0)), -32768.0, 32767.0);
+	const int32 Roll = ((Is.Roll & 65535) ^ 32768) - 32768;
+	Is.Roll = (Roll + FMath::TruncToInt32((Leans - Roll) * FMath::Min(5.0 * DeltaSeconds, 1.0))) & 65535;
 	E.Rotation.Set<FUSRotator>(&Pawn, Is);
 }
 

@@ -76,6 +76,11 @@ void FArenaScriptMinds::ReadNodes()
 		Node.Its = N;
 		Node.At = ServerProps().At(*N);
 		Node.bSpecialForced = Flag(*N, TEXT("bSpecialForced"));
+		if (IsKind(N, TEXT("FlyingPathNode")))
+		{
+			Node.Wide = ServerProps().CollisionRadius.Get(N);
+			Node.High = ServerProps().CollisionHeight.Get(N);
+		}
 	}
 	for (FNode& Node : Nodes)
 	{
@@ -260,14 +265,24 @@ bool FArenaScriptMinds::ActorReachable(FUSObject& Mind, FUSObject& Goal)
 // Over the map's points
 // =============================================================================================
 
+namespace
+{
+	template <typename TNode> bool IsIn(const TNode& Node, const FVector& Place)
+	{
+		const FVector Off = Place - Node.At;
+		return Off.SizeSquared2D() < FMath::Square(Node.Wide) && FMath::Abs(Off.Z) < Node.High;
+	}
+}
+
 int32 FArenaScriptMinds::NodeNear(const FVector& Place, const FUSObject* Whom)
 {
 	ReadNodes();
+	const bool bFlies = Whom && USProps().Physics.Get<uint8>(const_cast<FUSObject*>(Whom)) == 4;
 	TArray<TPair<double, int32>> Near;
 	for (int32 i = 0; i < Nodes.Num(); ++i)
 	{
 		const double Far = FVector::DistSquared(Nodes[i].At, Place);
-		if (Far < FMath::Square(StraightOn) && !Flag(*Nodes[i].Its, TEXT("bBlocked")))
+		if ((Far < FMath::Square(StraightOn) || (bFlies && IsIn(Nodes[i], Place))) && !Flag(*Nodes[i].Its, TEXT("bBlocked")))
 		{
 			Near.Emplace(Far, i);
 		}
@@ -331,7 +346,7 @@ int32 FArenaScriptMinds::FindAnchor(FUSObject& Mind, FUSObject& Pawn)
 	{
 		TArray<TPair<double, int32>> Near;
 		// (measured: a vehicle starts only where a way leads on that is wide enough for it)
-		const bool bVehicle = FArenaServerProps::Is(Pawn, ServerProps().Vehicle);
+		const bool bVehicle = FArenaServerProps::Is(Pawn, ServerProps().Vehicle), bFlies = USProps().Physics.Get<uint8>(&Pawn) == 4;
 		const FBody Body = BodyOf(Pawn);
 		const auto LeadsOn = [&](const FNode& Node)
 		{
@@ -348,12 +363,17 @@ int32 FArenaScriptMinds::FindAnchor(FUSObject& Mind, FUSObject& Pawn)
 		for (int32 i = 0; i < Nodes.Num(); ++i)
 		{
 			const double Far = FVector::DistSquared(Nodes[i].At, At);
-			if (Far < FMath::Square(StraightOn) && !Flag(*Nodes[i].Its, TEXT("bBlocked")) && (!bVehicle || LeadsOn(Nodes[i])))
+			if ((Far < FMath::Square(StraightOn) || (bFlies && IsIn(Nodes[i], At))) && !Flag(*Nodes[i].Its, TEXT("bBlocked")) && (!bVehicle || LeadsOn(Nodes[i])))
 			{
 				Near.Emplace(Far, i);
 			}
 		}
-		Near.Sort([](const TPair<double, int32>& A, const TPair<double, int32>& B) { return A.Key < B.Key; });
+		// (measured: who flies in an air point's cylinder is at that one, though a start lies nearer)
+		Near.Sort([&](const TPair<double, int32>& A, const TPair<double, int32>& B)
+		{
+			const bool bInA = bFlies && IsIn(Nodes[A.Value], At), bInB = bFlies && IsIn(Nodes[B.Value], At);
+			return bInA != bInB ? bInA : A.Key < B.Key;
+		});
 		for (int32 i = 0; i < FMath::Min(Near.Num(), 16) && Found == INDEX_NONE; ++i)
 		{
 			const FNode& Node = Nodes[Near[i].Value];

@@ -259,7 +259,8 @@ monsters, vehicles, mutators) in the VM and is a server like any other. Our clie
 UT2004 has from the closed engine is ours, and its rules were measured on the original with the mutators of `UE2LookRig`.
 
 **When it runs.** Instant Action and Host Game start it (`ArenaScriptHost`) when our own game can't do what was chosen: a game type or a
-mutator of a mod, Vehicle CTF, Instagib CTF, a map with creatures of its own (AS-BP2-Outback). "UT2004 Game Code" among the rules always does.
+mutator of a mod, Vehicle CTF, Instagib CTF, a map with creatures of its own (AS-BP2-Outback), whose players start in a space fighter
+(AS-MotherShip, AS-BP2-Acatana, AS-BP2-Jumpship), or whose scripts spawn more than shots and effects. "UT2004 Game Code" among the rules always does.
 A match for oneself answers on 127.0.0.1 alone, sends nothing to server lists and ends with its player. The dedicated server: `ScriptGame=`
 (`Server/Docs/DedicatedServer.md`). By hand:
 
@@ -303,6 +304,18 @@ the same inputs. Not there:
 - vehicles: a script sees what an impulse did one frame later than in the original, a bike or tank on its back can come to rest another way.
 
 The player of a private match may pause, cheat and design links as one who plays alone.
+
+**Bots in space fighters** (`FArenaScriptMinds::Turn`, `Bank`, `FlyPawn`; measured on AS-MotherShip with the original's bots, 38,000 frames):
+they accelerate straight at where they go, never fly slower than `MinFlySpeed`, and slow down near it only while they evade. The nose
+points at the `Focus` while that lies within `MaxRotation` of the way they fly, else along the way. It turns by the pawn's `RotationRate`, towards
+an enemy by the controller's. Roll is 14 times the sideways acceleration, reached at 5 a second. A `FlyingPathNode` is reached anywhere in its
+own cylinder, and who is in one starts from there, though a `PlayerStart` lies nearer. Not copied: up to 7 degrees of drift correction towards
+a free point, and `AcquisitionYawRate`, whose condition is not known. Matches: objectives after 117, 190, 277, 344, 460 and 513 s, in
+the original 139, 332, 442 s and 166, 297, 390 s for the first ones; 5 crashes a minute, in the original 5.5.
+
+**What a script puts there and calls world geometry** (`bWorldGeometry`, a static mesh) is solid from that moment, and with `bBlockKarma` for
+vehicles too (`AArenaScriptSolid`, `IsMadeGeometry`). Vehicles driven there by the same mutator as in the original (`phy/host.sh`, `hostcmp.py`): speeds
+differ by 0.2 to 3.4 UU/s in the middle while they drive.
 
 ## Status (what runs, what is verified)
 

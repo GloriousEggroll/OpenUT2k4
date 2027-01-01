@@ -1847,7 +1847,7 @@ void UArenaRules_ONS::RegisterVehicle(AArenaONS_Vehicle* Vehicle)
 	}
 }
 
-void UArenaRules_ONS::QueueVehicleEntry(AArenaCharacter* Char, AArenaONS_Vehicle* Vehicle)
+void UArenaRules_ONS::QueueVehicleEntry(AArenaCharacter* Char, AArenaONS_Vehicle* Vehicle, bool bClaims)
 {
 	for (const FPendingEntry& E : PendingEntries)
 	{
@@ -1859,6 +1859,7 @@ void UArenaRules_ONS::QueueVehicleEntry(AArenaCharacter* Char, AArenaONS_Vehicle
 	FPendingEntry E;
 	E.Char = Char;
 	E.Vehicle = Vehicle;
+	E.bClaims = bClaims;
 	PendingEntries.Add(E);
 }
 
@@ -1875,7 +1876,12 @@ void UArenaRules_ONS::ProcessVehicleEntries()
 			continue;
 		}
 		const int32 Seat = V->GetFreeSeat();
-		if (Seat >= 0 && V->EnterSeat(Char, Seat))
+		if (E.bClaims && Seat == 0 && V->EnterSeat(Char, Seat))
+		{
+			UE_LOG(LogOpenUT2k4, Verbose, TEXT("ONS: %s claims %s (%.0f %%)"), *Char->GetName(), *V->GetName(), V->GetHealthFraction() * 100.f);
+			V->LeaveSeat(Seat, false); // (who finds no room beside it stays in)
+		}
+		else if (Seat >= 0 && !E.bClaims && V->EnterSeat(Char, Seat))
 		{
 			++NumVehicleEntries;
 			UE_LOG(LogOpenUT2k4, Verbose, TEXT("ONS: %s takes seat %d of %s"), *Char->GetName(), Seat, *V->GetName());
@@ -2696,7 +2702,6 @@ AArenaONS_Vehicle* UArenaRules_ONS::FindRideForBot(const AArenaBotController& Bo
 
 bool UArenaRules_ONS::MendsFirst(AArenaBotController& Bot, AArenaONS_Vehicle& Vehicle) const
 {
-	// (not copied: of a vehicle of the other team it takes possession first, by getting in and out)
 	const AArenaCharacter* const Its = Bot.GetArenaPawn();
 	if (!Its || Bot.IsEnemyVisible() || Vehicle.GetHealthFraction() >= 1.f || !FArenaLinkFire::CanMend(Vehicle, Bot.GetTeam()))
 	{
@@ -2707,6 +2712,21 @@ bool UArenaRules_ONS::MendsFirst(AArenaBotController& Bot, AArenaONS_Vehicle& Ve
 	const FCollisionQueryParams Query(SCENE_QUERY_STAT(ArenaONSBotMends), false, Its);
 	return Gun && FVector::Dist(Its->GetPawnViewLocation(), Vehicle.GetActorLocation()) < (*Gun)->FireModes[1].Range
 		&& ArenaDamage::IsFree(GetWorld(), Vehicle.GetActorLocation(), Its->GetPawnViewLocation(), Query);
+}
+
+bool UArenaRules_ONS::ClaimsFirst(const AArenaBotController& Bot, const AArenaONS_Vehicle& Vehicle) const
+{
+	const AArenaCharacter* const Its = Bot.GetArenaPawn();
+	const AArenaWeapon* const Gun = Its ? Its->GetCurrentWeapon() : nullptr;
+	if (!Gun || Vehicle.GetTeam() == Bot.GetTeam() || Bot.IsEnemyVisible() || Vehicle.GetHealthFraction() >= 1.f || !Vehicle.CanBeEnteredBy(Its))
+	{
+		return false;
+	}
+	// (Controller.ActorReachable is the engine's. Here: as far as the script lets it go to one in sight without a path)
+	const FVector Eye = Its->GetPawnViewLocation();
+	const double Far = FVector::Dist(Eye, Vehicle.GetActorLocation());
+	const FCollisionQueryParams Query(SCENE_QUERY_STAT(ArenaONSBotClaims), false, Its);
+	return Far < 1200.0 * ArenaUE2World::Scale && Gun->CanReach(Far) && ArenaDamage::IsFree(GetWorld(), Vehicle.GetActorLocation(), Eye, Query);
 }
 
 AArenaONS_PowerNode* UArenaRules_ONS::GetClosestNode(const FVector& Location) const
@@ -2901,7 +2921,11 @@ bool UArenaRules_ONS::UpdateBotObjective(AArenaBotController* Bot, FArenaBotObje
 		const FVector Local = V->GetActorTransform().InverseTransformPositionNoScale(P->GetActorLocation());
 		const FVector E = V->GetSpec().HalfExtent;
 		const FVector Clamped(FMath::Clamp(Local.X, -E.X, E.X), FMath::Clamp(Local.Y, -E.Y, E.Y), FMath::Clamp(Local.Z, -E.Z, E.Z));
-		if (!bRides && MendsFirst(*Bot, *V))
+		if (!bRides && ClaimsFirst(*Bot, *V))
+		{
+			QueueVehicleEntry(P, V, true);
+		}
+		else if (!bRides && MendsFirst(*Bot, *V))
 		{
 			Bot->SetShootTarget(V, 1.f);
 			UE_LOG(LogOpenUT2k4, Verbose, TEXT("ONS: %s mends %s first (%.0f %%)"), *P->GetName(), *V->GetName(), V->GetHealthFraction() * 100.f);

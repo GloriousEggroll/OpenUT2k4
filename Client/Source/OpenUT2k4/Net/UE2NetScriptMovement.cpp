@@ -268,8 +268,14 @@ void UE2NetScriptMovement::Fly(FUSObject* A, float DeltaSeconds, FFeel Feel, TFu
 	// (measured on flying monsters: who is led by the computer goes only as fast as it is told to, in the air as on the ground)
 	static const FName Player(TEXT("PlayerController"));
 	const FUSObject* const Controller = Read<FUSObject*>(A, TEXT("Controller"));
-	const float Share = Controller && !Controller->IsA(Player) ? FMath::Clamp(Read<float>(A, TEXT("DesiredSpeed"), 1.f), 0.f, 1.f) : 1.f;
+	const bool bLed = Controller && !Controller->IsA(Player);
+	const float Share = bLed ? FMath::Clamp(Read<float>(A, TEXT("DesiredSpeed"), 1.f), 0.f, 1.f) : 1.f;
 	Speed = (Speed * (1.0 - Drag) + Thrust * DeltaSeconds).GetClampedToMaxSize(Read<float>(A, TEXT("AirSpeed")) * Share);
+	// (Pawn.MinFlySpeed, measured on AS-MotherShip: what the computer flies is never slower. 38,000 frames within 0.1 units/s)
+	if (const double Least = bLed ? Read<float>(A, TEXT("MinFlySpeed"), 0.f) : 0.0; Speed.SizeSquared() < FMath::Square(Least) && !Speed.IsNearlyZero())
+	{
+		Speed = Speed.GetSafeNormal() * Least;
+	}
 	P.Velocity.Set<FUSVector>(A, ToScript(Speed));
 	HoldSpeed(*A);
 	Speed = ToVector(P.Velocity.Get<FUSVector>(A));

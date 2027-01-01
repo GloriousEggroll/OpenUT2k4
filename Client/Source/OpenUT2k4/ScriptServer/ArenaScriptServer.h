@@ -238,7 +238,10 @@ private:
 	/** Of actors that got another mesh in this frame: they may be just at work. */
 	TArray<TUniquePtr<FArenaScriptBodyAnim>> OldAnims;
 	FArenaScriptBodyAnim* AnimOf(const FUSObject& Actor) const;
-	void RefreshSolids();
+	/** Gives what stands there and is a mesh its shape. @param bForget  and takes it from what is gone (not while scripts run) */
+	void RefreshSolids(bool bForget = true);
+	/** World geometry that isn't the map's: a script spawned it. */
+	bool IsMadeGeometry(const FUSObject& Actor) const;
 	void ForgetSolid(const FUSObject& Actor);
 	TMap<const FUSObject*, int32> Exports;
 	FUSLinker* MapLinker = nullptr;

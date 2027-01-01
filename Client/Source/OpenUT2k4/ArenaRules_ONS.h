@@ -153,7 +153,7 @@ public:
 	/** Destination for a vehicle driver (bots): the node objective of its team. Returns false if none. */
 	bool GetDriveDestination(AController* Driver, const FVector& From, FVector& OutDest, AArenaONS_PowerNode*& OutNode, bool& bOutAttack);
 	/** Queue a character to enter a vehicle on the next rules tick (bots). */
-	void QueueVehicleEntry(AArenaCharacter* Char, AArenaONS_Vehicle* Vehicle);
+	void QueueVehicleEntry(AArenaCharacter* Char, AArenaONS_Vehicle* Vehicle, bool bClaims = false);
 	/** A bot left a vehicle: don't send it back to one for a while. */
 	void NotifyLeftVehicle(AController* C, AArenaONS_Vehicle* Vehicle, bool bGaveUp);
 	/** Vehicle registry (factories and vehicles call these). */
@@ -227,6 +227,11 @@ protected:
 	AArenaONS_Vehicle* FindRideForBot(const AArenaBotController& Bot, double Reach, const AActor* Goal);
 	/** SquadAI.CheckVehicle: one of its team that is damaged is mended first, if it has a link gun for that and no enemy is in sight. */
 	bool MendsFirst(AArenaBotController& Bot, AArenaONS_Vehicle& Vehicle) const;
+	/**
+	 * SquadAI.CheckVehicle: an empty, damaged one of the other team becomes its team's first, by getting in and out, so that it can be mended. As there,
+	 * that happens as soon as the bot goes straight to it and could shoot at it, whether it has a link gun or not.
+	 */
+	bool ClaimsFirst(const AArenaBotController& Bot, const AArenaONS_Vehicle& Vehicle) const;
 	/** ONSSquadAI.CheckVehicle: no vehicle is near, so it goes to another node that has one. OutWay: the node of its team to go there by, if it isn't at one yet. */
 	bool GoesByNode(AArenaBotController& Bot, const AArenaONS_PowerNode& Goal, AArenaONS_PowerNode*& OutWay);
 	/** The best (ONSPowerCore.TeleportRating) of what the vehicles of that node are to it; 0: none. */
@@ -274,6 +279,8 @@ protected:
 	{
 		TWeakObjectPtr<AArenaCharacter> Char;
 		TWeakObjectPtr<AArenaONS_Vehicle> Vehicle;
+		/** In and out again at once, so that it is its team's. */
+		bool bClaims = false;
 	};
 	TArray<FPendingEntry> PendingEntries;
 	/** Vehicle -> reserving bot and expiry time. */

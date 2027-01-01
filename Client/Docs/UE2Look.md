@@ -746,7 +746,6 @@ Over 132 maps (mostly 4 views each) the mean difference is 2.4 of 255 per colour
 - `bHighDetail` and `bSuperHighDetail` do nothing: things with these flags are always there, as with UT2004's highest world detail.
 - On servers shots pass through dead bodies on our side; in own games they do what `xPawn.Dying.TakeDamage` says.
 - The names of bots, their looks and skills come from the `.upl` lists (GameModes.md, `AddBot`); changes made with UT2004's bot configuration page (`CustomBotConfig`) are not read.
-- The map window that UT2004 opens after a death in Onslaught (`ShowMapOnDeath`) has no "Link Designer" button.
 - A body that is shot out of a minigun turret is not pushed back.
 - A see-through part of a gun that hides what lies behind it hides less here: three pipes behind the arc of the
   translocator, the posts behind the windscreen of the minigun turret.

@@ -85,9 +85,9 @@ public:
 
 	/**
 	 * Does what an action of a script does at once, whoever's it is. False: it is not one of these.
-	 * Who: the pawn that the script moves, if there is one.
+	 * Who: the pawn that the script moves, if there is one. Sequence: where the map has the script, if that isn't where Script is.
 	 */
-	static bool Do(AActor& Script, APawn* Who, const FArenaScriptedAction& Action);
+	static bool Do(AActor& Script, APawn* Who, const FArenaScriptedAction& Action, const FArenaSceneSubject* Sequence = nullptr);
 
 private:
 	TMap<FName, TArray<FArenaSceneSubject>> Tagged;

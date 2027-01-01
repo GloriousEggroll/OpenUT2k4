@@ -739,6 +739,19 @@ void FArenaScriptedAction::Read(const FArenaUE2ActorDesc& Sequence, TArray<FAren
 		{
 			A.Text = P.Str(TEXT("Song"));
 		}
+		else if (A.Is(TEXT("ACTION_SpawnActor")))
+		{
+			A.Object = P.Str(TEXT("ActorClass"));
+			A.EventName = P.Name(TEXT("ActorTag"));
+			A.Offset = P.Vec(TEXT("LocationOffset")) * ArenaUE2World::Scale;
+			A.Turn = P.Rot(TEXT("RotationOffset"));
+			A.bFirst = P.Bool(TEXT("bOffsetFromScriptedPawn"));
+		}
+		else if (A.Is(TEXT("ACTION_GotoMenu")))
+		{
+			A.Text = P.Str(TEXT("MenuName"));
+			A.bFirst = P.Bool(TEXT("bDisconnect"), true);
+		}
 		A.bForTrigger = P.Bool(TEXT("bValidForTrigger"), true);
 		A.Rect = FVector4f(float(P.Num(TEXT("PosX"), 0.4)), float(P.Num(TEXT("PosY"), 0.4)), float(P.Num(TEXT("Width"), 0.2)), float(P.Num(TEXT("Height"), 0.2)));
 	}

@@ -2,6 +2,7 @@
 #include "../ArenaGameSession.h"
 #include "../ArenaLevelBuilder.h"
 #include "../ArenaRuntimeMap.h"
+#include "../ArenaSPData.h"
 #include "../ArenaUserSettings.h"
 #include "../Net/UE2NetJoin.h"
 #include "../OpenUT2k4.h"
@@ -235,6 +236,17 @@ bool ArenaScriptHost::HasCreatures(const FString& Map)
 			bHas = Classes.Contains(TEXT("Monster")) || (Classes.IndexOfByKey(TEXT("Pawn")) == 1 && Classes[0] != TEXT("xPawn") && Classes[0] != TEXT("Vehicle")
 				&& Classes[0] != TEXT("RedeemerWarhead") && Classes[0] != TEXT("UnrealPawn"));
 		}
+	}
+	// what its players start in, if that is more than their own body (PlayerSpawnManager): the space fighters of AS-MotherShip
+	bHas = bHas || Text.Contains(TEXT("\"ForcedPawnClass\": \"UT2k4AssaultFull.ASVehicle_SpaceFighter"), ESearchCase::IgnoreCase);
+	// what its scripts spawn (ACTION_SpawnActor), if that is more than an effect or a shot: a pickup, a pawn, a class of the map's own
+	const FString Key = TEXT("\"ActorClass\": \"");
+	for (int32 At = Text.Find(Key, ESearchCase::CaseSensitive); At != INDEX_NONE && !bHas; At = Text.Find(Key, ESearchCase::CaseSensitive, ESearchDir::FromStart, At + 1))
+	{
+		const int32 From = At + Key.Len(), End = Text.Find(TEXT("\""), ESearchCase::CaseSensitive, ESearchDir::FromStart, From);
+		const FString Class = End == INDEX_NONE ? FString() : Text.Mid(From, End - From);
+		bHas = !Class.IsEmpty() && !ArenaSP::IsKindOf(Class, TEXT("Engine.Projectile")) && !ArenaSP::IsKindOf(Class, TEXT("Engine.Emitter")) && !ArenaSP::IsKindOf(Class, TEXT("Engine.Effects"))
+			&& !ArenaSP::IsKindOf(Class, TEXT("XEffects.xEmitter"));
 	}
 	return Known.Add(Map, bHas);
 }

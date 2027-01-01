@@ -16,7 +16,9 @@
 #include "Components/PointLightComponent.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "EngineUtils.h"
 #include "GameFramework/Controller.h"
+#include "GameFramework/PlayerController.h"
 #include "GameFramework/PlayerState.h"
 
 namespace ArenaASCore
@@ -199,3 +201,36 @@ void AArenaAS_Core::HitWall(const FVector& Normal)
 	FlightVelocity = FVector::VectorPlaneProject(FlightVelocity, Normal);
 	FlightVelocity.Z = FMath::Min(FlightVelocity.Z, -1.0);
 }
+
+#if !UE_BUILD_SHIPPING
+void AArenaAS_Core::TellPlace() const
+{
+	if (const AArenaCharacter* const Who = GetCarrier(); Who && Who->GetMesh())
+	{
+		// (as a mutator sees it in UT2004: from the middle of the player, in UT2004's units)
+		const FTransform Its(FRotator(0.0, Who->GetActorRotation().Yaw, 0.0), Who->GetActorLocation());
+		UE_LOG(LogOpenUT2k4, Display, TEXT("AS: the core hangs at %s, the bone %s, scale %s"), *(Its.InverseTransformPosition(Model->GetComponentLocation()) / ArenaUE2World::Scale).ToString(),
+			*(Its.InverseTransformPosition(Who->GetMesh()->GetSocketLocation(ArenaASCore::Bone)) / ArenaUE2World::Scale).ToString(), *Model->GetComponentScale().ToString());
+	}
+}
+
+static FAutoConsoleCommandWithWorld GArenaTestCore(TEXT("arena.TestCore"), TEXT("arena.TestCore: the own player gets Assault's energy core; once more: where it hangs (development)"),
+	FConsoleCommandWithWorldDelegate::CreateLambda([](UWorld* World)
+	{
+		const APlayerController* const PC = World ? World->GetFirstPlayerController() : nullptr;
+		AArenaCharacter* const Who = PC ? Cast<AArenaCharacter>(PC->GetPawn()) : nullptr;
+		if (TActorIterator<AArenaAS_Core> It(World); It && Who)
+		{
+			if (It->IsCarried())
+			{
+				It->TellPlace();
+				return;
+			}
+			It->ResetCore();
+			It->Appear();
+			// (to its place: not beside where it has to go)
+			Who->TeleportTo(It->GetActorLocation() + FVector(0.0, 0.0, 200.0), Who->GetActorRotation(), false, true);
+			It->PickUp(Who);
+		}
+	}));
+#endif

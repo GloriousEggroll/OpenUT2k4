@@ -383,7 +383,7 @@ bool AArenaScriptSolid::Follow(const FUSObject& Actor, USkeletalMesh* Skeletal)
 			bModelBox = bModelLine = false;
 		}
 		bAny = Asset && ArenaHitBoxes::MeetShots(*Solid);
-		bBlocks = false;
+		bBlocks = bKarma = false;
 	}
 	if (!bAny)
 	{
@@ -415,6 +415,22 @@ bool AArenaScriptSolid::Follow(const FUSObject& Actor, USkeletalMesh* Skeletal)
 			for (UPrimitiveComponent* const Part : GetParts(false))
 			{
 				ArenaHitBoxes::BlockPlayers(*Part);
+			}
+		}
+	}
+	if (const bool bNow = !bBones && Read<uint32>(&Actor, TEXT("bBlockKarma")) != 0; bNow != bKarma)
+	{
+		bKarma = bNow;
+		for (UStaticMeshComponent* const Part : { Solid.Get(), Model.Get() })
+		{
+			const bool bThis = bNow && GetParts(false).Contains(Part);
+			for (const ECollisionChannel Channel : { ECC_Vehicle, ECC_PhysicsBody, ECC_Destructible })
+			{
+				Part->SetCollisionResponseToChannel(Channel, bThis ? ECR_Block : ECR_Ignore);
+			}
+			if (Part->GetCollisionEnabled() != ECollisionEnabled::NoCollision)
+			{
+				Part->SetCollisionEnabled(bThis ? ECollisionEnabled::QueryAndPhysics : ECollisionEnabled::QueryOnly);
 			}
 		}
 	}

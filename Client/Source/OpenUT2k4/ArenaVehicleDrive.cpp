@@ -123,7 +123,9 @@ bool ArenaVehicleDrive::ReadRules(const FUSObject& Vehicle, FArenaVehicleRules& 
 	Own(TEXT("UprightStiffness"), P.UprightStiffness);
 	Own(TEXT("UprightDamping"), P.UprightDamping);
 	Own(TEXT("DrawScale"), P.DrawScale);
-	P.MassCentre = P.MassCentre * P.DrawScale; // (measured on a Hellbender, which is drawn at 0.8: it slides in a turn as if its middle lay 12 units back, not 15)
+	// (measured on a Hellbender, which is drawn at 0.8: it slides in a turn as if its middle lay 12 units back, not 15, and turns as lightly as 0.64 of its tensor)
+	P.MassCentre = P.MassCentre * P.DrawScale;
+	P.Inertia = P.Inertia * FMath::Square(P.DrawScale);
 	Own(TEXT("ImpactDamageThreshold"), Out.ImpactSlowing);
 	Own(TEXT("ImpactDamageMult"), Out.ImpactDamage);
 	Out.ImpactTicks = int32(Read<float>(&Vehicle, TEXT("ImpactDamageTicks"), float(Out.ImpactTicks)));

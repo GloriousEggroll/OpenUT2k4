@@ -465,10 +465,13 @@ Known limits:
   use them yet.
 - No bot's way leads through its own goal of Bombing Run (`AArenaNavGraph::SetForbidden`): that hole kills it.
 - Bots mend a node of theirs before they board (the link gun's second mode), take free seats of those who drive to the same node, and go from
-  node to node for a vehicle, not to the same one again for 20 s (that number is ours). Not there: boarding an enemy's
-  vehicle to have it before it is mended.
+  node to node for a vehicle, not to the same one again for 20 s (that number is ours). An enemy's empty vehicle
+  that is damaged they board first and get out again, so that it is theirs, and then mend it (`UArenaRules_ONS::ClaimsFirst`).
 - Assault, 5 against 5 at skill 3, first objective of AS-RobotFactory: 197 and 263 s in our game, 239 to 325 s in four matches of the
-  original. On AS-MotherShip bots rarely get past the first objective. Matches with a fixed time step always go the same way: another
+  original. Maps whose players start in a space fighter (AS-MotherShip, AS-BP2-Acatana,
+  AS-BP2-Jumpship) are run by UT2004's own code from Instant Action and Host Game (UnrealScript.md). In the ladder of the single
+  player game AS-MotherShip still goes by our rules, with a gunship of ours for a fighter, and there bots rarely get past the first
+  objective. Matches with a fixed time step always go the same way: another
   number of bots, or another skill, makes another match.
 
 ---
@@ -818,8 +821,9 @@ These are suggestions; the design is yours.
   material switches are reset at PostBeginPlay, a `MaterialSequence` begins when it is first shown.
 - **Known film differences**: UT2004 draws the side stages almost black, ours are lit; the screen under the stage has another moire;
   the `CameraTextureClient` screen of Mov-UT2-intro is not drawn; `TriggerLight0/1` do nothing; figures cast no shadows.
-- **Tutorials**: `TUT-*` maps run their own scripts (`ScriptedTrigger`, `ScriptedSequence`) in a match; missing script actions:
-  `SpawnActor`, `GotoMenu`. The second figure of the CTF lesson does not throw its translocator. The texts a map's script
+- **Tutorials**: `TUT-*` maps run their own scripts (`ScriptedTrigger`, `ScriptedSequence`) in a match. `SpawnActor` makes
+  projectiles, emitters and effects; a map whose scripts make anything else is run by UT2004's own code. `GotoMenu` leads to our main
+  menu, whatever menu it names, or without `bDisconnect` to that of the match. The second figure of the CTF lesson does not throw its translocator. The texts a map's script
   shows come from the localization files of the map or the install (`.int`), and from the map where there is none.
 - **Assault**: when an objective moves the spawn area, the player is offered a teleport to it (translocator key).
 - **Playing and watching**: Spectate / Join of the midgame menu changes sides at once (`BecomeSpectator`, `BecomeActivePlayer`).

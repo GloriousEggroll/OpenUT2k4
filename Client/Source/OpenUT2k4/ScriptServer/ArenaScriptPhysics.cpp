@@ -495,7 +495,7 @@ void FUSServerGame::MoveFreely(FUSObject& Actor, float DeltaSeconds)
 void FUSServerGame::FlyPawn(FUSObject& Pawn, float DeltaSeconds)
 {
 	const FArenaServerProps& P = ServerProps();
-	const FVector Before = P.At(Pawn), Extent = P.Size(Pawn);
+	const FVector Before = P.At(Pawn), Extent = P.Size(Pawn), Was = USProps().Velocity.Get<FUSVector>(&Pawn).ToFVector();
 	FUSObject* Met = nullptr;
 	UE2NetScriptMovement::Fly(&Pawn, DeltaSeconds, [&](const FVector& Here, const FVector& There, double& OutFree, FVector& OutNormal)
 	{
@@ -534,6 +534,7 @@ void FUSServerGame::FlyPawn(FUSObject& Pawn, float DeltaSeconds)
 	if (!Pawn.IsPendingKill())
 	{
 		PlaceBody(Pawn);
+		Minds->Bank(Pawn, Was, DeltaSeconds);
 		Moved(Pawn, Before);
 	}
 }

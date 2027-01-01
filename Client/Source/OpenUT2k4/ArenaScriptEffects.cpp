@@ -819,6 +819,7 @@ public:
 				const float* Tensor = reinterpret_cast<const float*>(Karma->Data + P->Offset); // xx, xy, xz, yy, yz, zz
 				// (without bKNonSphericalInertia it is a ball's: see ArenaVehicleDrive)
 				Out.Inertia = (Read<uint32>(Karma, TEXT("bKNonSphericalInertia"), 0u) ? FVector(Tensor[0], Tensor[3], Tensor[5]) : FVector(Tensor[5])).ComponentMax(FVector(0.01));
+				Out.Inertia *= FMath::Square(FMath::Max(Read<float>(O, TEXT("DrawScale"), 1.f), 0.1f));
 			}
 		}
 		return true;

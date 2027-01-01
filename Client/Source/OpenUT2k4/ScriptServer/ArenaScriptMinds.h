@@ -34,6 +34,8 @@ public:
 	void Look(FUSObject& Mind, float DeltaSeconds);
 	/** A pawn that the computer leads turns to what its controller looks at. */
 	void Turn(FUSObject& Pawn, FUSObject& Mind, float DeltaSeconds);
+	/** A space fighter of a bot leans into its turn. Was: its speed before this frame. */
+	void Bank(FUSObject& Pawn, const FVector& Was, float DeltaSeconds) const;
 	/** It has run into a wall, and its controller wouldn't have it: around it, or that was it. */
 	/** It has walked into a vehicle that stands in its way: aside, and on from there. */
 	void MeetsVehicle(FUSObject& Mind, const FUSObject& Vehicle);
@@ -95,6 +97,8 @@ private:
 		FVector At = FVector::ZeroVector;
 		int32 First = 0, Num = 0;
 		bool bSpecialForced = false;
+		/** A FlyingPathNode's own size: who flies is there anywhere in it. Else 0. */
+		float Wide = 0.f, High = 0.f;
 	};
 	/** What a pawn can do, and what it asks for. */
 	struct FBody

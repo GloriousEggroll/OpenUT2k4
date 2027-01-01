@@ -163,7 +163,7 @@ namespace ArenaKarma
 			const double Engine = (P.Torque.Eval(Rpm) * Gas - P.EngineBrakeFactor * Drags * Drags * (1.0 - Gas)) / Ratio;
 			const double Inertia = P.WheelInertia + P.EngineInertia / std::abs(Ratio);
 			bOnGround = false;
-			double Turning = 0.0;
+			V3 Turning = {0, 0, 0};
 			for (size_t i = 0; i < Wheels.size(); ++i)
 			{
 				FWheelState& Wheel = Wheels[i];
@@ -194,7 +194,8 @@ namespace ArenaKarma
 				const double Share = Total > 0.0 && Powered > 1 ? Even + ((1.0 - Before / Total) / (Powered - 1) - Even) * P.LSDFactor : Even;
 				double Turns = Class.bPowered ? Engine * Share : 0.0;
 				const double Stops = P.MaxBrakeTorque * Brake;
-				Turning -= Wheel.bGround ? Turns - Sign(Before) * Stops : 0.0; // (one that hangs in the air doesn't lift its nose)
+				// (one that hangs in the air doesn't lift its nose. Around the wheel's own axle, measured with the handbrake: turned wheels roll the body, too)
+				Turning += Wheel.bGround ? Axle * (Sign(Before) * Stops - Turns) : V3{0, 0, 0};
 				Turns -= P.FTScale * Class.Radius * Pull;
 				Wheel.Spin += Turns / Inertia * Dt;
 				const double Most = Stops / Inertia * Dt;
@@ -250,7 +251,7 @@ namespace ArenaKarma
 			}
 			if (Rows.size())
 			{
-				Torque += Y * (Turning * P.ChassisTorqueScale);
+				Torque += Turning * P.ChassisTorqueScale;
 			}
 			else
 			{

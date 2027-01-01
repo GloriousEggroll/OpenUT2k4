@@ -264,7 +264,7 @@ void FUSServerGame::ForgetSolid(const FUSObject& Actor)
 	}
 }
 
-void FUSServerGame::RefreshSolids()
+void FUSServerGame::RefreshSolids(bool bForget)
 {
 	if (!World.IsValid())
 	{
@@ -293,6 +293,10 @@ void FUSServerGame::RefreshSolids()
 		{
 			Its->Follow(*Actor, MeshOf(*Actor));
 		}
+	}
+	if (!bForget)
+	{
+		return;
 	}
 	TArray<const FUSObject*> Gone;
 	for (const TPair<const FUSObject*, TWeakObjectPtr<AArenaScriptSolid>>& Its : Solids)

@@ -30,6 +30,10 @@ public:
 	void Deliver();
 	/** For a new round (ASOBJ_EnergyCore_Spawn.Reset). */
 	void ResetCore();
+#if !UE_BUILD_SHIPPING
+	/** arena.TestCore: logs where on its carrier it hangs. */
+	void TellPlace() const;
+#endif
 	/** It is somewhere in the level (carried, too). */
 	bool Exists() const { return !IsDisabled(); }
 

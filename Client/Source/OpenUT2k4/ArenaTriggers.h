@@ -240,6 +240,9 @@ struct FArenaScriptedAction
 	UPROPERTY() float Pitch = 1.f;
 	/** ScriptedAction.bValidForTrigger: one who has no body can do it. */
 	UPROPERTY() bool bForTrigger = true;
+	/** ACTION_SpawnActor: how far from the sequence, or from who acts in it (bFirst), in centimetres, and how it is turned. */
+	FVector Offset = FVector::ZeroVector;
+	FRotator Turn = FRotator::ZeroRotator;
 	/** Action_DrawHUDMaterial: where on the screen, and how large. */
 	FVector4f Rect = FVector4f(0.f, 0.f, 0.f, 0.f);
 

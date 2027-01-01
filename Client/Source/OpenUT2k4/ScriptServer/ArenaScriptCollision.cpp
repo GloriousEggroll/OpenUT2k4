@@ -67,6 +67,11 @@ namespace
 // What there is to meet
 // =============================================================================================
 
+bool FUSServerGame::IsMadeGeometry(const FUSObject& Actor) const
+{
+	return !ServerProps().IsStatic(Actor) && !NativeOf(Actor) && !Shapes.Contains(&Actor) && AArenaScriptSolid::Is(Actor);
+}
+
 const TArray<FUSObject*>& FUSServerGame::GetColliding()
 {
 	if (!bCollidingKnown)
@@ -75,13 +80,14 @@ const TArray<FUSObject*>& FUSServerGame::GetColliding()
 		Colliding.Reset();
 		for (FUSObject* const O : GetObjects())
 		{
-			// (the level's own parts are met by TraceLevel)
-			if ((O->Flags & USF_Actor) && !O->IsPendingKill() && P.bCollideActors.Get(O) && !P.bWorldGeometry.Get(O) && O != Level)
+			// (the level's own parts are met by TraceLevel; what a script puts there and calls world geometry is none of them)
+			if ((O->Flags & USF_Actor) && !O->IsPendingKill() && P.bCollideActors.Get(O) && (!P.bWorldGeometry.Get(O) || IsMadeGeometry(*O)) && O != Level)
 			{
 				Colliding.Add(O);
 			}
 		}
 		bCollidingKnown = true;
+		RefreshSolids(false); // (who spawned it may ask for it at once)
 	}
 	return Colliding;
 }
@@ -296,7 +302,7 @@ bool FUSServerGame::TraceOne(FUSObject& Whom, const FVector& From, const FVector
 			return false;
 		}
 	}
-	else if (P.bWorldGeometry.Get(&Whom))
+	else if (P.bWorldGeometry.Get(&Whom) && !IsMadeGeometry(Whom))
 	{
 		return TraceLevel(nullptr, From, To, Extent, OutHit) && OutHit.Actor == &Whom;
 	}
@@ -334,6 +340,10 @@ bool FUSServerGame::HasReached(const FUSObject& Pawn, const FUSObject& Goal, boo
 		static const FName InAir(TEXT("FlyingPathNode"));
 		const double Reach = Goal.IsA(InAir) ? P.CollisionRadius.Get(&Goal) : 0.0;
 		return Off.SizeSquared2D() < FMath::Square(FMath::Max3(double(P.CollisionRadius.Get(&Pawn)), 250.0, Reach)) && FMath::Abs(Off.Z) < (Reach > 0.0 ? FMath::Max(P.CollisionHeight.Get(&Goal), 250.f) : 350.f);
+	}
+	if (USProps().Physics.Get<uint8>(const_cast<FUSObject*>(&Pawn)) == 4 && Goal.IsA(FName(TEXT("FlyingPathNode"))) && Off.SizeSquared2D() < FMath::Square(P.CollisionRadius.Get(&Goal)) && FMath::Abs(Off.Z) < P.CollisionHeight.Get(&Goal))
+	{
+		return true; // (measured with space fighters: anywhere in the point's own cylinder, which can be 14,000 wide)
 	}
 	const double High = P.CollisionHeight.Get(&Pawn) + P.CollisionHeight.Get(&Goal);
 	return Off.SizeSquared2D() < FMath::Square(P.CollisionRadius.Get(&Pawn) + USValues::Read<float>(&Pawn, TEXT("DestinationOffset"))) && FMath::Abs(Off.Z) < High;

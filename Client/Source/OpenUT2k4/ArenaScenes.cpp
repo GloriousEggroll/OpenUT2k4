@@ -17,10 +17,13 @@
 #include "ArenaONS_Vehicle.h"
 #include "ArenaPlayerController.h"
 #include "ArenaPlayerState.h"
+#include "ArenaProjectile.h"
 #include "ArenaRoads.h"
 #include "ArenaSceneWay.h"
+#include "ArenaScriptEffects.h"
 #include "ArenaSPData.h"
 #include "ArenaTranslocator.h"
+#include "ArenaUE2Effects.h"
 #include "ArenaViewShake.h"
 #include "ArenaWeapon.h"
 #include "Camera/CameraTypes.h"
@@ -217,7 +220,41 @@ void UArenaScenes::PlayerStarted(APawn& Pawn, const AActor* Start) const
 	}
 }
 
-bool UArenaScenes::Do(AActor& Script, APawn* Who, const FArenaScriptedAction& A)
+namespace
+{
+	/** ACTION_SpawnActor. What is neither an effect nor a projectile needs its own code: maps with that run on UT2004's (ArenaScriptHost::HasCreatures). */
+	bool SpawnByScript(AActor& Script, APawn* Who, const FArenaScriptedAction& A, const FTransform& Sequence)
+	{
+		// (a ScriptedTrigger has no pawn. There, UT2004 then counts from the level's middle)
+		const FTransform From = !A.bFirst ? Sequence : Who ? Who->GetActorTransform() : FTransform::Identity;
+		const FVector At = From.GetLocation() + A.Offset;
+		const FRotator Turn = From.Rotator() + A.Turn;
+		UWorld* const World = Script.GetWorld();
+		AActor* Its = nullptr;
+		FArenaProjectileParams Shot;
+		FArenaUE2ActorDesc Desc;
+		if (ArenaSP::IsKindOf(A.Object, TEXT("Engine.Projectile")))
+		{
+			Its = AArenaProjectile::ReadClass(A.Object, Shot) ? AArenaProjectile::Launch(Shot, FTransform(Turn, At), Who, Who ? Who->GetController() : nullptr, World) : nullptr;
+		}
+		else if (ArenaSP::IsKindOf(A.Object, TEXT("Engine.Emitter")) && ArenaUE2Effects::GetAnyClassDesc(A.Object, Desc))
+		{
+			// (one that isn't to destroy itself stays)
+			Its = ArenaUE2Effects::SpawnEmitter(World, A.Object, At, Turn, Desc.Props.Bool(TEXT("AutoDestroy")) ? 12.f : 0.f);
+		}
+		else
+		{
+			return UArenaScriptEffects::SpawnAt(World, A.Object, At, Turn, Who);
+		}
+		if (UArenaEventSubsystem* const Events = UArenaEventSubsystem::Get(World); Its && !A.EventName.IsNone())
+		{
+			Events->RegisterActor(Its, A.EventName);
+		}
+		return Its != nullptr;
+	}
+}
+
+bool UArenaScenes::Do(AActor& Script, APawn* Who, const FArenaScriptedAction& A, const FArenaSceneSubject* Sequence)
 {
 	UWorld* const World = Script.GetWorld();
 	UArenaEventSubsystem* const Events = UArenaEventSubsystem::Get(World);
@@ -361,6 +398,23 @@ bool UArenaScenes::Do(AActor& Script, APawn* Who, const FArenaScriptedAction& A)
 		{
 			UE_LOG(LogOpenUT2k4, Log, TEXT("Scenes: %s ends the match"), *Script.GetName());
 			Mode->ReturnToMenu();
+		}
+	}
+	else if (A.Is(TEXT("ACTION_SpawnActor")))
+	{
+		const bool bThere = SpawnByScript(Script, Who, A, Sequence ? FTransform(Sequence->Rotation, Sequence->Location) : Script.GetActorTransform());
+		UE_CLOG(!bThere, LogOpenUT2k4, Warning, TEXT("Scenes: %s cannot spawn %s"), *Script.GetName(), *A.Object);
+		UE_CLOG(bThere, LogOpenUT2k4, Verbose, TEXT("Scenes: %s spawned %s"), *Script.GetName(), *A.Object);
+	}
+	else if (A.Is(TEXT("ACTION_GotoMenu")))
+	{
+		// (PlayerController.ClientOpenMenu. Whatever menu it names, ours leads to the main menu, or shows the one of the match)
+		AArenaGameMode* const Mode = World->GetAuthGameMode<AArenaGameMode>();
+		AArenaPlayerController* const Player = Cast<AArenaPlayerController>(World->GetFirstPlayerController());
+		if (Mode && Player && World->GetNetMode() == NM_Standalone)
+		{
+			UE_LOG(LogOpenUT2k4, Log, TEXT("Scenes: %s goes to the menu %s%s"), *Script.GetName(), *A.Text, A.bFirst ? TEXT(", and ends the match") : TEXT(""));
+			A.bFirst ? Mode->ReturnToMenu() : Player->SetPauseMenuOpen(true);
 		}
 	}
 	else
@@ -1122,7 +1176,7 @@ bool AArenaSceneController::Begin(const FArenaScriptedAction& A)
 	{
 		Number = A.JumpIndex - 1;
 	}
-	else if (!UArenaScenes::Do(*this, Body, A) && UArenaEventSubsystem::IsLogging())
+	else if (!UArenaScenes::Do(*this, Body, A, &Home) && UArenaEventSubsystem::IsLogging())
 	{
 		UE_LOG(LogOpenUT2k4, Log, TEXT("Scenes: %s leaves out %s"), *Home.Name, *A.Class);
 	}

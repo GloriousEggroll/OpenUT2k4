@@ -101,5 +101,5 @@ private:
 	const FUSObject* Drawn = nullptr;
 	FVector At = FVector(MAX_dbl), Size = FVector::ZeroVector;
 	FIntVector Turned = FIntVector::ZeroValue;
-	bool bAny = false, bBlocks = false;
+	bool bAny = false, bBlocks = false, bKarma = false;
 };

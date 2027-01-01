@@ -39,7 +39,7 @@ namespace ArenaScriptHost
 	/** Whether that class ("Package.Class") can be a mutator or a game of such a match. OutBase: which of our game types it descends from. */
 	OPENUT2K4_API bool CanRunMutator(const FString& Class, FString* OutReason = nullptr);
 	OPENUT2K4_API bool CanRunGame(const FString& Class, FString& OutBase);
-	/** Pawns that a map brings along, which only its own code can move (AS-BP2-Outback's kangaroos). */
+	/** Pawns that a map brings along, which only its own code can move (AS-BP2-Outback's kangaroos) or that its players start in (AS-MotherShip's space fighters), or things that its scripts spawn and our own game doesn't know. */
 	OPENUT2K4_API bool HasCreatures(const FString& Map);
 	/** The options of UT2004 that say the same as ours: "?NumBots=7?MinPlayers=8?Difficulty=3?GoalScore=25...". */
 	OPENUT2K4_API FString MakeOptions(const FMatch& Match);
