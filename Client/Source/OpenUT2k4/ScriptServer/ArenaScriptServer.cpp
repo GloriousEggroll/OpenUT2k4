@@ -12,6 +12,7 @@
 #include "ArenaScriptReplication.h"
 #include "../ArenaUE2World.h"
 #include "../Convert/ArenaConvPackage.h"
+#include "../Server/ArenaDedicatedServer.h"
 #include "../Server/ArenaServerConfig.h"
 #include "../ArenaWorldZones.h"
 #include "../UScript/ArenaUScript.h"
@@ -177,7 +178,8 @@ bool FUSServerGame::Start(const FString& InMap, const FString& GameClass, const 
 		{
 			Port = FCString::Atoi(*Value);
 		}
-		if (Key.StartsWith(TEXT("UE2")) || Key.Equals(TEXT("Mode"), ESearchCase::IgnoreCase) || Key.Equals(TEXT("Layout"), ESearchCase::IgnoreCase) || Key.Equals(TEXT("Bots"), ESearchCase::IgnoreCase)
+		bPrivate |= Key.Equals(TEXT("UE2Private"), ESearchCase::IgnoreCase);
+		if (Key.StartsWith(TEXT("UE2")) || Key.Equals(TEXT("AdminCanPause"), ESearchCase::IgnoreCase) || Key.Equals(TEXT("MapVote"), ESearchCase::IgnoreCase) || Key.Equals(TEXT("Mode"), ESearchCase::IgnoreCase) || Key.Equals(TEXT("Layout"), ESearchCase::IgnoreCase) || Key.Equals(TEXT("Bots"), ESearchCase::IgnoreCase)
 			|| Key.Equals(TEXT("GamePassword"), ESearchCase::IgnoreCase)) // (SetPasswords)
 		{
 			continue;
@@ -265,6 +267,29 @@ bool FUSServerGame::Start(const FString& InMap, const FString& GameClass, const 
 		}
 	};
 	Usual(Kind->GetDefaultObject(), TEXT("FinalWave"), TEXT("UE2FinalWave"), false);
+	Usual(Kind->GetDefaultObject(), TEXT("bAdminCanPause"), TEXT("AdminCanPause"), false);
+	if (FUSClass* const Voting = LoadClass(TEXT("xVoting.xVotingHandler")))
+	{
+		FUSObject* const Its = Voting->GetDefaultObject();
+		Usual(Its, TEXT("bMapVote"), TEXT("MapVote"), false);
+		if (ArenaDedicatedServer::IsServerMode())
+		{
+			const FArenaServerConfig& Config = ArenaDedicatedServer::GetConfig();
+			TMap<FString, FString> Settings = Config.MapVoteSettings;
+			if (Config.MapVoteGames.Num())
+			{
+				Settings.Add(TEXT("GameConfig"), TEXT("(") + FString::Join(Config.MapVoteGames, TEXT(",")) + TEXT(")"));
+			}
+			for (const TPair<FString, FString>& One : Settings)
+			{
+				if (const FUSProperty* const Property = Its->FindProperty(FName(*One.Key)))
+				{
+					const TCHAR* In = *One.Value;
+					Property->ImportText(In, Its->Data + Property->Offset);
+				}
+			}
+		}
+	}
 	if (FUSClass* const Info = LoadClass(TEXT("Engine.GameReplicationInfo")))
 	{
 		Usual(Info->GetDefaultObject(), TEXT("ServerName"), TEXT("ServerName"), false);
@@ -299,11 +324,33 @@ bool FUSServerGame::Start(const FString& InMap, const FString& GameClass, const 
 			return false;
 		}
 	}
+	if (bPrivate)
+	{
+		USValues::Put<uint32>(Game, TEXT("bPauseable"), 1u); // (GameInfo.SetPause lets anybody pause a game of one's own)
+	}
 	BeginLevel();
 	CleanupDestroyed();
 	UE_LOG(LogUScript, Log, TEXT("Script server: %s in %s: %d actors, %d shown, %d volumes, started in %.1f s"), *Kind->GetPathName(), *MapName, GetActors().Num(), Shown.Num(), Shapes.Num(),
 		FPlatformTime::Seconds() - Began);
 	return P.Pawn != nullptr;
+}
+
+FUSObject* FUSServerGame::GetLocalPlayerController()
+{
+	return bPrivate && Net ? Net->GetFirstPlayer() : nullptr;
+}
+
+void FUSServerGame::Welcome(FUSObject& Player)
+{
+	if (!bPrivate)
+	{
+		return;
+	}
+	FUSClass* const Kind = static_cast<FUSClass*>(USValues::Read<FUSObject*>(&Player, TEXT("CheatClass")));
+	if (Kind && !USValues::Read<FUSObject*>(&Player, TEXT("CheatManager")))
+	{
+		USValues::Put<FUSObject*>(&Player, TEXT("CheatManager"), ConstructObject(Kind, &Player, NAME_None));
+	}
 }
 
 void FUSServerGame::SetPasswords(const FString& ToPlay, const FString& ToAdministrate)
@@ -604,7 +651,8 @@ void FUSServerGame::Tick(float DeltaSeconds)
 	while (Round.Run(GetActors(), [&](FUSObject* Actor)
 	{
 		const bool bPlayer = FArenaServerProps::Is(*Actor, P.PlayerController);
-		if (P.IsStatic(*Actor) || (bPaused && !bPlayer && USValues::Read<uint32>(Actor, TEXT("bAlwaysTick")) == 0))
+		// (measured: nothing goes on while the game is paused, not even what has bAlwaysTick)
+		if (bPaused || P.IsStatic(*Actor))
 		{
 			return;
 		}

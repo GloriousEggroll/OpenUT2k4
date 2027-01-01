@@ -5,18 +5,9 @@
 
 struct FUSFunction;
 
-/**
- * UT2004 map voting (xVoting) on a UE2 server: our side of the player's xVoting.VotingReplicationInfo.
- *
- * The server sends the game types (ReceiveGameConfig), the map list (ReceiveMapInfo) and the vote counts
- * (ReceiveMapVoteCount) one call per tick, each waiting for our ReplicationReply. At the end of a match it calls
- * OpenWindow (the stock client opens MapVotingPage) and counts down (PlayCountDown at 60 / 30 / 20 / 10 s left); a vote
- * goes back with SendMapVote(MapIndex, GameConfigIndex). The mid-game menu draws the vote page (ArenaMidGameMenu).
- * Nothing of xVoting's code runs here: the calls are decoded from the class metadata and answered natively.
- */
-class FUE2NetMapVote
+/** What the page of the vote shows: of the server that one plays on, or of the game that one hosts (FUE2ServerMapVote). */
+struct FUE2MapVoteView
 {
-public:
 	struct FMap
 	{
 		FString Name;
@@ -37,16 +28,6 @@ public:
 		int32 VoteCount = 0;
 	};
 
-	explicit FUE2NetMapVote(FUE2NetConnection& InConnection) : Connection(InConnection) {}
-
-	void ActorOpened(const FUE2NetActor& Actor);
-	void ActorUpdated(const FUE2NetActor& Actor, const TArray<FString>& Changed);
-	void ActorClosed(const FUE2NetActor& Actor);
-	/** Handles the VotingReplicationInfo's client calls; returns true when the call was one of them. */
-	bool FunctionCall(const FUE2NetActor& Actor, FUSFunction* Function, const TArray<TPair<FName, FUE2NetValue>>& Params);
-
-	/** The server runs map voting (bMapVote) and its VotingReplicationInfo reached us. */
-	bool IsAvailable() const { return Channel != 0 && bMapVote; }
 	const TArray<FMap>& GetMaps() const { return Maps; }
 	const TArray<FGameConfig>& GetGameConfigs() const { return GameConfigs; }
 	const TArray<FVote>& GetVotes() const { return Votes; }
@@ -61,6 +42,43 @@ public:
 	bool ConsumeOpenRequest();
 	bool ConsumeCloseRequest();
 
+
+	int32 MapCount = 0;
+	int32 CurrentGameConfig = 0;
+	TArray<FMap> Maps;
+	TArray<FGameConfig> GameConfigs;
+	TArray<FVote> Votes;
+	int32 MyMap = -1;
+	int32 MyGame = -1;
+	int32 CountDown = -1;
+	double CountDownAt = 0.0;
+	bool bOpenRequest = false;
+	bool bCloseRequest = false;
+};
+
+/**
+ * UT2004 map voting (xVoting) on a UE2 server: our side of the player's xVoting.VotingReplicationInfo.
+ *
+ * The server sends the game types (ReceiveGameConfig), the map list (ReceiveMapInfo) and the vote counts
+ * (ReceiveMapVoteCount) one call per tick, each waiting for our ReplicationReply. At the end of a match it calls
+ * OpenWindow (the stock client opens MapVotingPage) and counts down (PlayCountDown at 60 / 30 / 20 / 10 s left); a vote
+ * goes back with SendMapVote(MapIndex, GameConfigIndex). The mid-game menu draws the vote page (ArenaMidGameMenu).
+ * Nothing of xVoting's code runs here: the calls are decoded from the class metadata and answered natively.
+ */
+class FUE2NetMapVote : public FUE2MapVoteView
+{
+public:
+	explicit FUE2NetMapVote(FUE2NetConnection& InConnection) : Connection(InConnection) {}
+
+	void ActorOpened(const FUE2NetActor& Actor);
+	void ActorUpdated(const FUE2NetActor& Actor, const TArray<FString>& Changed);
+	void ActorClosed(const FUE2NetActor& Actor);
+	/** Handles the VotingReplicationInfo's client calls; returns true when the call was one of them. */
+	bool FunctionCall(const FUE2NetActor& Actor, FUSFunction* Function, const TArray<TPair<FName, FUE2NetValue>>& Params);
+
+	/** The server runs map voting (bMapVote) and its VotingReplicationInfo reached us. */
+	bool IsAvailable() const { return Channel != 0 && bMapVote; }
+
 	/** Votes for MapIndex (into GetMaps()) with the game type GameIndex (into GetGameConfigs()). */
 	bool SendVote(int32 MapIndex, int32 GameIndex);
 
@@ -73,15 +91,4 @@ private:
 	FUE2NetConnection& Connection;
 	int32 Channel = 0;
 	bool bMapVote = false;
-	int32 MapCount = 0;
-	int32 CurrentGameConfig = 0;
-	TArray<FMap> Maps;
-	TArray<FGameConfig> GameConfigs;
-	TArray<FVote> Votes;
-	int32 MyMap = -1;
-	int32 MyGame = -1;
-	int32 CountDown = -1;
-	double CountDownAt = 0.0;
-	bool bOpenRequest = false;
-	bool bCloseRequest = false;
 };

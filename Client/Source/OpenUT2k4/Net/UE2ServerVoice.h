@@ -84,6 +84,9 @@ private:
 		/** How many frames they may send now: more than speech has isn't passed on. */
 		double Allowance = 0.0;
 		double AllowanceAt = 0.0;
+		/** (for the log) */
+		FString HeardBy;
+		double HeardAt = 0.0;
 		/** Whom they have been told about, by number (its player id), and whose frames they are ready for. */
 		TMap<uint8, int32> Told;
 		TSet<uint8> Ready;

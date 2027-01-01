@@ -651,6 +651,23 @@ void FUE2ServerVoice::Pass(FTalker& From, TConstArrayView<uint8> Frames)
 	From.Allowance -= Num;
 	const int32 PlayerId = From.Player->GetPlayerId();
 	const TArray<TArray<uint8>> Bunches = UE2Voice::MakeBunches(From.Id, From.Codec, Frames.Left(Num * Bytes));
+	if (UE_LOG_ACTIVE(LogUE2Net, Verbose))
+	{
+		FString Whom;
+		for (const FTalker& Listener : Talkers)
+		{
+			if (Listener.Player.IsValid() && Hears(Listener, From))
+			{
+				Whom += TEXT(" ") + Listener.Player->GetPlayerName();
+			}
+		}
+		if (Now - From.HeardAt > 1.0 || Whom != From.HeardBy)
+		{
+			UE_LOG(LogUE2Net, Verbose, TEXT("UE2Server: %s's voice on %s goes to:%s"), *From.Player->GetPlayerName(), *TitleOf(From.Active), *Whom);
+		}
+		From.HeardBy = Whom;
+		From.HeardAt = Now;
+	}
 	for (FTalker& Listener : Talkers)
 	{
 		if (!Listener.Player.IsValid() || !Hears(Listener, From))

@@ -447,7 +447,9 @@ Known limits:
   From a point with `bSniping` it doesn't strafe. Goals without points: a node near them. Onslaught's nodes (three maps have points) do not
   use them yet.
 - No bot's way leads through its own goal of Bombing Run (`AArenaNavGraph::SetForbidden`): that hole kills it.
-- Not there: bots that repair a node before they board, those that ride along by the rules of their squad, node teleport for a vehicle.
+- Bots mend a node of theirs before they board (the link gun's second mode), take free seats of those who drive to the same node, and go from
+  node to node for a vehicle, not to the same one again for 20 s (that number is ours). Not there: UT2004's squads, and boarding an enemy's
+  vehicle to have it before it is mended.
 - On AS-RobotFactory the automatic link turrets shoot down every tank that bots attack with, and on AS-BP2-Thrust the
   attackers get stuck below the first objective. Bots complete no objective on these two maps.
 

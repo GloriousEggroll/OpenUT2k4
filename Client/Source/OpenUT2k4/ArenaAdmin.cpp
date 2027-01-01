@@ -15,6 +15,7 @@
 #include "Misc/Guid.h"
 #include "Misc/Paths.h"
 #include "Misc/SecureHash.h"
+#include "Net/UE2NetJoin.h"
 #include "Net/UE2Server.h"
 #include "Net/UE2ServerPlayer.h"
 #include "Net/UE2ServerWorld.h"
@@ -1028,6 +1029,13 @@ TArray<FString> Run(UWorld* World, const FUser& Who, const FString& InLine, APla
 				Out.Add(FString::Printf(TEXT("There is no map %s."), *Rest));
 			}
 		}
+	}
+	else if (Verb == TEXT("demorec") || Verb == TEXT("stopdemo"))
+	{
+		// (a server's own recording: of the whole game, not of one player's. It ends with the map, as theirs do)
+		FString Told;
+		Verb == TEXT("demorec") ? ArenaNet::RecordDemo(World, Rest, Told) : ArenaNet::StopDemo(Told);
+		Out.Add(Told);
 	}
 	else if (Verb == TEXT("maplist"))
 	{

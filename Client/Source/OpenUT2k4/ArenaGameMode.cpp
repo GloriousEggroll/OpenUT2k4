@@ -3,6 +3,7 @@
 #include "GameFramework/CharacterMovementComponent.h"
 #include "ArenaTranslocator.h"
 #include "ArenaArtItems.h"
+#include "ArenaAdmin.h"
 #include "ArenaFallbackScan.h"
 #include "ArenaArtFX.h"
 #include "OpenUT2k4.h"
@@ -1344,6 +1345,10 @@ void AArenaGameMode::Continue()
 
 void AArenaGameMode::GoOn()
 {
+	if (UE2ServerHooks::BeginMapVote())
+	{
+		return;
+	}
 	// hosting for UT2004 clients: the next map of the rotation, the clients follow (UE2 ServerTravel)
 	if (!UE2ServerHooks::TravelToNextMap(this))
 	{
@@ -1892,6 +1897,21 @@ void AArenaGameMode::SendCenterMessage(AController* To, const FString& Text, con
 	{
 		PC->AddCenterMessage(Text, Color, Duration);
 	}
+}
+
+bool AArenaGameMode::PauseGame(AController& Who, bool bPause)
+{
+	APlayerState* const Its = Who.PlayerState;
+	const APlayerController* const Own = Cast<APlayerController>(&Who);
+	const bool bAlone = GetNetMode() == NM_Standalone && !ArenaHost::IsUE2Hosting();
+	if (!Its || (!bAlone && !(UGameplayStatics::GetIntOption(TEXT("?") + MatchOptions, TEXT("AdminCanPause"), 0) != 0 && (ArenaAdmin::IsAdmin(Its) || (Own && Own->IsLocalController())))))
+	{
+		UE_LOG(LogOpenUT2k4, Log, TEXT("No pause for %s: AdminCanPause %d, admin %d"), *GetNameSafe(Its), UGameplayStatics::GetIntOption(TEXT("?") + MatchOptions, TEXT("AdminCanPause"), 0), ArenaAdmin::IsAdmin(Its));
+		return false;
+	}
+	GetWorldSettings()->SetPauserPlayerState(bPause ? Its : nullptr);
+	UE_LOG(LogOpenUT2k4, Log, TEXT("%s by %s"), bPause ? TEXT("Paused") : TEXT("Goes on"), *Its->GetPlayerName());
+	return true;
 }
 
 void AArenaGameMode::ReturnToMenu()

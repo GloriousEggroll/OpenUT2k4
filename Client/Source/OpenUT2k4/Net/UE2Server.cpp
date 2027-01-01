@@ -245,6 +245,7 @@ FUE2Server::~FUE2Server()
 {
 	FWorldDelegates::OnWorldPreActorTick.Remove(PreTickHandle);
 	FWorldDelegates::OnWorldPostActorTick.Remove(PostTickHandle);
+	FWorldDelegates::OnWorldTickStart.Remove(StartHandle);
 	// the world layer first: it destroys our remote players' controllers
 	ServerWorld.Reset();
 	ScriptNet.Reset();
@@ -364,6 +365,15 @@ bool FUE2Server::Init(UWorld* InWorld, const FUE2ServerSettings& InSettings, FSt
 	}
 	PreTickHandle = FWorldDelegates::OnWorldPreActorTick.AddRaw(this, &FUE2Server::PreActorTick);
 	PostTickHandle = FWorldDelegates::OnWorldPostActorTick.AddRaw(this, &FUE2Server::PostActorTick);
+	// (in a paused game no actor ticks, and nobody is told: its players must hear from us all the same)
+	StartHandle = FWorldDelegates::OnWorldTickStart.AddLambda([this](UWorld* Its, ELevelTick TickType, float)
+	{
+		if (Its == World.Get() && Its->IsPaused())
+		{
+			PreActorTick(Its, TickType, 0.f);
+			PostActorTick(Its, TickType, 0.f);
+		}
+	});
 	StartTime = GetTime();
 	NextSummary = StartTime + 30.0;
 	if (Settings.bAdvertise)
@@ -426,6 +436,10 @@ void FUE2Server::BuildPackageList()
 	for (const FString& P : ServerPackages)
 	{
 		AddPackage(P.TrimStartAndEnd(), 0);
+	}
+	if (const AArenaGameMode* const GM = World.IsValid() ? World->GetAuthGameMode<AArenaGameMode>() : nullptr; GM && UGameplayStatics::GetIntOption(TEXT("?") + GM->GetMatchOptions(), TEXT("MapVote"), 0) != 0)
+	{
+		AddPackage(TEXT("xVoting"), 0);
 	}
 	// the game class's package (a ServerPackage for every stock game)
 	FString GamePackage;

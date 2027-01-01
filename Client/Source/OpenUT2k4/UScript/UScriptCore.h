@@ -739,6 +739,10 @@ struct FUSNativeEntry
 
 namespace USNatives
 {
+	/** GUIFont.GetFont and GetFontB: the menus' font for a screen (UScriptNativesCanvas.cpp). */
+	FUSObject* PickMenuFont(FUSObject* GUIFont, int32 XRes);
+	FUSObject* FitMenuFont(FUSObject* GUIFont, int32 XRes, int32 YRes);
+
 	/** Registers a table of natives (call from a static initializer or Init()). */
 	void Register(const FUSNativeEntry* Entries, int32 Count, bool bOnlyOnServers = false);
 	FUSNativeFunc Find(FName ClassName, FName FuncName);

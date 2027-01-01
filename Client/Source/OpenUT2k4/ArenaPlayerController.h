@@ -77,6 +77,8 @@ public:
 	void AddNamedKillMessage(const FString& KillerName, APlayerState* Victim, const FString& WeaponName, const FString& ConsoleText);
 	/** A line in the console message area (UT2004 HUD.AddTextMessage: chat, server messages, kill lines from a server). */
 	void AddConsoleLine(const FString& Text, const FColor& Color);
+	/** A line of the client's own for its player (a recording, the microphone), on whichever HUD there is. */
+	void TellPlayer(const FString& Text);
 	void AddCenterMessage(const FString& Text, const FLinearColor& Color, float Duration = 3.f);
 	/** What our client itself has to say: always shown. */
 	void AddNotice(const FString& Text, const FLinearColor& Color, float Duration = 3.f);
@@ -191,6 +193,12 @@ public:
 	UFUNCTION(Exec) void DemoPlay(const FString& Name);
 	/** "demoplay", "demorec" and "stopdemo" are UT2004's here, not those of the engine. */
 	virtual FString ConsoleCommand(const FString& Command, bool bWriteToLog = true) override;
+	/** The command "pause" (PlayerController.ServerPause): in a game of one's own, or as an administrator if the server allows it. */
+	virtual void Pause() override;
+	/** PlayerController.ClientFlash: the picture takes on a colour (1000: full) that goes away by itself. Scale: how much of the picture is left. */
+	void ClientFlash(float Scale, const FVector& Fog);
+	/** What covers the picture, under the HUD (A 0: nothing). */
+	FLinearColor GetFlash() const;
 	UFUNCTION(Exec) void AdminLogin(const FString& NameAndPassword);
 	UFUNCTION(Exec) void AdminLogout();
 	UFUNCTION(Exec) void Admin(const FString& Command);
@@ -331,6 +339,10 @@ protected:
 	UPROPERTY(Transient) TObjectPtr<class AArenaPlaceView> PlaceView;
 	/** When the scoreboard's key was pressed (real seconds). */
 	double ScoresPressedAt = 0.0;
+	/** PlayerController.FlashScale, FlashFog. */
+	float FlashScale = 1.f;
+	FVector FlashFog = FVector::ZeroVector;
+	void TickFlash(float DeltaTime);
 	bool bPauseMenuOpen = false;
 	int32 PauseMenuSelection = 0;
 	bool bPauseSettingsOpen = false;

@@ -313,7 +313,10 @@ namespace
 	float ScreenW() { return GCurrent ? GCurrent->ResX : 1024.f; }
 	float ScreenH() { return GCurrent ? GCurrent->ResY : 768.f; }
 
-	/** Values in (-2, 2) are relative (to the owner when bScaleToParent, else the screen) unless bNeverScale. */
+	/**
+	 * Values in (-2, 2) are relative unless bNeverScale: a size to the owner's with bScaleToParent, a place to the owner's size with
+	 * bBoundToParent, else either to the screen's. (Measured: a page with all four pairs of the two, ActualLeft ... RelativeHeight.)
+	 */
 	bool IsRelative(const FUSObject* C, float V)
 	{
 		return V > -2.f && V < 2.f && !GetBool(C, TEXT("bNeverScale"));
@@ -321,13 +324,23 @@ namespace
 
 	float ActualDim(FUSObject* C, float V, bool bWidth, int32 Depth = 0);
 
+	/** C's own size. bStandardized: its height is StandardHeight of the screen's, whatever WinHeight says and whoever owns it (measured). */
+	float OwnDim(FUSObject* C, bool bWidth, int32 Depth = 0)
+	{
+		if (!bWidth && GetBool(C, TEXT("bStandardized")))
+		{
+			return GetF(C, TEXT("StandardHeight")) * ScreenH();
+		}
+		return ActualDim(C, GetF(C, bWidth ? TEXT("WinWidth") : TEXT("WinHeight")), bWidth, Depth);
+	}
+
 	float OwnerDim(FUSObject* C, bool bWidth, int32 Depth)
 	{
 		FUSObject* Owner = GetO(C, TEXT("MenuOwner"));
 		const uint8 ST = GetB(C, TEXT("ScalingType"));
 		if (Owner && Depth < 32 && GetBool(C, TEXT("bScaleToParent")) && (bWidth ? ST != SCALE_Y : ST != SCALE_X))
 		{
-			return ActualDim(Owner, GetF(Owner, bWidth ? TEXT("WinWidth") : TEXT("WinHeight")), bWidth, Depth + 1);
+			return OwnDim(Owner, bWidth, Depth + 1);
 		}
 		return bWidth ? ScreenW() : ScreenH();
 	}
@@ -337,16 +350,23 @@ namespace
 		return IsRelative(C, V) ? V * OwnerDim(C, bWidth, Depth) : V;
 	}
 
+	/** The owner whose corner C's place counts from; null: the screen's. */
+	FUSObject* BoundTo(FUSObject* C, bool bLeft)
+	{
+		const uint8 BT = GetB(C, TEXT("BoundingType"));
+		return GetBool(C, TEXT("bBoundToParent")) && (bLeft ? BT != SCALE_Y : BT != SCALE_X) ? GetO(C, TEXT("MenuOwner")) : nullptr;
+	}
+
+	float PlaceBase(FUSObject* Owner, bool bLeft, int32 Depth)
+	{
+		return Owner ? OwnDim(Owner, bLeft, Depth + 1) : bLeft ? ScreenW() : ScreenH();
+	}
+
 	float ActualPos(FUSObject* C, float V, bool bLeft, int32 Depth = 0)
 	{
-		float R = IsRelative(C, V) ? V * OwnerDim(C, bLeft, Depth) : V;
-		FUSObject* Owner = GetO(C, TEXT("MenuOwner"));
-		const uint8 BT = GetB(C, TEXT("BoundingType"));
-		if (Owner && Depth < 32 && GetBool(C, TEXT("bBoundToParent")) && (bLeft ? BT != SCALE_Y : BT != SCALE_X))
-		{
-			R += ActualPos(Owner, GetF(Owner, bLeft ? TEXT("WinLeft") : TEXT("WinTop")), bLeft, Depth + 1);
-		}
-		return R;
+		FUSObject* const Owner = Depth < 32 ? BoundTo(C, bLeft) : nullptr;
+		const float R = IsRelative(C, V) ? V * PlaceBase(Owner, bLeft, Depth) : V;
+		return Owner ? R + ActualPos(Owner, GetF(Owner, bLeft ? TEXT("WinLeft") : TEXT("WinTop")), bLeft, Depth + 1) : R;
 	}
 
 	float RelativeDim(FUSObject* C, float Real, bool bWidth)
@@ -357,13 +377,12 @@ namespace
 
 	float RelativePos(FUSObject* C, float Real, bool bLeft)
 	{
-		FUSObject* Owner = GetO(C, TEXT("MenuOwner"));
-		const uint8 BT = GetB(C, TEXT("BoundingType"));
-		if (Owner && GetBool(C, TEXT("bBoundToParent")) && (bLeft ? BT != SCALE_Y : BT != SCALE_X))
+		FUSObject* const Owner = BoundTo(C, bLeft);
+		if (Owner)
 		{
 			Real -= ActualPos(Owner, GetF(Owner, bLeft ? TEXT("WinLeft") : TEXT("WinTop")), bLeft);
 		}
-		const float Base = OwnerDim(C, bLeft, 0);
+		const float Base = PlaceBase(Owner, bLeft, 0);
 		return Base > 0.f ? Real / Base : 0.f;
 	}
 
@@ -426,8 +445,8 @@ namespace
 		FBox4 R;
 		R.L = ActualPos(C, GetF(C, TEXT("WinLeft")), true);
 		R.T = ActualPos(C, GetF(C, TEXT("WinTop")), false);
-		R.W = ActualDim(C, GetF(C, TEXT("WinWidth")), true);
-		R.H = ActualDim(C, GetF(C, TEXT("WinHeight")), false);
+		R.W = OwnDim(C, true);
+		R.H = OwnDim(C, false);
 		SetBounds(C, R);
 	}
 
@@ -602,40 +621,6 @@ namespace
 
 	// ---- fonts ----
 
-	/** GUIFont.GetFont(XRes): FontArrayNames[index] for the resolution (bFixedSize: the first). */
-	FUSObject* ResolveGUIFont(FUSObject* GUIFont, float XRes)
-	{
-		if (!GUIFont || !GUIFont->Data)
-		{
-			return nullptr;
-		}
-		FUSProperty* Names = Prop(GUIFont, TEXT("FontArrayNames"), EUSType::Array);
-		if (!Names || !Names->Inner || Names->Inner->Type != EUSType::Str)
-		{
-			return nullptr;
-		}
-		const FUSScriptArray* A = reinterpret_cast<const FUSScriptArray*>(GUIFont->Data + Names->Offset);
-		if (A->Num <= 0)
-		{
-			return nullptr;
-		}
-		int32 Index = 0;
-		if (!GetBool(GUIFont, TEXT("bFixedSize")))
-		{
-			Index = XRes <= 640.f ? 0 : XRes <= 800.f ? 1 : XRes <= 1024.f ? 2 : XRes <= 1280.f ? 3 : 4;
-		}
-		Index = FMath::Clamp(Index, 0, A->Num - 1);
-		const FString& Path = *reinterpret_cast<const FString*>(A->Data + int64(Index) * Names->Inner->ElementSize);
-		static TMap<FString, FUSObject*> Cache;
-		if (FUSObject** Hit = Cache.Find(Path))
-		{
-			return *Hit;
-		}
-		FUSObject* F = FUSRuntime::Get().FindObject(Path);
-		Cache.Add(Path, F);
-		return F;
-	}
-
 	/** GUIController.GetMenuFont: the FontStack entry with that KeyName. */
 	FUSObject* MenuFont(FUSObject* Controller, const FString& KeyName)
 	{
@@ -772,7 +757,7 @@ namespace
 				GF = MenuFont(ControllerOf(S), reinterpret_cast<const FString*>(S->Data + P->Offset)[i]);
 			}
 		}
-		return ResolveGUIFont(GF, ScreenW());
+		return USNatives::FitMenuFont(GF, int32(ScreenW()), int32(ScreenH()));
 	}
 
 	template <typename T>
@@ -1074,7 +1059,7 @@ namespace
 		switch (Which)
 		{
 		case 0: R = ActualDim(Self, V, true); break;
-		case 1: R = ActualDim(Self, V, false); break;
+		case 1: R = !bForce && Val == 0.f ? OwnDim(Self, false) : ActualDim(Self, V, false); break;
 		case 2: R = ActualPos(Self, V, true); break;
 		default: R = ActualPos(Self, V, false); break;
 		}
@@ -1152,7 +1137,7 @@ namespace
 				continue;
 			}
 			const int32 Col = i / Rows, Row = i % Rows;
-			const float H = FMath::Min(CellH, ActualDim(C, GetF(C, TEXT("WinHeight")), false));
+			const float H = FMath::Min(CellH, OwnDim(C, false));
 			SetPixelRect(C, L + LPad + Col * (CellW + ColPad), T + TPad + Row * CellH + (CellH - H) * 0.5f, CellW, H);
 		}
 	}
@@ -1871,11 +1856,11 @@ struct FUSGUI::FImpl
 				}
 				// bFillHeight: "the panel will set its height = ClipY - Top"; a panel without a height of its own (Ballistic's
 				// config tabs leave WinHeight 0) is docked the same way, or its scaled children would collapse to nothing
-				if (!GetBool(Panel, TEXT("bFillHeight")) && ActualDim(Panel, GetF(Panel, TEXT("WinHeight")), false) <= 1.f)
+				if (!GetBool(Panel, TEXT("bFillHeight")) && OwnDim(Panel, false) <= 1.f)
 				{
 					SetBool(Panel, TEXT("bFillHeight"), true);
 				}
-				const float H = GetBool(Panel, TEXT("bFillHeight")) ? ScreenH() - Top : ActualDim(Panel, GetF(Panel, TEXT("WinHeight")), false);
+				const float H = GetBool(Panel, TEXT("bFillHeight")) ? ScreenH() - Top : OwnDim(Panel, false);
 				Place(Panel, B.L, Top, B.W, H);
 			}
 		}
@@ -1906,6 +1891,7 @@ struct FUSGUI::FImpl
 		{
 			return;
 		}
+		UpdateBounds(Tabs); // (on the page's first frame they have none yet, and what is placed here stays)
 		const FBox4 TB = BoundsOf(Tabs);
 		const uint8 Align = GetB(C, TEXT("DockAlign"));
 		const float X = Align == PGA_Left ? B.L : Align == PGA_Right ? B.R() - TB.W : B.L + (B.W - TB.W) * 0.5f;
@@ -2110,7 +2096,7 @@ struct FUSGUI::FImpl
 		}
 		else
 		{
-			Font = ResolveGUIFont(MenuFont(ControllerOf(C), GetS(C, TEXT("TextFont"))), ScreenW());
+			Font = USNatives::FitMenuFont(MenuFont(ControllerOf(C), GetS(C, TEXT("TextFont"))), int32(ScreenW()), int32(ScreenH()));
 		}
 		const uint8 TStyle = RenderStyle(GetB(C, TEXT("TextStyle"), MSTY_Normal));
 		const FColor Color(TC.R, TC.G, TC.B, TC.A);

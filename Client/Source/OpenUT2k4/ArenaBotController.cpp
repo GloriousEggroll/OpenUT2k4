@@ -1,4 +1,5 @@
 #include "ArenaBotController.h"
+#include "ArenaLinkFire.h"
 #include "ArenaDefense.h"
 #include "ArenaINV_MonsterController.h"
 #include "ArenaMover.h"
@@ -2271,14 +2272,28 @@ bool AArenaBotController::UpdateShootTarget(float DeltaSeconds)
 	const FVector TLoc = T->GetActorLocation();
 	const float Dist = FVector::Dist(Eye, TLoc);
 	// a mode that can fire at it (no zoom / shield / melee / charging mode, in range)
+	const bool bMends = FArenaLinkFire::CanMend(*T, GetTeam());
+	if (const UClass* const Link = bMends ? FindWeaponUE2(TEXT("XWeapons.LinkGun")) : nullptr; Link && !W->IsA(Link))
+	{
+		// (LinkGun.GetAIRating: 1.2 for what of the team can be mended. Nothing else is fired at it)
+		StopFiring();
+		const TObjectPtr<AArenaWeapon>* const Its = P->GetWeapons().FindByPredicate([Link](const AArenaWeapon* It) { return It && It->IsA(Link) && It->HasAmmoFor(1); });
+		if (!Its)
+		{
+			ShootTarget.Reset();
+			return false;
+		}
+		P->SwitchToWeapon(*Its);
+		return true;
+	}
 	auto Usable = [W, Dist](uint8 M)
 	{
 		const FArenaFireMode& FM = W->FireModes[M];
 		return FM.FireType != EArenaFireType::Zoom && FM.FireType != EArenaFireType::Shield && FM.FireType != EArenaFireType::Melee
 			&& FM.MaxChargeTime <= 0.f && W->HasAmmoFor(M) && Dist <= FM.Range * 1.05f;
 	};
-	uint8 Mode = FMath::Min<uint8>(W->GetBotFireMode(Dist), 1);
-	if (!Usable(Mode))
+	uint8 Mode = bMends ? 1 : FMath::Min<uint8>(W->GetBotFireMode(Dist), 1);
+	if (!Usable(Mode) && !bMends)
 	{
 		Mode = uint8(1 - Mode);
 	}
@@ -2289,7 +2304,7 @@ bool AArenaBotController::UpdateShootTarget(float DeltaSeconds)
 		return false;
 	}
 	// lead it with the projectile's speed (Bot.AdjustAim leads moving targets)
-	FVector Aim = TLoc;
+	FVector Aim = bMends ? FArenaLinkFire::GetHold(*T) : TLoc;
 	const float Speed = W->FireModes[Mode].FireType == EArenaFireType::Projectile ? W->GetProjectileSpeed(Mode) : 0.f;
 	if (Speed > 1.f)
 	{

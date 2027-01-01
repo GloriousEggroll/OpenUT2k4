@@ -207,6 +207,17 @@ bool AArenaONS_PowerNode::SetSevered(bool bNow)
 // State
 // ---------------------------------------------------------------------------------------------
 
+void AArenaONS_PowerNode::UpdateUse()
+{
+	const bool bNow = Links.IsEmpty();
+	if (bNow != bUnused && !bNetDriven)
+	{
+		bUnused = bNow;
+		SetActorHiddenInGame(bNow);
+		SetActorEnableCollision(!bNow);
+	}
+}
+
 void AArenaONS_PowerNode::ResetNode(int32 InCoreTeam)
 {
 	Builder.Reset();

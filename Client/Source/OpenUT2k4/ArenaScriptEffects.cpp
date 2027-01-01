@@ -817,7 +817,8 @@ public:
 			if (const FUSProperty* P = Karma->Data ? Karma->FindProperty(TEXT("KInertiaTensor")) : nullptr; P && P->ArrayDim == 6)
 			{
 				const float* Tensor = reinterpret_cast<const float*>(Karma->Data + P->Offset); // xx, xy, xz, yy, yz, zz
-				Out.Inertia = FVector(Tensor[0], Tensor[3], Tensor[5]).ComponentMax(FVector(0.01));
+				// (without bKNonSphericalInertia it is a ball's: see ArenaVehicleDrive)
+				Out.Inertia = (Read<uint32>(Karma, TEXT("bKNonSphericalInertia"), 0u) ? FVector(Tensor[0], Tensor[3], Tensor[5]) : FVector(Tensor[5])).ComponentMax(FVector(0.01));
 			}
 		}
 		return true;

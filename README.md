@@ -380,9 +380,6 @@ Server/mac/install-service.sh --uninstall --name dm1 [--purge]
 
 ### Known limitations
 
-- No WebAdmin yet.
-- No in-game `adminlogin` for UT2004 clients.
-- No map voting.
 - The server offers no package downloads.
 - Windows and macOS builds and services are untested.
 - The Type=Server target has not been built yet.

@@ -5,6 +5,7 @@
 #include "Engine/GameViewportClient.h"
 #include "Net/UE2Server.h"
 #include "ArenaCommands.h"
+#include "ArenaLinkDesign.h"
 #include "ArenaScriptHUD.h"
 #include "Net/UE2NetModMenus.h"
 #include "ArenaViewShake.h"
@@ -28,10 +29,16 @@
 #include "ArenaAssets.h"
 #include "ArenaArt.h"
 #include "ArenaChat.h"
+#include "ArenaChatBans.h"
 #include "ArenaDisplay.h"
 #include "ArenaSinglePlayer.h"
 #include "ArenaSounds.h"
 #include "ArenaUE2World.h"
+#include "ArenaWorldZones.h"
+#include "Net/UE2NetPlay.h"
+#include "Net/UE2NetJoin.h"
+#include "ScriptServer/ArenaScriptHost.h"
+#include "Algo/AnyOf.h"
 
 #include "EnhancedInputComponent.h"
 #include "EnhancedInputSubsystems.h"
@@ -51,8 +58,6 @@
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "Net/UE2NetWorld.h"
-#include "Net/UE2NetPlay.h"
-#include "Net/UE2NetJoin.h"
 #include "Net/UE2NetScriptHUD.h"
 #include "Net/UE2ServerVoice.h"
 #include "ArenaVoice.h"
@@ -78,6 +83,9 @@ namespace ArenaPCLocal
 		Action->ValueType = Type;
 		// Several actions share keys (W drives both Move and TapForward), so never swallow keys.
 		Action->bConsumeInput = false;
+		// (who has paused the game must be able to go on)
+		static const TCHAR* const Always[] = { TEXT("Pause"), TEXT("Talk"), TEXT("TeamTalk"), TEXT("Scoreboard"), TEXT("MenuUp"), TEXT("MenuDown"), TEXT("MenuLeft"), TEXT("MenuRight"), TEXT("Accept") };
+		Action->bTriggerWhenPaused = Algo::AnyOf(Always, [Name](const TCHAR* It) { return FCString::Strcmp(It, Name) == 0; });
 		return Action;
 	}
 
@@ -248,7 +256,8 @@ void AArenaPlayerController::ConfigureInputMappings()
 
 	UInputAction* Suicide = Add(TEXT("Suicide"), EInputActionValueType::Boolean);
 	MapBinding(Suicide, TEXT("Suicide"));
-	for (const TCHAR* const Name : { TEXT("SpeechMenu"), TEXT("ThrowWeapon"), TEXT("DropFlag"), TEXT("Horn"), TEXT("BasePath0"), TEXT("BasePath1") })
+	for (const TCHAR* const Name : { TEXT("SpeechMenu"), TEXT("ThrowWeapon"), TEXT("DropFlag"), TEXT("Horn"), TEXT("BasePath0"), TEXT("BasePath1"),
+		TEXT("VoiceTalk"), TEXT("VoicePublic"), TEXT("VoiceTeam"), TEXT("VoiceLocal") })
 	{
 		MapBinding(Add(Name, EInputActionValueType::Boolean), Name);
 	}
@@ -972,12 +981,16 @@ void AArenaPlayerController::PlayerTick(float DeltaTime)
 	ArenaMidGameMenu::TickMap(*this);
 	if (const FString Note = ArenaVoice::TakeNote(); !Note.IsEmpty())
 	{
-		AddConsoleLine(Note, FColor::White);
+		TellPlayer(Note);
 	}
 #if !UE_BUILD_SHIPPING
 	TickTestMessages();
 #endif
 
+	if (!IsPaused())
+	{
+		TickFlash(DeltaTime);
+	}
 	TickZoom(DeltaTime);
 	if (AArenaPlayerCameraManager* Manager = Cast<AArenaPlayerCameraManager>(PlayerCameraManager))
 	{
@@ -1088,6 +1101,24 @@ void AArenaPlayerController::AddConsoleLine(const FString& Text, const FColor& C
 	{
 		KillMessages.RemoveAt(0);
 	}
+}
+
+void AArenaPlayerController::TellPlayer(const FString& Text)
+{
+	if (Text.IsEmpty())
+	{
+		return;
+	}
+	if (FUE2NetScriptHUD* const Theirs = FUE2NetScriptHUD::Get(); Theirs && Theirs->ShowText(Text))
+	{
+		return;
+	}
+	if (ArenaMessages::IsUsed(GetWorld()))
+	{
+		ArenaMessages::Call(GetWorld(), ArenaMessages::FTo::One(this), TEXT("ClientMessage"), { ArenaMessages::FValue::Text(Text), ArenaMessages::FValue::Name(TEXT("Event")) });
+		return;
+	}
+	AddConsoleLine(Text, FColor::White);
 }
 
 void AArenaPlayerController::AddLocalMessage(EArenaLocalMessage Kind, int32 Switch, const APlayerState* Name1, const APlayerState* Name2)
@@ -1997,6 +2028,49 @@ void AArenaPlayerController::OnPausePressed()
 	SetPauseMenuOpen(!bPauseMenuOpen);
 }
 
+void AArenaPlayerController::Pause()
+{
+	if (FUE2NetPlay* const Play = FUE2NetPlay::Get(); Play && ArenaUE2World::IsUE2NetWorld(GetWorld()))
+	{
+		Play->Pause();
+	}
+	else if (AArenaGameMode* const Mode = GetWorld()->GetAuthGameMode<AArenaGameMode>())
+	{
+		Mode->PauseGame(*this, !IsPaused());
+	}
+}
+
+void AArenaPlayerController::ClientFlash(float Scale, const FVector& Fog)
+{
+	FlashScale = Scale; // (ScreenFlashScaling is 1)
+	FlashFog = Fog * 0.001;
+}
+
+void AArenaPlayerController::TickFlash(float DeltaTime)
+{
+	// ViewFlash: back to the picture as it is, or as the place where the eyes are has it
+	const float Step = 0.6f * FMath::Min(DeltaTime, 0.1f);
+	double Goal = 1.0;
+	FVector GoalFog = FVector::ZeroVector;
+	const UArenaWorldZoneSubsystem* const Zones = GetPawn() && PlayerCameraManager ? GetWorld()->GetSubsystem<UArenaWorldZoneSubsystem>() : nullptr;
+	if (const AArenaPhysicsVolume* const Around = Zones ? Zones->GetPhysicsVolumeAt(PlayerCameraManager->GetCameraLocation()) : nullptr)
+	{
+		Goal += Around->ViewFlash.X;
+		GoalFog = Around->ViewFog;
+	}
+	const auto Toward = [Step](double Value, double To) { return To > Value ? FMath::Min(Value + Step, To) : FMath::Max(Value - Step, To); };
+	FlashScale = float(Toward(FlashScale, Goal));
+	FlashFog = FVector(Toward(FlashFog.X, GoalFog.X), Toward(FlashFog.Y, GoalFog.Y), Toward(FlashFog.Z, GoalFog.Z));
+}
+
+FLinearColor AArenaPlayerController::GetFlash() const
+{
+	// Measured with twelve pairs of them: picture x Scale + Fog x (1 - Scale), each colour of Fog up to 1. With a Scale of 1 and more nothing is
+	// seen at all, whatever Fog is.
+	return FlashScale >= 1.f ? FLinearColor(0.f, 0.f, 0.f, 0.f)
+		: FLinearColor(FMath::Clamp(float(FlashFog.X), 0.f, 1.f), FMath::Clamp(float(FlashFog.Y), 0.f, 1.f), FMath::Clamp(float(FlashFog.Z), 0.f, 1.f), 1.f - FMath::Max(FlashScale, 0.f));
+}
+
 void AArenaPlayerController::SetPauseMenuOpen(bool bOpen)
 {
 	if (bOpen == bPauseMenuOpen)
@@ -2004,6 +2078,18 @@ void AArenaPlayerController::SetPauseMenuOpen(bool bOpen)
 		return;
 	}
 	bPauseMenuOpen = bOpen;
+	// UnrealPlayer.ShowMidGameMenu, UT2K4PlayerLoginMenu.Closed: the game stands while its menu is open, if it may (a server judges that)
+	if (FUE2NetPlay* const Play = FUE2NetPlay::Get(); Play && ArenaUE2World::IsUE2NetWorld(GetWorld()))
+	{
+		if (!ArenaNet::IsPlayingDemo() && (bOpen || IsPaused()))
+		{
+			Play->SetPause(bOpen);
+		}
+	}
+	else if (AArenaGameMode* const Mode = GetWorld()->GetAuthGameMode<AArenaGameMode>(); Mode && bOpen != IsPaused())
+	{
+		Mode->PauseGame(*this, bOpen);
+	}
 	bPauseSettingsOpen = false;
 	PauseSettingsSelection = 0;
 
@@ -2318,12 +2404,36 @@ FString AArenaPlayerController::ConsoleCommand(const FString& Command, bool bWri
 	{
 		FString Text;
 		bRecord ? ArenaNet::RecordDemo(GetWorld(), Rest, Text) : ArenaNet::StopDemo(Text);
-		AddConsoleLine(Text, FColor::White);
+		TellPlayer(Text);
 		return Text;
 	}
 	if (Word.Equals(TEXT("DemoPlay"), ESearchCase::IgnoreCase))
 	{
 		DemoPlay(Rest);
+		return FString();
+	}
+	// ONSHUDOnslaught.LinkDesigner, CopyLinkSetup
+	const AArenaGameState* const Match = GetWorld()->GetGameState<AArenaGameState>();
+	if (Match && Match->ModeId == TEXT("ONS") && Word.Equals(TEXT("LinkDesigner"), ESearchCase::IgnoreCase))
+	{
+		if (FUE2NetScriptHUD* const Theirs = FUE2NetScriptHUD::Get())
+		{
+			Theirs->AskInfo(TEXT("RequestLinkDesigner"));
+		}
+		else
+		{
+			ArenaMidGameMenu::OpenLinkDesigner(this);
+		}
+		return FString();
+	}
+	if (Match && Match->ModeId == TEXT("ONS") && Word.Equals(TEXT("CopyLinkSetup"), ESearchCase::IgnoreCase))
+	{
+		ArenaLinkDesign::CopySetup(*this);
+		return FString();
+	}
+	if (FUE2NetPlay* const Play = FUE2NetPlay::Get(); Play && ArenaUE2World::IsUE2NetWorld(GetWorld()) && ArenaScriptHost::TakesCommand(Word))
+	{
+		Play->Admin(TEXT("Admin"), Line); // (before the engine, which has a "god" and a "slomo" of its own)
 		return FString();
 	}
 	return Super::ConsoleCommand(Command, bWriteToLog);
@@ -2393,6 +2503,25 @@ bool AArenaPlayerController::RunVoiceCommand(const FString& Command)
 		else
 		{
 			StopVoice();
+		}
+		return true;
+	}
+	if (Verb.Equals(TEXT("TestRestrict"), ESearchCase::IgnoreCase))
+	{
+		// (for tests: a player's row in the menu: name, and what is not wanted of them, as bits of ArenaChatBans)
+		FString Name, Bits;
+		if (const AGameStateBase* const GS = GetWorld()->GetGameState(); GS && Rest.Split(TEXT(" "), &Name, &Bits))
+		{
+			for (const APlayerState* const PS : GS->PlayerArray)
+			{
+				if (PS && PS->GetPlayerName().Equals(Name, ESearchCase::IgnoreCase) && ArenaChatBans::CanChoose(PS))
+				{
+					for (uint8 Bit = 1; Bit <= ArenaChatBans::Banned; Bit <<= 1)
+					{
+						ArenaChatBans::Set(PS, Bit, (FCString::Atoi(*Bits) & Bit) != 0);
+					}
+				}
+			}
 		}
 		return true;
 	}

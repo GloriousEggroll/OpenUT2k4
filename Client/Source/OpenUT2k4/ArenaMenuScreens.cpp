@@ -1233,6 +1233,19 @@ void FArenaMenuScreens::DrawServerRulesTab(const FRect& Panel)
 		S->bHostAdvertise = bAdvertise;
 		bChanged = true;
 	}
+	bool bPause = S->bHostAdminCanPause;
+	if (G.CheckBox(FGUI::Id(TEXT("HostAdminCanPause")), Row(), Loc(TEXT("Engine"), TEXT("GameInfo"), TEXT("GIPropsDisplayText[12]"), TEXT("Allow Admin Pausing")), bPause,
+		Loc(TEXT("Engine"), TEXT("GameInfo"), TEXT("GIPropDescText[12]"), TEXT("Controls whether administrators can pause the game.")), 0.8f))
+	{
+		S->bHostAdminCanPause = bPause;
+		bChanged = true;
+	}
+	bool bVote = S->bHostMapVote;
+	if (G.CheckBox(FGUI::Id(TEXT("HostMapVote")), Row(), TEXT("Map Voting"), bVote, TEXT("The players choose the next map when a match is over"), 0.8f))
+	{
+		S->bHostMapVote = bVote;
+		bChanged = true;
+	}
 	if (bChanged)
 	{
 		S->Save();

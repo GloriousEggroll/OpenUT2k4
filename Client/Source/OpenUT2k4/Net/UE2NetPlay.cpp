@@ -1962,6 +1962,15 @@ bool FUE2NetPlay::FunctionCall(const FUE2NetActor& A, FUSFunction* Function, con
 			}
 			return true;
 		}
+		if (Name == TEXT("ClientFlash"))
+		{
+			const FUE2NetValue* const Fog = Param(Params, TEXT("fog"));
+			if (AArenaPlayerController* const PC = GetPC())
+			{
+				PC->ClientFlash(ParamFloat(Params, TEXT("Scale")), Fog ? FVector(Fog->V) : FVector::ZeroVector);
+			}
+			return true;
+		}
 		if (Name == TEXT("ClientReceiveBan"))
 		{
 			int32 Whose = 0;
@@ -2441,7 +2450,7 @@ void FUE2NetPlay::ReplayMovesAfter(float TimeStamp)
 
 void FUE2NetPlay::PostActorTick(UWorld* InWorld, ELevelTick TickType, float DeltaSeconds)
 {
-	if (InWorld != World.Get() || Connection->GetState() != FUE2NetConnection::EState::Joined || DeltaSeconds <= 0.f)
+	if (InWorld != World.Get() || Connection->GetState() != FUE2NetConnection::EState::Joined || DeltaSeconds <= 0.f || InWorld->IsPaused())
 	{
 		return;
 	}
@@ -4158,6 +4167,19 @@ void FUE2NetPlay::Admin(const TCHAR* Function, const FString& Line)
 	{
 		Send(PCChannel(), Function, { UE2NetPlayLocal::VStr(Line.Left(400)) });
 	}
+}
+
+void FUE2NetPlay::Pause()
+{
+	Send(PCChannel(), TEXT("ServerPause"), {});
+}
+
+void FUE2NetPlay::SetPause(bool bPause)
+{
+	FUE2NetValue On;
+	On.Kind = FUE2NetValue::EKind::Bool;
+	On.I = bPause ? 1 : 0;
+	Send(PCChannel(), TEXT("SetPause"), { On });
 }
 
 void FUE2NetPlay::RestrictChat(int32 PlayerId, uint8 Type)

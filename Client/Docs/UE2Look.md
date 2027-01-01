@@ -629,7 +629,9 @@ classes. A vehicle breaks them before it is there, at any speed, and loses none 
 has to run into them at more than 500, and not into signs. A sign breaks from one hit above 40, a barricade from 50 in all; they stand
 again after 30 seconds, barrels only in a new round. A barrel sets off those on top of it at once and those beside it 0.2 seconds later.
 
-After its shot an SPMA rocks by 19.5 degrees instead of 13.3 and rolls back 43 units instead of 30 to 35.
+After its shot an SPMA leans by 12.9 to 13.5 degrees and rolls back 35 units; the original by 11.0 to 13.3 and 36 to 38. An impulse acts in
+the next step: its springs answer at once, its tyres by the speed before it. A wheel holds the ground at its contact only while it is
+braked, else it is pushed at its middle. Who coasts backwards faster than `StopThreshold` is in reverse. A wreck doesn't stay upright.
 
 ## Sounds
 
@@ -741,7 +743,6 @@ Over 132 maps (mostly 4 views each) the mean difference is 2.4 of 255 per colour
 - `bHighDetail` and `bSuperHighDetail` do nothing: things with these flags are always there, as with UT2004's highest world detail.
 - On servers shots pass through dead bodies on our side; in own games they do what `xPawn.Dying.TakeDamage` says.
 - The names of bots, their looks and skills come from the `.upl` lists (GameModes.md, `AddBot`); changes made with UT2004's bot configuration page (`CustomBotConfig`) are not read.
-- Whoever becomes the Mutant sees no purple flash (`ClientFlash`).
 - The map window that UT2004 opens after a death in Onslaught (`ShowMapOnDeath`) has no "Link Designer" button.
 - A body that is shot out of a minigun turret is not pushed back.
 - A see-through part of a gun that hides what lies behind it hides less here: three pipes behind the arc of the

@@ -58,9 +58,10 @@ public:
 	static bool HasFlag(const AController* C, int32 Flag);
 	static AArenaPlayerState* FindFlagged(const AArenaGameState* GS, int32 Flag);
 
-protected:
 	/** Turn Controller into the Mutant (the previous one loses the status). */
 	void MakeMutant(AController* Controller);
+
+protected:
 	/** Nobody is the Mutant any more. */
 	void ClearMutant();
 	/** Tells everybody who the Mutant is (xMutantGame.SendAllCurrentMutantMessage). */

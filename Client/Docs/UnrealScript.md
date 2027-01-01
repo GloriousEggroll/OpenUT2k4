@@ -299,10 +299,10 @@ Compared with the original's server: bots' speed, scores and weapons in the stoc
 the same inputs. Not there:
 
 - savegames, data objects, `PlayInfo` settings changed in the running game, scripted textures on the server, warp zones, splines;
-- map voting of `xVoting`; `set` into the `.ini`; the debug outputs of `sockets`, `mem` and the like;
-- the player of a private match has no pause, no cheats and no administrator's rights: it is a server, and they are its guest;
-- vehicles: an impulse acts one step later than in the original, loose bodies always have a ball's inertia, wrecks sink at half the speed,
-  a bike or tank on its back can come to rest another way.
+- `set` into the `.ini`; the debug outputs of `sockets`, `mem` and the like;
+- vehicles: a script sees what an impulse did one frame later than in the original, a bike or tank on its back can come to rest another way.
+
+The player of a private match may pause, cheat and design links as one who plays alone.
 
 ## Status (what runs, what is verified)
 

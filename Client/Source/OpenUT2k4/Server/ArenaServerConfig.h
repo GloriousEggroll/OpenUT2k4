@@ -101,6 +101,13 @@ struct OPENUT2K4_API FArenaServerConfig
 	/** [Engine.AccessControl] IPPolicies=ACCEPT;* or DENY;10.0.0.*: until somebody changes them on the web page. */
 	TArray<FString> IPPolicies;
 
+	/** [Engine.GameInfo] bAdminCanPause */
+	bool bAdminCanPause = false;
+	/** [xVoting.xVotingHandler]: bMapVote; the rest of it as it stands there, and its GameConfig=(GameClass="XGame.xDeathMatch",Prefix="DM",...) lines. */
+	bool bMapVote = false;
+	TMap<FString, FString> MapVoteSettings;
+	TArray<FString> MapVoteGames;
+
 	// ---- [UWeb.WebServer]: the web page for administrators (ArenaWebAdmin) ----
 	bool bWebAdmin = false;
 	FString WebAdminAddress;

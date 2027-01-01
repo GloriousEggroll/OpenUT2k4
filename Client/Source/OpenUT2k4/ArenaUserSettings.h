@@ -260,6 +260,10 @@ public:
 	UPROPERTY(config) FString HostPassword;
 	/** AccessControl.AdminPassword: with it players may administrate the server from within the game (empty = nobody). */
 	UPROPERTY(config) FString HostAdminPassword;
+	/** GameInfo.bAdminCanPause: the host and who has logged in as an administrator may pause the game. */
+	UPROPERTY(config) bool bHostAdminCanPause = false;
+	/** xVotingHandler.bMapVote: the players choose the next map. */
+	UPROPERTY(config) bool bHostMapVote = false;
 	/** The web page for administrators (ArenaWebAdmin). UT2004 offers port 80, which programs of ordinary users don't get on Linux. */
 	UPROPERTY(config) bool bHostWebAdmin = false;
 	UPROPERTY(config) int32 HostWebAdminPort = 8080;

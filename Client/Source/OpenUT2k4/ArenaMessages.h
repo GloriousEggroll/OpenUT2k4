@@ -25,6 +25,8 @@ namespace ArenaMessages
 		enum class EKind : uint8
 		{
 			None, Bool, Byte, Int, Float, Name, Text,
+			/** As "X,Y,Z" in String. */
+			Vector,
 			/** A class or a sound, by its path. */
 			Asset,
 			/** The TeamInfo of team 0 or 1. */
@@ -42,6 +44,13 @@ namespace ArenaMessages
 		static FValue Byte(int32 Value) { return Of(EKind::Byte, Value); }
 		static FValue Int(int32 Value) { return Of(EKind::Int, Value); }
 		static FValue Float(float Value) { return Of(EKind::Float, Value); }
+		static FValue Vector(const FVector& Value) { return Of(EKind::Vector, 0.0, FString::Printf(TEXT("%f,%f,%f"), Value.X, Value.Y, Value.Z)); }
+		FVector AsVector() const
+		{
+			TArray<FString> Parts;
+			String.ParseIntoArray(Parts, TEXT(","));
+			return Parts.Num() == 3 ? FVector(FCString::Atod(*Parts[0]), FCString::Atod(*Parts[1]), FCString::Atod(*Parts[2])) : FVector::ZeroVector;
+		}
 		static FValue Name(FName Value) { return Of(EKind::Name, 0.0, Value.ToString()); }
 		static FValue Text(const FString& Value) { return Of(EKind::Text, 0.0, Value); }
 		static FValue Asset(const FString& Path) { return Of(EKind::Asset, 0.0, Path); }

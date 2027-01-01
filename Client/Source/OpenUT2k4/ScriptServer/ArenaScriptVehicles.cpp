@@ -377,7 +377,7 @@ void FUSServerGame::PushHull(FUSObject& Actor, const FVector& Impulse, const FVe
 	if (Hull && !Impulse.IsNearlyZero())
 	{
 		const FVector There = At ? *At * S : FVector::ZeroVector;
-		ArenaKarmaHull::Push(*Hull->Body, Hull->Rules, Impulse, At ? &There : nullptr);
+		ArenaKarmaHull::Push(*Hull->Body, Hull->Rules, Hull->Solver, Impulse, At ? &There : nullptr);
 		Hull->Wake();
 	}
 }
@@ -456,7 +456,7 @@ void FUSServerGame::DriveHull(FUSObject& Actor, AArenaScriptHull& Hull, float De
 	}
 	const FVector Velocity = Hull.Body->GetPhysicsLinearVelocity();
 	// (here, when what it lies on has pushed back)
-	const bool bDozes = ArenaKarmaHull::Dozes(Hull.WentAt, Velocity, Hull.Body->GetPhysicsAngularVelocityInRadians(), Hull.Rules.TimeScale, DeltaSeconds);
+	const bool bDozes = !Hull.Solver.IsKicked() && ArenaKarmaHull::Dozes(Hull.WentAt, Velocity, Hull.Body->GetPhysicsAngularVelocityInRadians(), Hull.Rules.TimeScale, DeltaSeconds);
 	Hull.WentAt = Velocity;
 	const FVector Slows = (Velocity - Hull.LastVelocity) / (S * FMath::Square(double(Hull.Rules.TimeScale)) * DeltaSeconds);
 	if (FUSObject* const Params = USValues::Read<FUSObject*>(&Actor, TEXT("KParams")))

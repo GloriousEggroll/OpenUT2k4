@@ -128,13 +128,17 @@ namespace ArenaKarma
 		struct FWheelState
 		{
 			double Spin = 0.0, Load = 0.0, Slip = 0.0, SlipAngle = 0.0, Steer = 0.0, Suspension = 0.0, DriveForce = 0.0, LatLimit = 0.0, LongLimit = 0.0;
-			bool bGround = false;
+			/** bHeld: by its brake or the engine, where it touches the ground. */
+			bool bGround = false, bHeld = false;
 		};
 		std::vector<FWheelState> Wheels;
 		std::vector<bool> Touching;
 		double Steering = 0.0, Rpm = 0.0, Gas = 0.0, Brake = 0.0, Heading = 0.0;
 		int Gear = 1;
 		bool bHandbrake = false, bOnGround = false;
+		/** What has struck it since the last step: that much faster, UU/s and rad/s in the world. Step uses it up. */
+		V3 KickVelocity, KickSpin;
+		bool IsKicked() const { return (KickVelocity | KickVelocity) > 0.0 || (KickSpin | KickSpin) > 0.0; }
 
 		void Reset();
 		int NumProbes() const { return int(P.Kind == EKind::Wheels ? P.Wheels.size() : P.Thrusters.size()); }

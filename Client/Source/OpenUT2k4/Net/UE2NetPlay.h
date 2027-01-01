@@ -172,6 +172,9 @@ public:
 	// console / script commands
 	/** adminlogin, adminlogout, admin: for the server to judge. */
 	void Admin(const TCHAR* Function, const FString& Line);
+	/** ServerPause, SetPause: for the server to judge. */
+	void Pause();
+	void SetPause(bool bPause);
 	/** ServerChatRestriction: ArenaChatBans */
 	void RestrictChat(int32 PlayerId, uint8 Type);
 	void Say(const FString& Text, bool bTeam);

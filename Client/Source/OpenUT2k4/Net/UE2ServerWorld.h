@@ -6,6 +6,7 @@
 #include "UE2NetPackageMap.h"
 #include "../ArenaMessages.h"
 
+class AArenaONS_PowerNode;
 class AActor;
 class AController;
 class AArenaCharacter;
@@ -20,6 +21,7 @@ class FUE2ServerConnection;
 class UObject;
 class UWorld;
 struct FArenaEndView;
+struct FUE2MapVoteView;
 struct FUE2NetValue;
 struct FUE2SvActor;
 struct FUSFunction;
@@ -66,12 +68,19 @@ public:
 	int32 GetControllerActor(int32 ConnId) const;
 	int32 GetConnOf(const AController* Controller) const;
 	class FUE2ServerVoice& GetVoice() { return *Voice; }
+	/** Null: the players don't vote for maps here. */
+	class FUE2ServerMapVote* GetMapVote() { return MapVote.Get(); }
 	/** PRI actor of a player state (0 when none). */
 	int32 PRIActorOf(const APlayerState* PS) const;
+	/** LevelInfo.Pauser, as the clients know it. */
+	int32 PauserTold = 0;
+	bool bVoteAsked = false;
 
 	// game events (UE2ServerHooks)
 	void OnDied(AArenaCharacter& Victim);
 	void OnHorn(const AActor& Vehicle, const FString& Sound, float Volume, float Radius, int32 Slot);
+	/** What becomes of the links between power nodes: a function of every player's ONSPlayerReplicationInfo. */
+	void TellLinks(const TCHAR* Function, const AArenaONS_PowerNode* A, const AArenaONS_PowerNode* B);
 	void OnVehicleShot(const class AArenaONS_Vehicle& Vehicle, int32 Gun, int32 Mode, float Pitch);
 	void OnBeam(const AActor& From, const FString& Class, const FVector& Location, const FRotator& Rotation, const TCHAR* EndProperty, const FVector& End, float Scale, const FVector* HitNormal);
 	/** Weapon.ClientWeaponThrown, for the one who had it. */
@@ -197,6 +206,7 @@ private:
 	void RefreshVoice(AArenaGameState* GS);
 	int32 VoiceActor = 0;
 	TUniquePtr<class FUE2ServerVoice> Voice;
+	TUniquePtr<class FUE2ServerMapVote> MapVote;
 	void SpawnRemotePlayer(FRemotePlayer& P, FUE2ServerConnection& Conn);
 	void UpdatePossession(FRemotePlayer& P);
 	void ServerMove(FRemotePlayer& P, float TimeStamp, const FVector& InAccel, const FVector& ClientLoc, bool bRun, bool bDuck, bool bJumpStatus,
@@ -318,6 +328,13 @@ namespace UE2ServerHooks
 	OPENUT2K4_API void Record(const UWorld* World, const AController* Player, const TCHAR* Function, const TArray<ArenaMessages::FValue>& Values);
 	/** End of the match on a UE2 server: the next map of the rotation, clients told to follow (ClientTravel). False when not hosting. */
 	OPENUT2K4_API bool TravelToNextMap(class AArenaGameMode* GM);
+	/** ClientReceivePowerLink, ClientRemovePowerLink, ClientPrepareToReceivePowerLinks, for everybody who has joined. */
+	void Links(const TCHAR* Function, const AArenaONS_PowerNode* A = nullptr, const AArenaONS_PowerNode* B = nullptr);
+	/** The match is over: its players choose the next map now, if the host lets them (FUE2ServerMapVote). */
+	OPENUT2K4_API bool BeginMapVote();
+	/** The page of that vote for who hosts the game, or null; and their vote. */
+	OPENUT2K4_API FUE2MapVoteView* GetMapVote();
+	OPENUT2K4_API bool VoteMap(int32 MapIndex, int32 GameIndex);
 	/** The same to a given map ("DM-Rankin"; the current one restarts it). False when not hosting. */
 	OPENUT2K4_API bool TravelToMap(class AArenaGameMode* GM, const FString& MapName);
 	/** Those who join could have that map. */

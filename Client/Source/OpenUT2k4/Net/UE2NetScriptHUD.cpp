@@ -4286,7 +4286,7 @@ struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 		// a level's actors live in its game time (Level.TimeDilation), menus and interactions don't
 		const AWorldSettings* Settings = World.IsValid() ? World->GetWorldSettings() : nullptr;
 		// (however long a frame lasted, it counts as 0.4 of its seconds at most: FUE2NetPlay::SetTimeDilation)
-		const bool bStands = Connection.GetDemo() && World.IsValid() && World->IsPaused();
+		const bool bStands = World.IsValid() && World->IsPaused();
 		const float DeltaSeconds = bStands ? 0.f : FMath::Min(RealSeconds * (Settings ? Settings->TimeDilation : 1.1f), 0.4f);
 		CheckPlayerController();
 		RebuildPRIArray();
@@ -4839,6 +4839,11 @@ struct FUE2NetScriptHUD::FImpl : FArenaScriptPlayer
 			// ONSPowerCore.UsedBy: "TL", the map to go to another node by. (That menu is ours: ArenaMidGameMenu.)
 			const bool bTravels = Params.ContainsByPredicate([](const TPair<FName, FUE2NetValue>& P) { return P.Key == TEXT("Msg1") && P.Value.S == TEXT("TL"); });
 			ArenaMidGameMenu::OpenMap(ArenaMidGameMenu::GetPlayer(), bTravels);
+			return true;
+		}
+		if (Menu.EndsWith(TEXT("PowerLinkDesigner"), ESearchCase::IgnoreCase) && N != TEXT("ClientCloseMenu"))
+		{
+			ArenaMidGameMenu::OpenLinkDesigner(ArenaMidGameMenu::GetPlayer());
 			return true;
 		}
 		const bool bRun = !IsNativeMenu(Menu);
@@ -5962,6 +5967,15 @@ bool FUE2NetScriptHUD::FeedMessage(int32 Channel, const FString& Function, const
 }
 
 bool FUE2NetScriptHUD::ShowMessage(const TCHAR* Class, int32 Switch) { return Impl->ShowMessage(Class, Switch); }
+bool FUE2NetScriptHUD::ShowText(const FString& Text)
+{
+	FUE2NetValue S, Type;
+	S.Kind = FUE2NetValue::EKind::Str;
+	S.S = Text;
+	Type.Kind = FUE2NetValue::EKind::Name;
+	Type.N = TEXT("Event");
+	return Impl->FeedMessage(Impl->PCChannel, TEXT("ClientMessage"), { { TEXT("S"), S }, { TEXT("Type"), Type } });
+}
 bool FUE2NetScriptHUD::IsScriptWeapon(int32 Channel) const { return Impl->bReady && Impl->IsScriptWeaponImpl(Channel); }
 uint64 FUE2NetScriptHUD::GetVoice(int32 Channel) const
 {
@@ -6124,6 +6138,42 @@ bool FUE2NetScriptHUD::ChooseNode(EArenaNodeChoice Choice)
 	}
 	return bAsked;
 }
+bool FUE2NetScriptHUD::MayDesignLinks() const
+{
+	FUSObject* const PRI = Impl->bReady ? USValues::Read<FUSObject*>(Impl->GetPC(), TEXT("PlayerReplicationInfo"), nullptr) : nullptr;
+	FUSObject* const GRI = PRI ? USProps().GRI.Get<FUSObject*>(Impl->Script->Level) : nullptr;
+	return GRI && USValues::Read<uint32>(PRI, TEXT("bAdmin"), 0u) != 0 && USValues::Read<uint32>(GRI, TEXT("bMatchHasBegun"), 0u) == 0;
+}
+bool FUE2NetScriptHUD::AskInfo(const TCHAR* Function, const FString* Text, const void* One, const void* Other)
+{
+	FUSObject* const PRI = Impl->bReady ? USValues::Read<FUSObject*>(Impl->GetPC(), TEXT("PlayerReplicationInfo"), nullptr) : nullptr;
+	FUSFunction* const F = PRI ? USVM::FindFunction(PRI, Function) : nullptr;
+	if (!F)
+	{
+		return false;
+	}
+	FUSParms P(F);
+	if (Text)
+	{
+		P.Str(*Text);
+	}
+	if (One && Other)
+	{
+		FUSObject* Nodes[2] = {};
+		for (FUSObject* const Its : Impl->Script->GetObjects())
+		{
+			Nodes[0] = Its == One ? Its : Nodes[0];
+			Nodes[1] = Its == Other ? Its : Nodes[1];
+		}
+		if (!Nodes[0] || !Nodes[1])
+		{
+			return false;
+		}
+		P.Object(Nodes[0]).Object(Nodes[1]);
+	}
+	P.Call(PRI);
+	return true;
+}
 bool FUE2NetScriptHUD::TurnWheel(bool bUp) { return Impl->TurnWheelImpl(bUp); }
 bool FUE2NetScriptHUD::MenuKey(uint8 Key, uint8 Action, float Delta) { return Impl->bReady && Impl->Gui && Impl->Gui->KeyEvent(Key, Action, Delta); }
 bool FUE2NetScriptHUD::MenuType(uint8 Key, const FString& Unicode) { return Impl->bReady && Impl->Gui && Impl->Gui->KeyType(Key, Unicode); }
@@ -6236,6 +6286,7 @@ bool FUE2NetScriptHUD::Fly(const AActor&, float, FFlight&) { return false; }
 void FUE2NetScriptHUD::LetFly(int32, AActor&) {}
 bool FUE2NetScriptHUD::FeedMessage(int32, const FString&, const TArray<TPair<FName, FUE2NetValue>>&) { return false; }
 bool FUE2NetScriptHUD::ShowMessage(const TCHAR*, int32) { return false; }
+bool FUE2NetScriptHUD::ShowText(const FString&) { return false; }
 bool FUE2NetScriptHUD::IsScriptWeapon(int32) const { return false; }
 uint64 FUE2NetScriptHUD::GetVoice(int32) const { return 0; }
 bool FUE2NetScriptHUD::IsScriptVotingTest() { return false; }
@@ -6301,6 +6352,8 @@ bool FUE2NetScriptHUD::OpenDemoMenu() { return false; }
 bool FUE2NetScriptHUD::ConsoleKey(uint8, bool) { return false; }
 bool FUE2NetScriptHUD::DrawNodeMap(AHUD*, UCanvas*, FArenaNodeMap&) { return false; }
 bool FUE2NetScriptHUD::ChooseNode(EArenaNodeChoice) { return false; }
+bool FUE2NetScriptHUD::MayDesignLinks() const { return false; }
+bool FUE2NetScriptHUD::AskInfo(const TCHAR*, const FString*, const void*, const void*) { return false; }
 FString FUE2NetScriptHUD::GetModBind(const FString&) const { return FString(); }
 void FUE2NetScriptHUD::SetModBind(const FString&, const FString&) {}
 FString FUE2NetScriptHUD::DumpMenus() const { return FString(); }

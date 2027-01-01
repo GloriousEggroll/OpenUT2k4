@@ -34,8 +34,12 @@ namespace ArenaKarmaHull
 	/** One frame. Spins: how far each wheel has turned (degrees), if anybody wants to know. */
 	OPENUT2K4_API void Step(UBoxComponent& Body, const FArenaVehicleRules& Rules, ArenaKarma::FVehicle& Solver, const FVector& MeshOffset, const ArenaKarma::FInput& Drive,
 		const FPull& Pull, const FCollisionQueryParams& Query, float DeltaSeconds, TArray<float>* Spins = nullptr);
-	/** Actor.KAddImpulse. At: cm in the world; null: its middle. */
-	OPENUT2K4_API void Push(UBoxComponent& Body, const FArenaVehicleRules& Rules, const FVector& Impulse, const FVector* At);
+	/**
+	 * Actor.KAddImpulse. At: cm in the world; null: its middle.
+	 * (it waits for the next step, whose springs and tyres answer to it at once: measured on an SPMA's shot. One that had moved the body for a step
+	 * by itself before they did pressed the springs together and threw it up)
+	 */
+	OPENUT2K4_API void Push(const UBoxComponent& Body, const FArenaVehicleRules& Rules, ArenaKarma::FVehicle& Solver, const FVector& Impulse, const FVector* At);
 
 	/**
 	 * Whether a body that nobody drives falls asleep, after a step from Was to Velocity and Spin (what the physics engine has them as). Measured with 96

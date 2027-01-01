@@ -23,6 +23,13 @@ struct FArenaNodeMap
 	/** The player's team (-1: none) and its sign (GRI.TeamSymbols). */
 	int32 Team = -1;
 	FString TeamSymbol;
+
+	/** For the Link Designer: the nodes that no link leads to are drawn, too, and a click means any node. */
+	bool bDesign = false;
+	/** ... the one under the mouse, the one that was clicked first, and whether the two are linked. Only for whoever draws the map. */
+	const void* Under = nullptr;
+	const void* Selected = nullptr;
+	bool bLinked = false;
 };
 
 /** What a click on a node of the map asks for (ONSPlayerReplicationInfo): to begin there from now on or not any more, to begin there now, to go there. */

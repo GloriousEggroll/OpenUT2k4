@@ -1,4 +1,9 @@
 #include "ArenaRules_ONS.h"
+#include "ArenaMessages.h"
+#include "Kismet/GameplayStatics.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "Net/UE2ServerWorld.h"
 #include "OpenUT2k4.h"
 #include "ArenaMidGameMenu.h"
 #include "Net/UE2ServerWorld.h"
@@ -7,6 +12,7 @@
 #include "ArenaONS_PowerNode.h"
 #include "ArenaONS_Vehicle.h"
 #include "ArenaONS_VehicleFactory.h"
+#include "ArenaLinkFire.h"
 #include "ArenaGameMode.h"
 #include "ArenaGameState.h"
 #include "ArenaPlayerState.h"
@@ -43,7 +49,9 @@ namespace ArenaONSRules
 		TagAttack = 7101,
 		TagBuild = 7102,
 		TagDefend = 7103,
-		TagVehicle = 7104
+		TagVehicle = 7104,
+		TagNodeWay = 7105,
+		TagRide = 7106
 	};
 
 	constexpr float UseReach = 260.f;
@@ -229,6 +237,7 @@ FString UArenaRules_ONS::GetGoalText(int32 Goal) const
 void UArenaRules_ONS::InitRules(AArenaGameMode* InGameMode, const FString& Options)
 {
 	Super::InitRules(InGameMode, Options);
+	WantedSetup = UGameplayStatics::ParseOption(Options, TEXT("LinkSetup"));
 }
 
 float UArenaRules_ONS::GetKillZ() const
@@ -403,39 +412,17 @@ bool UArenaRules_ONS::ParseImported(AArenaLevelBuilder* Builder, TArray<FONSNode
 	}
 	else
 	{
-		const TArray<FArenaRawMarker> Setups = Builder->GetRawMarkers(TEXT("power_link_setups"));
-		const FArenaRawMarker* Chosen = nullptr;
-		for (const FArenaRawMarker& S : Setups)
+		// SetInitialSetup: what the options want, "Default", or any of them
+		LoadLinkSetups(*Builder);
+		const auto Named = [this](const FString& Name) { return LinkSetups.IndexOfByPredicate([&Name](const FLinkSetup& S) { return S.Name.Equals(Name, ESearchCase::IgnoreCase); }); };
+		int32 Chosen = WantedSetup.IsEmpty() ? INDEX_NONE : Named(WantedSetup.Replace(TEXT(" "), TEXT("_")));
+		Chosen = Chosen == INDEX_NONE ? Named(TEXT("Default")) : Chosen;
+		Chosen = Chosen == INDEX_NONE && LinkSetups.Num() ? FMath::RandHelper(LinkSetups.Num()) : Chosen;
+		if (LinkSetups.IsValidIndex(Chosen) && LinkSetups[Chosen].Links.Num())
 		{
-			FString Name;
-			if (!Chosen || (JsonString(S.Json, TEXT("setup_name"), Name) && Name.Equals(TEXT("Default"), ESearchCase::IgnoreCase)))
-			{
-				Chosen = &S;
-			}
-		}
-		const TArray<TSharedPtr<FJsonValue>>* Entries = nullptr;
-		if (Chosen && Chosen->Json.IsValid() && Chosen->Json->TryGetArrayField(TEXT("links"), Entries))
-		{
-			for (const TSharedPtr<FJsonValue>& V : *Entries)
-			{
-				const TSharedPtr<FJsonObject> O = V.IsValid() ? V->AsObject() : nullptr;
-				FString Base;
-				const TArray<TSharedPtr<FJsonValue>>* Linked = nullptr;
-				if (O.IsValid() && JsonString(O, TEXT("base_node"), Base) && O->TryGetArrayField(TEXT("linked_nodes"), Linked))
-				{
-					for (const TSharedPtr<FJsonValue>& L : *Linked)
-					{
-						if (L.IsValid() && L->Type == EJson::String)
-						{
-							OutLinks.Add(TPair<FString, FString>(Base, L->AsString()));
-						}
-					}
-				}
-			}
-			if (OutLinks.Num() > 0)
-			{
-				LinkSource = TEXT("power_link_setups");
-			}
+			OutLinks.Append(LinkSetups[Chosen].Links);
+			LinkSetup = LinkSetups[Chosen].Name;
+			LinkSource = TEXT("power_link_setups");
 		}
 	}
 	if (OutLinks.Num() == 0)
@@ -679,31 +666,12 @@ bool UArenaRules_ONS::OnLevelBuilt(AArenaLevelBuilder* Builder)
 			Link(*A, *B);
 		}
 	}
-	// Connectivity check: every objective must be reachable from core 0.
-	auto Connected = [this]()
-	{
-		TSet<AArenaONS_PowerNode*> Seen;
-		TArray<AArenaONS_PowerNode*> Queue = { Nodes[0] };
-		Seen.Add(Nodes[0]);
-		while (Queue.Num() > 0)
-		{
-			AArenaONS_PowerNode* N = Queue.Pop();
-			for (AArenaONS_PowerNode* L : N->GetLinks())
-			{
-				if (L && !Seen.Contains(L))
-				{
-					Seen.Add(L);
-					Queue.Add(L);
-				}
-			}
-		}
-		return Seen.Num() == Nodes.Num();
-	};
-	if (NumLinks == 0 || !Connected())
+	// (a setup may leave nodes out: nobody can take those. But it has to join the cores)
+	if (NumLinks == 0 || !AreCoresJoined())
 	{
 		if (NumLinks > 0)
 		{
-			UE_LOG(LogOpenUT2k4, Warning, TEXT("ONS: link setup (%s) leaves the network split; adding proximity links"), *LinkSource);
+			UE_LOG(LogOpenUT2k4, Warning, TEXT("ONS: link setup (%s) does not join the cores; adding proximity links"), *LinkSource);
 		}
 		TArray<TPair<int32, int32>> Prox;
 		BuildLinksByProximity(Prox);
@@ -728,6 +696,11 @@ bool UArenaRules_ONS::OnLevelBuilt(AArenaLevelBuilder* Builder)
 				}
 			}
 		}
+	}
+
+	for (AArenaONS_PowerNode* const Node : Nodes)
+	{
+		Node->UpdateUse();
 	}
 
 	// Imported factories: owner = nearest objective.
@@ -1342,6 +1315,253 @@ void UArenaRules_ONS::NetRemoveLink(AArenaONS_PowerNode* A, AArenaONS_PowerNode*
 	}
 }
 
+// =============================================================================================
+// Link setups: what ONSOnslaughtGame does for its Link Designer
+// =============================================================================================
+
+FString UArenaRules_ONS::GetLinkSetupFile() const
+{
+	const AArenaLevelBuilder* const B = GetLevelBuilder();
+	return FPaths::ProjectSavedDir() / TEXT("LinkSetups") / FPaths::MakeValidFileName(AArenaLevelBuilder::GetMapNameFromLayoutId(B ? B->GetBuiltLayoutId() : FString())) + TEXT(".txt");
+}
+
+void UArenaRules_ONS::LoadLinkSetups(const AArenaLevelBuilder& Builder)
+{
+	LinkSetups.Reset();
+	for (const FArenaRawMarker& S : Builder.GetRawMarkers(TEXT("power_link_setups")))
+	{
+		FLinkSetup Setup;
+		Setup.bOfficial = true;
+		const TArray<TSharedPtr<FJsonValue>>* Entries = nullptr;
+		if (!S.Json.IsValid() || !S.Json->TryGetArrayField(TEXT("links"), Entries))
+		{
+			continue;
+		}
+		if (!JsonString(S.Json, TEXT("setup_name"), Setup.Name) || Setup.Name.IsEmpty())
+		{
+			Setup.Name = TEXT("Default");
+		}
+		for (const TSharedPtr<FJsonValue>& V : *Entries)
+		{
+			const TSharedPtr<FJsonObject> O = V.IsValid() ? V->AsObject() : nullptr;
+			FString Base;
+			const TArray<TSharedPtr<FJsonValue>>* Linked = nullptr;
+			if (O.IsValid() && JsonString(O, TEXT("base_node"), Base) && O->TryGetArrayField(TEXT("linked_nodes"), Linked))
+			{
+				for (const TSharedPtr<FJsonValue>& L : *Linked)
+				{
+					if (L.IsValid() && L->Type == EJson::String)
+					{
+						Setup.Links.Emplace(Base, L->AsString());
+					}
+				}
+			}
+		}
+		LinkSetups.Add(MoveTemp(Setup));
+	}
+	// those of this computer's player, one link a line: setup, node, node
+	TArray<FString> Lines;
+	FFileHelper::LoadFileToStringArray(Lines, *GetLinkSetupFile());
+	for (const FString& Line : Lines)
+	{
+		TArray<FString> Parts;
+		if (Line.ParseIntoArray(Parts, TEXT("\t")) != 3)
+		{
+			continue;
+		}
+		FLinkSetup* Its = LinkSetups.FindByPredicate([&Parts](const FLinkSetup& S) { return S.Name.Equals(Parts[0], ESearchCase::IgnoreCase); });
+		if (!Its)
+		{
+			Its = &LinkSetups.AddDefaulted_GetRef();
+			Its->Name = Parts[0];
+		}
+		if (!Its->bOfficial)
+		{
+			Its->Links.Emplace(Parts[1], Parts[2]);
+		}
+	}
+}
+
+void UArenaRules_ONS::WriteLinkSetups() const
+{
+	FString Text;
+	for (const FLinkSetup& Setup : LinkSetups)
+	{
+		for (const TPair<FString, FString>& Link : Setup.Links)
+		{
+			Text += Setup.bOfficial ? FString() : FString::Printf(TEXT("%s\t%s\t%s\n"), *Setup.Name, *Link.Key, *Link.Value);
+		}
+	}
+	const FString File = GetLinkSetupFile();
+	if (!FFileHelper::SaveStringToFile(Text, *File, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
+	{
+		UE_LOG(LogOpenUT2k4, Warning, TEXT("ONS: %s could not be written"), *File);
+	}
+}
+
+bool UArenaRules_ONS::AreCoresJoined() const
+{
+	TArray<const AArenaONS_PowerNode*> Seen = { Nodes[0] };
+	for (int32 i = 0; i < Seen.Num(); ++i)
+	{
+		for (const AArenaONS_PowerNode* const Next : Seen[i]->GetLinks())
+		{
+			if (Next)
+			{
+				Seen.AddUnique(Next);
+			}
+		}
+	}
+	return Nodes.Num() > 1 && Seen.Contains(Nodes[1]); // (the two cores come first)
+}
+
+namespace
+{
+	/** Onslaught.ONSLinkDesignMessage */
+	enum { SavedSetup, CantSaveOfficial, LoadedSetup, NoSetupToLoad, DeletedSetup, CantDeleteOfficial, NoSetupToDelete, CantSaveUnjoined, CantLoadUnjoined };
+	void TellDesigner(const AController* Player, int32 Switch)
+	{
+		if (Player)
+		{
+			ArenaMessages::Send(Player->GetWorld(), TEXT("Onslaught.ONSLinkDesignMessage"), Switch, nullptr, nullptr, ArenaMessages::FValue(), ArenaMessages::FTo::One(Player));
+		}
+	}
+}
+
+void UArenaRules_ONS::ChangeLink(AArenaONS_PowerNode& A, AArenaONS_PowerNode& B, bool bLinked)
+{
+	if (&A == &B || A.IsLinkedTo(&B) == bLinked)
+	{
+		return;
+	}
+	bLinked ? NetAddLink(&A, &B) : NetRemoveLink(&A, &B);
+	A.UpdateUse();
+	B.UpdateUse();
+	RefreshNetwork();
+	UE2ServerHooks::Links(bLinked ? TEXT("ClientReceivePowerLink") : TEXT("ClientRemovePowerLink"), &A, &B);
+}
+
+void UArenaRules_ONS::ClearLinks()
+{
+	for (AArenaONS_PowerNode* const Node : Nodes)
+	{
+		while (Node && Node->GetLinks().Num())
+		{
+			if (AArenaONS_PowerNode* const Other = Node->GetLinks().Last())
+			{
+				ChangeLink(*Node, *Other, false);
+			}
+			else
+			{
+				Node->RemoveLink(nullptr);
+			}
+		}
+	}
+}
+
+bool UArenaRules_ONS::UseLinkSetup(const FString& InName, const AController* Caller)
+{
+	const FString Name = InName.Replace(TEXT(" "), TEXT("_"));
+	const int32 At = LinkSetups.IndexOfByPredicate([&Name](const FLinkSetup& S) { return S.Name.Equals(Name, ESearchCase::IgnoreCase); });
+	if (At == INDEX_NONE)
+	{
+		TellDesigner(Caller, NoSetupToLoad);
+		return false;
+	}
+	const auto Use = [this](const TArray<TPair<FString, FString>>& Links)
+	{
+		NetClearLinks();
+		const auto Find = [this](const FString& Its)
+		{
+			const TObjectPtr<AArenaONS_PowerNode>* const Node = Nodes.FindByPredicate([&Its](const AArenaONS_PowerNode* N) { return N && N->UE2SourceName.Equals(Its, ESearchCase::IgnoreCase); });
+			return Node ? Node->Get() : nullptr;
+		};
+		for (const TPair<FString, FString>& Link : Links)
+		{
+			NetAddLink(Find(Link.Key), Find(Link.Value));
+		}
+	};
+	TArray<TPair<FString, FString>> Before;
+	for (const AArenaONS_PowerNode* const Node : Nodes)
+	{
+		for (const AArenaONS_PowerNode* const Other : Node->GetLinks())
+		{
+			Before.Emplace(Node->UE2SourceName, Other->UE2SourceName);
+		}
+	}
+	Use(LinkSetups[At].Links);
+	const bool bGood = LinkSetups[At].bOfficial || AreCoresJoined();
+	if (!bGood)
+	{
+		Use(Before);
+		LinkSetups.RemoveAt(At);
+	}
+	else
+	{
+		LinkSetup = LinkSetups[At].Name;
+	}
+	for (AArenaONS_PowerNode* const Node : Nodes)
+	{
+		Node->UpdateUse();
+	}
+	RefreshNetwork();
+	UE2ServerHooks::Links(TEXT("ClientPrepareToReceivePowerLinks"));
+	TellDesigner(Caller, bGood ? LoadedSetup : CantLoadUnjoined);
+	return bGood;
+}
+
+bool UArenaRules_ONS::SaveLinkSetup(const FString& InName, const AController& Caller)
+{
+	const FString Name = InName.TrimStartAndEnd().Replace(TEXT(" "), TEXT("_")).Replace(TEXT("\t"), TEXT("_"));
+	if (Name.IsEmpty())
+	{
+		return false;
+	}
+	if (!AreCoresJoined())
+	{
+		TellDesigner(&Caller, CantSaveUnjoined);
+		return false;
+	}
+	FLinkSetup* Its = LinkSetups.FindByPredicate([&Name](const FLinkSetup& S) { return S.Name.Equals(Name, ESearchCase::IgnoreCase); });
+	if (Its && Its->bOfficial)
+	{
+		TellDesigner(&Caller, CantSaveOfficial);
+		return false;
+	}
+	const bool bNew = !Its;
+	Its = Its ? Its : &LinkSetups.AddDefaulted_GetRef();
+	Its->Name = Name;
+	Its->Links.Reset();
+	for (const AArenaONS_PowerNode* const Node : Nodes)
+	{
+		for (const AArenaONS_PowerNode* const Other : Node->GetLinks())
+		{
+			if (Other && Node->GetNodeIndex() < Other->GetNodeIndex())
+			{
+				Its->Links.Emplace(Node->UE2SourceName, Other->UE2SourceName);
+			}
+		}
+	}
+	WriteLinkSetups();
+	TellDesigner(&Caller, SavedSetup);
+	return bNew;
+}
+
+bool UArenaRules_ONS::DeleteLinkSetup(const FString& InName, const AController& Caller)
+{
+	const FString Name = InName.Replace(TEXT(" "), TEXT("_"));
+	const int32 At = LinkSetups.IndexOfByPredicate([&Name](const FLinkSetup& S) { return S.Name.Equals(Name, ESearchCase::IgnoreCase); });
+	if (At == INDEX_NONE || LinkSetups[At].bOfficial)
+	{
+		TellDesigner(&Caller, At == INDEX_NONE ? NoSetupToDelete : CantDeleteOfficial);
+		return false;
+	}
+	LinkSetups.RemoveAt(At);
+	WriteLinkSetups();
+	TellDesigner(&Caller, DeletedSetup);
+	return true;
+}
+
 void UArenaRules_ONS::LogNetwork() const
 {
 	FString Line;
@@ -1650,6 +1870,7 @@ void UArenaRules_ONS::ProcessVehicleEntries()
 		if (Seat >= 0 && V->EnterSeat(Char, Seat))
 		{
 			++NumVehicleEntries;
+			UE_LOG(LogOpenUT2k4, Verbose, TEXT("ONS: %s takes seat %d of %s"), *Char->GetName(), Seat, *V->GetName());
 		}
 	}
 }
@@ -2180,6 +2401,158 @@ AArenaONS_Vehicle* UArenaRules_ONS::FindVehicleForBot(AArenaBotController* Bot, 
 	return Best;
 }
 
+AArenaONS_Vehicle* UArenaRules_ONS::FindRideForBot(const AArenaBotController& Bot, double Reach, const AActor* Goal)
+{
+	const AArenaCharacter* const Its = Bot.GetArenaPawn();
+	AArenaONS_Vehicle* Best = nullptr;
+	for (const TWeakObjectPtr<AArenaONS_Vehicle>& Item : Vehicles)
+	{
+		AArenaONS_Vehicle* const V = Item.Get();
+		AArenaBotController* const Driver = V && V->HasDriver() && V->GetTeam() == Bot.GetTeam() ? Cast<AArenaBotController>(V->GetController()) : nullptr;
+		if (!Its || !Driver || V->IsStand() || V->GetFreeSeat() < 1 || !V->CanBeEnteredBy(Its) || FVector::Dist(V->GetActorLocation(), Its->GetActorLocation()) >= Reach)
+		{
+			continue;
+		}
+		FVector To;
+		AArenaONS_PowerNode* Node = nullptr;
+		bool bAttack = false;
+		if (GetDriveDestination(Driver, V->GetActorLocation(), To, Node, bAttack) && Node == Goal)
+		{
+			Reach = FVector::Dist(V->GetActorLocation(), Its->GetActorLocation());
+			Best = V;
+		}
+	}
+	return Best;
+}
+
+bool UArenaRules_ONS::MendsFirst(AArenaBotController& Bot, AArenaONS_Vehicle& Vehicle) const
+{
+	// (not copied: of a vehicle of the other team it takes possession first, by getting in and out)
+	const AArenaCharacter* const Its = Bot.GetArenaPawn();
+	if (!Its || Bot.IsEnemyVisible() || Vehicle.GetHealthFraction() >= 1.f || !FArenaLinkFire::CanMend(Vehicle, Bot.GetTeam()))
+	{
+		return false;
+	}
+	const UClass* const Link = AArenaBotController::FindWeaponUE2(TEXT("XWeapons.LinkGun"));
+	const TObjectPtr<AArenaWeapon>* const Gun = Link ? Its->GetWeapons().FindByPredicate([Link](const AArenaWeapon* It) { return It && It->IsA(Link) && It->HasAmmoFor(1); }) : nullptr;
+	const FCollisionQueryParams Query(SCENE_QUERY_STAT(ArenaONSBotMends), false, Its);
+	return Gun && FVector::Dist(Its->GetPawnViewLocation(), Vehicle.GetActorLocation()) < (*Gun)->FireModes[1].Range
+		&& ArenaDamage::IsFree(GetWorld(), Vehicle.GetActorLocation(), Its->GetPawnViewLocation(), Query);
+}
+
+AArenaONS_PowerNode* UArenaRules_ONS::GetClosestNode(const FVector& Location) const
+{
+	AArenaONS_PowerNode* Best = nullptr;
+	for (AArenaONS_PowerNode* const Node : Nodes)
+	{
+		if (Node && !Node->IsUnused() && (!Best || FVector::DistSquared(Node->GetActorLocation(), Location) < FVector::DistSquared(Best->GetActorLocation(), Location)))
+		{
+			Best = Node;
+		}
+	}
+	return Best;
+}
+
+int32 UArenaRules_ONS::GetCoreDistance(const AArenaONS_PowerNode& Node, int32 Team) const
+{
+	TArray<const AArenaONS_PowerNode*> Now = { &Node };
+	TSet<const AArenaONS_PowerNode*> Seen = { &Node };
+	for (int32 Far = 0; Now.Num(); ++Far)
+	{
+		TArray<const AArenaONS_PowerNode*> Next;
+		for (const AArenaONS_PowerNode* const It : Now)
+		{
+			if (It->IsCore() && It->GetTeam() == Team)
+			{
+				return Far;
+			}
+			for (const AArenaONS_PowerNode* const Other : It->GetLinks())
+			{
+				if (Other && !Seen.Contains(Other))
+				{
+					Seen.Add(Other);
+					Next.Add(Other);
+				}
+			}
+		}
+		Now = MoveTemp(Next);
+	}
+	return 255;
+}
+
+float UArenaRules_ONS::RateVehiclesAt(const AArenaONS_PowerNode& Node, const AArenaBotController& Bot) const
+{
+	const float Now = GetWorld()->GetTimeSeconds();
+	float Best = 0.f;
+	for (const TWeakObjectPtr<AArenaONS_Vehicle>& Its : Vehicles)
+	{
+		const AArenaONS_Vehicle* const V = Its.Get();
+		const AActor* const From = V ? Cast<AActor>(V->GetFactory()) : nullptr;
+		const TPair<TWeakObjectPtr<AController>, float>* const Reserved = From ? Reservations.Find(Its) : nullptr;
+		if (From && !V->IsStand() && V->IsLocked() && GetClosestNode(From->GetActorLocation()) == &Node
+			&& !(Reserved && Reserved->Key.IsValid() && Reserved->Key.Get() != &Bot && Now < Reserved->Value))
+		{
+			Best = FMath::Max(Best, V->GetBotRating(Bot.GetTeam(), false));
+		}
+	}
+	return Best;
+}
+
+bool UArenaRules_ONS::GoesByNode(AArenaBotController& Bot, const AArenaONS_PowerNode& Goal, AArenaONS_PowerNode*& OutWay)
+{
+	OutWay = nullptr;
+	AArenaCharacter* const Its = Bot.GetArenaPawn();
+	const int32 Team = Bot.GetTeam();
+	const float Now = GetWorld()->GetTimeSeconds();
+	constexpr double Scale = ArenaUE2World::Scale;
+	if (!Its || (Team != 0 && Team != 1) || Bot.IsEnemyVisible() || Now < NoNodeTime[Team] + 20.f || Bot.GetSkill() + Bot.GetTactics() < 2.f + FMath::FRand()
+		|| FVector::Dist(Its->GetActorLocation(), Goal.GetActorLocation()) <= 5000.0 * Scale || RateVehiclesAt(Goal, Bot) > 0.f)
+	{
+		return false;
+	}
+	FCollisionQueryParams Query(SCENE_QUERY_STAT(ArenaONSBotNode), false, Its);
+	Query.AddIgnoredActor(&Goal);
+	if (ArenaDamage::IsFree(GetWorld(), Goal.GetAimPoint(), Its->GetPawnViewLocation(), Query))
+	{
+		return false;
+	}
+	AArenaONS_PowerNode* const Here = GetClosestNode(Its->GetActorLocation());
+	if (!Here || !Here->IsOwnedBy(Team) || FVector::Dist(Here->GetActorLocation(), Its->GetActorLocation()) > 2000.0 * Scale)
+	{
+		return false;
+	}
+	if (!IsAtNode(*Its, Team))
+	{
+		OutWay = Here;
+		return true;
+	}
+	const TPair<TWeakObjectPtr<AArenaONS_PowerNode>, float>* const Trip = NodeTrips.Find(&Bot);
+	const AArenaONS_PowerNode* const Been = Trip && Now < Trip->Value + 20.f ? Trip->Key.Get() : nullptr;
+	const int32 From = GetCoreDistance(*Here, 1 - Team);
+	AArenaONS_PowerNode* Best = nullptr;
+	float BestRating = 0.f;
+	for (AArenaONS_PowerNode* const Node : Nodes)
+	{
+		if (!Node || Node == Here || Node == Been || Node->IsUnused() || !ArenaRulesONSStarts::CanBegin(Node, Team))
+		{
+			continue;
+		}
+		const float Rating = RateVehiclesAt(*Node, Bot) - float(GetCoreDistance(*Node, 1 - Team) - From) * 0.1f;
+		if (Rating > BestRating || (Best && Rating == BestRating && FMath::FRand() < 0.5f))
+		{
+			Best = Node;
+			BestRating = Rating;
+		}
+	}
+	if (!Best)
+	{
+		NoNodeTime[Team] = Now;
+		return false;
+	}
+	NodeTrips.Add(&Bot, TPair<TWeakObjectPtr<AArenaONS_PowerNode>, float>(Best, Now));
+	return Teleport(&Bot, Best);
+}
+
 void UArenaRules_ONS::GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBotObjective>& OutGoals)
 {
 	AArenaCharacter* P = Bot ? Bot->GetArenaPawn() : nullptr;
@@ -2205,13 +2578,28 @@ void UArenaRules_ONS::GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBo
 		const bool bDefends = O.Tag == TagDefend;
 		const float Reach = float(FMath::Min(3000.0 * ArenaUE2World::Scale, bDefends ? TNumericLimits<double>::Max() : FVector::Dist(P->GetActorLocation(), O.Location)));
 		const bool bNear = O.Actor.IsValid() && FVector::Dist(P->GetActorLocation(), O.Actor->GetActorLocation()) < 2000.0 * ArenaUE2World::Scale && O.Tag != TagAttack; // (ONSSquadAI.VehicleDesireability)
-		if (AArenaONS_Vehicle* V = bNear && !bDefends ? nullptr : FindVehicleForBot(Bot, P->GetActorLocation(), Reach, bDefends, bDefends ? Cast<AArenaONS_PowerNode>(O.Actor.Get()) : nullptr))
+		if (AArenaONS_Vehicle* const Ride = bNear ? nullptr : FindRideForBot(*Bot, Reach, O.Actor.Get()))
+		{
+			FArenaBotObjective RO(Ride->GetActorLocation(), Ride, O.Priority + 0.3f, EArenaBotAction::Use, TagRide);
+			RO.bTrackActor = true;
+			RO.bCompleteOnReach = false;
+			OutGoals.Add(RO);
+		}
+		else if (AArenaONS_Vehicle* V = bNear && !bDefends ? nullptr : FindVehicleForBot(Bot, P->GetActorLocation(), Reach, bDefends, bDefends ? Cast<AArenaONS_PowerNode>(O.Actor.Get()) : nullptr))
 		{
 			FArenaBotObjective VO(V->GetActorLocation(), V, O.Priority + 0.3f, EArenaBotAction::Use, TagVehicle);
 			VO.bTrackActor = true;
 			VO.bCompleteOnReach = false;
 			OutGoals.Add(VO);
 			Reservations.Add(V, TPair<TWeakObjectPtr<AController>, float>(Bot, Now + 6.f));
+		}
+		else if (const AArenaONS_PowerNode* const Goal = Cast<AArenaONS_PowerNode>(O.Actor.Get()))
+		{
+			AArenaONS_PowerNode* Way = nullptr;
+			if (GoesByNode(*Bot, *Goal, Way) && Way)
+			{
+				OutGoals.Add(FArenaBotObjective(Way->HasMapPlace() ? Way->GetMapPlace() : Way->GetActorLocation(), Way, O.Priority + 0.2f, EArenaBotAction::Move, TagNodeWay));
+			}
 		}
 	}
 }
@@ -2228,23 +2616,40 @@ bool UArenaRules_ONS::UpdateBotObjective(AArenaBotController* Bot, FArenaBotObje
 	const float Now = World->GetTimeSeconds();
 	switch (Objective.Tag)
 	{
+	case TagRide:
 	case TagVehicle:
 	{
 		AArenaONS_Vehicle* V = Cast<AArenaONS_Vehicle>(Objective.Actor.Get());
-		if (!V || !V->CanBeEnteredBy(P) || V->GetFreeSeat() != 0)
+		const bool bRides = Objective.Tag == TagRide;
+		if (!V || !V->CanBeEnteredBy(P) || (bRides ? V->GetFreeSeat() < 1 || !V->HasDriver() || V->GetTeam() != Team
+			|| FVector::Dist(V->GetActorLocation(), P->GetActorLocation()) > 3000.0 * ArenaUE2World::Scale : V->GetFreeSeat() != 0))
 		{
 			return false;
 		}
 		Objective.Location = V->GetActorLocation();
-		Reservations.Add(V, TPair<TWeakObjectPtr<AController>, float>(Bot, Now + 3.f));
+		if (!bRides)
+		{
+			Reservations.Add(V, TPair<TWeakObjectPtr<AController>, float>(Bot, Now + 3.f));
+		}
 		const FVector Local = V->GetActorTransform().InverseTransformPositionNoScale(P->GetActorLocation());
 		const FVector E = V->GetSpec().HalfExtent;
 		const FVector Clamped(FMath::Clamp(Local.X, -E.X, E.X), FMath::Clamp(Local.Y, -E.Y, E.Y), FMath::Clamp(Local.Z, -E.Z, E.Z));
-		if (FVector::Dist(Local, Clamped) < UseReach)
+		if (!bRides && MendsFirst(*Bot, *V))
+		{
+			Bot->SetShootTarget(V, 1.f);
+			UE_LOG(LogOpenUT2k4, Verbose, TEXT("ONS: %s mends %s first (%.0f %%)"), *P->GetName(), *V->GetName(), V->GetHealthFraction() * 100.f);
+		}
+		else if (FVector::Dist(Local, Clamped) < UseReach)
 		{
 			QueueVehicleEntry(P, V);
 		}
 		return true;
+	}
+	case TagNodeWay:
+	{
+		// (there, the next look for a goal takes it on)
+		const AArenaONS_PowerNode* const Node = Cast<AArenaONS_PowerNode>(Objective.Actor.Get());
+		return Node && Node->IsOwnedBy(Team) && !IsAtNode(*P, Team);
 	}
 	case TagBuild:
 	{

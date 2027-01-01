@@ -52,4 +52,11 @@ namespace ArenaScriptHost
 	OPENUT2K4_API FString GetStatus();
 	/** Ends the server of the last Start, if there is one. */
 	OPENUT2K4_API void Stop();
+	/**
+	 * Whether that word of the console is for the game that runs for this computer's player alone: an exec function of its class or of
+	 * UT2004's CheatManager, or "set". It goes there as "Admin <line>" (FArenaScriptReplication::Called).
+	 */
+	/** One plays in such a game. */
+	OPENUT2K4_API bool IsPrivate();
+	OPENUT2K4_API bool TakesCommand(const FString& Word);
 }

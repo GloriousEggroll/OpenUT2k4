@@ -7,6 +7,8 @@
 #include "../OpenUT2k4.h"
 #include "../Server/ArenaServerConfig.h"
 #include "../UScript/ArenaUScript.h"
+#include "../UScript/UScriptBridge.h"
+#include "../UScript/UScriptRuntime.h"
 
 #include "Algo/AnyOf.h"
 #include "Containers/Ticker.h"
@@ -27,6 +29,7 @@ namespace ArenaScriptHostLocal
 	/** What we join it by. */
 	FString Address;
 	bool bPublic = false;
+	FString GameClass;
 	bool bStarting = false;
 	double StartedAt = 0.0;
 	/** Since when nothing connects us to it any more. */
@@ -273,6 +276,7 @@ bool ArenaScriptHost::Start(const FMatch& Match, FString& OutError)
 	EndServer();
 	Problem.Reset();
 	bPublic = Match.bPublic;
+	GameClass = Match.GameClass;
 	Port = FindFreePort(Match.bPublic ? FMath::Clamp(S->HostPort, 1, 65534) : 0, !Match.bPublic);
 	if (!Port)
 	{
@@ -289,6 +293,7 @@ bool ArenaScriptHost::Start(const FMatch& Match, FString& OutError)
 	{
 		Url += FString::Printf(TEXT("?MaxPlayers=%d?MaxSpectators=%d?ServerName=%s?LANServer=%d?Advertise=%d"), FMath::Clamp(S->HostMaxPlayers, 1, 32), FMath::Clamp(S->HostMaxSpectators, 0, 32),
 			*FArenaServerConfig::EncodeOption(S->HostServerName.Left(64)), S->bHostLANServer ? 1 : 0, S->bHostAdvertise ? 1 : 0);
+		Url += FString::Printf(TEXT("?AdminCanPause=%d?MapVote=%d"), S->bHostAdminCanPause ? 1 : 0, S->bHostMapVote ? 1 : 0);
 	}
 	else
 	{
@@ -316,6 +321,32 @@ bool ArenaScriptHost::Start(const FMatch& Match, FString& OutError)
 	StartedAt = FPlatformTime::Seconds();
 	UE_LOG(LogOpenUT2k4, Log, TEXT("Script game: %s in %s, on port %d"), *Match.GameClass, *Match.Map, Port);
 	return true;
+}
+
+bool ArenaScriptHost::IsPrivate()
+{
+	using namespace ArenaScriptHostLocal;
+	return !bPublic && !bStarting && Server.IsValid();
+}
+
+bool ArenaScriptHost::TakesCommand(const FString& Word)
+{
+	using namespace ArenaScriptHostLocal;
+	if (!IsPrivate() || Word.IsEmpty() || !ArenaUScript::EnsureRuntime())
+	{
+		return false;
+	}
+	for (const FString& Class : { FString(TEXT("Engine.CheatManager")), GameClass })
+	{
+		FUSClass* const Kind = FUSRuntime::Get().FindClass(Class);
+		FUSObject* const Its = Kind && Kind->EnsureLoaded() ? Kind->GetDefaultObject() : nullptr;
+		const FUSFunction* const F = Its ? USVM::FindFunction(Its, FName(*Word)) : nullptr;
+		if (F && (F->FunctionFlags & USFlags::FUNC_Exec))
+		{
+			return true;
+		}
+	}
+	return Word.Equals(TEXT("set"), ESearchCase::IgnoreCase);
 }
 
 bool ArenaScriptHost::IsStarting()

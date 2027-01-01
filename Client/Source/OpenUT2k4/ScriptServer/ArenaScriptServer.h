@@ -148,6 +148,16 @@ public:
 	FUSObject* Level = nullptr;
 	FUSObject* Game = nullptr;
 
+	/**
+	 * It is there for the player of this computer alone (?UE2Private=1), who has what there is in UT2004's single player: pause, cheats,
+	 * and every command of the console. For the scripts it is a server's game all the same (LevelInfo.NetMode).
+	 */
+	bool IsPrivate() const { return bPrivate; }
+	/** ... whom scripts take for the one at this computer (Level.GetLocalPlayerController). */
+	virtual FUSObject* GetLocalPlayerController() override;
+	/** The player has come: PlayerController.AddCheats. */
+	void Welcome(FUSObject& Player);
+
 private:
 	FUSClass* LoadClass(const TCHAR* Path) const;
 	FUSObject* MakeActor(FUSClass& Class, FUSObject* Owner, const FUSVector& At, const FUSRotator& Turned);
@@ -211,6 +221,7 @@ private:
 	void CheckKillZ(FUSObject& Actor);
 
 	TWeakObjectPtr<UWorld> World;
+	bool bPrivate = false;
 	FString MapName, Options, LocalUrl, NextURL;
 	TArray<FString> PackagesToSend;
 	/** What our level shows of the map's actors. */

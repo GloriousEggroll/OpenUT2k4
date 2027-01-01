@@ -102,6 +102,9 @@ public:
 	bool FindShot(const FVector& From, const FVector& To, const FVector& Extent, double& OutTime, FVector& OutNormal) const;
 	void ClearLinks() { Links.Reset(); }
 	bool IsLinkedTo(const AArenaONS_PowerNode* Other) const { return Links.Contains(Other); }
+	/** ONSPowerCore.PowerCoreDisabled: no link leads to it, so it isn't there. */
+	bool IsUnused() const { return bUnused; }
+	void UpdateUse();
 
 	/** Server: start construction for a team (touch). */
 	bool StartConstruction(int32 InTeam, AController* By);
@@ -216,6 +219,7 @@ protected:
 	UPROPERTY(Replicated) int32 NodeIndex = 0;
 	UPROPERTY(Replicated) FString NodeName;
 	UPROPERTY(Replicated) TArray<TObjectPtr<AArenaONS_PowerNode>> Links;
+	bool bUnused = false;
 	UPROPERTY(Replicated) float LastDamageTime = -100.f;
 	/** When everybody was told of an attack on it (LastAttackMessageTime). */
 	float LastToldTime = -100.f;

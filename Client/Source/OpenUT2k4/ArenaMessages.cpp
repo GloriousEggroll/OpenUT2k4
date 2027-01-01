@@ -108,6 +108,11 @@ void ArenaMessages::Call(const UWorld* World, const FTo& To, const TCHAR* Functi
 			UE2ServerHooks::Record(World, &Player, Function, Values);
 		}
 		const APlayerController* const Own = Cast<APlayerController>(&Player);
+		if (const AArenaPlayerController* const Here = Cast<AArenaPlayerController>(Own); Here && Here->IsLocalController() && FCString::Strcmp(Function, TEXT("ClientFlash")) == 0 && Values.Num() == 2)
+		{
+			const_cast<AArenaPlayerController*>(Here)->ClientFlash(float(Values[0].Number), Values[1].AsVector()); // (with or without the scripts)
+			return;
+		}
 		if (!Own || !Own->IsLocalController())
 		{
 			UE2ServerHooks::Call(Player, Function, Values);

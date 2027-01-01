@@ -59,6 +59,7 @@ public:
 	/** The connection of a player's PlayerController, or null. */
 	FUE2ServerConnection* ConnOf(const FUSObject* Player) const;
 	/** The other way round: the PlayerController of a connection, or null. */
+	FUSObject* GetFirstPlayer() const { return Players.Num() ? Players[0].Player : nullptr; }
 	FUSObject* PlayerOf(int32 ConnId) const { const FRemote* const Its = FindPlayer(ConnId); return Its ? Its->Player : nullptr; }
 	class FArenaScriptVoice& GetVoice() { return *Voice; }
 
@@ -100,6 +101,8 @@ private:
 	FUE2Server& Server;
 	FUSServerGame& Game;
 	TArray<FRemote> Players;
+	/** LevelInfo.Pauser, as the players know it. */
+	const FUSObject* Pauser = nullptr;
 	TMap<const FUSObject*, int32> Ids;
 	TMap<int32, FUSObject*> Objects;
 	/** Classes that nobody who joins has: their actors stay here. */

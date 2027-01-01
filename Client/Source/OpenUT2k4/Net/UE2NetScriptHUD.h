@@ -79,6 +79,8 @@ public:
 	bool FeedMessage(int32 Channel, const FString& Function, const TArray<TPair<FName, FUE2NetValue>>& Params);
 	/** A message that a script on our side tells our controller (ReceiveLocalizedMessage of "Package.Class"), nothing the server knows of. */
 	bool ShowMessage(const TCHAR* Class, int32 Switch);
+	/** A line of our own for the player (HUD.Message, as PlayerController.ClientMessage has it). False: theirs draws none. */
+	bool ShowText(const FString& Text);
 	// ---- the local player's mod weapons run as script (Net/UE2NetScriptWeapon.h) ----
 	enum class EWeaponCommand : uint8 { BringUp, PutDown, StartFire, StopFire };
 	struct FScriptWeaponState
@@ -269,6 +271,10 @@ public:
 	bool IsSpeechMenuOpen() const;
 	/** Onslaught's map in the menu, and a click on the node that was under the mouse (UArenaScriptHUD). */
 	bool DrawNodeMap(AHUD* Hud, UCanvas* Canvas, struct FArenaNodeMap& Map);
+	/** UT2K4Tab_OnslaughtMap: an administrator, and the match hasn't begun. */
+	bool MayDesignLinks() const;
+	/** A function of our PlayerReplicationInfo, for the server: with a text, or with two nodes (FArenaNodeMap). */
+	bool AskInfo(const TCHAR* Function, const FString* Text = nullptr, const void* One = nullptr, const void* Other = nullptr);
 	bool ChooseNode(EArenaNodeChoice Choice);
 	bool SpeechMenuKey(uint8 Key, bool bPressed);
 	void DrawSpeechMenu(AHUD* Hud, UCanvas* Canvas);

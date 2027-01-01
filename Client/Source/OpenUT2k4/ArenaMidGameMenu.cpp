@@ -22,6 +22,7 @@
 #include "Net/UE2Server.h"
 #include "Net/UE2NetJoin.h"
 #include "Net/UE2NetMapVote.h"
+#include "ArenaLinkDesign.h"
 #include "Net/UE2NetPlayerAgreement.h"
 
 #include "Containers/Ticker.h"
@@ -55,6 +56,10 @@ namespace ArenaMidGameMenuLocal
 		/** Onslaught's map: open the menu with it, it is there to go to another node by (UT2K4Tab_OnslaughtMap.bNodeTeleporting). */
 		bool bShowMapTab = false;
 		bool bTravels = false;
+		/** The Link Designer: open, the node clicked first, the name in its box, and the setup of which that is. */
+		bool bDesigner = false;
+		const void* DesignNode = nullptr;
+		FString DesignName, DesignShown;
 		/** ONSPlayerReplicationInfo.bPendingMapDisplay: when its timer comes next (0: nothing to show), PlayerController.bMenuBeforeRespawn. */
 		double MapDueAt = 0.0;
 		bool bMapFirst = false;
@@ -197,6 +202,13 @@ namespace ArenaMidGameMenuLocal
 			Settings->SaveConfig();
 		}
 
+		if (ArenaLinkDesign::IsOffered(PC) && G.Button(FGUI::Id(TEXT("OnsDesigner")), Panel.Sub(0.760387f, 0.863674f, 0.187876f, 0.0474f), TEXT("SquareMenuButton"),
+			Say(TEXT("LinkDesignButton.Caption"), TEXT("Link Designer")), TEXT("Change which power nodes are linked"), true, EFontScale::Small))
+		{
+			ArenaMidGameMenu::OpenLinkDesigner(&PC);
+			return;
+		}
+
 		if (bDrawn && Map.bCanBegin && G.RightClicked(Square))
 		{
 			ChooseNode(PC, EArenaNodeChoice::Prefer);
@@ -207,6 +219,86 @@ namespace ArenaMidGameMenuLocal
 			PC.SetPauseMenuOpen(false);
 			ChooseNode(PC, Choice);
 		}
+	}
+
+	/** GUI2K4.UT2K4OnslaughtPowerLinkDesigner */
+	void DrawDesigner(FGUI& G, AHUD* HUD, UCanvas* Canvas, AArenaPlayerController& PC)
+	{
+		FState& S = State();
+		const TCHAR* const Page = TEXT("UT2K4OnslaughtPowerLinkDesigner");
+		const auto Say = [Page](const TCHAR* Key, const TCHAR* Text) { return Loc(TEXT("GUI2K4"), Page, Key, Text); };
+		const FRect P = G.Page();
+		const float H = G.ScreenH();
+		const auto At = [&P, H](float X, float Y, float W, float Height) { return FRect(P.X + X * P.W, Y * H, W * P.W, Height * H); };
+		const FRect Win = At(0.2f, 0.05f, 0.6f, 0.9f);
+		if (!G.Image(TEXT("2K4Menus.NewControls.Display1"), Win, EImgStyle::Stretched, FLinearColor::White))
+		{
+			G.FallbackBox(Win, EMenuState::Blurry, false);
+		}
+		const ArenaLinkDesign::FPage& Its = ArenaLinkDesign::GetPage();
+		if (S.DesignShown != Its.Current)
+		{
+			S.DesignShown = S.DesignName = Its.Current;
+		}
+
+		FArenaNodeMap Map;
+		Map.bDesign = true;
+		Map.Radius = Win.W * 0.3;
+		Map.Centre = FVector2D(Win.X + Win.W * 0.5, Win.Y + Win.H * 0.475);
+		Map.Mouse = G.Mouse();
+		Map.Selected = S.DesignNode;
+		const FRect Square(Map.Centre.X - Map.Radius, Map.Centre.Y - Map.Radius, Map.Radius * 2.f, Map.Radius * 2.f);
+		const uint32 MapId = FGUI::Id(TEXT("LinkMap"));
+		G.CustomWidget(MapId, Square, true, TEXT("Click on any PowerCore or PowerNode to select it, then click on another PowerCore or PowerNode to create a link between the two."));
+		FUE2NetScriptHUD* const Theirs = FUE2NetScriptHUD::Get();
+		UArenaScriptHUD* const Own = UArenaScriptHUD::Get(&PC);
+		const bool bDrawn = Theirs ? Theirs->DrawNodeMap(HUD, Canvas, Map) : Own && Own->DrawNodeMap(HUD, Canvas, Map);
+
+		using ArenaLinkDesign::EAsk;
+		G.EditBox(FGUI::Id(TEXT("LinkName")), At(0.3f, 0.094531f, 0.24f, 0.045f), Say(TEXT("SetupNameBox.Caption"), TEXT("Name")), S.DesignName,
+			Say(TEXT("SetupNameBox.Hint"), TEXT("The name of this Link Setup. Type a name and click Save to create a new link setup.")), 0.35f, 32);
+		int32 Which = Its.Names.IndexOfByKey(Its.Current);
+		if (G.Combo(FGUI::Id(TEXT("LinkSetups")), At(0.55f, 0.094531f, 0.15f, 0.045f), FString(), Which, Its.Names, TEXT("The link setups of this map"), 0.f, Its.Names.Num() > 0)
+			&& Its.Names.IsValidIndex(Which))
+		{
+			const FString Name = Its.Names[Which];
+			ArenaLinkDesign::Ask(PC, EAsk::Use, Name);
+		}
+		const TCHAR* const Square4 = TEXT("SquareMenuButton");
+		if (G.Button(FGUI::Id(TEXT("LinkDelete")), At(0.3f, 0.155f, 0.15f, 0.05f), Square4, Say(TEXT("DeleteSetupButton.Caption"), TEXT("Delete")),
+			Say(TEXT("DeleteSetupButton.Hint"), TEXT("Delete the currently selected Link Setup.")), Its.Names.Contains(S.DesignName), EFontScale::Small))
+		{
+			ArenaLinkDesign::Ask(PC, EAsk::Delete, S.DesignName);
+		}
+		else if (G.Button(FGUI::Id(TEXT("LinkSave")), At(0.55f, 0.155f, 0.15f, 0.05f), Square4, Say(TEXT("SaveSetupButton.Caption"), TEXT("Save")),
+			Say(TEXT("SaveSetupButton.Hint"), TEXT("Save the current Link Setup.")), Its.bReady && !S.DesignName.IsEmpty(), EFontScale::Small))
+		{
+			ArenaLinkDesign::Ask(PC, EAsk::Save, S.DesignName);
+		}
+		else if (G.Button(FGUI::Id(TEXT("LinkClear")), At(0.4f, 0.731979f, 0.2f, 0.05f), Square4, Say(TEXT("ClearButton.Caption"), TEXT("Clear Links")),
+			Say(TEXT("ClearButton.Hint"), TEXT("Clear all links on the map.")), true, EFontScale::Small))
+		{
+			ArenaLinkDesign::Ask(PC, EAsk::Clear);
+		}
+		else if (G.Button(FGUI::Id(TEXT("LinkExport")), At(0.4f, 0.791979f, 0.2f, 0.05f), Square4, Say(TEXT("ExportButton.Caption"), TEXT("Export to UnrealEd")),
+			Say(TEXT("ExportButton.Hint"), TEXT("LEVEL DESIGNERS ONLY: Export the current Link Setup to the clipboard.")), true, EFontScale::Small))
+		{
+			ArenaLinkDesign::CopySetup(PC);
+		}
+		else if (G.Button(FGUI::Id(TEXT("LinkClose")), At(0.425f, 0.861979f, 0.15f, 0.05f), Square4, Say(TEXT("CloseButton.Caption"), TEXT("Close")), FString(), true, EFontScale::Small) || G.BackPressed())
+		{
+			S.bDesigner = false;
+		}
+		else if (bDrawn && G.WasClicked(MapId, Square) && Map.Under)
+		{
+			if (Map.Selected && Map.Selected != Map.Under)
+			{
+				ArenaLinkDesign::Link(PC, Map);
+			}
+			S.DesignNode = Map.Selected ? nullptr : Map.Under;
+			return;
+		}
+		S.DesignNode = Map.Selected;
 	}
 
 	/** -AutoMenuScript in a match: Pause (opens the menu), Settings (its Settings button), Tab=<n>, Resume; keys, clicks
@@ -395,11 +487,11 @@ namespace ArenaMidGameMenuLocal
 	 * their votes and play counts, and the vote button (double click / Enter votes too). The server tallies the votes
 	 * and counts down (VoteTimeLimit); without votes it picks a map itself when the time is up.
 	 */
-	void DrawMapVoteTab(FGUI& G, const FRect& Panel, const FUE2NetMapVote& MV)
+	void DrawMapVoteTab(FGUI& G, const FRect& Panel, const FUE2MapVoteView& MV)
 	{
 		FState& S = State();
-		const TArray<FUE2NetMapVote::FGameConfig>& Games = MV.GetGameConfigs();
-		const TArray<FUE2NetMapVote::FMap>& Maps = MV.GetMaps();
+		const TArray<FUE2MapVoteView::FGameConfig>& Games = MV.GetGameConfigs();
+		const TArray<FUE2MapVoteView::FMap>& Maps = MV.GetMaps();
 		if (!Games.IsValidIndex(S.VoteGame))
 		{
 			S.VoteGame = Games.IsValidIndex(MV.GetCurrentGameConfig()) ? MV.GetCurrentGameConfig() : 0;
@@ -421,7 +513,7 @@ namespace ArenaMidGameMenuLocal
 		}
 		if (MV.GetSecondsLeft() >= 0)
 		{
-			Status += FString::Printf(TEXT("  -  voting ends in %d s"), MV.GetSecondsLeft());
+			G.Label(Panel.Sub(0.037154f, 0.9f, 0.919753f, 0.05f), FString::Printf(TEXT("Voting ends in %d s"), MV.GetSecondsLeft()), TEXT("TextLabel"), EAlign::Center, EFontScale::Small);
 		}
 		G.Label(Panel.Sub(0.037154f, 0.01f, 0.919753f, 0.05f), Status, TEXT("TextLabel"), EAlign::Center, EFontScale::Small);
 
@@ -431,7 +523,7 @@ namespace ArenaMidGameMenuLocal
 			// MapVotingPage co_GameType: one row per game type
 			const FRect GamesR = G.Section(Panel.Sub(0.037154f, 0.07f, 0.28f, 0.66f), TEXT("Game Type"), true);
 			TArray<FListItem> Rows;
-			for (const FUE2NetMapVote::FGameConfig& Game : Games)
+			for (const FUE2MapVoteView::FGameConfig& Game : Games)
 			{
 				Rows.Add({ Game.GameName.IsEmpty() ? Game.GameClass : Game.GameName, FString() });
 			}
@@ -456,13 +548,13 @@ namespace ArenaMidGameMenuLocal
 		TArray<FListItem> Rows;
 		for (const int32 i : Order)
 		{
-			const FUE2NetMapVote::FMap& M = Maps[i];
+			const FUE2MapVoteView::FMap& M = Maps[i];
 			if (!M.bEnabled || (!Prefix.IsEmpty() && !M.Name.StartsWith(Prefix, ESearchCase::IgnoreCase)))
 			{
 				continue;
 			}
 			int32 Votes = 0;
-			for (const FUE2NetMapVote::FVote& V : MV.GetVotes())
+			for (const FUE2MapVoteView::FVote& V : MV.GetVotes())
 			{
 				if (V.MapIndex == i && V.GameConfigIndex == S.VoteGame)
 				{
@@ -573,6 +665,13 @@ void ArenaMidGameMenu::DrawPauseMenu(AHUD* HUD, UCanvas* Canvas, AArenaPlayerCon
 		return;
 	}
 
+	if (S.bDesigner && PC)
+	{
+		DrawDesigner(G, HUD, Canvas, *PC);
+		G.End();
+		return;
+	}
+
 	const AArenaGameState* GS = HUD->GetWorld() ? HUD->GetWorld()->GetGameState<AArenaGameState>() : nullptr;
 	const FRect P = G.Page();
 	const float H = G.ScreenH();
@@ -632,7 +731,7 @@ void ArenaMidGameMenu::DrawPauseMenu(AHUD* HUD, UCanvas* Canvas, AArenaPlayerCon
 		Hints.Add(TEXT("Players on your server: kick or ban"));
 	}
 	// a UT2004 server's map voting (Net/UE2NetMapVote.h): UT2K4Tab_PlayerLoginControls' Map Voting button opens MapVotingPage
-	const FUE2NetMapVote* MapVote = ArenaNet::GetMapVote();
+	const FUE2MapVoteView* MapVote = ArenaNet::GetMapVote();
 	const FString MapVotingCaption = Loc(TEXT("GUI2K4"), TEXT("UT2K4Tab_PlayerLoginControls"), TEXT("MapVotingButton.Caption"), TEXT("Map Voting"));
 	int32 VoteTab = INDEX_NONE;
 	if (MapVote)
@@ -915,6 +1014,19 @@ bool ArenaMidGameMenu::ShowMapFirst(AArenaPlayerController& PC)
 	S.bMapFirst = false;
 	OpenMap(&PC, false);
 	return true;
+}
+
+void ArenaMidGameMenu::OpenLinkDesigner(AArenaPlayerController* PC)
+{
+	if (PC && IsOnslaught(*PC))
+	{
+		FState& S = State();
+		PC->SetPauseMenuOpen(true);
+		S.bDesigner = true;
+		S.DesignNode = nullptr;
+		S.DesignShown.Reset();
+		ArenaLinkDesign::Open(*PC);
+	}
 }
 
 void ArenaMidGameMenu::OpenMapVote(AArenaPlayerController* PC)

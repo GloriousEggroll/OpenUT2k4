@@ -773,6 +773,10 @@ void AArenaHUD::DrawHUD()
 		}
 	}
 
+	if (const AArenaPlayerController* const Its = GetArenaPC(); Its && Its->GetFlash().A > 0.f)
+	{
+		D.Rect(0.f, 0.f, D.W(), D.H(), Its->GetFlash());
+	}
 	DrawScene();
 
 	// UT2004's HUD (ArenaHUDUT.cpp) when its art is in the content; the procedural HUD below otherwise

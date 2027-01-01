@@ -110,7 +110,10 @@ void ArenaKarmaHull::Step(UBoxComponent& Body, const FArenaVehicleRules& Rules, 
 	const FVector Arm = FromKarma(Solver.P.MassCentre) * 50.0;
 	FVector Centre = Hull.TransformPosition(MeshOffset) / Scale + Turn.RotateVector(Arm);
 	It.Velocity = ToKarma(Body.GetPhysicsLinearVelocity() / (Scale * Time));
-	It.Spin = ToKarma(Body.GetPhysicsAngularVelocityInRadians() / Time);
+	const FVector Turning = Body.GetPhysicsAngularVelocityInRadians() / Time;
+	It.Spin = ToKarma(Turning);
+	// (never faster than KMaxAngularSpeed, also where it stands: its hull would beat the ground)
+	Solver.KickSpin = ToKarma((Turning + FromKarma(Solver.KickSpin)).GetClampedToMaxSize(Rules.MaxSpin) - Turning);
 	// (steps that its springs can follow)
 	const int32 Steps = FMath::Clamp(FMath::CeilToInt32(DeltaSeconds * 60.f - 0.05f), 1, 6);
 	const double Dt = double(DeltaSeconds) * Time / Steps;
@@ -160,18 +163,17 @@ void ArenaKarmaHull::Step(UBoxComponent& Body, const FArenaVehicleRules& Rules, 
 	Body.SetPhysicsAngularVelocityInRadians(FromKarma(It.Spin) * Time);
 }
 
-void ArenaKarmaHull::Push(UBoxComponent& Body, const FArenaVehicleRules& Rules, const FVector& Impulse, const FVector* At)
+void ArenaKarmaHull::Push(const UBoxComponent& Body, const FArenaVehicleRules& Rules, ArenaKarma::FVehicle& Solver, const FVector& Impulse, const FVector* At)
 {
 	// (UE2 counts 100 for one of Karma's masses)
 	const ArenaKarma::FParams& P = Rules.Karma;
-	Body.SetPhysicsLinearVelocity(Body.GetPhysicsLinearVelocity() + Impulse / (100.0 * P.Mass) * (ArenaUE2World::Scale * Rules.TimeScale));
+	Solver.KickVelocity = ToKarma(FromKarma(Solver.KickVelocity) + Impulse / (100.0 * P.Mass));
 	if (At)
 	{
 		const FQuat Turn = Body.GetComponentQuat();
 		const FVector Lever = (*At - Body.GetCenterOfMass()) / Metre;
 		const FVector Turned = Turn.UnrotateVector(Lever ^ (Impulse / (100.0 * 50.0))) / (FromKarma(P.Inertia) * P.Mass);
-		// (never faster than KMaxAngularSpeed, also where it stands: its hull would beat the ground)
-		Body.SetPhysicsAngularVelocityInRadians((Body.GetPhysicsAngularVelocityInRadians() + Turn.RotateVector(Turned) * Rules.TimeScale).GetClampedToMaxSize(Rules.MaxSpin * Rules.TimeScale));
+		Solver.KickSpin = ToKarma(FromKarma(Solver.KickSpin) + Turn.RotateVector(Turned));
 	}
 }
 

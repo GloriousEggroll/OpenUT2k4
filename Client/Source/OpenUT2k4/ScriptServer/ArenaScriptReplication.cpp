@@ -154,6 +154,7 @@ void FArenaScriptReplication::Joined(FUE2ServerConnection& Conn)
 	{
 		FUSParms(PostLogin).Object(Player).Call(Game.Game);
 	}
+	Game.Welcome(*Player);
 }
 
 void FArenaScriptReplication::Left(const FUE2ServerConnection& Conn)
@@ -180,6 +181,20 @@ void FArenaScriptReplication::Called(FUE2ServerConnection& Conn, int32 ActorId, 
 	FUSObject* const Its = ObjectOf(ActorId);
 	if (!Its || Its->IsPendingKill() || !Function || OwnerOf(Its) != Conn.GetId())
 	{
+		return;
+	}
+	if (Game.IsPrivate() && Function->Name == TEXT("Admin") && Params.Num() && Its == PlayerOf(Conn.GetId()))
+	{
+		// (what they typed into the console: in a game of one's own it isn't for administrators alone)
+		FString Said;
+		if (!Game.RunConsoleCommand(Its, Params[0].Value.S, Said))
+		{
+			Said = TEXT("Unrecognized command");
+		}
+		if (FUSFunction* const Tell = Said.IsEmpty() ? nullptr : USVM::FindFunction(Its, TEXT("ClientMessage")))
+		{
+			FUSParms(Tell).Str(Said).Call(Its);
+		}
 		return;
 	}
 	// only what his game may ask of a server: the condition as it is there
@@ -529,6 +544,16 @@ void FArenaScriptReplication::Refresh(double Now)
 		Actor->NetPriority = FMath::Max(P.NetPriority.Get<float>(Its), 0.01f);
 		Actor->bTearOff = P.bTearOff.Get<uint32>(Its) != 0;
 		// (script wants something to be sent at once: NetUpdateTime = Level.TimeSeconds - 1)
+		// (a pause stops the clock by which that goes: everybody has to hear of it nevertheless)
+		if (Its == Game.Level)
+		{
+			FUSObject* const By = USValues::Read<FUSObject*>(Its, TEXT("Pauser"));
+			if (By != Pauser)
+			{
+				Pauser = By;
+				Actor->DueAt = Now;
+			}
+		}
 		if (Game.TimeSeconds >= P.NetUpdateTime.Get<float>(Its))
 		{
 			P.NetUpdateTime.Set<float>(Its, Game.TimeSeconds + 1.f / FMath::Max(P.NetUpdateFrequency.Get<float>(Its), 0.01f));

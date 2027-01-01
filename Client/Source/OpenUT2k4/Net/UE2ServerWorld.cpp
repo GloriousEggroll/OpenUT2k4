@@ -1,4 +1,5 @@
 #include "UE2ServerWorld.h"
+#include "UE2ServerMapVote.h"
 #include "UE2ServerVoice.h"
 
 #include "../ArenaAdmin.h"
@@ -568,10 +569,30 @@ void FUE2ServerWorld::Refresh(float DeltaSeconds)
 	{
 		LI->SeenFrame = Server.Frame;
 		LI->bAlwaysRelevant = true;
+		// LevelInfo.Pauser: every client stands still while somebody is named there (of the server's own player, too)
+		const int32 Pauser = PRIActorOf(W->GetWorldSettings()->GetPauserPlayerState());
+		if (Pauser != PauserTold)
+		{
+			PauserTold = Pauser;
+			LI->Set(TEXT("Pauser"), UE2Codec::Actor(Pauser));
+			LI->DueAt = Server.GetTime();
+		}
 	}
 	Server.bOver = GS->Phase == EArenaMatchPhase::Ended || GS->Phase == EArenaMatchPhase::RoundOver;
 	RefreshGame(GM, GS);
 	Voice->Tick(*W, HasTeams(*GS, ModeId));
+	if (!bVoteAsked)
+	{
+		bVoteAsked = true;
+		if (!Server.GetSettings().bOnlyDemo && FUE2ServerMapVote::IsWanted(GM->GetMatchOptions()))
+		{
+			MapVote = MakeUnique<FUE2ServerMapVote>(Server);
+		}
+	}
+	if (MapVote)
+	{
+		MapVote->Tick();
+	}
 	RefreshPlayerStates(GS);
 	RefreshVoice(GS);
 #if !UE_BUILD_SHIPPING
@@ -1892,7 +1913,7 @@ void FUE2ServerWorld::RefreshObjectives()
 		A->UpdateInterval = 0.25f;
 		const int32 Team = Node->GetTeam();
 		// ONSPowerCore.CoreStage: 0 active, 1 destroyed, 2 constructing, 4 neutral; DefenderTeamIndex 2 = nobody
-		const uint8 Stage = Node->GetStage() == EArenaONS_Stage::None ? 4 : uint8(Node->GetStage());
+		const uint8 Stage = Node->IsUnused() ? 255 : Node->GetStage() == EArenaONS_Stage::None ? 4 : uint8(Node->GetStage());
 		A->Set(TEXT("CoreStage"), UE2Codec::Byte(Stage));
 		A->Set(TEXT("DefenderTeamIndex"), UE2Codec::Byte((Team == 0 || Team == 1) && !Node->IsNeutral() ? Team : 2));
 		A->Set(TEXT("Health"), UE2Codec::Int(FMath::Max(0, FMath::RoundToInt(Node->GetHealth()))));
@@ -3313,6 +3334,7 @@ bool FUE2ServerWorld::MakeParams(const TArray<ArenaMessages::FValue>& Values, TA
 		case EKind::Byte: Param = Value.Number != 0.0 ? UE2Codec::Byte(int32(Value.Number)) : Param; break;
 		case EKind::Int: Param = Value.Number != 0.0 ? UE2Codec::Int(int32(Value.Number)) : Param; break;
 		case EKind::Float: Param = Value.Number != 0.0 ? UE2Codec::Float(float(Value.Number)) : Param; break;
+		case EKind::Vector: Param = UE2Codec::Vec(FVector3f(Value.AsVector())); break;
 		case EKind::Name: Param = Value.String != TEXT("None") ? UE2Codec::Name(FName(*Value.String)) : Param; break;
 		case EKind::Text: Param = UE2Codec::Str(Value.String); break;
 		case EKind::Team: Param = UE2Codec::Actor(TeamActor(int32(Value.Number))); break;
@@ -3403,6 +3425,23 @@ void FUE2ServerWorld::ClientFunction(FUE2ServerConnection& Conn, int32 ActorId, 
 		UE_LOG(LogUE2Net, Log, TEXT("UE2ServerTrace: [%d] client call %s"), Conn.GetId(), *Name);
 	}
 
+	if (MapVote && MapVote->ClientFunction(Conn.GetId(), ActorId, Function->Name, Arg(0).I, Arg(1).I))
+	{
+		return;
+	}
+	const bool bPaused = World->IsPaused();
+	if (bPaused && (Name.Contains(TEXT("ServerMove")) || Name == TEXT("ServerDrive") || Name == TEXT("ServerStartFire") || Name == TEXT("VehicleFire")))
+	{
+		return; // (the original's client sends none while the game stands; what was on its way doesn't count any more)
+	}
+	if (Name == TEXT("ServerPause") || Name == TEXT("SetPause"))
+	{
+		if (GM && C && C->PlayerState)
+		{
+			GM->PauseGame(*C, Name == TEXT("SetPause") ? Arg(0).I != 0 : !bPaused);
+		}
+		return;
+	}
 	if (Name == TEXT("ServerMove"))
 	{
 		ServerMove(*P, ArgF(0), ArgV(1), ArgV(2), Arg(3).I != 0, Arg(4).I != 0, Arg(5).I != 0, Arg(6).I != 0, uint8(Arg(7).I), Arg(9).I,
@@ -3687,6 +3726,50 @@ void FUE2ServerWorld::ClientFunction(FUE2ServerConnection& Conn, int32 ActorId, 
 		if (const int32 Seen = P->ViewTargetActor ? P->ViewTargetActor : PawnActorOf(C ? C->GetPawn() : nullptr))
 		{
 			CallPC(P->ConnId, TEXT("ClientSetViewTarget"), { UE2Codec::Actor(Seen) });
+		}
+	}
+	else if (Name == TEXT("ServerSendSetupNames") || Name == TEXT("ServerReceivePowerLink") || Name == TEXT("ServerRemovePowerLink") || Name == TEXT("ServerClearPowerLinks")
+		|| Name == TEXT("ServerSetPowerLinkSetup") || Name == TEXT("ServerSavePowerLinkSetup") || Name == TEXT("ServerDeletePowerLinkSetup") || Name == TEXT("RequestLinkDesigner"))
+	{
+		// the Link Designer of an administrator
+		UArenaRules_ONS* const Rules = GM ? Cast<UArenaRules_ONS>(GM->GetRules()) : nullptr;
+		if (!Rules || !C || !ArenaAdmin::IsAdmin(C->PlayerState))
+		{
+			return;
+		}
+		if (Name == TEXT("RequestLinkDesigner"))
+		{
+			CallPC(P->ConnId, TEXT("ClientOpenMenu"), { UE2Codec::Str(TEXT("GUI2K4.UT2K4OnslaughtPowerLinkDesigner")) });
+		}
+		else if (Name == TEXT("ServerSendSetupNames"))
+		{
+			for (const UArenaRules_ONS::FLinkSetup& Setup : Rules->GetLinkSetups())
+			{
+				CallActor(Conn.GetId(), ActorId, TEXT("ClientReceiveSetupName"), { UE2Codec::Str(Setup.Name) });
+			}
+			CallActor(Conn.GetId(), ActorId, TEXT("ClientReceiveSetupName"), { UE2Codec::Str(FString()) });
+			CallActor(Conn.GetId(), ActorId, TEXT("ClientReceiveCurrentSetup"), { UE2Codec::Str(Rules->GetLinkSetup()) });
+		}
+		else if (Name == TEXT("ServerReceivePowerLink") || Name == TEXT("ServerRemovePowerLink"))
+		{
+			AArenaONS_PowerNode* const A = FindNode(Arg(0).Obj);
+			AArenaONS_PowerNode* const B = FindNode(Arg(1).Obj);
+			if (A && B)
+			{
+				Rules->ChangeLink(*A, *B, Name == TEXT("ServerReceivePowerLink"));
+			}
+		}
+		else if (Name == TEXT("ServerClearPowerLinks"))
+		{
+			Rules->ClearLinks();
+		}
+		else if (Name == TEXT("ServerSetPowerLinkSetup"))
+		{
+			Rules->UseLinkSetup(Arg(0).S, C);
+		}
+		else if (Name == TEXT("ServerSavePowerLinkSetup") ? Rules->SaveLinkSetup(Arg(0).S, *C) : Rules->DeleteLinkSetup(Arg(0).S, *C))
+		{
+			CallActor(Conn.GetId(), ActorId, Name == TEXT("ServerSavePowerLinkSetup") ? TEXT("ClientReceiveSetupName") : TEXT("ClientRemoveSetupName"), { UE2Codec::Str(Arg(0).S) });
 		}
 	}
 	else if (Name == TEXT("ServerSendPowerLinks"))
@@ -4288,6 +4371,19 @@ AArenaONS_PowerNode* FUE2ServerWorld::FindNode(const FUE2ObjectRef& Ref)
 	return nullptr;
 }
 
+void FUE2ServerWorld::TellLinks(const TCHAR* Function, const AArenaONS_PowerNode* A, const AArenaONS_PowerNode* B)
+{
+	const int32 One = A ? NativeActors.FindRef(const_cast<AArenaONS_PowerNode*>(A)) : 0, Other = B ? NativeActors.FindRef(const_cast<AArenaONS_PowerNode*>(B)) : 0;
+	for (const TPair<int32, FRemotePlayer>& P : Players)
+	{
+		const int32 Info = P.Value.Controller.IsValid() ? PRIActorOf(P.Value.Controller->PlayerState) : 0;
+		if (Info && (!A || (One && Other)))
+		{
+			CallActor(P.Key, Info, Function, A ? TArray<FUE2NetValue>{ UE2Codec::Actor(One), UE2Codec::Actor(Other) } : TArray<FUE2NetValue>());
+		}
+	}
+}
+
 void FUE2ServerWorld::OnVehicleShot(const AArenaONS_Vehicle& Vehicle, int32 Gun, int32 Mode, float Pitch)
 {
 	const int32* const Id = NativeActors.Find(const_cast<AArenaONS_Vehicle*>(&Vehicle));
@@ -4596,6 +4692,51 @@ void UE2ServerHooks::Record(const UWorld* World, const AController* Player, cons
 		Srv->GetServerWorld()->Record(Player, Function, Values);
 	}
 #endif
+}
+
+namespace
+{
+	FUE2ServerMapVote* RunningVote()
+	{
+#if OPENUT2K4_UE2SERVER_BUILD
+		FUE2Server* const Srv = FUE2Server::IsRunning() ? FUE2Server::Get() : nullptr;
+		return Srv && Srv->GetServerWorld() ? Srv->GetServerWorld()->GetMapVote() : nullptr;
+#else
+		return nullptr;
+#endif
+	}
+}
+
+void UE2ServerHooks::Links(const TCHAR* Function, const AArenaONS_PowerNode* A, const AArenaONS_PowerNode* B)
+{
+#if OPENUT2K4_UE2SERVER_BUILD
+	if (FUE2Server* const Srv = FUE2Server::Get(); Srv && Srv->GetServerWorld())
+	{
+		Srv->GetServerWorld()->TellLinks(Function, A, B);
+	}
+#endif
+}
+
+bool UE2ServerHooks::BeginMapVote()
+{
+	FUE2ServerMapVote* const Vote = RunningVote();
+	return Vote && Vote->Begin();
+}
+
+FUE2MapVoteView* UE2ServerHooks::GetMapVote()
+{
+	FUE2ServerMapVote* const Vote = RunningVote();
+	return Vote ? &Vote->GetHostView() : nullptr;
+}
+
+bool UE2ServerHooks::VoteMap(int32 MapIndex, int32 GameIndex)
+{
+	FUE2ServerMapVote* const Vote = RunningVote();
+	if (Vote)
+	{
+		Vote->HostVotes(MapIndex, GameIndex);
+	}
+	return Vote != nullptr;
 }
 
 bool UE2ServerHooks::TravelToNextMap(AArenaGameMode* GM)

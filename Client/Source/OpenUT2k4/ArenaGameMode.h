@@ -167,6 +167,11 @@ public:
 
 	/** Return everyone to the main menu. */
 	void ReturnToMenu();
+	/**
+	 * GameInfo.SetPause: it may who plays alone; in a hosted game an administrator, if the host allows that (bAdminCanPause), or the host.
+	 * False: they may not.
+	 */
+	bool PauseGame(AController& Who, bool bPause);
 	/** Restart the same match with the same options. */
 	void RestartMatch();
 	/** "Overtime!" */

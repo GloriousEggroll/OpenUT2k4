@@ -99,6 +99,10 @@ Layers, later ones win:
   ... in its `System/UT2004.ini`, else `Default.ini`, read at run time), else every converted map of the game type's
   prefix. Maps missing from the content cache are left out (logged). The match ends, the next map loads, the clients
   follow.
+- **Map voting** (`[xVoting.xVotingHandler]` `bMapVote`, `VoteTimeLimit`, `ScoreBoardDelay`, `bAutoOpen`, `MidGameVotePercent`, `RepeatLimit`,
+  `GameConfig`; `?MapVote=1`): as UT2004's. Not there: kick voting, match setup, score, accumulation and elimination modes.
+- **Pause**: with `[Engine.GameInfo]` `bAdminCanPause=True` (`?AdminCanPause=1`) administrators may pause the game.
+- **Demos**: `admin demorec [name]` records the whole game until the map ends, `admin stopdemo` ends it.
 - **Bots** follow UT2004's `MinPlayers`: while players are connected, bots fill the match up to `MinPlayers` (one per
   second, added or removed); an empty server has none unless `BotsWhenEmpty=True`.
 - **Game types**: the stock classes map to our modes (DM, TDM, CTF, BR, DOM, LMS, MUT, ONS, AS, INV) and are run by our own game.
@@ -135,7 +139,7 @@ On stdin (an interactive server) and on the TCP admin console (`[OpenUT2k4.Admin
 | `validator [status \| ban \| unban \| whitelist \| unwhitelist \| export \| import]` | the OpenUT2k4 Validator when it is on ([`Validator.md`](Validator.md)) |
 | `quit` / `exit` / `shutdown` | stop the server (on the TCP console: `shutdown`; `logout` leaves) |
 
-The TCP console sends the password in clear text: keep it on 127.0.0.1 or behind an SSH tunnel. Not there: `pause`, votes.
+The TCP console sends the password in clear text: keep it on 127.0.0.1 or behind an SSH tunnel. Not there: `pause`.
 
 ## Administrators in the game
 
@@ -158,7 +162,7 @@ bEnabled=True`, with `-WebAdminPort=<n>`, or for a hosted game with "Enable WebA
   each kind of game, address rules), Admins & Groups. Each asks for the same privileges as in UT2004.
 - **Look**: filled from the templates and skins in the `Web` folder of the server's UT2004 install; without that folder from
   plain pages of ours. Nothing of UT2004's pages is shipped.
-- **Different from UT2004**: no Voting GameConfig (there is no map voting), only the settings that our server has, passwords are
+- **Different from UT2004**: no Voting GameConfig (map voting is set in the ini), only the settings that our server has, passwords are
   never shown, "Restart Map" asks first, who is no master cannot change a master or give away rights that they lack.
 - **Safety**: five wrong passwords from one address block it for a minute. Only forms sent from the page itself change
   something, so another web site cannot use an administrator's browser. No scripts, no files outside the `Web` folder.
@@ -275,7 +279,7 @@ builds kept the machine's load average near 27, so the CPU figures are on the hi
 - **Server target**: `OpenUT2k4Server` as Type=Server needs a source-built engine; it was not built here. The code is
   guarded for it (`UE_SERVER`, `OPENUT2K4_SERVER_BINARY`, `ARENA_WITH_UPSCALING`, `ARENA_WITH_VULKAN`), but expect
   small fixes on the first source-engine build (e.g. modules the game uses that a server build does not provide).
-- Map voting, server pause, `ServerActors` beyond the stock ones, downloads (the server offers none),
+- `ServerActors` beyond the stock ones, downloads (the server offers none),
   vehicles / Assault objectives / Invasion monsters for UT2004 clients.
 - Smaller packages: a Server target cook drops the shaders; the ONNX runtime belongs to an engine plugin the server
   does not use but cannot leave out with an installed engine.

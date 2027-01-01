@@ -109,6 +109,24 @@ public:
 	void NetAddLink(AArenaONS_PowerNode* A, AArenaONS_PowerNode* B);
 	void NetRemoveLink(AArenaONS_PowerNode* A, AArenaONS_PowerNode* B);
 
+	// ---- link setups (ONSOnslaughtGame) ----
+	struct FLinkSetup
+	{
+		FString Name;
+		/** The map has it: nobody can change it. */
+		bool bOfficial = false;
+		TArray<TPair<FString, FString>> Links;
+	};
+	const TArray<FLinkSetup>& GetLinkSetups() const { return LinkSetups; }
+	/** The one that is used. */
+	const FString& GetLinkSetup() const { return LinkSetup; }
+	/** SetPowerLinkSetup, SavePowerLinkSetup, DeletePowerLinkSetup; the player is told what came of it (ONSLinkDesignMessage). Save: true only for a new name. */
+	bool UseLinkSetup(const FString& Name, const AController* Caller);
+	bool SaveLinkSetup(const FString& Name, const AController& Caller);
+	bool DeleteLinkSetup(const FString& Name, const AController& Caller);
+	void ChangeLink(AArenaONS_PowerNode& A, AArenaONS_PowerNode& B, bool bLinked);
+	void ClearLinks();
+
 	// ---- queries ----
 	const TArray<TObjectPtr<AArenaONS_PowerNode>>& GetNodes() const { return Nodes; }
 	AArenaONS_PowerNode* GetCore(int32 Team) const;
@@ -178,6 +196,24 @@ protected:
 	void TickDebugView();
 	/** Best node objective for a team member at Location. */
 	bool ChooseNodeObjective(int32 Team, const FVector& Location, uint32 Seed, bool bDefender, FArenaBotObjective& Out) const;
+	/**
+	 * SquadAI.CheckVehicle, ONSVehicle.OpenPositionFor: a vehicle that a mate from its squad drives and that has a gun free comes before one of its own.
+	 * (our bots have no squads: a mate is who drives to the same node)
+	 */
+	AArenaONS_Vehicle* FindRideForBot(const AArenaBotController& Bot, double Reach, const AActor* Goal);
+	/** SquadAI.CheckVehicle: one of its team that is damaged is mended first, if it has a link gun for that and no enemy is in sight. */
+	bool MendsFirst(AArenaBotController& Bot, AArenaONS_Vehicle& Vehicle) const;
+	/** ONSSquadAI.CheckVehicle: no vehicle is near, so it goes to another node that has one. OutWay: the node of its team to go there by, if it isn't at one yet. */
+	bool GoesByNode(AArenaBotController& Bot, const AArenaONS_PowerNode& Goal, AArenaONS_PowerNode*& OutWay);
+	/** The best (ONSPowerCore.TeleportRating) of what the vehicles of that node are to it; 0: none. */
+	float RateVehiclesAt(const AArenaONS_PowerNode& Node, const AArenaBotController& Bot) const;
+	/** ONSPowerCore.FinalCoreDistance: how many links from the core of that team. */
+	int32 GetCoreDistance(const AArenaONS_PowerNode& Node, int32 Team) const;
+	AArenaONS_PowerNode* GetClosestNode(const FVector& Location) const;
+	/** LastFailedNodeTeleportTime, of each team (its bots are one squad here) */
+	float NoNodeTime[2] = { -100.f, -100.f };
+	/** Where a bot went from node to node last, and when: not there again for 20 s (that is ours: theirs walks to the node in between). */
+	TMap<TWeakObjectPtr<const AController>, TPair<TWeakObjectPtr<AArenaONS_PowerNode>, float>> NodeTrips;
 	AArenaONS_Vehicle* FindVehicleForBot(AArenaBotController* Bot, const FVector& Location, float MaxDist, bool bDefends, const AArenaONS_PowerNode* Defended) const;
 	AArenaONS_Vehicle* FindUsableVehicle(AArenaCharacter* Char, float MaxDist) const;
 	void EndWithCoreDestroyed(int32 WinnerTeam, AArenaONS_PowerNode* Core);
@@ -202,6 +238,13 @@ protected:
 	TMap<TWeakObjectPtr<const AController>, FStartChoice> StartChoices;
 	mutable bool bPointsComputed = false;
 	FString LinkSource;
+	TArray<FLinkSetup> LinkSetups;
+	FString LinkSetup, WantedSetup;
+	void LoadLinkSetups(const AArenaLevelBuilder& Builder);
+	void WriteLinkSetups() const;
+	FString GetLinkSetupFile() const;
+	/** ExistsLinkPathTo, from core to core. */
+	bool AreCoresJoined() const;
 
 	struct FPendingEntry
 	{

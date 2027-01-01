@@ -158,16 +158,20 @@ bool FUSServerGame::RunConsoleCommand(FUSObject* From, const FString& Command, F
 		return false;
 	}
 	// the game is asked first, and by any actor; an administrator's commands and the player's own only by a player
-	// (not asked: mutators, game rules, AccessControl, the PlayerReplicationInfo, the weapon. A pawn's own exec functions and
-	// those of a CheatManager, which there is in single player alone, were not measured)
+	// (not asked: mutators, game rules, AccessControl, the PlayerReplicationInfo, the weapon)
 	if (RunExec(Game, Verb, In, Out))
 	{
 		return true;
 	}
 	if (From && FArenaServerProps::Is(*From, ServerProps().PlayerController))
 	{
-		const FUSProperty* const P = From->FindProperty(FName(TEXT("AdminManager")));
-		if (RunExec(P && P->Type == EUSType::Object ? *reinterpret_cast<FUSObject* const*>(From->Data + P->Offset) : nullptr, Verb, In, Out) || RunExec(From, Verb, In, Out))
+		// (the CheatManager there is in single player alone, and it comes first: measured there)
+		const auto Its = [From](const TCHAR* Name)
+		{
+			const FUSProperty* const P = From->FindProperty(FName(Name));
+			return P && P->Type == EUSType::Object ? *reinterpret_cast<FUSObject* const*>(From->Data + P->Offset) : nullptr;
+		};
+		if (RunExec(Its(TEXT("CheatManager")), Verb, In, Out) || RunExec(Its(TEXT("AdminManager")), Verb, In, Out) || RunExec(From, Verb, In, Out))
 		{
 			return true;
 		}

@@ -1281,36 +1281,73 @@ namespace USCanvasNatives
 		PutNames(Descriptions, DescriptionsProp, Texts);
 	}
 
-	/** GUIFont.GetFont(XRes): FontArrayNames[index for XRes] (GUIFont.LoadFont / FontArrayFonts are not kept). */
+	/** GUIFont.GetFont(XRes): (GUIFont.LoadFont / FontArrayFonts are not kept). */
 	US_NATIVE(GUIFontGetFont)
 	{
 		USP_GET_INT(XRes);
 		USP_FINISH;
-		FUSObject* Font = nullptr;
-		if (Self && Self->Data)
-		{
-			if (FUSProperty* Names = Self->FindProperty(TEXT("FontArrayNames")))
-			{
-				// GUIFont.GetFont: one font per resolution (640 / 800 / 1024 / 1280 / bigger: the menus' Verdana 8 to 16),
-				// bFixedSize the first
-				const FUSScriptArray* A = reinterpret_cast<const FUSScriptArray*>(Self->Data + Names->Offset);
-				FUSProperty* FixedProp = Self->FindProperty(TEXT("bFixedSize"));
-				const bool bFixed = FixedProp && (*reinterpret_cast<const uint32*>(Self->Data + FixedProp->Offset) & 1);
-				int32 Index = 0;
-				if (!bFixed)
-				{
-					Index = XRes <= 640 ? 0 : XRes <= 800 ? 1 : XRes <= 1024 ? 2 : XRes <= 1280 ? 3 : 4;
-				}
-				if (Names->Type == EUSType::Array && A->Num > 0 && Names->Inner && Names->Inner->Type == EUSType::Str)
-				{
-					Index = FMath::Clamp(Index, 0, A->Num - 1);
-					const FString& Path = *reinterpret_cast<const FString*>(A->Data + int64(Index) * Names->Inner->ElementSize);
-					Font = FUSRuntime::Get().FindObject(Path);
-				}
-			}
-		}
-		US_RESULT(FUSObject*) = Font;
+		US_RESULT(FUSObject*) = USNatives::PickMenuFont(Self, XRes);
 	}
+
+	/** GUIFont.GetFontB(XRes, YRes): the same, for a height that the font keeps (parm_YRes). */
+	US_NATIVE(GUIFontGetFontB)
+	{
+		USP_GET_INT(XRes);
+		USP_GET_INT(YRes);
+		USP_FINISH;
+		US_RESULT(FUSObject*) = USNatives::FitMenuFont(Self, XRes, YRes);
+	}
+}
+
+/**
+ * One font for each size of screen. Measured with GetFontB for 192 sizes: the height alone decides (600, 768, 960 and 1200 lines are the
+ * steps), and only without one the width does.
+ */
+FUSObject* USNatives::PickMenuFont(FUSObject* GUIFont, int32 XRes)
+{
+	FUSProperty* const Names = GUIFont && GUIFont->Data ? GUIFont->FindProperty(TEXT("FontArrayNames")) : nullptr;
+	if (!Names || Names->Type != EUSType::Array || !Names->Inner || Names->Inner->Type != EUSType::Str)
+	{
+		return nullptr;
+	}
+	const FUSScriptArray* const A = reinterpret_cast<const FUSScriptArray*>(GUIFont->Data + Names->Offset);
+	if (A->Num <= 0)
+	{
+		return nullptr;
+	}
+	const FUSProperty* const Fixed = GUIFont->FindProperty(TEXT("bFixedSize"));
+	const FUSProperty* const Lines = GUIFont->FindProperty(TEXT("parm_YRes"));
+	const int32 YRes = Lines && Lines->Type == EUSType::Int ? *reinterpret_cast<const int32*>(GUIFont->Data + Lines->Offset) : 0;
+	int32 Index = 0;
+	if (!Fixed || !(*reinterpret_cast<const uint32*>(GUIFont->Data + Fixed->Offset) & 1))
+	{
+		Index = YRes > 0 ? (YRes < 600 ? 0 : YRes < 768 ? 1 : YRes < 960 ? 2 : YRes < 1200 ? 3 : 4)
+			: (XRes < 800 ? 0 : XRes < 1024 ? 1 : XRes < 1280 ? 2 : XRes < 1600 ? 3 : 4);
+	}
+	const FString& Path = *reinterpret_cast<const FString*>(A->Data + int64(FMath::Min(Index, A->Num - 1)) * Names->Inner->ElementSize);
+	return FUSRuntime::Get().FindObject(Path);
+}
+
+FUSObject* USNatives::FitMenuFont(FUSObject* GUIFont, int32 XRes, int32 YRes)
+{
+	if (!GUIFont || !GUIFont->Data)
+	{
+		return nullptr;
+	}
+	if (const FUSProperty* const Lines = GUIFont->FindProperty(TEXT("parm_YRes")); Lines && Lines->Type == EUSType::Int)
+	{
+		*reinterpret_cast<int32*>(GUIFont->Data + Lines->Offset) = YRes;
+	}
+	// (the fonts of the game menu choose for themselves, in script)
+	FUSFunction* const Own = USVM::FindFunction(GUIFont, FName(TEXT("GetFont")));
+	if (Own && !(Own->FunctionFlags & FUNC_Native))
+	{
+		FUSParms Parms(Own);
+		Parms.Int(XRes);
+		Parms.Call(GUIFont);
+		return Parms.ReturnObject();
+	}
+	return PickMenuFont(GUIFont, XRes);
 }
 
 namespace USNatives
@@ -1341,7 +1378,7 @@ namespace USNatives
 			{ TEXT("Interaction"), TEXT("Initialize"), &InteractionInitialize }, { TEXT("FileLog"), TEXT("Logf"), &Ignore },
 			{ TEXT("FileLog"), TEXT("OpenLog"), &Ignore }, { TEXT("FileLog"), TEXT("CloseLog"), &Ignore },
 			{ TEXT("Actor"), TEXT("GetAnimParams"), &Ignore }, { TEXT("PlayerController"), TEXT("GetDefaultURL"), &EmptyString },
-			{ TEXT("GUIFont"), TEXT("GetFont"), &GUIFontGetFont }, { TEXT("CacheManager"), TEXT("GetCrosshairList"), &GetRecordList<0> },
+			{ TEXT("GUIFont"), TEXT("GetFont"), &GUIFontGetFont }, { TEXT("GUIFont"), TEXT("GetFontB"), &GUIFontGetFontB }, { TEXT("CacheManager"), TEXT("GetCrosshairList"), &GetRecordList<0> },
 			{ TEXT("CacheManager"), TEXT("GetWeaponList"), &GetRecordList<1> }, { TEXT("CacheManager"), TEXT("GetVehicleList"), &GetRecordList<2> },
 			{ TEXT("CacheManager"), TEXT("GetMutatorList"), &GetRecordList<3> }, { TEXT("CacheManager"), TEXT("GetAnnouncerList"), &GetRecordList<4> },
 			{ TEXT("CacheManager"), TEXT("GetGameTypeList"), &GetRecordList<5> }, { TEXT("CacheManager"), TEXT("GetMapList"), &GetMapList },

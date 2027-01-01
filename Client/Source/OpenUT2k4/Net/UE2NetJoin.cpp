@@ -26,6 +26,7 @@
 #include "UE2NetPlay.h"
 #include "UE2NetScriptHUD.h"
 #include "UE2NetMapVote.h"
+#include "UE2ServerWorld.h"
 #include "UE2NetPlayerAgreement.h"
 #include "../ArenaGameState.h"
 #include "../UScript/UScriptCore.h"
@@ -647,11 +648,18 @@ namespace UE2NetJoinLocal
 		}
 		// let AArenaGameMode handle it whenever a match world is up
 		UWorld* World = FindGameWorld();
+		const float Now = float(FPlatformTime::Seconds() - StartTime);
 		if (World && World->GetAuthGameMode() && World->GetAuthGameMode()->IsA(AArenaGameMode::StaticClass()))
 		{
-			return;
+			if (!World->IsPaused() || ShotTimes.Num() == 0) // (its clock stands then)
+			{
+				while (ShotTimes.Num() > 0 && Now >= ShotTimes[0])
+				{
+					ShotTimes.RemoveAt(0);
+				}
+				return;
+			}
 		}
-		const float Now = float(FPlatformTime::Seconds() - StartTime);
 		if (ShotTimes.Num() > 0 && Now >= ShotTimes[0])
 		{
 			ShotTimes.RemoveAt(0);
@@ -939,8 +947,8 @@ namespace ArenaNet
 		{
 			Error = TEXT("no game is running");
 		}
-		OutText = bDone ? FString::Printf(TEXT("Demo recording started to %s"), *File) : FString::Printf(TEXT("The demo can't be recorded: %s"), *Error);
-		UE_LOG(LogUE2Net, Log, TEXT("%s"), *OutText);
+		OutText = bDone ? FString::Printf(TEXT("Demo recording started to %s"), *FPaths::GetCleanFilename(File)) : FString::Printf(TEXT("The demo can't be recorded: %s"), *Error);
+		UE_LOG(LogUE2Net, Log, TEXT("%s (%s)"), *OutText, *File);
 		return bDone;
 	}
 
@@ -1196,28 +1204,30 @@ namespace ArenaNet
 		return true;
 	}
 
-	const FUE2NetMapVote* GetMapVote()
+	const FUE2MapVoteView* GetMapVote()
 	{
 		using namespace UE2NetJoinLocal;
-		return GMapVote.IsValid() && GMapVote->IsAvailable() ? GMapVote.Get() : nullptr;
+		return GMapVote.IsValid() && GMapVote->IsAvailable() ? static_cast<const FUE2MapVoteView*>(GMapVote.Get()) : UE2ServerHooks::GetMapVote();
 	}
 
 	bool SendMapVote(int32 MapIndex, int32 GameIndex)
 	{
 		using namespace UE2NetJoinLocal;
-		return GMapVote.IsValid() && GMapVote->SendVote(MapIndex, GameIndex);
+		return GMapVote.IsValid() ? GMapVote->SendVote(MapIndex, GameIndex) : UE2ServerHooks::VoteMap(MapIndex, GameIndex);
 	}
 
 	bool ConsumeMapVoteOpenRequest()
 	{
 		using namespace UE2NetJoinLocal;
-		return GMapVote.IsValid() && GMapVote->ConsumeOpenRequest();
+		FUE2MapVoteView* const Own = GMapVote.IsValid() ? nullptr : UE2ServerHooks::GetMapVote();
+		return GMapVote.IsValid() ? GMapVote->ConsumeOpenRequest() : Own && Own->ConsumeOpenRequest();
 	}
 
 	bool ConsumeMapVoteCloseRequest()
 	{
 		using namespace UE2NetJoinLocal;
-		return GMapVote.IsValid() && GMapVote->ConsumeCloseRequest();
+		FUE2MapVoteView* const Own = GMapVote.IsValid() ? nullptr : UE2ServerHooks::GetMapVote();
+		return GMapVote.IsValid() ? GMapVote->ConsumeCloseRequest() : Own && Own->ConsumeCloseRequest();
 	}
 
 	const FUE2NetPlayerAgreement* GetPlayerAgreement()

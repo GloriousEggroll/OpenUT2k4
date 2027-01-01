@@ -262,6 +262,7 @@ private:
 	FSocket* Socket = nullptr;
 	FDelegateHandle PreTickHandle;
 	FDelegateHandle PostTickHandle;
+	FDelegateHandle StartHandle;
 	TArray<TUniquePtr<FUE2ServerConnection>> Connections;
 	/** Not one of a player: what it is sent goes into the file. */
 	TUniquePtr<FUE2ServerConnection> DemoConnection;

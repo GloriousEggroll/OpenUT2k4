@@ -189,6 +189,8 @@ void UArenaRules_MUT::Teleport(AController& Controller, AArenaCharacter& Pawn) c
 	{
 		Controller.SetControlRotation(Look);
 		Pawn.GetCharacterMovement()->StopMovementImmediately();
+		using namespace ArenaMessages;
+		ArenaMessages::Call(Controller.GetWorld(), FTo::One(&Controller), TEXT("ClientFlash"), { FValue::Float(0.1f), FValue::Vector(FVector(700.0, 0.0, 700.0)) });
 	}
 }
 
@@ -726,3 +728,15 @@ FString UArenaRules_MUT::GetScoreboardHeaderExtra(const AArenaGameState* GS) con
 	const AArenaPlayerState* MutantPS = FindFlagged(GS, FlagMutant);
 	return MutantPS ? FString::Printf(TEXT("Mutant: %s"), *MutantPS->GetPlayerName()) : FString(TEXT("No Mutant yet"));
 }
+
+#if !UE_BUILD_SHIPPING
+static FAutoConsoleCommandWithWorld GArenaTestMutant(TEXT("arena.TestMutant"), TEXT("The own player becomes the Mutant, as by his first kill (development)."),
+	FConsoleCommandWithWorldDelegate::CreateLambda([](UWorld* World)
+	{
+		const AArenaGameMode* const Mode = World ? World->GetAuthGameMode<AArenaGameMode>() : nullptr;
+		if (UArenaRules_MUT* const Rules = Mode ? Cast<UArenaRules_MUT>(Mode->GetRules()) : nullptr)
+		{
+			Rules->MakeMutant(World->GetFirstPlayerController());
+		}
+	}));
+#endif

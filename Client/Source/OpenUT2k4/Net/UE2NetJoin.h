@@ -4,7 +4,7 @@
 
 class UWorld;
 namespace UE2Demo { struct FHeader; }
-class FUE2NetMapVote;
+struct FUE2MapVoteView;
 class FUE2NetPlayerAgreement;
 
 /**
@@ -91,7 +91,7 @@ namespace ArenaNet
 	 */
 	OPENUT2K4_API bool GetMapChangeStatus(const UWorld* World, FString& OutTitle, FString& OutDetail, float& OutFraction);
 	/** The server's map voting (xVoting) when it runs one, else null. Game thread only; valid until the next tick. */
-	OPENUT2K4_API const FUE2NetMapVote* GetMapVote();
+	OPENUT2K4_API const FUE2MapVoteView* GetMapVote();
 	/** Votes for a map (index into GetMapVote()->GetMaps()) and game type (GetGameConfigs()). */
 	OPENUT2K4_API bool SendMapVote(int32 MapIndex, int32 GameIndex);
 	/** True once when the server asked to open the map voting window (end of the match). */

@@ -329,6 +329,21 @@ public:
 		return true;
 	}
 
+	/** What scripts have destroyed goes for good: nothing of ours may still mean it. */
+	void Cleanup()
+	{
+		for (auto It = Stands.CreateIterator(); It; ++It)
+		{
+			if (It.Value()->IsPendingKill())
+			{
+				UE_LOG(LogOpenUT2k4, Verbose, TEXT("ArenaScriptHUD: %s of %s is gone"), *It.Value()->GetPathName(), *GetNameSafe(It.Key().Get()));
+				Natives.Remove(It.Value());
+				It.RemoveCurrent();
+			}
+		}
+		CleanupDestroyed();
+	}
+
 	// ---- each frame ----
 	void Tick(float DeltaSeconds)
 	{
@@ -357,7 +372,7 @@ public:
 		// (as UE2's InteractionMaster: the global ones first)
 		ProcessInteractions(TEXT("Process_Tick"), nullptr, RealSeconds, true);
 		ProcessInteractions(TEXT("Process_Tick"), nullptr, RealSeconds);
-		CleanupDestroyed();
+		Cleanup();
 		TickCost += FPlatformTime::Seconds() - Begin;
 		++Ticks;
 	}
@@ -383,7 +398,7 @@ public:
 			UE_LOG(LogOpenUT2k4, Warning, TEXT("ArenaScriptHUD: %s is left to our own HUD (%d script errors, %d frames without drawing, %llu tokens)"),
 				*ScriptHud->Class->GetPathName(), Errors, EmptyFrames, Frame.Tokens);
 		}
-		CleanupDestroyed();
+		Cleanup();
 		if (const double Now = FPlatformTime::Seconds(); ++Frames, Now >= NextReport)
 		{
 			UE_CLOG(NextReport > 0.0 && Ticks > 0, LogOpenUT2k4, Verbose, TEXT("ArenaScriptHUD: %s takes %.3f ms to draw and %.3f ms to follow the game (%d objects, %d textures missing)"),
@@ -404,9 +419,25 @@ public:
 		{
 			return false;
 		}
+		if (Map.bDesign)
+		{
+			PullNodes(); // (the game stands, and its links change)
+		}
 		const AArenaONS_PowerNode* const Always = Rules->GetStartNode(Native.Get());
 		SetObj(GetObj(PC, TEXT("PlayerReplicationInfo")), TEXT("StartCore"), Always ? Find(Always) : nullptr);
 		return FArenaScriptPlayer::DrawNodeMap(PC, GetObj(PC, TEXT("myHUD")), Canvas, Hud ? Hud->PlayerOwner.Get() : nullptr, Map);
+	}
+
+	AArenaONS_PowerNode* NodeOf(const void* Its) const
+	{
+		for (const TPair<TWeakObjectPtr<const AActor>, FUSObject*>& Item : Stands)
+		{
+			if (Its && Item.Value == Its)
+			{
+				return const_cast<AArenaONS_PowerNode*>(Cast<AArenaONS_PowerNode>(Item.Key.Get()));
+			}
+		}
+		return nullptr;
 	}
 
 	bool ChooseNode(EArenaNodeChoice Choice)
@@ -452,6 +483,7 @@ public:
 			case EKind::Byte: P.Byte(uint8(Value.Number)); break;
 			case EKind::Int: P.Int(int32(Value.Number)); break;
 			case EKind::Float: P.Float(float(Value.Number)); break;
+			case EKind::Vector: { const FVector3f V(Value.AsVector()); P.Vector({ V.X, V.Y, V.Z }); break; }
 			case EKind::Name: P.Name(FName(*Value.String)); break;
 			case EKind::Text: P.Str(Value.String); break;
 			case EKind::Asset: P.Object(FindAsset(Value.String)); break;
@@ -1624,7 +1656,7 @@ private:
 			}
 			// ONSPowerCore.CoreStage: 0 works, 1 destroyed, 2 is built, 4 nobody's; DefenderTeamIndex 2: nobody's
 			const int32 Team = Node.GetTeam();
-			const uint8 Stage = Node.GetStage() == EArenaONS_Stage::None ? 4 : uint8(Node.GetStage());
+			const uint8 Stage = Node.IsUnused() ? 255 : Node.GetStage() == EArenaONS_Stage::None ? 4 : uint8(Node.GetStage());
 			const uint8 Defender = (Team == 0 || Team == 1) && !Node.IsNeutral() ? uint8(Team) : 2;
 			const uint32 Powered[2] = { Node.IsAttackableBy(0) || Node.IsBuildableBy(0), Node.IsAttackableBy(1) || Node.IsBuildableBy(1) };
 			const bool bChanged = Read<uint8>(O, TEXT("CoreStage"), uint8(255)) != Stage || Read<uint8>(O, TEXT("DefenderTeamIndex"), uint8(255)) != Defender;
@@ -1872,6 +1904,7 @@ void UArenaScriptHUD::DrawSpeechMenu(AHUD* Hud, UCanvas* Canvas)
 }
 
 bool UArenaScriptHUD::DrawNodeMap(AHUD* Hud, UCanvas* Canvas, FArenaNodeMap& Map) { return Scripts && Scripts->DrawNodeMap(Hud, Canvas, Map); }
+AArenaONS_PowerNode* UArenaScriptHUD::NodeOf(const void* Its) const { return Scripts ? Scripts->NodeOf(Its) : nullptr; }
 bool UArenaScriptHUD::ChooseNode(EArenaNodeChoice Choice) { return Scripts && Scripts->ChooseNode(Choice); }
 
 bool UArenaScriptHUD::Tells() const
@@ -1956,6 +1989,7 @@ bool UArenaScriptHUD::SpeechMenuKey(uint8, bool) { return false; }
 void UArenaScriptHUD::DrawSpeechMenu(AHUD*, UCanvas*) {}
 bool UArenaScriptHUD::Tells() const { return false; }
 bool UArenaScriptHUD::DrawNodeMap(AHUD*, UCanvas*, FArenaNodeMap&) { return false; }
+AArenaONS_PowerNode* UArenaScriptHUD::NodeOf(const void*) const { return nullptr; }
 bool UArenaScriptHUD::ChooseNode(EArenaNodeChoice) { return false; }
 void UArenaScriptHUD::Call(const FString&, const TArray<ArenaMessages::FValue>&) {}
 void UArenaScriptHUD::ShowHit(const FVector&, float, const FString&) {}

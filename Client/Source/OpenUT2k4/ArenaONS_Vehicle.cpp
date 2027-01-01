@@ -1760,7 +1760,7 @@ void AArenaONS_Vehicle::SimulatePhysics(float DeltaSeconds)
 
 	// (here, when what it lies on has pushed back)
 	const FVector Moves = Body->GetPhysicsLinearVelocity();
-	const bool bDozes = ArenaKarmaHull::Dozes(LastMoves, Moves, Body->GetPhysicsAngularVelocityInRadians(), Karma.TimeScale, DeltaSeconds);
+	const bool bDozes = !Solver.IsKicked() && ArenaKarmaHull::Dozes(LastMoves, Moves, Body->GetPhysicsAngularVelocityInRadians(), Karma.TimeScale, DeltaSeconds);
 	LastMoves = Moves;
 
 	// ---- what pulls it: the gravity of where it is, and what slows it down there (PhysicsVolume.KExtraLinearDamping ...)
@@ -1848,7 +1848,7 @@ void AArenaONS_Vehicle::Push(const FVector& Impulse, const FVector& At)
 	{
 		return;
 	}
-	ArenaKarmaHull::Push(*Body, Karma, Impulse, At.IsZero() ? nullptr : &At);
+	ArenaKarmaHull::Push(*Body, Karma, Solver, Impulse, At.IsZero() ? nullptr : &At);
 	bAsleep = false;
 	Body->WakeAllRigidBodies();
 }
@@ -3362,8 +3362,7 @@ void AArenaONS_VehicleWreck::Blast(const FVector& Way, float Share)
 	const double Speed = Share * FMath::FRandRange(Rules.Throw.X, Rules.Throw.Y) / (100.0 * Rules.Mass);
 	Box->AddImpulse(Way * Speed * Rules.TimeScale * ArenaUE2World::Scale, NAME_None, true);
 	const FVector Turn = GetActorQuat().UnrotateVector(FMath::VRand() * Share * FMath::FRandRange(Rules.Spin.X, Rules.Spin.Y)) / (Rules.Inertia * Rules.Mass);
-	// (what a tank glides on holds it: measured are 106 to 262 degrees per second, half of what follows from its numbers)
-	const FVector Spin = Box->GetPhysicsAngularVelocityInRadians() + GetActorQuat().RotateVector(Turn) * Rules.TimeScale * (Rules.bTracks ? 0.5 : 1.0);
+	const FVector Spin = Box->GetPhysicsAngularVelocityInRadians() + GetActorQuat().RotateVector(Turn) * Rules.TimeScale;
 	Box->SetPhysicsAngularVelocityInRadians(Spin.GetClampedToMaxSize(Rules.MaxSpin * Rules.TimeScale));
 }
 
@@ -3394,6 +3393,9 @@ void AArenaONS_VehicleWreck::Tick(float DeltaSeconds)
 	// (KActorGravScale 0), let it fall with 562.
 	const double Falls = Rules.bRotors ? 0.657 : Rules.bTracks ? 0.75 : Rules.GravityScale;
 	Box->AddForce(Gravity * ArenaTuning::GravityScale * Falls * FMath::Square(double(Rules.TimeScale)), NAME_None, true);
+	const AArenaPhysicsVolume* const Volume = Zones && Zones->HasVolumes() ? Zones->GetPhysicsVolumeAt(GetActorLocation()) : nullptr;
+	Box->SetLinearDamping((Rules.LinearDamping + (Volume ? FMath::Max(Volume->KExtraLinearDamping, 0.f) : 0.f)) * Rules.TimeScale);
+	Box->SetAngularDamping((Rules.AngularDamping + (Volume ? FMath::Max(Volume->KExtraAngularDamping, 0.f) : 0.f)) * Rules.TimeScale);
 	if (bGone)
 	{
 		return; // (it flies on unseen, and who died in it looks after it)

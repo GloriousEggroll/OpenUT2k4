@@ -268,6 +268,8 @@ UT2004's `.demo4` files, playable in both directions between UT2004 and OpenUT2k
   place and direction in an actor's opening bunch are packed as on the network.
 - **Not recorded** (as in UT2004): `ClientPlaySound`, `PlayAnnouncement`, `PlayRewardAnnouncement`, `PlayStatusAnnouncement`, `ClientTravel`,
   `ClientStopForceFeedback`, `ClientSetClassicView`.
+- A recording ends with its map, for a client and for a server, as UT2004's do; "Record every match" begins the next. An administrator records
+  on a server with `admin demorec [name]` and `admin stopdemo`.
 - A name is cleaned to a file name in our folder. "Record every match" (`bAutoDemoRec`) names them itself. No AVI export.
 
 ## Administrators, muting, buddies
@@ -1267,9 +1269,10 @@ focus, every widget's `InitComponent`, value and key handling, the mod's pages a
   `RemapComponents`; `FindComponentIndex`), `GUIController` (`GetStyle` with AlternateKeyName, `GetMenuFont`,
   `GetCurrentRes`; the designer, profiles, demo and OGG lists are stubs), `GUIStyles` (`Draw`, `DrawText`, `TextSize`
   with their `OnDraw` / `OnDrawText` delegates), `GUIList.SortList`, `GUIMultiColumnList` (sort data, `GetListIndex`),
-  `GUIToolTip.SetTip`, `GUIController.PlayInterfaceSound`, `GUIFont.GetFont` (one font per resolution: 640 / 800 / 1024 / 1280 / more).
-- **Positions**: values in (-2, 2) are relative (to the owner with `bScaleToParent`, else the screen) unless
-  `bNeverScale`; `bBoundToParent` adds the owner's position; `ScalingType` / `BoundingType` per axis. `ClientBounds` are
+  `GUIToolTip.SetTip`, `GUIController.PlayInterfaceSound`, `GUIFont.GetFont` and `GetFontB`
+  (one font per screen: steps at 600, 768, 960 and 1200 lines; the width counts only where no height was ever given).
+- **Positions** (measured): values in (-2, 2) are relative unless `bNeverScale`: a size to the owner's with `bScaleToParent`, a place to the
+  owner's box with `bBoundToParent`, else to the screen. `bStandardized`: the height is `StandardHeight` of the screen's; `ScalingType` / `BoundingType` per axis. `ClientBounds` are
   the bounds less the style's `BorderOffsets`. The screen is the whole canvas (UE2 stretched its 4:3 menus too).
 - **Layout UE2 did in C++** (each frame, before drawing): menu options (caption and control by `CaptionWidth`,
   `ComponentWidth`, `bSquare`, `bFlipped`, `ComponentJustification`, `bVerticalLayout`), combo boxes (edit, button, the

@@ -185,6 +185,10 @@ void ArenaVoice::Hear(UWorld* World, int32 PlayerId, EArenaVoiceCodec Codec, con
 	Its.LastFrame = Now;
 	S.LastHeard = PlayerId;
 	S.LastHeardTime = Now;
+	if (bNew)
+	{
+		UE_LOG(LogOpenUT2k4, Verbose, TEXT("Voice: hears player %d"), PlayerId);
+	}
 	const int32 Rate = ArenaVoiceCodec::GetRate(Codec);
 	if ((!Its.Component.IsValid() || !Its.Component->IsPlaying()) && !StartPlaying(Its, *World, Rate))
 	{

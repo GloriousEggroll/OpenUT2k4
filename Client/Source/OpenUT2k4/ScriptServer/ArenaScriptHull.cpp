@@ -189,6 +189,9 @@ void AArenaScriptHull::ReadNumbers(const FUSObject& Actor)
 	}
 	if (bLoose)
 	{
+		// (measured on wrecks that sink in deep water: a new body stands itself up no more, its spin only fades. A tank's comes to lie on its side, and
+		// what slows it sideways lets it down at less than half the speed)
+		Rules.Karma.bStayUpright = false;
 		// (a tank's wreck still glides on its thrusters; the wreck of what hovers has none, and no wheel turns)
 		Rules.Karma.Wheels.clear();
 		if (Rules.Karma.Kind != ArenaKarma::EKind::Treads)

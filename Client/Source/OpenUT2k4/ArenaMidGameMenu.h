@@ -24,6 +24,8 @@ namespace ArenaMidGameMenu
 	OPENUT2K4_API void OpenMapVote(AArenaPlayerController* PC);
 	/** The server closed map voting: closes the menu when it shows the vote. */
 	OPENUT2K4_API void CloseMapVote(AArenaPlayerController* PC);
+	/** ArenaLinkDesign.h: its page, in place of the menu's. */
+	void OpenLinkDesigner(AArenaPlayerController* PC);
 	/** The local player (null: not in a match). */
 	OPENUT2K4_API AArenaPlayerController* GetPlayer();
 	/** Onslaught's menu (UT2K4OnslaughtLoginMenu) with its map. bTravels: to go from this node to another one. */

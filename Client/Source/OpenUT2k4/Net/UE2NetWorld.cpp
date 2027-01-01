@@ -1,4 +1,5 @@
 #include "UE2NetWorld.h"
+#include "../ArenaLinkDesign.h"
 #include "../ArenaMidGameMenu.h"
 #include "../ArenaSPData.h"
 #include "../ArenaEmitters.h"
@@ -3755,6 +3756,10 @@ void FUE2NetWorld::RequestPowerLinks()
 
 bool FUE2NetWorld::ApplyPowerLinkCall(const FUE2NetActor& A, const FString& Name, const TArray<TPair<FName, FUE2NetValue>>& Params)
 {
+	if (A.Channel == OwnPRIChannel && Params.Num() && ArenaLinkDesign::FromServer(FName(*Name), Params[0].Value.S))
+	{
+		return true;
+	}
 	const bool bAdd = Name == TEXT("ClientReceivePowerLink");
 	const bool bRemove = Name == TEXT("ClientRemovePowerLink");
 	const bool bReset = Name == TEXT("ClientPrepareToReceivePowerLinks");
@@ -4562,6 +4567,19 @@ void FUE2NetWorld::Tick(float DeltaSeconds)
 	if (Connection->GetDemo())
 	{
 		TickDemo();
+	}
+	else if (const FUE2NetScriptHUD* const Scripts = FUE2NetScriptHUD::Get())
+	{
+		// somebody has paused the game: no clock, no body and no effect goes on, and nobody can look round (measured with an administrator's
+		// pause on UT2004's server)
+		float Dilation = 0.f;
+		bool bPaused = false;
+		AArenaPlayerController* const PC = GetPC();
+		if (Scripts->GetLevelSpeed(Dilation, bPaused) && PC && bPaused != W->IsPaused())
+		{
+			W->GetWorldSettings()->SetPauserPlayerState(bPaused ? PC->PlayerState.Get() : nullptr);
+			UE_LOG(LogUE2Net, Log, TEXT("UE2NetWorld: the game is %s"), bPaused ? TEXT("paused") : TEXT("going on"));
+		}
 	}
 	RequestPowerLinks();
 	{

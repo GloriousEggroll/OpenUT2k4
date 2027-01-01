@@ -478,17 +478,27 @@ bool FArenaScriptPlayer::DrawNodeMap(FUSObject* PC, FUSObject* ScriptHud, UCanva
 	}
 	FUSObject* const PRI = GetObj(PC, TEXT("PlayerReplicationInfo"));
 	FUSObject* const Team = GetObj(PRI, TEXT("Team"));
-	FUSObject* const Preferred = GetObj(PRI, TEXT("StartCore"));
+	FUSObject* Preferred = GetObj(PRI, TEXT("StartCore"));
 	Backend.Begin(CanvasObj, Canvas, Native);
 	{
 		TGuardValue<float> Full(*HudScale, 1.f);
-		CallWith(ScriptHud, TEXT("DrawRadarMap"), [&](FUSParms& P) { P.Object(CanvasObj).Float(Map.Centre.X).Float(Map.Centre.Y).Float(Map.Radius).Bool(false); });
+		CallWith(ScriptHud, TEXT("DrawRadarMap"), [&](FUSParms& P) { P.Object(CanvasObj).Float(Map.Centre.X).Float(Map.Centre.Y).Float(Map.Radius).Bool(Map.bDesign); });
+	}
+	FUSObject* Chosen = nullptr;
+	if (Map.bDesign)
+	{
+		for (FUSObject* const Its : Map.Selected && Level && Level->World ? Level->World->GetObjects() : TArray<FUSObject*>())
+		{
+			Chosen = Its == Map.Selected ? Its : Chosen;
+		}
+		Map.Selected = Chosen;
+		Preferred = Chosen;
 	}
 	if (Preferred && !Preferred->IsPendingKill())
 	{
 		CallWith(ScriptHud, TEXT("DrawSpawnIcon"), [&](FUSParms& P)
 		{
-			P.Object(CanvasObj).Vector(USValues::Read<FUSVector>(Preferred, TEXT("HUDLocation"), FUSVector())).Bool(USValues::Read<uint32>(Preferred, TEXT("bFinalCore"), 0u) != 0);
+			P.Object(CanvasObj).Vector(USValues::Read<FUSVector>(Preferred, TEXT("HUDLocation"), FUSVector())).Bool(!Map.bDesign && USValues::Read<uint32>(Preferred, TEXT("bFinalCore"), 0u) != 0);
 			P.Float(USValues::Read<float>(ScriptHud, TEXT("IconScale"), 1.f)).Float(*HudScale);
 		});
 	}
@@ -507,6 +517,18 @@ bool FArenaScriptPlayer::DrawNodeMap(FUSObject* PC, FUSObject* ScriptHud, UCanva
 	At.Float(Off.X).Float(Off.Y).Float(Map.Radius);
 	At.Call(ScriptHud);
 	FUSObject* const Node = At.ReturnAddr() ? *reinterpret_cast<FUSObject* const*>(At.ReturnAddr()) : nullptr;
+	if (Map.bDesign)
+	{
+		Map.Under = Node;
+		if (FUSFunction* const Has = Node && Chosen ? USVM::FindFunction(ScriptHud, TEXT("HasLink")) : nullptr)
+		{
+			FUSParms P(Has);
+			P.Object(Node).Object(Chosen);
+			P.Call(ScriptHud);
+			Map.bLinked = P.ReturnBool();
+		}
+		return true;
+	}
 	const uint8 Stage = Node ? USValues::Read<uint8>(Node, TEXT("CoreStage"), uint8(255)) : 255;
 	if (Stage == 255 || USValues::ReadObjects(Node, TEXT("PowerLinks")).IsEmpty())
 	{

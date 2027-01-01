@@ -197,7 +197,7 @@ bool FUE2NetMapVote::FunctionCall(const FUE2NetActor& Actor, FUSFunction* Functi
 	return false;
 }
 
-int32 FUE2NetMapVote::GetSecondsLeft() const
+int32 FUE2MapVoteView::GetSecondsLeft() const
 {
 	if (CountDown < 0)
 	{
@@ -206,14 +206,14 @@ int32 FUE2NetMapVote::GetSecondsLeft() const
 	return FMath::Max(0, CountDown - int32(FPlatformTime::Seconds() - CountDownAt));
 }
 
-bool FUE2NetMapVote::ConsumeOpenRequest()
+bool FUE2MapVoteView::ConsumeOpenRequest()
 {
 	const bool b = bOpenRequest;
 	bOpenRequest = false;
 	return b;
 }
 
-bool FUE2NetMapVote::ConsumeCloseRequest()
+bool FUE2MapVoteView::ConsumeCloseRequest()
 {
 	const bool b = bCloseRequest;
 	bCloseRequest = false;

@@ -570,6 +570,14 @@ void FArenaServerConfig::ApplyIni(const FArenaIniFile& Ini)
 	if (Ini.Get(TEXT("IpDrv.MasterServerUplink"), TEXT("DoUplink"), V)) bUplink = FArenaIniFile::ParseBool(V, bUplink);
 
 	if (Ini.Get(TEXT("Engine.AccessControl"), TEXT("AdminPassword"), V)) AdminPassword = V;
+	if (Ini.Get(TEXT("Engine.GameInfo"), TEXT("bAdminCanPause"), V)) bAdminCanPause = FArenaIniFile::ParseBool(V, bAdminCanPause);
+	const TCHAR* const Voting = TEXT("xVoting.xVotingHandler");
+	if (Ini.Get(Voting, TEXT("bMapVote"), V)) bMapVote = FArenaIniFile::ParseBool(V, bMapVote);
+	for (const TCHAR* const Key : { TEXT("VoteTimeLimit"), TEXT("ScoreBoardDelay"), TEXT("bAutoOpen"), TEXT("MidGameVotePercent"), TEXT("RepeatLimit") })
+	{
+		if (Ini.Get(Voting, Key, V)) MapVoteSettings.Add(Key, V);
+	}
+	if (const TArray<FString> Lines = Ini.GetAll(Voting, TEXT("GameConfig")); Lines.Num()) MapVoteGames = Lines;
 	if (const TArray<FString> Rules = Ini.GetAll(TEXT("Engine.AccessControl"), TEXT("IPPolicies")); Rules.Num())
 	{
 		IPPolicies = Rules;
@@ -891,6 +899,7 @@ FString FArenaServerConfig::BuildMatchURL(const FString& MapName) const
 		Url += TEXT("?GamePassword=") + EncodeOption(GamePassword.Left(32));
 	}
 	Url += FString::Printf(TEXT("?LANServer=%d?Advertise=%d"), bLANServer ? 1 : 0, bUplink ? 1 : 0);
+	Url += FString::Printf(TEXT("?AdminCanPause=%d?MapVote=%d"), bAdminCanPause ? 1 : 0, bMapVote ? 1 : 0);
 	if (bUseServerPackages && ServerPackages.Num() > 0)
 	{
 		// replaces the install's [Engine.GameEngine] ServerPackages in the clients' package list (USES)

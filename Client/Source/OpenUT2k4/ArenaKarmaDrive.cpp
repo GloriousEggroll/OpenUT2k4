@@ -97,7 +97,9 @@ namespace ArenaKarma
 		}
 		else if (Pedal == 0.0)
 		{
+			// (measured: one that rolls backwards without a foot on the pedal is in reverse)
 			Brake = std::abs(Way) < P.StopThreshold ? 1.0 : 0.0;
+			Gear = Way <= -P.StopThreshold ? 0 : std::max(Gear, 1);
 		}
 		else if (Pedal * Way < 0.0 && std::abs(Way) > P.StopThreshold)
 		{
@@ -208,6 +210,9 @@ namespace ArenaKarma
 				Carry.Softness = P.Softness;
 				Carry.Low = 0.0;
 				Rows.push_back(Carry);
+				// (measured in 12,391 wheels without gas: what is braked, by its brake or by the engine, is held where it touches the ground. One that doesn't
+				// spin yet has nothing to be braked and is pushed at its middle, like one that is driven: so a shot doesn't tip an SPMA further)
+				const bool bBraked = Brake > 0.0 || (std::abs(Before) > 0.005 && (Before > 0.0) == (Gear > 0));
 				FRow Side;
 				Side.Along = Axle;
 				Side.Lever = Contact ^ Axle;
@@ -217,8 +222,9 @@ namespace ArenaKarma
 				Side.High = Wheel.LatLimit;
 				Side.Low = -Side.High;
 				Rows.push_back(Side);
-				if (Gas > 0.0)
+				if (Gas > 0.0 || !bBraked)
 				{
+					Wheel.bHeld = false;
 					Wheel.DriveForce = Pull;
 					Wheel.LongLimit = 0.0;
 					Force += Ahead * Pull;
@@ -226,6 +232,7 @@ namespace ArenaKarma
 				}
 				else
 				{
+					Wheel.bHeld = true;
 					FRow Hold;
 					Hold.Along = Ahead;
 					Hold.Lever = Contact ^ Ahead;
@@ -319,6 +326,10 @@ namespace ArenaKarma
 		M3 Spins;
 		const V3 I = P.Inertia * P.Mass;
 		const auto Inertia = [&](const V3& V) { return X * (I.X * (X | V)) + Y * (I.Y * (Y | V)) + Z * (I.Z * (Z | V)); };
+		// (measured on an SPMA's shot: its springs carry it at once, but its tyres go by how it moved before, and hardly hold it in this step)
+		Body.Velocity += KickVelocity;
+		Body.Spin += KickSpin;
+		KickVelocity = KickSpin = V3{};
 		V3 Momentum = Inertia(Body.Spin) * std::max(0.0, 1.0 - P.AngularDamping * Dt);
 		double Damp = 0.0, Lean = 0.0;
 		V3 Falls = {1, 0, 0};
@@ -390,7 +401,7 @@ namespace ArenaKarma
 				if (Wheel.bGround)
 				{
 					Wheel.Load = Rows[At].Force;
-					At += Gas > 0.0 ? 2 : 3;
+					At += Wheel.bHeld ? 3 : 2;
 				}
 			}
 		}
