@@ -72,6 +72,18 @@ public:
 	virtual void GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBotObjective>& OutGoals) override;
 	virtual bool UpdateBotObjective(AArenaBotController* Bot, FArenaBotObjective& Objective) override;
 	virtual float GetBotEnemyWeight(AArenaBotController* Bot, AArenaCharacter* Candidate) const override;
+	// how the bots of a team work together (ArenaSquads.h)
+	virtual void GetSquadGoals(TArray<FArenaSquadGoal>& Out) const override;
+	virtual EArenaBotOrder GetSquadOrder(int32 Team, int32 Index, int32 Size) const override;
+	virtual int32 GetSquadSize() const override { return 3; }
+	virtual float ModifyBotThreat(const AArenaBotController& Bot, AArenaCharacter& Its, bool bVisible, float Threat) const override;
+	virtual bool KeepsBotEnemy(const AArenaBotController& Bot, AArenaCharacter& Its) const override;
+	virtual AActor* PickSquadGoal(const UArenaSquads& Squads, int32 Team, const FArenaSquad* For, EArenaSquadPick Pick) override;
+	virtual EArenaSquadOrders GetOrdersOfSquad(const UArenaSquads& Squads, const FArenaSquad& Squad) const override;
+	virtual void ReviseSquads(UArenaSquads& Squads) override;
+	virtual void ReassessSquad(UArenaSquads& Squads, FArenaSquad& Free) override;
+	virtual bool KeepsDefending() const override { return true; }
+	virtual bool CanLeaveSquadGoal(const AActor* Goal) const override;
 
 	// ---- HUD ----
 	virtual bool DrawScoreInfo(AArenaHUD* HUD, UCanvas* Canvas) override;
@@ -194,11 +206,23 @@ protected:
 	void ProcessVehicleEntries();
 	void TickBotSiege();
 	void TickDebugView();
-	/** Best node objective for a team member at Location. */
-	bool ChooseNodeObjective(int32 Team, const FVector& Location, uint32 Seed, bool bDefender, FArenaBotObjective& Out) const;
+	/** What that bot has to do at the node that its squad goes for, if it has one. */
+	bool ChooseNodeObjective(const AController* Its, int32 Team, const FVector& Location, FArenaBotObjective& Out) const;
+	/** ONSPowerCore.PoweredBy */
+	static bool IsPowered(const AArenaONS_PowerNode& Node, int32 Team);
+	/** ONSPowerCore.LinkedToCoreConstructingFor */
+	static bool IsNextToBuilt(const AArenaONS_PowerNode& Node, int32 Team);
+	/** GameObjective.DefensePriority: cores 10, nodes 1, those next to a core 5. */
+	static int32 GetNodePriority(const AArenaONS_PowerNode& Node);
+	/** ONSPowerCore.RateCore: how good the vehicles are that stand there. */
+	float RateNode(const AArenaONS_PowerNode& Node) const;
+	/** ONSTeamAI.FindFastFreelanceObjective: a node that nobody has yet, the one that is hardest for the others first. */
+	AArenaONS_PowerNode* PickFreeNode(const UArenaSquads& Squads, int32 Team);
+	bool bAllNodesTaken[2] = {};
+	/** What the nodes were like when the squads last looked. */
+	uint32 SeenNodes = 0;
 	/**
 	 * SquadAI.CheckVehicle, ONSVehicle.OpenPositionFor: a vehicle that a mate from its squad drives and that has a gun free comes before one of its own.
-	 * (our bots have no squads: a mate is who drives to the same node)
 	 */
 	AArenaONS_Vehicle* FindRideForBot(const AArenaBotController& Bot, double Reach, const AActor* Goal);
 	/** SquadAI.CheckVehicle: one of its team that is damaged is mended first, if it has a link gun for that and no enemy is in sight. */

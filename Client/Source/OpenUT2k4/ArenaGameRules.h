@@ -55,6 +55,15 @@ enum class EArenaBotAction : uint8
  * with item pickups (pickup scores are roughly 0.05..2, Desire * 2000 / (Dist + 1000)) and keeps the best.
  * Priority >= 0.9 is "important": the bot keeps moving towards it while fighting instead of strafing.
  */
+/** What a bot is told to do, by its team or by a player (TeamAI.SetOrders). */
+enum class EArenaBotOrder : uint8 { None, Defend, Hold, Attack, Follow, Freelance };
+
+class UArenaSquads;
+struct FArenaSquad;
+struct FArenaSquadGoal;
+enum class EArenaSquadOrders : uint8;
+enum class EArenaSquadPick : uint8;
+
 struct FArenaBotObjective
 {
 	FVector Location = FVector::ZeroVector;
@@ -66,6 +75,8 @@ struct FArenaBotObjective
 	bool bTrackActor = false;
 	/** When the bot reaches Location (100 cm 2D, 150 cm Z) the goal is re-evaluated (false: stay on it). */
 	bool bCompleteOnReach = true;
+	/** Once there it stands still, even in a fight (Bot, state ShieldSelf). */
+	bool bStand = false;
 	/** How long the bot stays there before that (seconds), and where it looks meanwhile. */
 	float Stay = 0.f;
 	FRotator Face = FRotator::ZeroRotator;
@@ -265,6 +276,8 @@ public:
 	virtual TOptional<FWayGoal> GetWayGoal(const AController& Player, int32 Team) const { return {}; }
 	/** What the announcer says to it (ASGameInfo.ShowPathTo). */
 	virtual void TellWay(const AController& Player, int32 Team) const {}
+	/** Somebody has taken the wheel of a vehicle, or a turret (Vehicle.PossessedBy tells the factory). */
+	virtual void OnVehicleTaken(APawn& Vehicle) {}
 	/** Where a bot drives one of our vehicles (AArenaONS_Vehicle AI) on a map that is not Onslaught. False: no idea. */
 	virtual bool GetVehicleDriveDestination(AController* Driver, const FVector& From, FArenaDriveGoal& Out) { return false; }
 	/** Something a bot-driven vehicle of Team should shoot when no enemy is in sight (Assault: destroy objectives, turrets). */
@@ -284,6 +297,37 @@ public:
 	 * when bTrackActor, false when the actor is gone.
 	 */
 	virtual bool UpdateBotObjective(AArenaBotController* Bot, FArenaBotObjective& Objective);
+	// How the bots of a team work together (ArenaSquads.h)
+	/** The objectives of this mode, as they stand now. */
+	virtual void GetSquadGoals(TArray<FArenaSquadGoal>& Out) const {}
+	/** Which of them a team should take (For: that squad of it, which may be null). Default: TeamAI's choice. */
+	virtual AActor* PickSquadGoal(const UArenaSquads& Squads, int32 Team, const FArenaSquad* For, EArenaSquadPick Pick);
+	/** Where the objective is, though what stands for it may be carried about. */
+	virtual FVector GetSquadPlace(const AActor& Goal) const;
+	/** TeamAI.OrderList: what the Index-th bot of the team (0 .. 7, then again) is for. Size: how many play for it. */
+	virtual EArenaBotOrder GetSquadOrder(int32 Team, int32 Index, int32 Size) const;
+	/** SquadAI.MaxSquadSize, of attackers and of those without a fixed task. */
+	virtual int32 GetSquadSize() const { return 2; }
+	/** SquadAI.GetOrders, for a squad that no player leads. */
+	virtual EArenaSquadOrders GetOrdersOfSquad(const UArenaSquads& Squads, const FArenaSquad& Squad) const;
+	/** Four times a second: gives squads another objective whose own is done with. */
+	virtual void ReviseSquads(UArenaSquads& Squads);
+	/** Every five seconds, for the squad without a fixed task (TeamAI.ReAssessStrategy). */
+	virtual void ReassessSquad(UArenaSquads& Squads, FArenaSquad& Free);
+	/** ONSSquadAI.bDefendingSquad: who came to defend does so, whatever becomes of the objective. */
+	virtual bool KeepsDefending() const { return false; }
+	/** ONSTeamAI.CriticalObjectiveWarning: defenders may go from there to another objective that is attacked. */
+	virtual bool CanLeaveSquadGoal(const AActor* Goal) const { return false; }
+	/** How many defend one objective, 0: as many as come. What is left over waits in squads without one (ASTeamAI.PutOnDefense). */
+	virtual int32 GetDefenseSize() const { return 0; }
+	/** DOMTeamAI.SetOrders: a player's order means one of the objectives. */
+	virtual AActor* GetOrderedGoal(EArenaBotOrder Order) const { return nullptr; }
+	/** A team either attacks or defends, a player can't tell bots otherwise. */
+	virtual bool SidesAreFixed() const { return false; }
+	/** SquadAI.ModifyThreat: how much more or less than Threat that enemy matters here. */
+	virtual float ModifyBotThreat(const AArenaBotController& Bot, AArenaCharacter& Its, bool bVisible, float Threat) const { return Threat; }
+	/** SquadAI.MustKeepEnemy */
+	virtual bool KeepsBotEnemy(const AArenaBotController& Bot, AArenaCharacter& Its) const { return false; }
 	/** Enemy selection weight (bot target score is distance * this; < 1 = preferred target, e.g. a carrier). */
 	virtual float GetBotEnemyWeight(AArenaBotController* Bot, AArenaCharacter* Candidate) const { return 1.f; }
 	/**

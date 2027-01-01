@@ -519,7 +519,8 @@ static FAutoConsoleCommandWithWorldAndArgs GArenaDriveList(TEXT("arena.DriveList
 			FVector Turned(FVector::ZeroVector);
 			TArray<FString> Turn;
 			Parts[3].ParseIntoArray(Turn, TEXT(","));
-			FRotator Rotation(Turn.Num() > 1 ? FCString::Atof(*Turn[1]) : 0.f, Turn.Num() > 0 ? FCString::Atof(*Turn[0]) : 0.f, Turn.Num() > 2 ? FCString::Atof(*Turn[2]) : 0.f);
+			const auto Degrees = [&Turn](int32 i) { return Turn.IsValidIndex(i) ? FCString::Atod(*Turn[i]) * 360.0 / 65536.0 : 0.0; };
+			FRotator Rotation(Degrees(0), Degrees(1), Degrees(2)); // (written as the original has them: pitch, yaw, roll)
 			FVector Place = Base + FVector(0.0, At * Lane, FCString::Atod(*Parts[2]) * ArenaUE2World::Scale);
 			// x:y:z:yaw instead of a height: there, on the ground of the map
 			if (TArray<FString> There; Parts[2].ParseIntoArray(There, TEXT(":")) == 4)

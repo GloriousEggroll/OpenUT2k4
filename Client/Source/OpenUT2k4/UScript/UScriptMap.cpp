@@ -5,6 +5,7 @@
 #include "UScriptBridge.h"
 #include "UScriptRuntime.h"
 #include "UScriptWorld.h"
+#include "../ArenaLocalMessages.h"
 #include "../Convert/ArenaConvPackage.h"
 
 namespace
@@ -110,11 +111,29 @@ TMap<int32, FUSObject*> USMap::LoadActors(FUSWorld& World, FUSObject& Level, FUS
 			Actor = World.ConstructObject(Class, Level.Outer, FName(*Export.Name));
 		}
 	}
+	// The names of places, objectives ... are those of the map's language file, where it has them (measured in UT2004: the objects of
+	// AS-Glacier and DM-IronDeity, whose own texts differ).
+	const auto Localize = [&Linker](FUSObject& Its)
+	{
+		const FString Package = Linker.PackageName.ToString();
+		if (ArenaLocalMessages::HasLocalization(Package))
+		{
+			for (FUSProperty* const Property : Its.Class->AllProps)
+			{
+				if (Property->PropertyFlags & USFlags::CPF_Localized)
+				{
+					FUSRuntime::Get().ImportLocalized(Property, Package, Linker.Pkg->Exports[Its.ExportIndex].Name, Its.Data);
+				}
+			}
+		}
+	};
 	// what the map says about its level: the list of its navigation points, the picture for Onslaught's radar ...
 	if (const int32* Info = Actors.FindKey(&Level))
 	{
 		const uint8 NetMode = P.NetMode.Get<uint8>(&Level);
 		Linker.LoadInstanceProperties(*Info, &Level, &Actors);
+		Level.ExportIndex = *Info;
+		Localize(Level);
 		P.Level.Set<FUSObject*>(&Level, &Level);
 		P.XLevel.Set<FUSObject*>(&Level, XLevel);
 		P.PhysicsVolume.Set<FUSObject*>(&Level, Volume);
@@ -137,6 +156,7 @@ TMap<int32, FUSObject*> USMap::LoadActors(FUSWorld& World, FUSObject& Level, FUS
 			continue;
 		}
 		const bool bLoaded = Linker.LoadInstanceProperties(Item.Key, Actor, &Actors);
+		Localize(*Actor);
 		if (Things.Contains(Item.Key))
 		{
 			continue;

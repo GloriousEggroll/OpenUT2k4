@@ -2539,3 +2539,17 @@ void AArenaWeapon::SpawnViewMuzzleFlash(const FLinearColor& Color, float Scale, 
 		ArenaFX::SpawnMuzzleFlash(ViewRoot, Color, MuzzleOffset, Scale, true, Style);
 	}
 }
+
+bool AArenaWeapon::CanReach(double Distance) const
+{
+	for (const FArenaFireMode& Mode : FireModes)
+	{
+		const bool bAttacks = Mode.FireType != EArenaFireType::Zoom && Mode.FireType != EArenaFireType::Shield;
+		const double Reach = Mode.FireType == EArenaFireType::Projectile ? double(Mode.Projectile.Speed) * (Mode.Projectile.LifeSpan > 0.f ? Mode.Projectile.LifeSpan : 10.f) : Mode.Range;
+		if (bAttacks && Distance <= Reach)
+		{
+			return true;
+		}
+	}
+	return false;
+}

@@ -264,6 +264,8 @@ public:
 	UPROPERTY(config) bool bHostAdminCanPause = false;
 	/** xVotingHandler.bMapVote: the players choose the next map. */
 	UPROPERTY(config) bool bHostMapVote = false;
+	/** xVotingHandler.bKickVote: the players may vote to have one of them kicked. */
+	UPROPERTY(config) bool bHostKickVote = false;
 	/** The web page for administrators (ArenaWebAdmin). UT2004 offers port 80, which programs of ordinary users don't get on Linux. */
 	UPROPERTY(config) bool bHostWebAdmin = false;
 	UPROPERTY(config) int32 HostWebAdminPort = 8080;

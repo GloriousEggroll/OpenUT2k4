@@ -25,7 +25,7 @@ enum class EArenaMoverState : uint8
 	LeadInOutLooper,
 	/** Moves only when told to (RotatingMover style, ServerIdle) */
 	None,
-	/** UT2004 TriggerAdvance: each trigger moves it on to the next key; it never returns on its own */
+	/** Opens while it is triggered and stops where it is when that ends, to go on from there the next time; then it is done */
 	TriggerAdvance
 };
 
@@ -100,6 +100,10 @@ public:
 
 	// ---- state ----
 	bool IsMoving() const { return bInterpolating; }
+	/** It has been let go of halfway (TriggerAdvance) and waits there: Mover.StoppedPosition. */
+	bool IsStopped() const { return bStopped; }
+	/** How far it has come on its way from key to key (PhysAlpha; closing counts down), as HoldObjective.GetObjectiveProgress asks for. */
+	float GetOpenShare() const { return GetPart(); }
 	/** True when at rest at key 0 (closed / lift at the bottom). */
 	bool IsClosed() const { return !bInterpolating && KeyNum == 0; }
 	bool IsOpen() const { return !bInterpolating && KeyNum == NumKeys - 1; }
@@ -114,6 +118,8 @@ public:
 	 */
 	void SetNetMove(int32 NewKey, int32 PrevKey, float InAlpha, float InRate);
 	void SetNetRest(const FVector& Location, const FRotator& Rotation);
+	/** Mover.StoppedPosition: it waits where it is, in the middle of its way. */
+	void SetNetStopped(bool bInStopped);
 	/** Its script shows and hides it (bHidden), where that runs (ArenaCinematic.h). */
 	void SetShown(bool bShown) { Mesh->SetVisibility(bShown); }
 	/**
@@ -135,8 +141,9 @@ public:
 	FVector GetNetLocation() const { return CurLoc; }
 	FRotator GetNetRotation() const { return CurRot; }
 	/** Open (all keys forward) / close (back to key 0). */
-	void DoOpen();
-	void DoClose();
+	/** bByLeader: along with the leader of its group, without a delay, an event or a way back of its own (Mover.Follower). */
+	void DoOpen(bool bByLeader = false);
+	void DoClose(bool bByLeader = false);
 	/** A pawn bumped / stands on it (called from the overlap scan). */
 	virtual void Bump(APawn* Other);
 	virtual void StandOn(APawn* Other);
@@ -156,7 +163,11 @@ protected:
 	virtual void Tick(float DeltaSeconds) override;
 
 	void InterpolateTo(int32 NewKey, float Time);
+	/** How much of the way from KeyNum to the next key lies behind it (0..1). */
+	float GetPart() const;
 	void FinishedInterpolation();
+	/** The bots' paths where it was and where it is now. */
+	void TellPaths(const FBox& Before);
 	void PlayMoverSound(USoundBase* Sound);
 	void SetHumming(bool bOn);
 	FTransform PoseAt(const FVector& Loc, const FRotator& Rot) const;
@@ -182,6 +193,13 @@ protected:
 	bool bOpening = false;
 	bool bTriggeredOnce = false;
 	bool bTriggerOn = false;
+	/** numTriggerEvents: how many hold it now (TriggerControl, TriggerAdvance). */
+	int32 Holders = 0;
+	bool bStopped = false;
+	/** WasTriggerAdvance, WasTriggerControl: nothing moves it any more but a new round. */
+	bool bSpent = false;
+	/** GetPart when the move began. */
+	float PartFrom = 0.f;
 	/** Seconds until the timed close / the delayed open. */
 	float WaitTime = -1.f;
 	bool bWaitToClose = false;
@@ -189,9 +207,14 @@ protected:
 	TWeakObjectPtr<APawn> LastInstigator;
 	int32 InitialKeyNum = 0;
 	TArray<TWeakObjectPtr<AArenaMover>> ReturnGroupMovers;
+	/** UT2004's bIsLeader: those of its group move with it. */
+	bool bIsLeader = false;
+	bool bLed = false;
+	/** Until it looks whether somebody still stands on it. */
+	float AskAgain = 0.f;
 	TSet<TWeakObjectPtr<APawn>> TouchingPawns;
 	/** Driven by a UT2004 server (SetNetMove / SetNetRest). */
-	bool bNetDriven = false;
+	bool bNetDriven = false, bNetStopped = false;
 	/** Moves started (GetNetMoveState). */
 	int32 NetMoveSerial = 0;
 };

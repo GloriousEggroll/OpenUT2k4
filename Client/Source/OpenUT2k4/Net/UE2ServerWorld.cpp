@@ -1,4 +1,5 @@
 #include "UE2ServerWorld.h"
+#include "../ArenaSquads.h"
 #include "UE2ServerMapVote.h"
 #include "UE2ServerVoice.h"
 
@@ -23,6 +24,7 @@
 #include "../ArenaAS_Info.h"
 #include "../ArenaAS_Objective.h"
 #include "../ArenaArtItems.h"
+#include "../ArenaAS_Core.h"
 #include "../ArenaBR_Ball.h"
 #include "../ArenaBR_BallLauncher.h"
 #include "../ArenaBR_Goal.h"
@@ -1055,8 +1057,67 @@ int32 FUE2ServerWorld::GetConnOf(const AController* Controller) const
 	return P ? P->ConnId : 0;
 }
 
+void FUE2ServerWorld::RefreshSquads()
+{
+	const UArenaSquads* const Squads = UArenaSquads::Get(World.Get());
+	if (!Squads)
+	{
+		return;
+	}
+	const TCHAR* const Class = ModeId.Equals(TEXT("CTF"), ESearchCase::IgnoreCase) ? TEXT("UnrealGame.CTFSquadAI")
+		: ModeId.Equals(TEXT("BR"), ESearchCase::IgnoreCase) ? TEXT("UnrealGame.BombingRunSquadAI")
+		: ModeId.Equals(TEXT("DOM"), ESearchCase::IgnoreCase) ? TEXT("UnrealGame.DOMSquadAI")
+		: ModeId.Equals(TEXT("ONS"), ESearchCase::IgnoreCase) ? TEXT("Onslaught.ONSSquadAI")
+		: ModeId.Equals(TEXT("AS"), ESearchCase::IgnoreCase) ? TEXT("UT2k4Assault.AssaultSquadAI") : TEXT("UnrealGame.SquadAI");
+	static const FName Names[] = { TEXT("Attack"), TEXT("Defend"), TEXT("Freelance"), TEXT("Human") };
+	TSet<int32> Here;
+	for (const TUniquePtr<FArenaSquad>& Squad : Squads->GetSquads())
+	{
+		Here.Add(Squad->Id);
+		int32& Id = SquadActors.FindOrAdd(Squad->Id);
+		FUE2SvActor* A = Id ? Server.FindActor(Id) : nullptr;
+		if (!A)
+		{
+			A = Server.CreateActor(Class, TEXT("Squad"));
+			Id = A ? A->Id : 0;
+		}
+		if (!A)
+		{
+			continue;
+		}
+		A->SeenFrame = Server.Frame;
+		A->bAlwaysRelevant = true;
+		A->UpdateInterval = 1.f; // (SquadAI.NetUpdateFrequency)
+		const AActor* const Goal = Squad->Goal.Get();
+		const AArenaFlag* const Flag = Cast<AArenaFlag>(Goal);
+		const AArenaAS_Objective* const Objective = Cast<AArenaAS_Objective>(Goal);
+		const AArenaBR_Goal* const Hoop = Cast<AArenaBR_Goal>(Goal);
+		const FString Name = Objective ? Objective->UE2SourceName : Hoop ? Hoop->GetUE2Name() : FString();
+		const int32 Base = Flag ? FlagBaseActors[Flag->GetTeam() == 1 ? 1 : 0] : Goal ? PawnActorOf(Goal) : 0;
+		const FUE2ObjectRef Ref = Base || Name.IsEmpty() ? FUE2ObjectRef() : Server.FindStatic(MapName + TEXT(".") + Name);
+		const FUE2NetValue Its = Base ? UE2Codec::Actor(Base) : Ref.IsStatic() ? UE2Codec::Static(Ref) : UE2Codec::None();
+		A->Set(TEXT("SquadObjective"), Its);
+		const APlayerState* const Leader = Squad->Leader.IsValid() ? Squad->Leader->PlayerState.Get() : nullptr;
+		A->Set(TEXT("LeaderPRI"), UE2Codec::Actor(Leader ? PawnActorOf(Leader) : 0));
+		A->Set(TEXT("CurrentOrders"), UE2Codec::Name(Names[int32(Squads->GetOrders(*Squad))]));
+		A->Set(TEXT("bFreelance"), UE2Codec::Bool(Squad->bFreelance));
+	}
+	for (auto It = SquadActors.CreateIterator(); It; ++It)
+	{
+		if (!Here.Contains(It.Key()))
+		{
+			if (It.Value())
+			{
+				Server.DestroyActor(It.Value());
+			}
+			It.RemoveCurrent();
+		}
+	}
+}
+
 void FUE2ServerWorld::RefreshPlayerStates(AArenaGameState* GS)
 {
+	RefreshSquads();
 	const bool bTeams = HasTeams(*GS, ModeId);
 	// (the default mutators of Onslaught and Assault, ONSDefaultMut and ASMutator)
 	const TCHAR* const Class = ModeId.Equals(TEXT("ONS"), ESearchCase::IgnoreCase) ? TEXT("Onslaught.ONSPlayerReplicationInfo")
@@ -1114,6 +1175,14 @@ void FUE2ServerWorld::RefreshPlayerStates(AArenaGameState* GS)
 		}
 		A->Set(TEXT("bBot"), UE2Codec::Bool(PS->IsABot()), FUE2SvProp::InitialOnly);
 		A->Set(TEXT("bNoTeam"), UE2Codec::Bool(!bTeams), FUE2SvProp::InitialOnly);
+		if (bTeams && PS->IsABot())
+		{
+			const AArenaBotController* const Bot = Cast<AArenaBotController>(PS->GetOwningController());
+			const UArenaSquads* const Squads = Bot ? UArenaSquads::Get(Bot) : nullptr;
+			const FArenaSquad* const Squad = Squads ? Squads->Find(Bot) : nullptr;
+			A->Set(TEXT("Squad"), UE2Codec::Actor(Squad ? SquadActors.FindRef(Squad->Id) : 0));
+			A->Set(TEXT("bHolding"), UE2Codec::Bool(Bot && Bot->IsHolding()));
+		}
 		A->Set(TEXT("bAdmin"), UE2Codec::Bool(ArenaAdmin::IsAdmin(PS)));
 		A->Set(TEXT("bOnlySpectator"), UE2Codec::Bool(PS->IsOnlyASpectator()));
 		A->Set(TEXT("bIsSpectator"), UE2Codec::Bool(PS->IsSpectator() || PS->IsOnlyASpectator()));
@@ -1130,7 +1199,7 @@ void FUE2ServerWorld::RefreshPlayerStates(AArenaGameState* GS)
 		{
 			if (const AArenaCharacter* Ch = Cast<AArenaCharacter>(C->GetPawn()))
 			{
-				FlagActor = Ch->CarriedFlag ? PawnActorOf(Ch->CarriedFlag) : 0;
+				FlagActor = Ch->CarriedFlag ? PawnActorOf(Ch->CarriedFlag) : Ch->GetCarriedObject() ? NativeActors.FindRef(Ch->GetCarriedObject()) : 0;
 			}
 		}
 		A->Set(TEXT("HasFlag"), UE2Codec::Actor(FlagActor));
@@ -1783,6 +1852,7 @@ void FUE2ServerWorld::RefreshMovers()
 			A->Set(TEXT("SimOldRotPitch"), UE2Codec::Int(RotUU(Seen.FromRot.Pitch)));
 			A->Set(TEXT("SimOldRotYaw"), UE2Codec::Int(RotUU(Seen.FromRot.Yaw)));
 			A->Set(TEXT("SimOldRotRoll"), UE2Codec::Int(RotUU(Seen.FromRot.Roll)));
+			A->Set(TEXT("StoppedPosition"), UE2Codec::Byte(M->IsStopped() ? 1 : 0));
 			A->Set(TEXT("SimInterpolate"), UE2Codec::Vec(FVector3f(100.f * Seen.Alpha, 100.f * FMath::Max(0.01f, Seen.Rate), float(256 * Seen.PrevKey + Seen.Key))));
 		}
 		if (!M->IsMoving())
@@ -1953,6 +2023,10 @@ void FUE2ServerWorld::RefreshObjectives()
 		A->Set(TEXT("bDisabled"), UE2Codec::Bool(Obj->IsCompleted()));
 		A->Set(TEXT("DefenderTeamIndex"), UE2Codec::Byte(FMath::Clamp(Obj->GetDefendingTeam(), 0, 2)));
 		A->Set(TEXT("bIsCritical"), UE2Codec::Bool(Obj->IsContested()));
+		if (Obj->IsHeldByMover() && A->Class && A->Class->FindPropertyByName(TEXT("bIsHeld")))
+		{
+			A->Set(TEXT("bIsHeld"), UE2Codec::Bool(Obj->IsTouchedAtAll()));
+		}
 		if (Obj->GetMaxHealth() > 0.f && A->Class && A->Class->FindPropertyByName(TEXT("Health")))
 		{
 			A->Set(TEXT("Health"), UE2Codec::Int(FMath::Max(0, FMath::RoundToInt(Obj->GetHealth()))));
@@ -1985,6 +2059,7 @@ void FUE2ServerWorld::RefreshObjectives()
 			A->Set(TEXT("ExplodeNow"), UE2Codec::Int(Goal->GetNumScored()));
 		}
 	}
+	RefreshCores(*W);
 	// bombing run: the ball (XGame.xBombFlag, a GameObject like the CTF flags)
 	for (TActorIterator<AArenaBR_Ball> It(W); It; ++It)
 	{
@@ -2048,6 +2123,47 @@ void FUE2ServerWorld::RefreshObjectives()
 			A->Set(TEXT("Location"), UE2Codec::Vec(A->Location), FUE2SvProp::All, true);
 			A->Set(TEXT("Velocity"), UE2Codec::Vec(bFalls ? UU(Ball->GetVelocity()) : FVector3f::ZeroVector), FUE2SvProp::All, true);
 			A->Set(TEXT("Physics"), UE2Codec::Byte(bFalls ? 2 : 0));
+		}
+	}
+}
+
+void FUE2ServerWorld::RefreshCores(UWorld& W)
+{
+	// assault: what attackers carry to an objective (UT2k4Assault.GameObject_EnergyCore)
+	for (TActorIterator<AArenaAS_Core> It(&W); It; ++It)
+	{
+		FUE2SvActor* const A = It->Exists() ? ActorFor(*It, TEXT("UT2k4Assault.GameObject_EnergyCore"), TEXT("Ball")) : nullptr;
+		if (!A)
+		{
+			continue; // (gone: not seen in this frame, so it goes there, too)
+		}
+		const AArenaCharacter* const Carrier = It->IsCarried() ? It->GetCarrier() : nullptr;
+		A->bAlwaysRelevant = true;
+		A->UpdateInterval = 0.05f;
+		A->Location = UU(It->GetObjectLocation());
+		A->Set(TEXT("StaticMesh"), UE2Codec::Static(Server.FindStatic(It->GetMeshPath())));
+		A->Set(TEXT("bHome"), UE2Codec::Bool(It->IsHome()));
+		A->Set(TEXT("bHeld"), UE2Codec::Bool(Carrier != nullptr));
+		A->Set(TEXT("HolderPRI"), UE2Codec::Actor(Carrier ? PRIActorOf(Carrier->GetPlayerState()) : 0));
+		A->Set(TEXT("Base"), UE2Codec::Actor(Carrier ? PawnActorOf(Carrier) : 0));
+		A->Set(TEXT("bOnlyDrawIfAttached"), UE2Codec::Bool(Carrier != nullptr));
+		A->Set(TEXT("AttachmentBone"), UE2Codec::Name(Carrier ? FName(TEXT("spine")) : NAME_None));
+		if (Carrier)
+		{
+			// UnrealPawn.HoldGameObject with GameObjOffset and GameObjRot
+			A->Set(TEXT("RelativeLocation"), UE2Codec::Vec(FVector3f(25.f, 50.f, 0.f)));
+			A->Set(TEXT("RelativeRotation"), UE2Codec::Rot(FIntVector(0, 0, 16384)));
+		}
+		else
+		{
+			const bool bFalls = It->GetCarryState() == EArenaCarryState::InFlight;
+			A->Set(TEXT("Location"), UE2Codec::Vec(A->Location), FUE2SvProp::All, true);
+			A->Set(TEXT("Velocity"), UE2Codec::Vec(bFalls ? UU(It->GetVelocity()) : FVector3f::ZeroVector), FUE2SvProp::All, true);
+			A->Set(TEXT("Physics"), UE2Codec::Byte(bFalls ? 2 : 0));
+		}
+		if (FUE2SvActor* const GRI = Server.FindActor(GRIActor))
+		{
+			GRI->Set(TEXT("GameObject"), UE2Codec::Actor(A->Id));
 		}
 	}
 }
@@ -4735,6 +4851,16 @@ bool UE2ServerHooks::VoteMap(int32 MapIndex, int32 GameIndex)
 	if (Vote)
 	{
 		Vote->HostVotes(MapIndex, GameIndex);
+	}
+	return Vote != nullptr;
+}
+
+bool UE2ServerHooks::VoteKick(int32 PlayerId)
+{
+	FUE2ServerMapVote* const Vote = RunningVote();
+	if (Vote)
+	{
+		Vote->HostKicks(PlayerId);
 	}
 	return Vote != nullptr;
 }

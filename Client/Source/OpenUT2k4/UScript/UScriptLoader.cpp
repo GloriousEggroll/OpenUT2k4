@@ -1722,85 +1722,7 @@ bool FUSLinker::LoadClassBody(FUSClass* C)
 		}
 		if (P->PropertyFlags & USFlags::CPF_Localized)
 		{
-			FString Value;
-			// static arrays: one key per element ("Messages[3]=...")
-			if (P->ArrayDim > 1)
-			{
-				for (int32 i = 0; i < P->ArrayDim; ++i)
-				{
-					FString Elem;
-					if (Runtime->GetLocalized(PackageName.ToString(), C->GetName(), FString::Printf(TEXT("%s[%d]"), *P->GetName(), i), Elem))
-					{
-						uint8* ElemAddr = C->Defaults.GetData() + P->Offset + i * P->ElementSize;
-						if (P->Type == EUSType::Str)
-						{
-							*reinterpret_cast<FString*>(ElemAddr) = Elem;
-						}
-						else
-						{
-							const TCHAR* In = *Elem;
-							P->ImportText(In, ElemAddr);
-						}
-					}
-				}
-			}
-			else if (Runtime->GetLocalized(PackageName.ToString(), C->GetName(), P->GetName(), Value))
-			{
-				if (P->Type == EUSType::Array && P->Inner && P->Inner->Type == EUSType::Str && Value.StartsWith(TEXT("(")))
-				{
-					// ("A & B","C",...): split at top-level commas, quotes removed (the text may hold any character)
-					TArray<FString> Items;
-					FString Cur;
-					bool bQuote = false;
-					const FString Body = Value.Mid(1, Value.EndsWith(TEXT(")")) ? Value.Len() - 2 : Value.Len() - 1);
-					for (int32 i = 0; i < Body.Len(); ++i)
-					{
-						const TCHAR Ch = Body[i];
-						if (Ch == TEXT('\\') && bQuote && i + 1 < Body.Len())
-						{
-							Cur.AppendChar(Body[++i]);
-							continue;
-						}
-						if (Ch == TEXT('"'))
-						{
-							bQuote = !bQuote;
-							continue;
-						}
-						if (Ch == TEXT(',') && !bQuote)
-						{
-							Items.Add(Cur);
-							Cur.Reset();
-							continue;
-						}
-						Cur.AppendChar(Ch);
-					}
-					if (!Cur.IsEmpty() || Items.Num() > 0)
-					{
-						Items.Add(Cur);
-					}
-					FUSScriptArray* A = reinterpret_cast<FUSScriptArray*>(C->Defaults.GetData() + P->Offset);
-					P->DestroySingle(A);
-					FMemory::Memzero(A, sizeof(FUSScriptArray));
-					const int32 ES = P->Inner->ElementSize;
-					A->Data = static_cast<uint8*>(FMemory::Malloc(FMath::Max<int64>(1, int64(Items.Num()) * ES), 16));
-					FMemory::Memzero(A->Data, int64(Items.Num()) * ES);
-					A->Num = A->Max = Items.Num();
-					for (int32 i = 0; i < Items.Num(); ++i)
-					{
-						*reinterpret_cast<FString*>(A->Data + int64(i) * ES) = Items[i];
-					}
-				}
-				else if (P->Type == EUSType::Str)
-				{
-					// as written (ImportText of the unquoted value would drop leading spaces: " entered the game.")
-					*reinterpret_cast<FString*>(C->Defaults.GetData() + P->Offset) = Value;
-				}
-				else
-				{
-					const TCHAR* In = *Value;
-					P->ImportText(In, C->Defaults.GetData() + P->Offset);
-				}
-			}
+			Runtime->ImportLocalized(P, PackageName.ToString(), C->GetName(), C->Defaults.GetData());
 		}
 	}
 
@@ -3099,6 +3021,89 @@ bool FUSRuntime::GetConfigValue(const FString& Section, const FString& Key, TArr
 	return (Source != EConfigSource::System && Read(UserConfigFile()))
 		|| (Source != EConfigSource::User && (Read(System / TEXT("UT2004.ini")) || Read(System / TEXT("Default.ini"))))
 		|| (Source != EConfigSource::System && (Read(System / TEXT("User.ini")) || Read(System / TEXT("DefUser.ini"))));
+}
+
+void FUSRuntime::ImportLocalized(const FUSProperty* P, const FString& Package, const FString& Section, uint8* Data)
+{
+	FString Value;
+	// static arrays: one key per element ("Messages[3]=...")
+	if (P->ArrayDim > 1)
+	{
+		for (int32 i = 0; i < P->ArrayDim; ++i)
+		{
+			FString Elem;
+			if (GetLocalized(Package, Section, FString::Printf(TEXT("%s[%d]"), *P->GetName(), i), Elem))
+			{
+				uint8* ElemAddr = Data + P->Offset + i * P->ElementSize;
+				if (P->Type == EUSType::Str)
+				{
+					*reinterpret_cast<FString*>(ElemAddr) = Elem;
+				}
+				else
+				{
+					const TCHAR* In = *Elem;
+					P->ImportText(In, ElemAddr);
+				}
+			}
+		}
+	}
+	else if (GetLocalized(Package, Section, P->GetName(), Value))
+	{
+		if (P->Type == EUSType::Array && P->Inner && P->Inner->Type == EUSType::Str && Value.StartsWith(TEXT("(")))
+		{
+			// ("A & B","C",...): split at top-level commas, quotes removed (the text may hold any character)
+			TArray<FString> Items;
+			FString Cur;
+			bool bQuote = false;
+			const FString Body = Value.Mid(1, Value.EndsWith(TEXT(")")) ? Value.Len() - 2 : Value.Len() - 1);
+			for (int32 i = 0; i < Body.Len(); ++i)
+			{
+				const TCHAR Ch = Body[i];
+				if (Ch == TEXT('\\') && bQuote && i + 1 < Body.Len())
+				{
+					Cur.AppendChar(Body[++i]);
+					continue;
+				}
+				if (Ch == TEXT('"'))
+				{
+					bQuote = !bQuote;
+					continue;
+				}
+				if (Ch == TEXT(',') && !bQuote)
+				{
+					Items.Add(Cur);
+					Cur.Reset();
+					continue;
+				}
+				Cur.AppendChar(Ch);
+			}
+			if (!Cur.IsEmpty() || Items.Num() > 0)
+			{
+				Items.Add(Cur);
+			}
+			FUSScriptArray* A = reinterpret_cast<FUSScriptArray*>(Data + P->Offset);
+			P->DestroySingle(A);
+			FMemory::Memzero(A, sizeof(FUSScriptArray));
+			const int32 ES = P->Inner->ElementSize;
+			A->Data = static_cast<uint8*>(FMemory::Malloc(FMath::Max<int64>(1, int64(Items.Num()) * ES), 16));
+			FMemory::Memzero(A->Data, int64(Items.Num()) * ES);
+			A->Num = A->Max = Items.Num();
+			for (int32 i = 0; i < Items.Num(); ++i)
+			{
+				*reinterpret_cast<FString*>(A->Data + int64(i) * ES) = Items[i];
+			}
+		}
+		else if (P->Type == EUSType::Str)
+		{
+			// as written (ImportText of the unquoted value would drop leading spaces: " entered the game.")
+			*reinterpret_cast<FString*>(Data + P->Offset) = Value;
+		}
+		else
+		{
+			const TCHAR* In = *Value;
+			P->ImportText(In, Data + P->Offset);
+		}
+	}
 }
 
 bool FUSRuntime::GetLocalized(const FString& Package, const FString& Section, const FString& Key, FString& OutValue)

@@ -100,7 +100,9 @@ Layers, later ones win:
   prefix. Maps missing from the content cache are left out (logged). The match ends, the next map loads, the clients
   follow.
 - **Map voting** (`[xVoting.xVotingHandler]` `bMapVote`, `VoteTimeLimit`, `ScoreBoardDelay`, `bAutoOpen`, `MidGameVotePercent`, `RepeatLimit`,
-  `GameConfig`; `?MapVote=1`): as UT2004's. Not there: kick voting, match setup, score, accumulation and elimination modes.
+  `MinMapCount`, `DefaultGameConfig`, `bDefaultToCurrentGameType`, `GameConfig`; `?MapVote=1`): as UT2004's, with its score, accumulation
+  and elimination modes (`bScoreMode`, `bAccumulationMode`, `bEliminationMode`). Not there: match setup.
+- **Kick voting** (the same section: `bKickVote`, `KickPercent`, `bAnonymousKicking`; `?KickVote=1`): works without map voting too.
 - **Pause**: with `[Engine.GameInfo]` `bAdminCanPause=True` (`?AdminCanPause=1`) administrators may pause the game.
 - **Demos**: `admin demorec [name]` records the whole game until the map ends, `admin stopdemo` ends it.
 - **Bots** follow UT2004's `MinPlayers`: while players are connected, bots fill the match up to `MinPlayers` (one per

@@ -57,14 +57,22 @@ public:
 	AArenaCharacter* GetArenaPawn() const;
 	AArenaNavGraph* GetNavGraph() const;
 	int32 GetTeam() const { return GetMyTeam(); }
-	/** Roughly one bot in three is a defender (stable per bot); modes may change it. */
-	bool IsDefender() const { return bDefender; }
-	void SetDefender(bool bInDefender) { bDefender = bInDefender; }
+	/** Its squad defends (ArenaSquads.h). */
+	bool IsDefender() const;
+	/** Its squad has no fixed task: it roams, and helps where it is needed (SquadAI 'Freelance'). */
+	bool IsFreelance() const;
+	/** It belongs to another squad, or that has another objective: it thinks again at once. */
+	void NoteNewSquad() { NextGoalTime = 0.f; }
+	float GetLastSeenEnemyTime() const { return LastSeenEnemyTime; }
+	bool IsHunting() const;
+	/** Bot.NeedWeapon: it has nothing better than what everybody starts with. */
+	bool NeedsWeapon() const;
 	/** What a player of its team has told it to do (Bot.OrderNames). It keeps to that. */
-	enum class EOrder : uint8 { None, Defend, Hold, Attack, Follow, Freelance };
+	using EOrder = EArenaBotOrder;
 	/** Bot.SetOrders */
 	void SetOrders(EOrder Order, AController* Giver);
 	bool HasOrders() const { return Orders != EOrder::None; }
+	bool IsHolding() const { return Orders == EOrder::Hold; }
 	/** Bot.SetTemporaryOrders, ClearTemporaryOrders: until it leaves the seat that it was called to. */
 	void SetTemporaryOrders(EOrder Order, AController* Giver);
 	void ClearTemporaryOrders();
@@ -82,6 +90,8 @@ public:
 	bool HasStayed() const;
 	void StayOn() { ReachedSince = GetWorld()->GetTimeSeconds(); }
 	bool HasNoPath() const { return bPathFailed; }
+	/** It found no way to a side path of its squad: for now to the objective itself (SquadAI.FindPathToObjective, "no path to alternate path"). */
+	bool GoesStraight() const { return GetWorld()->GetTimeSeconds() < StraightUntil; }
 	/** The point it defends its goal from (FArenaDefense), INDEX_NONE: none. */
 	int32 GetDefensePoint() const { return DefensePoint; }
 	void SetDefensePoint(int32 Index) { DefensePoint = Index; }
@@ -126,6 +136,11 @@ public:
 	 * current weapon at it (leading it). Ends early when Target is gone.
 	 */
 	void SetShootTarget(AActor* Target, float Duration);
+	/** Bot.DoRangedAttackOn of an Assault objective: it stands still and fires at it, whoever else is around (DestroyableObjective.KillEnemyFirst). */
+	void ShootObjective(AActor& Target);
+	bool IsShootingObjective() const { return bStandsToShoot && GetShootTarget(); }
+	/** Bot.SetPeripheralVision: the cosine of half its angle of view. */
+	float GetSightCos() const { return Skill < 2.f ? 0.7f : Skill > 6.f ? -0.2f : 1.f - 0.2f * Skill; }
 	/** The shoot target while it applies (valid, not expired, no enemy in sight), else null. */
 	AActor* GetShootTarget() const;
 	/** Shots fired at shoot targets (tests). */
@@ -144,7 +159,7 @@ public:
 	 * Aggressiveness: how readily the bot closes in and hunts (hunt priority +0.3 x it, shorter preferred range) and how
 	 * late it backs off when hurt (it backs off below 40 health when Aggressiveness + CombatStyle / 2 < 0.3).
 	 * CombatStyle: preferred fighting distance, x (1 - 0.3 x CombatStyle): above 0 closer, below 0 further away.
-	 * Tactics: squad play, the range at which it takes on enemies its squadmates fight (40 m x (1 + 0.5 x Tactics)).
+	 * Tactics: squad play (UT2004's scripts ask for it in many places).
 	 * FavoriteWeapon: rated 0.1 higher when choosing a weapon, and the bot is proficient with it (shock combos: skill + 2).
 	 */
 	float Aggressiveness = 0.f;
@@ -223,6 +238,9 @@ protected:
 	bool bFiring = false;
 	TWeakObjectPtr<AActor> ShootTarget;
 	float ShootTargetUntil = -1.f;
+	bool bShootsFirst = false, bStandsToShoot = false;
+	float NextTurretCheck = 0.f;
+	void UpdateTurretEnemy();
 	/** UpdateAimAndFire for the shoot target; true when it handled this tick. */
 	bool UpdateShootTarget(float DeltaSeconds);
 	uint8 FiringMode = 0;
@@ -256,6 +274,8 @@ protected:
 	// ---- internal state ----
 	EArenaBotGoal GoalKind = EArenaBotGoal::None;
 	/** Valid when GoalKind == Objective. */
+	/** What it goes for while CurrentObjective is a point of its squad's way there. */
+	FArenaBotObjective WayGoal;
 	FArenaBotObjective CurrentObjective;
 	bool bGoalReached = false;
 	/** Since when it is there (negative: it isn't). */
@@ -265,8 +285,16 @@ protected:
 	FVector PathGoal = FVector::ZeroVector;
 	FVector PrevPathPoint = FVector::ZeroVector;
 	/** Lift link (UE2 mover): steers to / onto the lift; true while the bot should stand still (waiting or riding). */
+	/**
+	 * While a lift is away: nobody goes where it comes down, and who is there gets out of its way to the nearest exit (AIController.UnderLift).
+	 * True: wait here.
+	 */
+	bool KeepFromUnder(const AArenaMover& Lift, const FVector& Loc, FVector& InOutMoveTarget) const;
 	bool UpdateLiftRide(const FVector& Loc, FVector& InOutMoveTarget);
 	float PathTime = -100.f;
+	/** Pickups it found no way to, and until when it leaves them. */
+	TMap<TWeakObjectPtr<AActor>, double> NoWayTo;
+	double StraightUntil = 0.0;
 	bool bPathFailed = false;
 	bool bEnemyVisible = false;
 	float NextSightCheckTime = 0.f;
@@ -280,7 +308,6 @@ protected:
 	float LastAimOkTime = -100.f;
 	bool bAimHead = false;
 	int32 StuckCount = 0;
-	bool bDefender = false;
 	EOrder Orders = EOrder::None;
 	TWeakObjectPtr<AController> OrderGiver;
 	/** What it was told before (Bot.OldOrders), while it has temporary ones. */
@@ -289,7 +316,6 @@ protected:
 		EOrder Orders = EOrder::None;
 		TWeakObjectPtr<AController> Giver;
 		FVector HoldPlace = FVector::ZeroVector;
-		bool bDefender = false;
 	};
 	TOptional<FOldOrders> OldOrders;
 	/** SquadAI.CheckVehicle: who follows a driver takes the free seat, once close enough. */
@@ -312,8 +338,6 @@ protected:
 	float PadFlightMaxZ = 0.f;
 	FVector PadLaunchLoc = FVector::ZeroVector;
 	float NextDebugTime = 0.f;
-	/** Squad enemy sharing (UE2 SquadAI.Enemies): next check for a teammate's enemy. */
-	float NextSquadEnemyTime = 0.f;
 	float LastHeardTime = -100.f;
 
 	// ---- UT2004 Bot combat state (ArenaBotCombat.cpp) ----
@@ -352,7 +376,6 @@ protected:
 	uint8 ShockMode = 0;
 public:
 	float GetAcquireTime() const { return AcquireTime; }
-	float GetLastSeenEnemyTime() const { return LastSeenEnemyTime; }
 
 	// ---- UT2004 translocator use (ArenaTranslocatorBot.cpp; Bot.TranslocationTarget / bPreparingMove) ----
 	/** Bot.CanUseTranslocator: has one, skill 2+, NextTranslocTime passed, the squad allows it (not carrying the flag / ball). */

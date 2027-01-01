@@ -1246,6 +1246,12 @@ void FArenaMenuScreens::DrawServerRulesTab(const FRect& Panel)
 		S->bHostMapVote = bVote;
 		bChanged = true;
 	}
+	bool bKick = S->bHostKickVote;
+	if (G.CheckBox(FGUI::Id(TEXT("HostKickVote")), Row(), TEXT("Kick Voting"), bKick, TEXT("The players may vote to have one of them removed"), 0.8f))
+	{
+		S->bHostKickVote = bKick;
+		bChanged = true;
+	}
 	if (bChanged)
 	{
 		S->Save();

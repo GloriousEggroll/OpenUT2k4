@@ -94,13 +94,16 @@ namespace
 
 bool FUE2ServerMapVote::IsWanted(const FString& Options)
 {
-	return UGameplayStatics::GetIntOption(TEXT("?") + Options, TEXT("MapVote"), 0) != 0;
+	return UGameplayStatics::GetIntOption(TEXT("?") + Options, TEXT("MapVote"), 0) != 0 || UGameplayStatics::GetIntOption(TEXT("?") + Options, TEXT("KickVote"), 0) != 0;
 }
 
 FUE2ServerMapVote::FUE2ServerMapVote(FUE2Server& InServer)
 	: Server(InServer)
 {
 	const AArenaGameMode* const GM = Server.GetWorld()->GetAuthGameMode<AArenaGameMode>();
+	const FString Options = GM ? TEXT("?") + GM->GetMatchOptions() : FString();
+	Host.bMapVote = UGameplayStatics::GetIntOption(Options, TEXT("MapVote"), 0) != 0;
+	Host.bKickVote = UGameplayStatics::GetIntOption(Options, TEXT("KickVote"), 0) != 0;
 	if (ArenaDedicatedServer::IsServerMode())
 	{
 		const TMap<FString, FString>& Its = ArenaDedicatedServer::GetConfig().MapVoteSettings;
@@ -109,10 +112,16 @@ FUE2ServerMapVote::FUE2ServerMapVote(FUE2Server& InServer)
 		BoardDelay = Number(TEXT("ScoreBoardDelay"), BoardDelay);
 		MidGamePercent = Number(TEXT("MidGameVotePercent"), MidGamePercent);
 		RepeatLimit = Number(TEXT("RepeatLimit"), RepeatLimit);
-		if (const FString* const V = Its.Find(TEXT("bAutoOpen")))
-		{
-			bAutoOpen = FArenaIniFile::ParseBool(*V, true);
-		}
+		const auto Flag = [&Its](const TCHAR* Key, bool bUsual) { const FString* const V = Its.Find(Key); return V ? FArenaIniFile::ParseBool(*V, bUsual) : bUsual; };
+		MinMaps = Number(TEXT("MinMapCount"), MinMaps);
+		KickPercent = Number(TEXT("KickPercent"), KickPercent);
+		DefaultGame = Number(TEXT("DefaultGameConfig"), DefaultGame);
+		bAutoOpen = Flag(TEXT("bAutoOpen"), bAutoOpen);
+		bScore = Flag(TEXT("bScoreMode"), bScore);
+		bGather = Flag(TEXT("bAccumulationMode"), bGather);
+		bEliminate = Flag(TEXT("bEliminationMode"), bEliminate);
+		bAnonymous = Flag(TEXT("bAnonymousKicking"), bAnonymous);
+		bKeepGame = Flag(TEXT("bDefaultToCurrentGameType"), bKeepGame);
 		for (const FString& Line : ArenaDedicatedServer::GetConfig().MapVoteGames)
 		{
 			FGame One{ Member(Line, TEXT("GameClass")), Member(Line, TEXT("Prefix")), Member(Line, TEXT("Acronym")), Member(Line, TEXT("GameName")), Member(Line, TEXT("Mutators")), Member(Line, TEXT("Options")) };
@@ -138,8 +147,98 @@ FUE2ServerMapVote::FUE2ServerMapVote(FUE2Server& InServer)
 	{
 		Host.GameConfigs.Add({ G.Class, G.Prefix, G.Name });
 	}
-	LoadMaps();
-	UE_LOG(LogUE2Net, Log, TEXT("UE2Server: map voting: %d maps, %d kinds of games%s"), Host.Maps.Num(), Games.Num(), GM ? TEXT("") : TEXT(" (no game)"));
+	Host.Mode = (bEliminate ? 1 : 0) + (bScore ? 2 : 0) + (bGather ? 4 : 0);
+	if (Host.bMapVote)
+	{
+		LoadState();
+		LoadMaps();
+		if (bEliminate)
+		{
+			// (too few are left: all of them come back)
+			const int32 Left = Host.Maps.FilterByPredicate([](const FUE2MapVoteView::FMap& M) { return M.bEnabled; }).Num();
+			if (Left < MinMaps || Left == 0)
+			{
+				RepeatLimit = 0;
+				SaveState();
+				Host.Maps.Reset();
+				LoadMaps();
+			}
+		}
+	}
+	UE_LOG(LogUE2Net, Log, TEXT("UE2Server: map voting: %d maps, %d of them can be chosen, %d kinds of games, mode %d; kick voting %d"), Host.Maps.Num(),
+		Host.Maps.FilterByPredicate([](const FUE2MapVoteView::FMap& M) { return M.bEnabled; }).Num(), Games.Num(), Host.Mode, Host.bKickVote);
+}
+
+// What xVotingHandler writes into its own settings between two matches: RepeatLimit, which grows with each match of the elimination mode, and
+// AccInfo. (It writes neither on a server whose GameConfig is empty, so that there both modes forget everything; ours remembers in any case.)
+namespace
+{
+	FString GetStateFile() { return FPaths::ProjectSavedDir() / TEXT("MapVoteState.txt"); }
+}
+
+void FUE2ServerMapVote::LoadState()
+{
+	TArray<FString> Lines;
+	if (bEliminate || bGather)
+	{
+		FFileHelper::LoadFileToStringArray(Lines, *GetStateFile());
+	}
+	for (const FString& Line : Lines)
+	{
+		FString Count, Name;
+		if (!Line.Split(TEXT("\t"), &Count, &Name))
+		{
+			continue;
+		}
+		if (Name.IsEmpty())
+		{
+			RepeatLimit = bEliminate ? FMath::Max(0, FCString::Atoi(*Count)) : RepeatLimit;
+		}
+		else if (bGather)
+		{
+			Saved.Add(Name, FMath::Max(0, FCString::Atoi(*Count)));
+		}
+	}
+}
+
+void FUE2ServerMapVote::SaveState() const
+{
+	if (!bEliminate && !bGather)
+	{
+		return;
+	}
+	FString Text = bEliminate ? FString::Printf(TEXT("%d\t\n"), RepeatLimit) : FString();
+	for (const TPair<FString, int32>& One : Saved)
+	{
+		Text += FString::Printf(TEXT("%d\t%s\n"), One.Value, *One.Key);
+	}
+	if (!FFileHelper::SaveStringToFile(Text, *GetStateFile(), FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
+	{
+		UE_LOG(LogUE2Net, Warning, TEXT("UE2Server: %s could not be written"), *GetStateFile());
+	}
+}
+
+int32 FUE2ServerMapVote::GetWeight(const FVoter& V) const
+{
+	const APlayerState* const PS = V.Who.IsValid() ? V.Who->PlayerState.Get() : nullptr;
+	const int32* const Its = PS && bGather ? Saved.Find(PS->GetPlayerName()) : nullptr;
+	// (GetPlayerScore: 1 as long as they play)
+	return (Its ? *Its : 0) + (PS && bScore && IsOver() ? FMath::Max(1, int32(PS->GetScore())) : 1);
+}
+
+void FUE2ServerMapVote::SaveUnused(int32 MapIndex, int32 GameIndex)
+{
+	// SaveAccVotes: who voted for another map in another kind of game, or not at all, has theirs saved up; the votes of the others are spent
+	TMap<FString, int32> Now;
+	for (const FVoter& V : Voters)
+	{
+		const APlayerState* const PS = V.Who.IsValid() ? V.Who->PlayerState.Get() : nullptr;
+		if (PS && !PS->GetPlayerName().IsEmpty() && V.Map != MapIndex && V.Game != GameIndex)
+		{
+			Now.Add(PS->GetPlayerName(), GetWeight(V));
+		}
+	}
+	Saved = MoveTemp(Now);
 }
 
 void FUE2ServerMapVote::LoadMaps()
@@ -224,9 +323,25 @@ void FUE2ServerMapVote::Refresh()
 		}
 		if (V.Map >= 0)
 		{
-			Count(V.Map, V.Game, -1);
+			Count(V.Map, V.Game, -V.Votes);
 		}
-		Tally(false);
+		if (Host.bKickVote)
+		{
+			CountKick(V.PlayerId, 0);
+			if (V.Kick >= 0)
+			{
+				CountKick(V.Kick, -1);
+			}
+			for (FVoter& Other : Voters)
+			{
+				Other.Kick = Other.Kick == V.PlayerId ? -1 : Other.Kick;
+			}
+			TallyKicks();
+		}
+		if (Host.bMapVote)
+		{
+			Tally(false);
+		}
 		if (bLeaving)
 		{
 			return;
@@ -241,6 +356,7 @@ void FUE2ServerMapVote::Refresh()
 		}
 		FVoter V;
 		V.Who = C;
+		V.PlayerId = C->PlayerState->GetPlayerId();
 		V.ConnId = Server.GetConnOf(C);
 		if (!V.ConnId)
 		{
@@ -265,7 +381,9 @@ void FUE2ServerMapVote::Refresh()
 		A->Set(TEXT("PlayerOwner"), UE2Codec::Actor(PC));
 		A->Set(TEXT("MapCount"), UE2Codec::Int(Host.MapCount));
 		A->Set(TEXT("GameConfigCount"), UE2Codec::Int(Games.Num()));
-		A->Set(TEXT("bMapVote"), UE2Codec::Bool(true));
+		A->Set(TEXT("bMapVote"), UE2Codec::Bool(Host.bMapVote));
+		A->Set(TEXT("bKickVote"), UE2Codec::Bool(Host.bKickVote));
+		A->Set(TEXT("Mode"), UE2Codec::Byte(Host.Mode));
 		A->Set(TEXT("CurrentGameConfig"), UE2Codec::Int(Host.CurrentGameConfig));
 		Voters.Add(V);
 	}
@@ -285,10 +403,10 @@ void FUE2ServerMapVote::Send(FVoter& V)
 		Out.Members = MoveTemp(Members);
 		return Out;
 	};
-	const int32 All = Games.Num() + Host.Maps.Num() + Host.Votes.Num();
+	const int32 NumGames = Host.bMapVote ? Games.Num() : 0, All = NumGames + Host.Maps.Num() + Host.Votes.Num() + Host.Kicks.Num();
 	for (int32 i = 0; i < PerTick && V.Sent < All && V.Sent - V.Answered < 3 * PerTick; ++i)
 	{
-		const int32 At = V.Sent, Map = At - Games.Num(), Vote = Map - Host.Maps.Num();
+		const int32 At = V.Sent, Map = At - NumGames, Vote = Map - Host.Maps.Num(), Kick = Vote - Host.Votes.Num();
 		bool bDone;
 		if (Map < 0)
 		{
@@ -301,18 +419,32 @@ void FUE2ServerMapVote::Send(FVoter& V)
 			bDone = Server.CallClient(V.ConnId, V.Actor, TEXT("ReceiveMapInfo"), { Item({ { TEXT("MapName"), UE2Codec::Str(M.Name) }, { TEXT("PlayCount"), UE2Codec::Int(M.PlayCount) },
 				{ TEXT("Sequence"), UE2Codec::Int(M.Sequence) }, { TEXT("bEnabled"), UE2Codec::Bool(M.bEnabled) } }) });
 		}
-		else
+		else if (Kick < 0)
 		{
 			bDone = Server.CallClient(V.ConnId, V.Actor, TEXT("ReceiveMapVoteCount"), { ToNet(Host.Votes[Vote]), UE2Codec::Bool(true) });
+		}
+		else
+		{
+			bDone = Server.CallClient(V.ConnId, V.Actor, TEXT("ReceiveKickVoteCount"), { ToNet(Host.Kicks[Kick]), UE2Codec::Bool(true) });
 		}
 		if (!bDone)
 		{
 			return;
 		}
 		++V.Sent;
-		// (what is voted from here on, everybody is told as it comes)
-		V.Sent = V.Sent == All ? MAX_int32 : V.Sent;
 	}
+	// (what is voted from here on, everybody is told as it comes)
+	V.Sent = V.Sent >= All ? MAX_int32 : V.Sent;
+}
+
+FUE2NetValue FUE2ServerMapVote::ToNet(const FUE2MapVoteView::FKick& Kick)
+{
+	FUE2NetValue Out;
+	Out.Kind = FUE2NetValue::EKind::Struct;
+	Out.Members.Emplace(TEXT("PlayerID"), UE2Codec::Int(Kick.PlayerId));
+	Out.Members.Emplace(TEXT("Team"), UE2Codec::Int(0)); // (its handler never sets it)
+	Out.Members.Emplace(TEXT("KickVoteCount"), UE2Codec::Int(Kick.Count));
+	return Out;
 }
 
 FUE2NetValue FUE2ServerMapVote::ToNet(const FUE2MapVoteView::FVote& Vote)
@@ -327,7 +459,7 @@ FUE2NetValue FUE2ServerMapVote::ToNet(const FUE2MapVoteView::FVote& Vote)
 
 void FUE2ServerMapVote::Tick()
 {
-	if (bLeaving || Host.Maps.IsEmpty())
+	if (bLeaving || (Host.Maps.IsEmpty() && !Host.bKickVote))
 	{
 		return;
 	}
@@ -421,7 +553,126 @@ bool FUE2ServerMapVote::ClientFunction(int32 ConnId, int32 ActorId, FName Functi
 	{
 		Submit(*V, MapIndex, GameIndex);
 	}
+	else if (V->ConnId == ConnId && Function == TEXT("SendKickVote"))
+	{
+		SubmitKick(*V, MapIndex);
+	}
 	return true;
+}
+
+void FUE2ServerMapVote::HostKicks(int32 PlayerId)
+{
+	if (FVoter* const V = Voters.FindByPredicate([](const FVoter& Its) { return !Its.ConnId; }))
+	{
+		SubmitKick(*V, PlayerId);
+	}
+}
+
+void FUE2ServerMapVote::SubmitKick(FVoter& V, int32 PlayerId)
+{
+	const APlayerState* const PS = V.Who.IsValid() ? V.Who->PlayerState.Get() : nullptr;
+	const FVoter* const Victim = PlayerId >= 0 ? Voters.FindByPredicate([PlayerId](const FVoter& Its) { return Its.PlayerId == PlayerId; }) : nullptr;
+	const APlayerState* const Its = Victim && Victim->Who.IsValid() ? Victim->Who->PlayerState.Get() : nullptr;
+	if (bLeaving || !Host.bKickVote || !PS || !Its || V.Kick == PlayerId)
+	{
+		return;
+	}
+	if (ArenaAdmin::IsAdmin(PS))
+	{
+		Kick(PlayerId);
+		return;
+	}
+	if (PS->IsOnlyASpectator())
+	{
+		ArenaMessages::Write(Server.GetWorld(), Words(TEXT("lmsgSpectatorsCantVote"), TEXT("Sorry, Spectators can not vote.")), NAME_None, ArenaMessages::FTo::One(V.Who.Get()));
+		return;
+	}
+	if (ArenaAdmin::IsAdmin(Its) || !Victim->ConnId)
+	{
+		Say(Words(TEXT("lmsgKickVoteAdmin"), TEXT("%playername% attempted to submit a kick vote against the server administrator !")).Replace(TEXT("%playername%"), *PS->GetPlayerName()));
+		return;
+	}
+	Say(bAnonymous ? Words(TEXT("lmsgAnonymousKickVote"), TEXT("A kick vote has been placed against %playername%")).Replace(TEXT("%playername%"), *Its->GetPlayerName())
+		: Words(TEXT("lmsgKickVote"), TEXT("%playername1% placed a kick vote against %playername2%")).Replace(TEXT("%playername1%"), *PS->GetPlayerName()).Replace(TEXT("%playername2%"), *Its->GetPlayerName()));
+	UE_LOG(LogUE2Net, Log, TEXT("UE2Server: %s voted to kick %s"), *PS->GetPlayerName(), *Its->GetPlayerName());
+	const int32 Before = V.Kick;
+	V.Kick = PlayerId;
+	Host.MyKick = V.ConnId ? Host.MyKick : PlayerId;
+	CountKick(PlayerId, 1);
+	if (Before >= 0)
+	{
+		CountKick(Before, -1);
+	}
+	TallyKicks();
+}
+
+void FUE2ServerMapVote::CountKick(int32 PlayerId, int32 By)
+{
+	const int32 Was = Host.GetKickVotes(PlayerId);
+	if (PlayerId < 0 || (By <= 0 && Was == 0))
+	{
+		return;
+	}
+	const FUE2MapVoteView::FKick Now{ PlayerId, By ? FMath::Max(0, Was + By) : 0 };
+	Host.NoteKick(Now);
+	for (const FVoter& V : Voters)
+	{
+		if (V.Actor)
+		{
+			Server.CallClient(V.ConnId, V.Actor, TEXT("ReceiveKickVoteCount"), { ToNet(Now), UE2Codec::Bool(false) });
+		}
+	}
+}
+
+void FUE2ServerMapVote::TallyKicks()
+{
+	TMap<int32, int32> Counts;
+	int32 Whom = -1, Most = 0;
+	for (const FVoter& V : Voters)
+	{
+		if (V.Kick >= 0)
+		{
+			const int32 Now = ++Counts.FindOrAdd(V.Kick);
+			if (Now > Most)
+			{
+				Most = Now;
+				Whom = V.Kick;
+			}
+		}
+	}
+	// (the original looks at the wrong player while only one has voted, which matters to nobody with its usual 51 percent)
+	if (const int32 Players = CountPlayers(); Players > 0 && Most > 0 && Most * 100 >= KickPercent * Players)
+	{
+		Kick(Whom);
+	}
+}
+
+void FUE2ServerMapVote::Kick(int32 PlayerId)
+{
+	const FVoter* const Victim = Voters.FindByPredicate([PlayerId](const FVoter& V) { return V.PlayerId == PlayerId; });
+	const APlayerState* const PS = Victim && Victim->Who.IsValid() ? Victim->Who->PlayerState.Get() : nullptr;
+	if (!PS)
+	{
+		return;
+	}
+	const FString Name = PS->GetPlayerName();
+	Say(Name + TEXT(" has been kicked."));
+	for (FVoter& V : Voters)
+	{
+		V.Kick = -1;
+	}
+	// (the original leaves the old counts standing on everybody's page)
+	for (const FUE2MapVoteView::FKick& One : TArray<FUE2MapVoteView::FKick>(Host.Kicks))
+	{
+		CountKick(One.PlayerId, 0);
+	}
+	if (Victim->Actor)
+	{
+		Server.CallClient(Victim->ConnId, Victim->Actor, TEXT("CloseWindow"), {});
+	}
+	// (for the rest of this match, they can't come back: a ban of the kind "session")
+	const bool bDone = ArenaAdmin::Kick(*PS, ArenaAdmin::EKick::Session);
+	UE_LOG(LogUE2Net, Log, TEXT("UE2Server: %s has been voted out: %s"), *Name, bDone ? TEXT("gone") : TEXT("can't be kicked"));
 }
 
 void FUE2ServerMapVote::HostVotes(int32 MapIndex, int32 GameIndex)
@@ -454,7 +705,8 @@ void FUE2ServerMapVote::Submit(FVoter& V, int32 MapIndex, int32 GameIndex)
 	{
 		return;
 	}
-	const int32 OldMap = V.Map, OldGame = V.Game;
+	const int32 OldMap = V.Map, OldGame = V.Game, OldVotes = V.Votes;
+	V.Votes = GetWeight(V);
 	V.Map = MapIndex;
 	V.Game = GameIndex;
 	if (!V.ConnId)
@@ -462,12 +714,13 @@ void FUE2ServerMapVote::Submit(FVoter& V, int32 MapIndex, int32 GameIndex)
 		Host.MyMap = MapIndex;
 		Host.MyGame = GameIndex;
 	}
-	Say(Words(TEXT("lmsgMapVotedFor"), TEXT("%playername% has voted for %mapname%")).Replace(TEXT("%playername%"), *PS->GetPlayerName()).Replace(TEXT("%mapname%"), *Title(MapIndex, GameIndex)));
-	UE_LOG(LogUE2Net, Log, TEXT("UE2Server: %s voted for %s"), *PS->GetPlayerName(), *Title(MapIndex, GameIndex));
-	Count(MapIndex, GameIndex, 1);
+	Say((bScore || bGather ? Words(TEXT("lmsgMapVotedForWithCount"), TEXT("%playername% has placed %votecount% votes for %mapname%")).Replace(TEXT("%votecount%"), *FString::FromInt(V.Votes))
+		: Words(TEXT("lmsgMapVotedFor"), TEXT("%playername% has voted for %mapname%"))).Replace(TEXT("%playername%"), *PS->GetPlayerName()).Replace(TEXT("%mapname%"), *Title(MapIndex, GameIndex)));
+	UE_LOG(LogUE2Net, Log, TEXT("UE2Server: %s voted for %s (%d)"), *PS->GetPlayerName(), *Title(MapIndex, GameIndex), V.Votes);
+	Count(MapIndex, GameIndex, V.Votes);
 	if (OldMap >= 0)
 	{
-		Count(OldMap, OldGame, -1);
+		Count(OldMap, OldGame, -OldVotes);
 	}
 	Tally(false);
 }
@@ -499,12 +752,19 @@ void FUE2ServerMapVote::Tally(bool bForce)
 	}
 	const int32 Players = CountPlayers();
 	int32 Voted = 0;
+	// (by what their votes are worth now: a score may have grown since)
+	TArray<FUE2MapVoteView::FVote> All;
 	for (const FVoter& V : Voters)
 	{
-		Voted += V.Map >= 0;
+		if (V.Map >= 0)
+		{
+			++Voted;
+			FUE2MapVoteView::FVote* const Same = All.FindByPredicate([&V](const FUE2MapVoteView::FVote& O) { return O.MapIndex == V.Map && O.GameConfigIndex == V.Game; });
+			(Same ? *Same : All.Add_GetRef({ V.Map, V.Game, 0 })).VoteCount += GetWeight(V);
+		}
 	}
 	TArray<FUE2MapVoteView::FVote> Best;
-	for (const FUE2MapVoteView::FVote& V : Host.Votes)
+	for (const FUE2MapVoteView::FVote& V : All)
 	{
 		if (Best.Num() && V.VoteCount > Best[0].VoteCount)
 		{
@@ -516,7 +776,7 @@ void FUE2ServerMapVote::Tally(bool bForce)
 		}
 	}
 	// more than half of them want the same
-	bForce |= Players > 2 && IsOver() && Best.Num() && Best[0].VoteCount * 2 > Players;
+	bForce |= !bScore && Players > 2 && IsOver() && Best.Num() && Best[0].VoteCount * 2 > Players;
 	if (Players > 2 && !IsOver() && !bMidGame && Voted * 100 >= MidGamePercent * Players)
 	{
 		Say(Words(TEXT("lmsgMidGameVote"), TEXT("Mid-Game Map Voting has been initiated !!!!")));
@@ -550,14 +810,20 @@ void FUE2ServerMapVote::Tally(bool bForce)
 		Map = Its.MapIndex;
 		Game = Its.GameConfigIndex;
 	}
+	RepeatLimit += bEliminate;
+	if (bGather)
+	{
+		SaveUnused(Map, Game);
+	}
+	SaveState();
 	Say(Words(TEXT("lmsgMapWon"), TEXT("%mapname% has won !")).Replace(TEXT("%mapname%"), *Title(Map, Game)));
 	GoTo(Map, Game);
 }
 
 bool FUE2ServerMapVote::GetDefaultMap(int32& OutMap, int32& OutGame) const
 {
-	// any map of the game that is being played
-	OutGame = Host.CurrentGameConfig;
+	// any map of the game that is being played, or of the one that is meant for this
+	OutGame = bKeepGame || !Games.IsValidIndex(DefaultGame) ? Host.CurrentGameConfig : DefaultGame;
 	TArray<int32> Good;
 	for (const bool bEnabled : { true, false })
 	{

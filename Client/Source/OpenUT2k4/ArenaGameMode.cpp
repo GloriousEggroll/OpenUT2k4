@@ -1812,7 +1812,7 @@ void AArenaGameMode::FlagTaken(AArenaFlag* Flag, AController* By, bool bFromBase
 	TellFlag(*Flag, By, bFromBase ? 6 : 4);
 	if (UArenaRules_CTF* CTF = Cast<UArenaRules_CTF>(Rules))
 	{
-		CTF->OnFlagTaken(Flag, By);
+		CTF->OnFlagTaken(Flag, By, bFromBase);
 	}
 }
 

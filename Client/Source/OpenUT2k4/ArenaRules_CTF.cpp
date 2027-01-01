@@ -1,4 +1,5 @@
 #include "ArenaRules_CTF.h"
+#include "ArenaSquads.h"
 #include "ArenaDefense.h"
 #include "OpenUT2k4.h"
 #include "ArenaGameMode.h"
@@ -118,8 +119,21 @@ void UArenaRules_CTF::GetNavHints(TArray<FVector>& OutPoints) const
 // Flag events
 // ---------------------------------------------------------------------------------------------
 
-void UArenaRules_CTF::OnFlagTaken(AArenaFlag* Flag, AController* By)
+void UArenaRules_CTF::OnFlagTaken(AArenaFlag* Flag, AController* By, bool bFromBase)
 {
+	// CTFSquadAI.EnemyFlagTakenBy
+	if (UArenaSquads* const Squads = By ? UArenaSquads::Get(By) : nullptr)
+	{
+		AArenaBotController* const Bot = Cast<AArenaBotController>(By);
+		Routes.Remove(By);
+		FBotRoute Route;
+		if (Bot && bFromBase && Squads->PickReturnPath(*Bot, Flag->GetHomeLocation(), Route.Path, Route.Tag, Route.Via))
+		{
+			Route.Pawn = Bot->GetPawn();
+			Routes.Add(By, Route);
+		}
+		Squads->Lead(*By);
+	}
 	UE_LOG(LogOpenUT2k4, Log, TEXT("CTF: %s flag taken by %s"), *ArenaTeam::Name(Flag->GetTeam()), By && By->PlayerState ? *By->PlayerState->GetPlayerName() : TEXT("-"));
 	const APlayerState* PS = By ? By->GetPlayerState<APlayerState>() : nullptr;
 	GameMode->BroadcastCenterMessage(FString::Printf(TEXT("%s took the %s flag!"), PS ? *PS->GetPlayerName() : TEXT("Someone"), *ArenaTeam::Name(Flag->GetTeam())),
@@ -163,6 +177,13 @@ void UArenaRules_CTF::OnFlagCaptured(AArenaFlag* Flag, AController* By)
 	UE_LOG(LogOpenUT2k4, Log, TEXT("CTF: %s flag captured by %s"), *ArenaTeam::Name(Flag->GetTeam()), By && By->PlayerState ? *By->PlayerState->GetPlayerName() : TEXT("-"));
 	AArenaPlayerState* PS = By ? By->GetPlayerState<AArenaPlayerState>() : nullptr;
 	const int32 ScoringTeam = 1 - Flag->GetTeam();
+	// (CTFFlag.Home.SameTeamTouch)
+	AArenaBotController* const Carrier = Cast<AArenaBotController>(By);
+	UArenaSquads* const Squads = Carrier ? UArenaSquads::Get(By) : nullptr;
+	if (FArenaSquad* const Squad = Squads ? Squads->Of(*Carrier) : nullptr)
+	{
+		Squads->PickPath(*Squad, true);
+	}
 	if (GameMode->IsPlaying())
 	{
 		GameMode->AddTeamScore(ScoringTeam, 1, By);
@@ -194,21 +215,11 @@ void UArenaRules_CTF::GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBo
 	AArenaFlag* OwnFlag = Flags[MyTeam];
 	AArenaFlag* EnemyFlag = Flags[1 - MyTeam];
 	const FVector MyLoc = P->GetActorLocation();
-	// UT2004 TeamAI.OrderList (Defend, Attack, Attack, Freelance, ...): one bot in four of a team defends the base
-	if (GameMode && !Bot->HasOrders())
-	{
-		int32 Index = 0, Count = 0;
-		for (AController* C : GameMode->GetBots())
-		{
-			if (C && GetTeamOf(C) == MyTeam)
-			{
-				Index = C == Bot ? Count : Index;
-				++Count;
-			}
-		}
-		Bot->SetDefender(Index % 4 == 0);
-	}
 	const bool bDefender = Bot->IsDefender();
+	// (without a fixed task it has duties to the flags, but doesn't go for the one at their base on its own)
+	const UArenaSquads* const Squads = UArenaSquads::Get(Bot);
+	const FArenaSquad* const Squad = Squads ? Squads->Find(Bot) : nullptr;
+	const bool bRoams = Bot->IsFreelance() || (Squad && Squad->IsLedByPlayer());
 
 	auto Add = [&OutGoals](const FVector& Loc, AActor* Actor, float Priority, int32 Tag, EArenaBotAction Action, bool bCompleteOnReach)
 	{
@@ -217,29 +228,12 @@ void UArenaRules_CTF::GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBo
 		OutGoals.Add(O);
 	};
 
-	// UE2 SquadAI alternate paths: each trip (out to the enemy flag, home with it) goes via a random AssaultPath of
-	// the enemy flag, so attacks and returns don't all take the same way
-	FBotRoute& Route = Routes.FindOrAdd(Bot);
-	const bool bCarry = P->CarriedFlag != nullptr;
-	if (Route.Pawn.Get() != P || Route.bCarry != bCarry)
-	{
-		Route = FBotRoute();
-		Route.Pawn = P;
-		Route.bCarry = bCarry;
-	}
-	if (!Route.bPicked && EnemyFlag && OwnFlag && (bCarry || (!bDefender && EnemyFlag->GetState() == EArenaFlagState::Home)))
-	{
-		Route.bPicked = true;
-		const FVector To = bCarry ? OwnFlag->GetHomeLocation() : EnemyFlag->GetHomeLocation();
-		Route.bDone = !PickAltPath(MyLoc, To, EnemyFlag->GetHomeLocation(), bCarry, Bot->GetRandomStream(), Route.Via);
-	}
-
 	if (P->CarriedFlag && OwnFlag)
 	{
 		Add(OwnFlag->GetHomeLocation(), OwnFlag, 100.f, Tag_FlagHome, EArenaBotAction::Deliver, false);
-		if (!Route.bDone)
+		if (const FBotRoute* const Route = Routes.Find(Bot); Route && Route->Pawn == P && !Squads->IsNear(*Bot, *OwnFlag))
 		{
-			Add(Route.Via, nullptr, 105.f, Tag_Via, EArenaBotAction::Deliver, true);
+			Add(Route->Via, nullptr, 105.f, Tag_Via, EArenaBotAction::Deliver, false);
 		}
 		// a hurt carrier picks up health or armour close to its way (Bot.FindInventoryGoal on the way home)
 		if (P->Health < 60.f && GameMode && GameMode->GetLevelBuilder())
@@ -350,10 +344,9 @@ void UArenaRules_CTF::GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBo
 				// a close enemy is a threat to fight; one further away is shot at on the way (strafing)
 				const bool bFight = Bot->GetEnemy() && Bot->IsEnemyVisible() && !bFlagInReach
 					&& FVector::Dist(Bot->GetEnemy()->GetActorLocation(), MyLoc) < 2000.f;
-				Add(EnemyFlag->GetFlagLocation(), EnemyFlag, bFight ? 0.7f : 1.6f, Tag_FlagLocation, EArenaBotAction::Collect, true);
-				if (!Route.bDone)
+				if (!bRoams || bFlagInReach)
 				{
-					Add(Route.Via, nullptr, bFight ? 0.75f : 1.65f, Tag_Via, EArenaBotAction::Move, true);
+					Add(EnemyFlag->GetFlagLocation(), EnemyFlag, bFight ? 0.7f : 1.6f, Tag_FlagLocation, EArenaBotAction::Collect, true);
 				}
 			}
 			break;
@@ -396,13 +389,22 @@ bool UArenaRules_CTF::UpdateBotObjective(AArenaBotController* Bot, FArenaBotObje
 	case Tag_FlagHome:
 		return P->CarriedFlag != nullptr;
 	case Tag_Via:
-		if (FBotRoute* Route = Routes.Find(Bot))
+		if (FBotRoute* const Route = Routes.Find(Bot); Route && Route->Pawn == P && P->CarriedFlag)
 		{
-			if (FVector::Dist2D(P->GetActorLocation(), Route->Via) < 400.f && FMath::Abs(P->GetActorLocation().Z - Route->Via.Z) < 300.f)
+			const UArenaSquads* const Squads = UArenaSquads::Get(Bot);
+			if (!Squads || !Flags[0] || !Flags[1] || Squads->IsNear(*Bot, *Flags[MyTeam]))
 			{
-				Route->bDone = true;
+				Routes.Remove(Bot);
+				return false;
 			}
-			return !Route->bDone && Route->bCarry == (P->CarriedFlag != nullptr);
+			if (FVector::Dist2D(P->GetActorLocation(), Route->Via) < 300.0 && FMath::Abs(P->GetActorLocation().Z - Route->Via.Z) < 300.0
+				&& !Squads->GetPreviousPath(*Bot, Route->Path, Route->Tag, Route->Via))
+			{
+				Routes.Remove(Bot);
+				return false;
+			}
+			Objective.Location = Route->Via;
+			return true;
 		}
 		return false;
 	case Tag_Heal:
@@ -430,57 +432,48 @@ float UArenaRules_CTF::GetBotEnemyWeight(AArenaBotController* Bot, AArenaCharact
 	return (OwnFlag && OwnFlag->GetHolder() == Candidate) ? 0.4f : 1.f;
 }
 
-const AArenaNavGraph* UArenaRules_CTF::GetBotNavGraph() const
+void UArenaRules_CTF::GetSquadGoals(TArray<FArenaSquadGoal>& Out) const
 {
-	return GameMode ? GameMode->GetNavGraph() : nullptr;
+	for (int32 Team = 0; Team < 2; ++Team)
+	{
+		if (Flags[Team])
+		{
+			FArenaSquadGoal& Goal = Out.AddDefaulted_GetRef();
+			Goal.Actor = Flags[Team].Get();
+			Goal.Defender = Team;
+		}
+	}
 }
 
-bool UArenaRules_CTF::PickAltPath(const FVector& From, const FVector& To, const FVector& ObjectiveLoc, bool bReturn, FRandomStream& Rng, FVector& OutVia) const
+FVector UArenaRules_CTF::GetSquadPlace(const AActor& Goal) const
 {
-	const TArray<ArenaUE2World::FAssaultPath> Paths = ArenaUE2World::GetAssaultPaths(GetWorld());
-	const float Direct = FVector::Dist(From, To);
-	TArray<int32> Cands;
-	float Total = 0.f;
-	for (int32 i = 0; i < Paths.Num(); ++i)
+	const AArenaFlag* const Flag = Cast<AArenaFlag>(&Goal);
+	return Flag ? Flag->GetHomeLocation() : Super::GetSquadPlace(Goal);
+}
+
+EArenaBotOrder UArenaRules_CTF::GetSquadOrder(int32 Team, int32 Index, int32 Size) const
+{
+	using EOrder = EArenaBotOrder;
+	static constexpr EOrder Orders[] = { EOrder::Attack, EOrder::Defend, EOrder::Attack, EOrder::Attack, EOrder::Attack, EOrder::Defend, EOrder::Freelance, EOrder::Attack };
+	return Orders[Index % UE_ARRAY_COUNT(Orders)];
+}
+
+float UArenaRules_CTF::ModifyBotThreat(const AArenaBotController& Bot, AArenaCharacter& Its, bool bVisible, float Threat) const
+{
+	const APawn* const Own = Bot.GetPawn();
+	if (Its.CarriedFlag && bVisible && Own)
 	{
-		const ArenaUE2World::FAssaultPath& A = Paths[i];
-		if (!A.bHasObjective || FVector::Dist(A.ObjectiveLocation, ObjectiveLoc) > 1500.f || (bReturn ? A.bNoReturn : A.bReturnOnly))
-		{
-			continue;
-		}
-		// only where the nav graph goes (a path on geometry our world lacks would strand the bot)
-		if (const AArenaNavGraph* Nav = GetBotNavGraph(); Nav && Nav->NumNodes() > 0)
-		{
-			const int32 N = Nav->FindNearestNode(A.Location, false);
-			if (N == INDEX_NONE || FVector::Dist(Nav->GetNodes()[N].Location, A.Location) > 250.f)
-			{
-				continue;
-			}
-		}
-		const float ToVia = FVector::Dist(From, A.Location);
-		if (ToVia < 1000.f || ToVia + FVector::Dist(A.Location, To) > Direct * 1.5f + 3000.f)
-		{
-			continue;
-		}
-		Cands.Add(i);
-		Total += FMath::Max(A.Priority, 0.05f);
+		const AArenaFlag* const Theirs = GetFlag(1 - GetTeamOf(&Bot));
+		const bool bNear = FVector::Dist(Own->GetActorLocation(), Its.GetActorLocation()) < 1500.0 * ArenaUE2World::Scale;
+		return Threat + (bNear || Bot.IsSniping() || (Theirs && FVector::Dist(Its.GetActorLocation(), Theirs->GetHomeLocation()) < 2000.0 * ArenaUE2World::Scale) ? 6.f : 1.5f);
 	}
-	if (Cands.Num() == 0)
-	{
-		return false;
-	}
-	float R = Rng.FRand() * Total;
-	for (const int32 i : Cands)
-	{
-		R -= FMath::Max(Paths[i].Priority, 0.05f);
-		if (R <= 0.f)
-		{
-			OutVia = Paths[i].Location;
-			return true;
-		}
-	}
-	OutVia = Paths[Cands.Last()].Location;
-	return true;
+	return Threat + (Its.IsPlayerControlled() ? 0.5f : 0.f);
+}
+
+bool UArenaRules_CTF::KeepsBotEnemy(const AArenaBotController& Bot, AArenaCharacter& Its) const
+{
+	const AArenaFlag* const Own = GetFlag(GetTeamOf(&Bot));
+	return Own && Own->GetHolder() == &Its;
 }
 
 float UArenaRules_CTF::GetBotHuntPriority(AArenaBotController* Bot, AArenaCharacter* Enemy, const FVector& LastSeen) const

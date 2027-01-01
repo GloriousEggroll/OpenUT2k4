@@ -35,6 +35,8 @@ struct FArenaNavLink
 	UPROPERTY() float Cost = 0.f;
 	// Index into AArenaNavGraph::ScriptedDoors when the link passes a door the map's script opens (closed: no way).
 	UPROPERTY() int32 Door = INDEX_NONE;
+	/** A mover that has come to rest stands in the way, or has taken the floor along (CheckWaysIn); not kept in the cache. */
+	bool bOff = false;
 };
 
 USTRUCT()
@@ -46,6 +48,8 @@ struct FArenaNavNode
 	UPROPERTY() TArray<FArenaNavLink> Links;
 	/** Lift link targets: the lift this node's Lift links ride (null otherwise). */
 	UPROPERTY() TWeakObjectPtr<class AArenaMover> Lift;
+	/** A mover has taken its floor along (CheckWaysIn); not kept in the cache. */
+	bool bGone = false;
 };
 
 /**
@@ -70,14 +74,19 @@ public:
 	 * A big scripted mover (AS-Convoy's crane) came to rest: the map's own navigation points around it that had no floor
 	 * when the graph was built get nodes now, linked to the graph like any other node.
 	 */
-	void RefreshAround(const FBox& Region, const class UPrimitiveComponent* MoverFloor = nullptr);
+	void RefreshAround(const FBox& Region, const class UPrimitiveComponent* MoverFloor = nullptr, const FBox& Doorway = FBox(ForceInit));
+	/** Why there is no path: how far one gets from Start, what leads to End, and where the two come nearest (for the log). */
+	FString DescribeGap(const FVector& Start, const FVector& End) const;
+	/** A big mover has left Before and come to rest in Now: the ways that led over it or that it blocks are switched off, those it frees on again or found, a few in every frame. */
+	void CheckWaysIn(const FBox& Before, const FBox& Now);
 	/**
 	 * A* from Start to End. OutPath receives node locations (excluding the start position, including End).
 	 * OutLinkTypes[i] is the link type used to reach OutPath[i]. Returns false if no path.
 	 * bDoorsOpen: plan through the doors the map's script opens (ScriptedDoors) even while they are shut.
+	 * Within: where End itself cannot be reached, a way to what is that near to it will do.
 	 */
 	bool FindPath(const FVector& Start, const FVector& End, TArray<FVector>& OutPath, TArray<EArenaNavLinkType>& OutLinkTypes,
-		bool bCanTranslocate = false, bool bDoorsOpen = false, int32 Team = INDEX_NONE) const;
+		bool bCanTranslocate = false, bool bDoorsOpen = false, int32 Team = INDEX_NONE, float Within = 0.f) const;
 	/**
 	 * Where a team must not pass: tells of a line whether it goes through there. UT2004's ways end at a goal of Bombing Run
 	 * (NavigationPoint.bDestinationOnly) and never lead through it, for one's own kills.
@@ -121,6 +130,11 @@ public:
 	 */
 	int32 RunCompareTest(const FString& File) const;
 
+	/** The lift whose bottom stop is the node at this place. */
+	class AArenaMover* GetLiftAt(const FVector& NodePlace) const;
+	/** The nearest node outside of this box (seen from above) on the same floor that is in sight. */
+	bool FindWayOut(const FVector& From, const FBox& Of, FVector& OutPlace) const;
+
 	/** Draw nodes/links (console: Arena.DebugNav 1) */
 	void DebugDraw(float Duration) const;
 
@@ -135,6 +149,31 @@ protected:
 	UPROPERTY() TArray<FArenaNavNode> Nodes;
 	/** UE2 navigation points without a floor when the graph was built (on a crane or bridge a mover brings later). */
 	TArray<FVector> DeferredPoints;
+	/** CheckWaysIn: the nodes still to be looked at, where, and what has been switched off and on. */
+	void CheckSomeWays();
+	TArray<int32> WaysToCheck;
+	/** RefreshAround: its new nodes are linked a few in every frame (a bridge of 400 of them took seconds). */
+	void LinkSomeNodes();
+	struct FToLink
+	{
+		int32 Node = 0;
+		struct FOther
+		{
+			int32 Node = 0;
+			bool bOut = true, bIn = true;
+		};
+		TArray<FOther> With;
+		bool bSorted = false, bFar = false;
+	};
+	/** The nodes from here on were added by RefreshAround (INDEX_NONE: none yet). */
+	int32 FirstAdded = INDEX_NONE;
+	TArray<FToLink> NodesToLink;
+	/** From where links lead to each node, while far ones are being looked for. */
+	TArray<TArray<int32>> LinksIn;
+	FTimerHandle LinkTimer;
+	int32 NumLinked = 0;
+	TArray<FBox> CheckedPlaces;
+	int32 NumWaysOff = 0, NumWaysOn = 0, NumWaysNew = 0;
 	/** The build's trace params (level geometry only; doors and mode actors ignored), for RefreshAround. */
 	FCollisionQueryParams BuildParams;
 	float RefreshTime = -100.f;
@@ -144,6 +183,9 @@ protected:
 	void SaveCache(const FString& File, const TArray<FString>& DoorNames) const;
 	/** Doors opened by the map's script / objectives (UE2 BlockedPath): links through them only count while open. */
 	TArray<TWeakObjectPtr<class AArenaMover>> ScriptedDoors;
+	/** Where they are while shut, and which of them a way goes through (INDEX_NONE). */
+	TArray<FBox> DoorBoxes;
+	int32 DoorBetween(const FVector& A, const FVector& B) const;
 	TFunction<bool(const FVector&, const FVector&)> Forbidden[2];
 	/** Translocator links (ArenaTranslocatorNav.cpp): ForcedPaths to JumpSpots; nodes are added with the special nodes,
 	 *  links after the forced jumps. */

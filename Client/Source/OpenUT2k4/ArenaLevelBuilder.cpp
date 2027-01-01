@@ -360,6 +360,10 @@ namespace ArenaImported
 			{
 				continue;
 			}
+			if (bRuntime)
+			{
+				ArenaLocalMessages::Localize(L->MapName, TEXT("LevelSummary"), TEXT("Title"), L->DisplayName);
+			}
 			if (L->Description.IsEmpty())
 			{
 				if (const FString* Text = StockTexts.Find(L->MapName.ToLower()))

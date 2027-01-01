@@ -103,8 +103,9 @@ struct OPENUT2K4_API FArenaServerConfig
 
 	/** [Engine.GameInfo] bAdminCanPause */
 	bool bAdminCanPause = false;
-	/** [xVoting.xVotingHandler]: bMapVote; the rest of it as it stands there, and its GameConfig=(GameClass="XGame.xDeathMatch",Prefix="DM",...) lines. */
+	/** [xVoting.xVotingHandler]: bMapVote, bKickVote; the rest of it as it stands there, and its GameConfig=(GameClass="XGame.xDeathMatch",Prefix="DM",...) lines. */
 	bool bMapVote = false;
+	bool bKickVote = false;
 	TMap<FString, FString> MapVoteSettings;
 	TArray<FString> MapVoteGames;
 

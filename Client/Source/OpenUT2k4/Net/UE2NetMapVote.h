@@ -28,6 +28,13 @@ struct FUE2MapVoteView
 		int32 VoteCount = 0;
 	};
 
+	/** KickVoteScore: so many want that player gone. */
+	struct FKick
+	{
+		int32 PlayerId = -1;
+		int32 Count = 0;
+	};
+
 	const TArray<FMap>& GetMaps() const { return Maps; }
 	const TArray<FGameConfig>& GetGameConfigs() const { return GameConfigs; }
 	const TArray<FVote>& GetVotes() const { return Votes; }
@@ -41,13 +48,24 @@ struct FUE2MapVoteView
 	/** True once after the server asked to open the voting window (OpenWindow), false after CloseWindow. */
 	bool ConsumeOpenRequest();
 	bool ConsumeCloseRequest();
-
+	/** How many want to kick the player with that PlayerID. */
+	int32 GetKickVotes(int32 PlayerId) const;
+	/** ReceiveKickVoteCount */
+	void NoteKick(const FKick& Kick);
 
 	int32 MapCount = 0;
 	int32 CurrentGameConfig = 0;
 	TArray<FMap> Maps;
 	TArray<FGameConfig> GameConfigs;
 	TArray<FVote> Votes;
+	TArray<FKick> Kicks;
+	/** They vote for maps here; they vote on who is kicked. */
+	bool bMapVote = false;
+	bool bKickVote = false;
+	/** VotingReplicationInfo.Mode: 1 elimination, 2 score, 4 accumulation. */
+	uint8 Mode = 0;
+	/** PlayerID of who we want to be kicked. */
+	int32 MyKick = -1;
 	int32 MyMap = -1;
 	int32 MyGame = -1;
 	int32 CountDown = -1;
@@ -78,9 +96,13 @@ public:
 
 	/** The server runs map voting (bMapVote) and its VotingReplicationInfo reached us. */
 	bool IsAvailable() const { return Channel != 0 && bMapVote; }
+	/** ... kick voting (bKickVote) */
+	bool CanKick() const { return Channel != 0 && bKickVote; }
 
 	/** Votes for MapIndex (into GetMaps()) with the game type GameIndex (into GetGameConfigs()). */
 	bool SendVote(int32 MapIndex, int32 GameIndex);
+	/** Votes to kick the player with that PlayerID. */
+	bool SendKick(int32 PlayerId);
 
 private:
 	/** Makes Actor (a VotingReplicationInfo) the one we answer. */
@@ -90,5 +112,4 @@ private:
 
 	FUE2NetConnection& Connection;
 	int32 Channel = 0;
-	bool bMapVote = false;
 };

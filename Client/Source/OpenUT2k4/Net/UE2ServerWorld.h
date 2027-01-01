@@ -181,6 +181,8 @@ private:
 	FUE2SvActor* ActorFor(UObject* Native, const FString& ClassPath, FName Kind, bool* bOutNew = nullptr);
 	void RefreshGame(AArenaGameMode* GM, AArenaGameState* GS);
 	void RefreshPlayerStates(AArenaGameState* GS);
+	/** The bots' squads (SquadAI): what the scoreboard tells their team. */
+	void RefreshSquads();
 	void RefreshControllers();
 	void RefreshPawns(float DeltaSeconds);
 	void RefreshProjectiles();
@@ -190,6 +192,7 @@ private:
 	void RefreshFlags();
 	/** Double domination points, the bombing run ball. */
 	void RefreshObjectives();
+	void RefreshCores(UWorld& W);
 	/** ONS vehicles (their KRigidBody state, driver, guns) and gunner seats. */
 	void RefreshVehicles();
 	/** A vehicle class's default DriverWeapons / PassengerWeapons ({class, bone} pairs). */
@@ -261,6 +264,7 @@ private:
 	FString MapName;
 	FString ModeId;
 	TMap<TWeakObjectPtr<UObject>, int32> NativeActors;
+	TMap<int32, int32> SquadActors;
 	TMap<int32, FRemotePlayer> Players;
 	int32 GRIActor = 0;
 	int32 LevelInfoActor = 0;
@@ -334,6 +338,8 @@ namespace UE2ServerHooks
 	OPENUT2K4_API bool BeginMapVote();
 	/** The page of that vote for who hosts the game, or null; and their vote. */
 	OPENUT2K4_API FUE2MapVoteView* GetMapVote();
+	/** The host votes to kick the player with that PlayerID. */
+	OPENUT2K4_API bool VoteKick(int32 PlayerId);
 	OPENUT2K4_API bool VoteMap(int32 MapIndex, int32 GameIndex);
 	/** The same to a given map ("DM-Rankin"; the current one restarts it). False when not hosting. */
 	OPENUT2K4_API bool TravelToMap(class AArenaGameMode* GM, const FString& MapName);

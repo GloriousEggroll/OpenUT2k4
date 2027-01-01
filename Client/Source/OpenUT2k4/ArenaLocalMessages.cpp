@@ -1,7 +1,10 @@
 #include "ArenaLocalMessages.h"
 #include "ArenaContent.h"
+#include "OpenUT2k4.h"
 #include "ArenaWeapon.h"
 
+#include "Dom/JsonObject.h"
+#include "Dom/JsonValue.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformTime.h"
 #include "Misc/FileHelper.h"
@@ -78,7 +81,7 @@ namespace ArenaLocalMessagesLocal
 			}
 			if (Line.StartsWith(TEXT("[")) && Line.EndsWith(TEXT("]")))
 			{
-				Section = Line.Mid(1, Line.Len() - 2).ToLower();
+				Section = Line.Mid(1, Line.Len() - 2);
 				continue;
 			}
 			FString Key, Value;
@@ -92,7 +95,7 @@ namespace ArenaLocalMessagesLocal
 			{
 				Value = Value.Mid(1, Value.Len() - 2);
 			}
-			F.Values.Add(Section + TEXT("|") + Key.ToLower(), Value);
+			F.Values.Add(Section + TEXT("|") + Key, Value); // (found in any case)
 		}
 		return F;
 	}
@@ -435,6 +438,100 @@ bool ArenaLocalMessages::Localize(const FString& Package, const FString& Section
 	}
 	OutValue = *V;
 	return true;
+}
+
+void ArenaLocalMessages::LocalizeMap(const FString& MapName, FJsonObject& Map)
+{
+	const ArenaLocalMessagesLocal::FIntFile& File = ArenaLocalMessagesLocal::IntFile(MapName);
+	const TArray<TSharedPtr<FJsonValue>>* Actors = nullptr;
+	if (!File.bExists || !Map.TryGetArrayField(TEXT("actors"), Actors))
+	{
+		return;
+	}
+	TMap<FString, TArray<TPair<FString, FString>>> Texts;
+	for (const TPair<FString, FString>& Item : File.Values)
+	{
+		FString Section, Key;
+		Item.Key.Split(TEXT("|"), &Section, &Key);
+		Texts.FindOrAdd(Section).Emplace(Key, Item.Value);
+	}
+	int32 Count = 0;
+	const auto Put = [&Texts, &Count](const FString& Name, const TSharedPtr<FJsonObject>& Its)
+	{
+		const TArray<TPair<FString, FString>>* const Found = Texts.Find(Name);
+		const TSharedPtr<FJsonObject>* Props = nullptr;
+		if (!Found || !Its.IsValid() || !Its->TryGetObjectField(TEXT("properties"), Props))
+		{
+			return;
+		}
+		for (const TPair<FString, FString>& Text : *Found)
+		{
+			FString Key = Text.Key;
+			for (const auto& Old : (*Props)->Values)
+			{
+				if (FString(*Old.Key).Equals(Key, ESearchCase::IgnoreCase))
+				{
+					Key = FString(*Old.Key);
+					break;
+				}
+			}
+			++Count;
+			if (!Text.Value.StartsWith(TEXT("(\"")))
+			{
+				(*Props)->SetStringField(Key, Text.Value);
+				continue;
+			}
+			// ("first line",,"third line")
+			TArray<TSharedPtr<FJsonValue>> Lines;
+			FString Line;
+			bool bQuoted = false;
+			for (int32 i = 1; i < Text.Value.Len(); ++i)
+			{
+				const TCHAR Ch = Text.Value[i];
+				if (bQuoted && Ch == TEXT('\\') && i + 1 < Text.Value.Len())
+				{
+					Line.AppendChar(Text.Value[++i]);
+				}
+				else if (Ch == TEXT('"'))
+				{
+					bQuoted = !bQuoted;
+				}
+				else if (!bQuoted && (Ch == TEXT(',') || Ch == TEXT(')')))
+				{
+					Lines.Add(MakeShared<FJsonValueString>(Line));
+					Line.Reset();
+				}
+				else if (bQuoted)
+				{
+					Line.AppendChar(Ch);
+				}
+			}
+			(*Props)->SetArrayField(Key, Lines);
+		}
+	};
+	for (const TSharedPtr<FJsonValue>& Item : *Actors)
+	{
+		const TSharedPtr<FJsonObject> Actor = Item.IsValid() ? Item->AsObject() : nullptr;
+		FString Name;
+		if (!Actor.IsValid() || !Actor->TryGetStringField(TEXT("name"), Name))
+		{
+			continue;
+		}
+		Put(Name, Actor);
+		const TSharedPtr<FJsonObject>* Parts = nullptr;
+		if (Actor->TryGetObjectField(TEXT("subobjects"), Parts))
+		{
+			for (const auto& Part : (*Parts)->Values)
+			{
+				const TSharedPtr<FJsonObject>* Its = nullptr;
+				if (Part.Value.IsValid() && Part.Value->TryGetObject(Its) && (*Its)->TryGetStringField(TEXT("name"), Name))
+				{
+					Put(Name, *Its);
+				}
+			}
+		}
+	}
+	UE_LOG(LogOpenUT2k4, Verbose, TEXT("%s: %d texts from its language file"), *MapName, Count);
 }
 
 bool ArenaLocalMessages::HasLocalization(const FString& Package)

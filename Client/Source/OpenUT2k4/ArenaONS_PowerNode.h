@@ -127,6 +127,7 @@ public:
 	EArenaONS_Stage GetStage() const { return Stage; }
 	/** ONSPowerCore.bUnderAttack: for five seconds after the last damage. */
 	bool IsUnderAttack() const;
+	AController* GetLastAttacker() const { return LastAttacker.Get(); }
 	/** The server's word on it. */
 	void SetUnderAttack(bool bNow) { bNetUnderAttack = bNow; }
 	bool IsNetDriven() const { return bNetDriven; }

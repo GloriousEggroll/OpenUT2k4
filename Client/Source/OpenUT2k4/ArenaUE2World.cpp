@@ -17,6 +17,7 @@
 #include "ArenaTriggers.h"
 #include "ArenaWeaponActors.h"
 #include "ArenaWorldZones.h"
+#include "Algo/AnyOf.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "PhysicsEngine/BodySetup.h"
@@ -964,7 +965,16 @@ TSet<int32> ArenaUE2World::SpawnWorldActors(UWorld* World, const TSharedPtr<FJso
 			A.Location = D.Location;
 			A.bReturnOnly = D.Props.Bool(TEXT("bReturnOnly"));
 			A.bNoReturn = D.Props.Bool(TEXT("bNoReturn"));
-			A.Priority = float(D.Props.Num(TEXT("Priority"), 0.5));
+			A.Priority = float(D.Props.Num(TEXT("Priority"), 1.0));
+			A.bEnabled = D.Props.Bool(TEXT("bEnabled"), true);
+			A.Position = int32(D.Props.Num(TEXT("Position")));
+			for (int32 i = 0; i < 4; ++i)
+			{
+				const TSharedPtr<FJsonValue> Tag = D.Props.Indexed(TEXT("PathTag"), i);
+				const FString Word = Tag.IsValid() ? FArenaUE2Props::ToString(Tag) : FString();
+				A.Tags[i] = Word.IsEmpty() || Word == TEXT("None") ? NAME_None : FName(*Word);
+			}
+			A.Tags[0] = A.Tags[0].IsNone() ? FName(*D.Name) : A.Tags[0];
 			APathTags.Add(D.Props.Name(TEXT("ObjectiveTag")));
 		}
 		if (D.IsA(TEXT("Door")))
@@ -1129,6 +1139,19 @@ TSet<int32> ArenaUE2World::SpawnWorldActors(UWorld* World, const TSharedPtr<FJso
 		{
 			APaths[i].ObjectiveLocation = *O;
 			APaths[i].bHasObjective = true;
+		}
+	}
+	// (AssaultPath.AddTo)
+	for (FAssaultPath& A : APaths)
+	{
+		for (const FAssaultPath& Other : APaths)
+		{
+			if (&A != &Other && A.bHasObjective && Other.bHasObjective && A.ObjectiveLocation == Other.ObjectiveLocation
+				&& Algo::AnyOf(A.Tags, [&Other](FName Tag) { return !Tag.IsNone() && Algo::Find(Other.Tags, Tag); }))
+			{
+				A.bFirst &= Other.Position >= A.Position;
+				A.bLast &= Other.Position <= A.Position;
+			}
 		}
 	}
 	if (World->GetNetMode() != NM_Client && !World->URL.HasOption(TEXT("UE2Net")))

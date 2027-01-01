@@ -179,7 +179,7 @@ bool FUSServerGame::Start(const FString& InMap, const FString& GameClass, const 
 			Port = FCString::Atoi(*Value);
 		}
 		bPrivate |= Key.Equals(TEXT("UE2Private"), ESearchCase::IgnoreCase);
-		if (Key.StartsWith(TEXT("UE2")) || Key.Equals(TEXT("AdminCanPause"), ESearchCase::IgnoreCase) || Key.Equals(TEXT("MapVote"), ESearchCase::IgnoreCase) || Key.Equals(TEXT("Mode"), ESearchCase::IgnoreCase) || Key.Equals(TEXT("Layout"), ESearchCase::IgnoreCase) || Key.Equals(TEXT("Bots"), ESearchCase::IgnoreCase)
+		if (Key.StartsWith(TEXT("UE2")) || Key.Equals(TEXT("AdminCanPause"), ESearchCase::IgnoreCase) || Key.Equals(TEXT("MapVote"), ESearchCase::IgnoreCase) || Key.Equals(TEXT("KickVote"), ESearchCase::IgnoreCase) || Key.Equals(TEXT("Mode"), ESearchCase::IgnoreCase) || Key.Equals(TEXT("Layout"), ESearchCase::IgnoreCase) || Key.Equals(TEXT("Bots"), ESearchCase::IgnoreCase)
 			|| Key.Equals(TEXT("GamePassword"), ESearchCase::IgnoreCase)) // (SetPasswords)
 		{
 			continue;
@@ -272,6 +272,7 @@ bool FUSServerGame::Start(const FString& InMap, const FString& GameClass, const 
 	{
 		FUSObject* const Its = Voting->GetDefaultObject();
 		Usual(Its, TEXT("bMapVote"), TEXT("MapVote"), false);
+		Usual(Its, TEXT("bKickVote"), TEXT("KickVote"), false);
 		if (ArenaDedicatedServer::IsServerMode())
 		{
 			const FArenaServerConfig& Config = ArenaDedicatedServer::GetConfig();

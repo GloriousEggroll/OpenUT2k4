@@ -539,7 +539,7 @@ FString ArenaHost::BuildServerOptions(bool bListen)
 		Out += TEXT("?GamePassword=") + EncodeOption(S->HostPassword.Left(32));
 	}
 	Out += FString::Printf(TEXT("?LANServer=%d?Advertise=%d"), S->bHostLANServer ? 1 : 0, S->bHostAdvertise ? 1 : 0);
-	Out += FString::Printf(TEXT("?AdminCanPause=%d?MapVote=%d"), S->bHostAdminCanPause ? 1 : 0, S->bHostMapVote ? 1 : 0);
+	Out += FString::Printf(TEXT("?AdminCanPause=%d?MapVote=%d?KickVote=%d"), S->bHostAdminCanPause ? 1 : 0, S->bHostMapVote ? 1 : 0, S->bHostKickVote ? 1 : 0);
 	return Out;
 }
 

@@ -54,6 +54,18 @@ public:
 	int32 GetOwnPRIChannel() const { return OwnPRIChannel; }
 	/** Our player state for a PRI channel (our own PRI: the local PlayerController's). */
 	AArenaPlayerState* PSForChannel(int32 PRIChannel);
+	/** What the server's squad of that bot is after (TeamPlayerReplicationInfo.Squad), for the scoreboard. */
+	struct FSquadView
+	{
+		int32 Id = 0;
+		const AArenaPlayerState* Leader = nullptr;
+		/** The map's name of its SquadObjective; empty: none. */
+		FString Objective;
+		FName Orders;
+		bool bFreelance = false;
+		bool bHolding = false;
+	};
+	bool GetSquad(const AArenaPlayerState& Bot, FSquadView& Out);
 	/** Our AUE2NetPawn for a pawn channel (also torn-off ones until the channel closes), or null. */
 	class AUE2NetPawn* GetNetPawn(int32 PawnChannel) { return PawnForChannel(PawnChannel); }
 	/** Removes what we show for an actor without its end effects (our own guided warhead: Net/UE2NetPlay flies it). */

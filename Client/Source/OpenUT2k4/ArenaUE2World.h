@@ -272,8 +272,15 @@ namespace ArenaUE2World
 		/** Only on the way back from the objective (a flag carrier going home) / never on the way back. */
 		bool bReturnOnly = false;
 		bool bNoReturn = false;
+		bool bEnabled = true;
 		/** AssaultPath.Priority: the selection weight. */
-		float Priority = 0.5f;
+		float Priority = 1.f;
+		/** Its place in the chains of paths to that objective that it belongs to (PathTag; without one it has its own name). */
+		int32 Position = 0;
+		FName Tags[4];
+		/** No other path of its chains comes before it / after it. */
+		bool bFirst = true;
+		bool bLast = true;
 	};
 	/** The map's AssaultPaths (recorded by SpawnWorldActors), empty if none. */
 	OPENUT2K4_API TArray<FAssaultPath> GetAssaultPaths(const UWorld* World);

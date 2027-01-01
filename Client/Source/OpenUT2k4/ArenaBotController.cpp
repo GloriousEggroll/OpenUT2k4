@@ -1,4 +1,6 @@
 #include "ArenaBotController.h"
+#include "ArenaAS_Turret.h"
+#include "ArenaSquads.h"
 #include "ArenaLinkFire.h"
 #include "ArenaDefense.h"
 #include "ArenaINV_MonsterController.h"
@@ -53,6 +55,8 @@ namespace ArenaBotTrace
 namespace ArenaBotTuning
 {
 	constexpr float SightInterval = 0.1f;
+	/** The objective that is a point of the squad's way to its goal. */
+	constexpr int32 SquadWay = -77;
 	constexpr float RepathInterval = 0.5f;
 	constexpr float WeaponSwitchInterval = 2.f;
 	constexpr float ReachRadius = 120.f;
@@ -147,10 +151,12 @@ void AArenaBotController::OnPossess(APawn* InPawn)
 		const AArenaPlayerState* PS = GetPlayerState<AArenaPlayerState>();
 		const int32 Id = PS ? PS->GetPlayerId() : int32(GetUniqueID());
 		Rng.Initialize(0x2A51 + Id * 7919);
-		// Roughly one bot in three defends in CTF
-		bDefender = (Id % 3) == 0;
 	}
 
+	if (UArenaSquads* const Squads = UArenaSquads::Get(this))
+	{
+		Squads->Restarted(*this);
+	}
 	if (InPawn)
 	{
 		DesiredRotation = InPawn->GetActorRotation();
@@ -201,6 +207,21 @@ void AArenaBotController::NotifyTookDamage(AController* InstigatedBy, const FVec
 			Enemy = Attacker;
 			LastSeenEnemyLocation = Attacker->GetActorLocation();
 			LastSeenEnemyTime = Now;
+		}
+	}
+
+	// (Bot.DamageAttitudeTo -> SquadAI.SetEnemy: a turret or a vehicle is an enemy like any other)
+	const AArenaAS_TurretController* const Own = Cast<AArenaAS_TurretController>(InstigatedBy);
+	APawn* const By = Own ? Own->Turret.Get() : InstigatedBy ? InstigatedBy->GetPawn() : nullptr;
+	const AArenaAS_Turret* const Turret = Cast<AArenaAS_Turret>(By);
+	const AArenaONS_Vehicle* const Vehicle = Cast<AArenaONS_Vehicle>(By);
+	if (!IsShootingObjective() && ((Turret && !Turret->IsDestroyedTurret() && Turret->GetTeam() != P->GetTeam()) || (Vehicle && !Vehicle->IsEmpty() && Vehicle->GetTeam() != P->GetTeam())))
+	{
+		FCollisionQueryParams Query(SCENE_QUERY_STAT(ArenaBotAnswer), false, P);
+		FHitResult Hit;
+		if (!World->LineTraceSingleByChannel(Hit, P->GetPawnViewLocation(), By->GetActorLocation(), ECC_Visibility, Query) || Hit.GetActor() == By)
+		{
+			SetShootTarget(By, 3.f);
 		}
 	}
 
@@ -276,6 +297,11 @@ void AArenaBotController::Tick(float DeltaSeconds)
 	// a rules objective may make the bot use something that possesses another pawn (an Assault turret) in the middle of
 	// the tick: stop as soon as the character is no longer ours
 	UpdateEnemy(DeltaSeconds);
+	if (GetWorld()->GetTimeSeconds() >= NextTurretCheck)
+	{
+		NextTurretCheck = GetWorld()->GetTimeSeconds() + 0.25f;
+		UpdateTurretEnemy();
+	}
 	UpdateGoal(DeltaSeconds);
 	if (GetArenaPawn() != P)
 	{
@@ -372,14 +398,14 @@ bool AArenaBotController::CanSee(const AActor* Other) const
 	const FVector Eye = P->GetPawnViewLocation();
 	const FVector ToOther = Other->GetActorLocation() - Eye;
 	const float Dist = ToOther.Size();
-	if (Dist > 15000.f)
+	if (Dist > 12000.f * ArenaUE2World::Scale) // (UnrealPawn.SightRadius)
 	{
 		return false;
 	}
 	if (Dist > 250.f)
 	{
 		// Bot.SetPeripheralVision: cos of the half view angle 0.7 below skill 2, -0.2 above 6, else 1 - 0.2 x skill
-		const float Peripheral = Skill < 2.f ? 0.7f : (Skill > 6.f ? -0.2f : 1.f - 0.2f * Skill);
+		const float Peripheral = GetSightCos();
 		const FVector Fwd = GetControlRotation().Vector();
 		if (FVector::DotProduct(Fwd, ToOther / Dist) < Peripheral)
 		{
@@ -413,6 +439,9 @@ void AArenaBotController::UpdateEnemy(float DeltaSeconds)
 	UArenaGameRules* Rules = GM ? GM->GetRules() : nullptr;
 	const FVector MyLoc = P->GetActorLocation();
 
+	UArenaSquads* const Squads = UArenaSquads::Get(World);
+	FArenaSquad* const Squad = Squads ? Squads->Of(*this) : nullptr;
+	TArray<AArenaCharacter*> Visible;
 	AArenaCharacter* Best = nullptr;
 	float BestScore = TNumericLimits<float>::Max();
 	for (TActorIterator<AArenaCharacter> It(World); It; ++It)
@@ -440,6 +469,7 @@ void AArenaBotController::UpdateEnemy(float DeltaSeconds)
 		{
 			continue;
 		}
+		Visible.Add(Other);
 		float Score = Dist;
 		if (Other == Enemy)
 		{
@@ -453,6 +483,37 @@ void AArenaBotController::UpdateEnemy(float DeltaSeconds)
 		{
 			BestScore = Score;
 			Best = Other;
+		}
+	}
+
+	if (Squad)
+	{
+		// with others of its team they share the enemies that they know of (SquadAI.SetEnemy, LostEnemy)
+		for (AArenaCharacter* const Seen : Visible)
+		{
+			if (!Rules || Rules->GetBotEnemyWeight(this, Seen) < TNumericLimits<float>::Max())
+			{
+				Squads->AddEnemy(*Squad, Seen);
+			}
+		}
+		if (Enemy && !Visible.Contains(Enemy) && Now - FMath::Max(LastSeenEnemyTime, AcquireTime) > GetEnemyMemoryTime())
+		{
+			Enemy = Squads->LoseEnemy(*Squad, *this);
+		}
+		AArenaCharacter* const Chosen = Squads->ChooseEnemy(*Squad, *this, Visible);
+		Best = Visible.Contains(Chosen) ? Chosen : nullptr;
+		if (!Best)
+		{
+			bEnemyVisible = false;
+			if (Chosen && (Chosen != Enemy || Now - LastSeenEnemyTime > GetEnemyMemoryTime()))
+			{
+				// one that it knows of from the others (Bot.SetEnemyInfo)
+				AcquireTime = Chosen != Enemy ? Now : AcquireTime;
+				LastSeenEnemyLocation = Chosen->GetActorLocation();
+				LastSeenEnemyTime = FMath::Max(LastSeenEnemyTime, Now - 1.f);
+			}
+			Enemy = Chosen;
+			return;
 		}
 	}
 
@@ -485,39 +546,39 @@ void AArenaBotController::UpdateEnemy(float DeltaSeconds)
 		{
 			Enemy = nullptr;
 		}
-		// UE2 SquadAI.Enemies: a squad shares what its members see (FindNewEnemyFor picks among them). A bot with no
-		// enemy of its own takes on the nearest enemy a squadmate (same team and role) is fighting close by.
-		if (!Enemy && Now >= NextSquadEnemyTime && GM && GM->IsTeamGame())
-		{
-			NextSquadEnemyTime = Now + 0.5f;
-			float BestDist = FMath::Square(4000.f * (1.f + 0.5f * Tactics));
-			for (TActorIterator<AArenaBotController> It(World); It; ++It)
-			{
-				const AArenaBotController* Mate = *It;
-				AArenaCharacter* MateEnemy = Mate->Enemy;
-				if (Mate == this || !Mate->bEnemyVisible || !MateEnemy || !IsValid(MateEnemy) || MateEnemy->IsDead()
-					|| Mate->IsDefender() != bDefender || !GM->AreOnSameTeam(this, Mate) || !Mate->GetPawn())
-				{
-					continue;
-				}
-				const float D = FVector::DistSquared(MyLoc, Mate->GetPawn()->GetActorLocation());
-				if (D < BestDist)
-				{
-					BestDist = D;
-					Enemy = MateEnemy;
-					LastSeenEnemyLocation = Mate->LastSeenEnemyLocation;
-					LastSeenEnemyTime = Mate->LastSeenEnemyTime - 1.f;
-				}
-			}
-		}
 	}
+}
+
+bool AArenaBotController::IsDefender() const
+{
+	const UArenaSquads* const Squads = UArenaSquads::Get(this);
+	const FArenaSquad* const Squad = Squads ? Squads->Find(this) : nullptr;
+	return Squad && Squads->GetOrders(*Squad) == EArenaSquadOrders::Defend;
+}
+
+bool AArenaBotController::IsFreelance() const
+{
+	const UArenaSquads* const Squads = UArenaSquads::Get(this);
+	const FArenaSquad* const Squad = Squads ? Squads->Find(this) : nullptr;
+	return Squad && Squads->GetOrders(*Squad) == EArenaSquadOrders::Freelance;
+}
+
+bool AArenaBotController::IsHunting() const
+{
+	return GoalKind == EArenaBotGoal::Hunt;
+}
+
+bool AArenaBotController::NeedsWeapon() const
+{
+	const AArenaCharacter* const P = GetArenaPawn();
+	return P && !P->GetWeapons().ContainsByPredicate([](const AArenaWeapon* W) { return W && W->HasAmmo() && UArenaSquads::GetAIRating(W) > 0.5f; });
 }
 
 float AArenaBotController::GetEnemyMemoryTime() const
 {
 	// Bot.ExecuteWhatToDoNext: LostContact(4) while defending, LostContact(7) otherwise
 	const AArenaGameMode* GM = GetWorld() ? GetWorld()->GetAuthGameMode<AArenaGameMode>() : nullptr;
-	return (bDefender && GM && GM->IsTeamGame()) ? 4.f : 7.f;
+	return (GM && GM->IsTeamGame() && IsDefender()) ? 4.f : 7.f;
 }
 
 void AArenaBotController::ReportNoise(APawn* Maker, const FVector& Location, float Loudness)
@@ -621,7 +682,17 @@ void AArenaBotController::UpdateGoal(float DeltaSeconds)
 		break;
 	case EArenaBotGoal::Objective:
 	{
-		const bool bValid = Rules && Rules->UpdateBotObjective(this, CurrentObjective);
+		bool bValid = Rules != nullptr;
+		if (CurrentObjective.Tag == ArenaBotTuning::SquadWay)
+		{
+			UArenaSquads* const Squads = UArenaSquads::Get(World);
+			// (on the way it does what it does for the goal itself, a ball carrier passes)
+			bValid = Squads && Squads->GetWay(*this, CurrentObjective.Location) && Rules && Rules->UpdateBotObjective(this, WayGoal);
+		}
+		else if (Rules)
+		{
+			bValid = Rules->UpdateBotObjective(this, CurrentObjective);
+		}
 		GoalLocation = CurrentObjective.Location;
 		bForce |= !bValid;
 		break;
@@ -661,6 +732,7 @@ void AArenaBotController::UpdateGoal(float DeltaSeconds)
 	NextGoalTime = Now + Rng.FRandRange(0.8f, 1.4f);
 
 	// ---- evaluate candidates ----
+	UArenaSquads* const Squads = UArenaSquads::Get(World);
 	EArenaBotGoal BestKind = EArenaBotGoal::None;
 	float BestScore = 0.f;
 	FVector BestLoc = FVector::ZeroVector;
@@ -690,6 +762,8 @@ void AArenaBotController::UpdateGoal(float DeltaSeconds)
 	};
 
 	// Pickups
+	// (SquadAI.CheckSquadObjectives: in a team, who has only what everybody starts with gets a weapon before anything else but the duties of CTF and BR)
+	const bool bUnarmed = Squads && Squads->Find(this) && NeedsWeapon();
 	if (GM && GM->GetLevelBuilder() && !(Rules && !Rules->WantsPickups(this)))
 	{
 		for (AArenaPickup* Pickup : GM->GetLevelBuilder()->GetPickups())
@@ -712,11 +786,16 @@ void AArenaBotController::UpdateGoal(float DeltaSeconds)
 				continue;
 			}
 			const float Dist = FVector::Dist(MyLoc, Pickup->GetActorLocation());
-			if (bEnemyVisible && Dist > 1500.f)
+			const bool bArms = bUnarmed && Pickup->GetPickupType() == EArenaPickupType::Weapon;
+			if (bEnemyVisible && Dist > 1500.f && !bArms)
 			{
 				continue; // only grab nearby items in a fight
 			}
-			Consider(EArenaBotGoal::Pickup, Desire * 2000.f / (Dist + 1000.f), Pickup->GetActorLocation(), Pickup);
+			if (const double* const Until = NoWayTo.Find(Pickup); Until && Now < *Until)
+			{
+				continue;
+			}
+			Consider(EArenaBotGoal::Pickup, Desire * 2000.f / (Dist + 1000.f) + (bArms ? 3.9f : 0.f), Pickup->GetActorLocation(), Pickup);
 		}
 	}
 
@@ -725,6 +804,15 @@ void AArenaBotController::UpdateGoal(float DeltaSeconds)
 	if (Rules)
 	{
 		Rules->GetBotObjectives(this, Objectives);
+		// those who attack go by the way that their squad has picked (SquadAI.FindPathToObjective)
+		const AActor* const Wanted = Squads && !IsDefender() ? Squads->GetGoalOf(*this) : nullptr;
+		const int32 Main = Wanted ? Objectives.IndexOfByPredicate([Wanted](const FArenaBotObjective& O) { return O.Actor == Wanted && O.Tag != ArenaBotTuning::SquadWay; }) : INDEX_NONE;
+		if (FVector Way; Main != INDEX_NONE && Squads->GetWay(*this, Way))
+		{
+			FArenaBotObjective Via(Way, nullptr, Objectives[Main].Priority + 0.05f, EArenaBotAction::Move, ArenaBotTuning::SquadWay);
+			WayGoal = Objectives[Main];
+			Objectives.Add(Via);
+		}
 		for (int32 i = 0; i < Objectives.Num(); ++i)
 		{
 			const FArenaBotObjective& O = Objectives[i];
@@ -732,13 +820,14 @@ void AArenaBotController::UpdateGoal(float DeltaSeconds)
 		}
 	}
 
-	// What a player has told it (TeamAI.SetOrders)
-	if (const APawn* const Leader = OrderGiver.IsValid() ? OrderGiver->GetPawn() : nullptr; Orders == EOrder::Hold || (Orders == EOrder::Follow && Leader))
+	// Where a player has told it to stay (TeamAI.SetOrders), or whom it belongs to (SquadAI.TellBotToFollow)
+	UArenaSquads* const Company = UArenaSquads::Get(World);
+	AController* const Leader = Company && !IsHolding() && !IsCarryingObjective() && !NeedsWeapon() ? Company->GetLeaderToFollow(*this) : nullptr;
+	if (IsHolding() || (Leader && !Company->IsCloseToLeader(*this, *Leader)))
 	{
-		const bool bHold = Orders == EOrder::Hold;
-		FArenaBotObjective Told(bHold ? HoldPlace : Leader->GetActorLocation(), bHold ? nullptr : const_cast<APawn*>(Leader), 3.f, bHold ? EArenaBotAction::Defend : EArenaBotAction::Escort);
-		Told.bTrackActor = !bHold;
-		Told.bCompleteOnReach = false;
+		FArenaBotObjective Told(IsHolding() ? HoldPlace : Leader->GetPawn()->GetActorLocation(), IsHolding() ? nullptr : Leader->GetPawn(), 3.f, IsHolding() ? EArenaBotAction::Defend : EArenaBotAction::Escort);
+		Told.bTrackActor = !IsHolding();
+		Told.bCompleteOnReach = !IsHolding();
 		const int32 Index = Objectives.Add(Told);
 		Consider(EArenaBotGoal::Objective, Told.Priority, Told.Location, Told.Actor.Get(), &Told, Index);
 	}
@@ -803,9 +892,9 @@ void AArenaBotController::SetOrders(EOrder Order, AController* Giver)
 	{
 		HoldPlace = Giver->GetPawn()->GetActorLocation();
 	}
-	if (Order == EOrder::Defend || Order == EOrder::Attack)
+	if (UArenaSquads* const Squads = UArenaSquads::Get(this))
 	{
-		bDefender = Order == EOrder::Defend;
+		Squads->SetOrders(*this, Order, Giver);
 	}
 	NextGoalTime = 0.f;
 }
@@ -814,7 +903,7 @@ void AArenaBotController::SetTemporaryOrders(EOrder Order, AController* Giver)
 {
 	if (!OldOrders.IsSet())
 	{
-		OldOrders = FOldOrders{ Orders, OrderGiver, HoldPlace, bDefender };
+		OldOrders = FOldOrders{ Orders, OrderGiver, HoldPlace };
 	}
 	SetOrders(Order, Giver);
 }
@@ -826,15 +915,21 @@ void AArenaBotController::ClearTemporaryOrders()
 		Orders = OldOrders->Orders;
 		OrderGiver = OldOrders->Giver;
 		HoldPlace = OldOrders->HoldPlace;
-		bDefender = OldOrders->bDefender;
 		OldOrders.Reset();
+		// (without any before: as it was when it came into the game)
+		if (UArenaSquads* const Squads = UArenaSquads::Get(this))
+		{
+			Squads->SetOrders(*this, Orders == EOrder::None ? EOrder::Attack : Orders, OrderGiver.Get());
+		}
 		NextGoalTime = 0.f;
 	}
 }
 
 void AArenaBotController::BoardLeader()
 {
-	const AController* const Giver = Orders == EOrder::Follow ? OrderGiver.Get() : nullptr;
+	const UArenaSquads* const Squads = UArenaSquads::Get(this);
+	const FArenaSquad* const Squad = Squads ? Squads->Find(this) : nullptr;
+	const AController* const Giver = Orders == EOrder::Follow ? OrderGiver.Get() : Squad && Squad->IsLedByPlayer() && !IsHolding() ? Squad->Leader.Get() : nullptr;
 	AArenaONS_Vehicle* const Vehicle = Giver ? Cast<AArenaONS_Vehicle>(Giver->GetPawn()) : nullptr;
 	AArenaCharacter* const Figure = GetArenaPawn();
 	if (!Vehicle || !Figure || Vehicle->GetFreeSeat() < 1 || !Vehicle->CanBeEnteredBy(Figure))
@@ -938,13 +1033,24 @@ void AArenaBotController::Repath()
 	PrevPathPoint = P ? P->GetActorLocation() : FVector::ZeroVector;
 
 	AArenaNavGraph* Nav = GetNavGraph();
-	bPathFailed = !(P && Nav && Nav->NumNodes() > 0 && Nav->FindPath(P->GetActorLocation(), GoalLocation, Path, PathLinks, CanUseTranslocator(), false, GetMyTeam()));
+	bPathFailed = !(P && Nav && Nav->NumNodes() > 0 && Nav->FindPath(P->GetActorLocation(), GoalLocation, Path, PathLinks, CanUseTranslocator(), false, GetMyTeam(), GoalKind == EArenaBotGoal::Objective ? 320.f : 0.f));
 
 	if (bPathFailed || Path.Num() != PathLinks.Num())
 	{
 		Path.Reset();
 		PathLinks.Reset();
 		bPathFailed = true;
+		if (GoalKind == EArenaBotGoal::Pickup && GoalActor.IsValid())
+		{
+			// (UT2004's bots weigh only what they have a way to: Controller.FindBestInventoryPath)
+			NoWayTo.Add(GoalActor, Now + 20.0);
+			NextGoalTime = Now;
+		}
+		else if (GoalKind == EArenaBotGoal::Objective && !GoesStraight())
+		{
+			StraightUntil = Now + 10.0;
+			NextGoalTime = Now;
+		}
 	}
 }
 
@@ -1256,11 +1362,30 @@ float AArenaBotController::GetPreferredDistance(const AArenaWeapon* Weapon) cons
 	}
 }
 
+bool AArenaBotController::KeepFromUnder(const AArenaMover& Lift, const FVector& Loc, FVector& InOutMoveTarget) const
+{
+	const ACharacter* const C = Cast<ACharacter>(GetPawn());
+	if (!C || !Lift.Mesh || Lift.IsClosed() || C->GetMovementBaseObject() == Lift.Mesh || Loc.Z > Lift.GetKeyTopZ(0) + 150.f)
+	{
+		return false;
+	}
+	const FBox Under = Lift.Mesh->Bounds.GetBox().ExpandBy(ArenaTuning::CapsuleRadius + 10.f);
+	if (Under.IsInsideXY(Loc))
+	{
+		if (const AArenaNavGraph* const Nav = GetNavGraph())
+		{
+			Nav->FindWayOut(Loc, Under, InOutMoveTarget);
+		}
+		return false;
+	}
+	return Under.ExpandBy(60.f).IsInsideXY(Loc);
+}
+
 bool AArenaBotController::UpdateLiftRide(const FVector& Loc, FVector& InOutMoveTarget)
 {
 	// the lift whose bottom stop is the path point we just reached
 	AArenaMover* Lift = nullptr;
-	float Best = FMath::Square(400.f);
+	float Best = FMath::Square(600.f);
 	for (TActorIterator<AArenaMover> It(GetWorld()); It; ++It)
 	{
 		const float D = FVector::DistSquared2D(It->GetKeyLocation(0), PrevPathPoint);
@@ -1281,8 +1406,8 @@ bool AArenaBotController::UpdateLiftRide(const FVector& Loc, FVector& InOutMoveT
 		// ride: stand still until the lift is up, then walk off towards the exit
 		if (!Lift->IsOpen())
 		{
-			InOutMoveTarget = Lift->GetKeyLocation(Lift->KeyNum);
-			return FVector::Dist2D(Loc, Lift->GetKeyLocation(0)) < 90.f;
+			InOutMoveTarget = FVector(PrevPathPoint.X, PrevPathPoint.Y, Loc.Z);
+			return FVector::Dist2D(Loc, PrevPathPoint) < 90.f;
 		}
 		return false;
 	}
@@ -1290,7 +1415,7 @@ bool AArenaBotController::UpdateLiftRide(const FVector& Loc, FVector& InOutMoveT
 	InOutMoveTarget = PrevPathPoint;
 	if (!Lift->IsClosed())
 	{
-		return FVector::Dist2D(Loc, PrevPathPoint) < 260.f && Loc.Z < Lift->GetKeyLocation(0).Z + 150.f;
+		return KeepFromUnder(*Lift, Loc, InOutMoveTarget);
 	}
 	return false;
 }
@@ -1560,6 +1685,10 @@ void AArenaBotController::UpdateMovement(float DeltaSeconds)
 		{
 			bWaitForLift = UpdateLiftRide(Loc, MoveTarget);
 		}
+		else if (const AArenaMover* const Below = GetNavGraph() ? GetNavGraph()->GetLiftAt(MoveTarget) : nullptr; Below && !Below->IsClosed())
+		{
+			bWaitForLift = KeepFromUnder(*Below, Loc, MoveTarget);
+		}
 		else if (bPathAdvanced && Link == EArenaNavLinkType::Walk && bOnGround)
 		{
 			// UE2 (native MoveToward / NotifyPostLanded): with DodgeToGoalPct, dodge towards a far path node. Our nav
@@ -1587,7 +1716,7 @@ void AArenaBotController::UpdateMovement(float DeltaSeconds)
 	bPathFacing = false;
 
 	FVector Dir = (MoveTarget - Loc).GetSafeNormal2D();
-	if (bOnPath && Link == EArenaNavLinkType::Lift && bWaitForLift)
+	if (bOnPath && bWaitForLift)
 	{
 		Dir = FVector::ZeroVector;
 	}
@@ -1623,7 +1752,11 @@ void AArenaBotController::UpdateMovement(float DeltaSeconds)
 		// is a fall
 		const bool bCommitted = bOnPath && (Link == EArenaNavLinkType::Drop || Link == EArenaNavLinkType::Jump);
 		bPathFacing = (bImportantGoal || bCommitted) && bOnPath;
-		if (bImportantGoal || bCommitted)
+		if (bGoalReached && CurrentObjective.bStand && GoalKind == EArenaBotGoal::Objective)
+		{
+			Dir = FVector::ZeroVector;
+		}
+		else if (bImportantGoal || bCommitted)
 		{
 			// UE2 strafing on the way to an objective: the bot keeps moving to its MoveTarget at full speed and only
 			// faces (and shoots at) the enemy (Bot.FaceActor); no sideways drift that slows a flag / ball carrier
@@ -1676,8 +1809,15 @@ void AArenaBotController::UpdateMovement(float DeltaSeconds)
 		}
 	}
 
+	// (state RangedAttack)
+	const bool bStands = bOnGround && IsShootingObjective();
+	if (bStands)
+	{
+		Dir = FVector::ZeroVector;
+	}
+
 	// ---- path link handling ----
-	if (bOnPath && Link == EArenaNavLinkType::Jump && bOnGround && JumpPhase == 0)
+	if (!bStands && bOnPath && Link == EArenaNavLinkType::Jump && bOnGround && JumpPhase == 0)
 	{
 		const float D2 = FVector::Dist2D(Loc, MoveTarget);
 		const bool bNeedUp = MoveTarget.Z > Loc.Z + ArenaTuning::MaxStepHeight;
@@ -2236,8 +2376,52 @@ void AArenaBotController::UpdateAimAndFire(float DeltaSeconds)
 
 void AArenaBotController::SetShootTarget(AActor* Target, float Duration)
 {
+	bShootsFirst = bStandsToShoot = false;
 	ShootTarget = Target;
 	ShootTargetUntil = Target ? GetWorld()->GetTimeSeconds() + Duration : -1.f;
+}
+
+void AArenaBotController::ShootObjective(AActor& Target)
+{
+	SetShootTarget(&Target, 0.5f);
+	bShootsFirst = bStandsToShoot = true;
+}
+
+void AArenaBotController::UpdateTurretEnemy()
+{
+	// Automatic turrets are enemies like players (SquadAI.FindNewEnemyFor); they are no characters here, so it has them as what it shoots at
+	AArenaCharacter* const P = GetArenaPawn();
+	const UArenaSquads* const Squads = UArenaSquads::Get(GetWorld());
+	const AArenaWeapon* const Weapon = P ? P->GetCurrentWeapon() : nullptr;
+	AActor* const Old = GetShootTarget();
+	if (!Weapon || !Squads || GetPawn() != P || (Old && !Old->IsA<AArenaAS_Turret>()))
+	{
+		return;
+	}
+	AArenaAS_Turret* Best = nullptr;
+	float Threat = bEnemyVisible && Enemy ? Squads->AssessThreat(*this, *Enemy, true, Old ? Old : Enemy.Get()) : -TNumericLimits<float>::Max();
+	for (TActorIterator<AArenaAS_Turret> It(GetWorld()); It; ++It)
+	{
+		if (It->IsDestroyedTurret() || It->GetTeam() == P->GetTeam() || (*It != Old && !CanSee(*It)) || (*It == Old && !LineOfSightTo(*It, P->GetPawnViewLocation())))
+		{
+			continue;
+		}
+		const float Its = Squads->AssessThreat(*this, **It, true, Old ? Old : bEnemyVisible ? Enemy.Get() : nullptr);
+		if (Its > Threat && Weapon->CanReach(FVector::Dist(P->GetPawnViewLocation(), It->GetTargetPoint())))
+		{
+			Threat = Its;
+			Best = *It;
+		}
+	}
+	if (Best)
+	{
+		SetShootTarget(Best, 0.5f);
+		bShootsFirst = true;
+	}
+	else if (Old)
+	{
+		SetShootTarget(nullptr, 0.f);
+	}
 }
 
 AActor* AArenaBotController::GetShootTarget() const
@@ -2247,7 +2431,7 @@ AActor* AArenaBotController::GetShootTarget() const
 	{
 		return nullptr;
 	}
-	if (Enemy && IsValid(Enemy) && !Enemy->IsDead() && bEnemyVisible)
+	if (!bShootsFirst && Enemy && IsValid(Enemy) && !Enemy->IsDead() && bEnemyVisible)
 	{
 		return nullptr;
 	}
@@ -2269,7 +2453,7 @@ bool AArenaBotController::UpdateShootTarget(float DeltaSeconds)
 		return false;
 	}
 	const FVector Eye = P->GetPawnViewLocation();
-	const FVector TLoc = T->GetActorLocation();
+	const FVector TLoc = T->GetTargetLocation(P);
 	const float Dist = FVector::Dist(Eye, TLoc);
 	// a mode that can fire at it (no zoom / shield / melee / charging mode, in range)
 	const bool bMends = FArenaLinkFire::CanMend(*T, GetTeam());

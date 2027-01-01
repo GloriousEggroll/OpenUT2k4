@@ -11,8 +11,8 @@ class FUE2Server;
  * players want. ?MapVote=1, and [xVoting.xVotingHandler] of a dedicated server's ini for the rest of its settings.
  *
  * Everyone who has joined gets an xVoting.VotingReplicationInfo, as from UT2004's server; the host's own votes come from
- * the same page of the menu. Not there: kick voting, match setup, and the modes that count scores, gather unused votes
- * or take out the maps that were played (bScoreMode, bAccumulationMode, bEliminationMode).
+ * the same page of the menu. With bKickVote (?KickVote=1) they may also vote to have somebody kicked. (Match setup, the
+ * third thing that the original's page speaks of, is switched off in its code: MATCHSETUPALLOWED.)
  */
 class FUE2ServerMapVote
 {
@@ -29,6 +29,7 @@ public:
 	/** The listen host's own page. */
 	FUE2MapVoteView& GetHostView() { return Host; }
 	void HostVotes(int32 MapIndex, int32 GameIndex);
+	void HostKicks(int32 PlayerId);
 
 	/** What a match's options and the server's settings say. */
 	static bool IsWanted(const FString& Options);
@@ -45,7 +46,11 @@ private:
 		int32 ConnId = 0;
 		int32 Actor = 0;
 		int32 Map = -1, Game = -1;
-		/** What they have been sent, of the games and then the maps, and what they have answered. */
+		/** What their vote counted when they gave it. */
+		int32 Votes = 0;
+		/** PlayerID of their own, and of who they want to be kicked. */
+		int32 PlayerId = -1, Kick = -1;
+		/** What they have been sent, of the games, the maps and both kinds of votes, and what they have answered. */
 		int32 Sent = 0, Answered = 0;
 	};
 
@@ -54,6 +59,14 @@ private:
 	void Send(FVoter& V);
 	void Submit(FVoter& V, int32 MapIndex, int32 GameIndex);
 	void Count(int32 MapIndex, int32 GameIndex, int32 By);
+	/** So many votes has that one now. */
+	int32 GetWeight(const FVoter& V) const;
+	void SaveUnused(int32 MapIndex, int32 GameIndex);
+	void SubmitKick(FVoter& V, int32 PlayerId);
+	/** ... 0: none any more. */
+	void CountKick(int32 PlayerId, int32 By);
+	void TallyKicks();
+	void Kick(int32 PlayerId);
 	void Tally(bool bForce);
 	void Second();
 	/** ... for everybody: OpenWindow, CloseWindow. */
@@ -66,6 +79,9 @@ private:
 	int32 CountPlayers() const;
 	bool IsOver() const;
 	static FUE2NetValue ToNet(const FUE2MapVoteView::FVote& Vote);
+	static FUE2NetValue ToNet(const FUE2MapVoteView::FKick& Kick);
+	void LoadState();
+	void SaveState() const;
 
 	FUE2Server& Server;
 	TArray<FGame> Games;
@@ -73,7 +89,10 @@ private:
 	/** The maps, the games' names and the votes: what everybody is told, and the host's own page. */
 	FUE2MapVoteView Host;
 	int32 Limit = 70, BoardDelay = 5, MidGamePercent = 50, RepeatLimit = 4;
-	bool bAutoOpen = true;
+	int32 MinMaps = 2, KickPercent = 51, DefaultGame = 0;
+	bool bAutoOpen = true, bScore = false, bGather = false, bEliminate = false, bAnonymous = true, bKeepGame = true;
+	/** AccInfo: votes that players have saved up, by name. */
+	TMap<FString, int32> Saved;
 	int32 TimeLeft = 0, BoardTime = -1;
 	bool bCounting = false, bMidGame = false, bLeaving = false;
 	double NextSecond = 0.0;

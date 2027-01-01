@@ -49,7 +49,9 @@ static TAutoConsoleVariable<int32> CVarArenaDebugNav(
 namespace ArenaNavBuild
 {
 	// Bump when the build changes what it produces (invalidates navcache/ files).
-	constexpr int32 NavCacheVersion = 3;
+	constexpr int32 NavCacheVersion = 5;
+	/** How high above the water one gets out of it (cm): the jump of Pawn.CheckWaterJump, 420 + CollisionRadius units/s against 950. */
+	constexpr float WaterJump = 2.f * 445.f * 445.f / (2.f * 950.f);
 	constexpr float GridSpacing = 250.f;
 	constexpr float NodeHeight = 90.f;             // floor -> node (capsule centre + 2 cm)
 	constexpr float CapsuleRadius = ArenaTuning::CapsuleRadius;
@@ -598,6 +600,7 @@ void AArenaNavGraph::Build(const FBox& InBounds, AArenaLevelBuilder* Builder, co
 				bSlab = Ext.Z * 2.f >= 150.f && FMath::Min(Ext.X, Ext.Y) * 2.f <= 140.f && Travel <= 900.f;
 			}
 			if (!bDoor && bScriptedDoorsPass && (bSlab || bNavDoor) && M->Tag != NAME_None && M->InitialState != EArenaMoverState::StandOpenTimed
+				&& M->InitialState != EArenaMoverState::TriggerAdvance && M->InitialState != EArenaMoverState::TriggerControl // (what a HoldObjective moves)
 				&& M->InitialState != EArenaMoverState::ConstantLoop && M->InitialState != EArenaMoverState::LeadInOutLooper)
 			{
 				bDoor = true;
@@ -624,6 +627,7 @@ void AArenaNavGraph::Build(const FBox& InBounds, AArenaLevelBuilder* Builder, co
 				++NumDoors;
 			}
 		}
+		DoorBoxes = ScriptedDoorBoxes;
 		if (NumDoors > 0)
 		{
 			UE_LOG(LogOpenUT2k4, Log, TEXT("NavGraph: %d door mover(s) are passable (%d opened by the map's script / objectives)"), NumDoors, NumScripted);
@@ -902,6 +906,8 @@ void AArenaNavGraph::Build(const FBox& InBounds, AArenaLevelBuilder* Builder, co
 			continue;
 		}
 		FLiftInfo L;
+		// where one stands on it (UE2 LiftCenter; the model's own origin may lie at its edge: AS-BP2-Acatana)
+		FVector Centre = FVector::ZeroVector;
 		// UE2 LiftExits of this lift (LiftTag = the mover's Tag) near the top stop
 		if (Builder)
 		{
@@ -910,6 +916,10 @@ void AArenaNavGraph::Build(const FBox& InBounds, AArenaLevelBuilder* Builder, co
 				FString LiftTag;
 				Mk.Json->TryGetStringField(TEXT("lift_tag"), LiftTag);
 				const bool bTagged = !LiftTag.IsEmpty() && FName(*LiftTag) == M->Tag;
+				if (bTagged && Mk.IsA(TEXT("LiftCenter")) && FVector::Dist2D(Mk.Location, Bottom) < 1000.f)
+				{
+					Centre = FVector(Mk.Location.X - Bottom.X, Mk.Location.Y - Bottom.Y, 0.0);
+				}
 				if (Mk.IsA(TEXT("LiftExit")) && FMath::Abs(Mk.Location.Z - Top.Z) < 200.f
 					&& (bTagged || FVector::Dist2D(Mk.Location, Top) < 1000.f))
 				{
@@ -917,10 +927,10 @@ void AArenaNavGraph::Build(const FBox& InBounds, AArenaLevelBuilder* Builder, co
 				}
 			}
 		}
-		L.Bottom = AddSpecialNode(Bottom + FVector(0, 0, 20.f));
+		L.Bottom = AddSpecialNode(Bottom + Centre + FVector(0, 0, 20.f));
 		// no floor at the top while the lift is down: place the node at the lift top
 		FArenaNavNode& TopNode = Nodes.AddDefaulted_GetRef();
-		TopNode.Location = Top + FVector(0, 0, NodeHeight);
+		TopNode.Location = Top + Centre + FVector(0, 0, NodeHeight);
 		L.Top = Nodes.Num() - 1;
 		L.Mover = M;
 		Nodes[L.Bottom].Lift = M;
@@ -1049,10 +1059,21 @@ void AArenaNavGraph::Build(const FBox& InBounds, AArenaLevelBuilder* Builder, co
 	// straight line between them is clear for the (step reduced) capsule; bots swim it in 3D
 	{
 		int32 NumSwim = 0;
+		const UArenaWorldZoneSubsystem* const WaterZones = UArenaWorldZoneSubsystem::Get(World);
 		const TArray<int32> Points = UE2PointNodes.Array();
 		for (const int32 w : WaterNodes)
 		{
 			const FVector A = Nodes[w].Location;
+			// where the water ends above it
+			float Surface = float(A.Z);
+			for (; WaterZones && Surface < A.Z + 10000.f; Surface += 20.f)
+			{
+				const AArenaPhysicsVolume* const V = WaterZones->GetPhysicsVolumeAt(FVector(A.X, A.Y, Surface + 20.f));
+				if (!V || !V->bWaterVolume)
+				{
+					break;
+				}
+			}
 			for (const int32 j : Points)
 			{
 				if (j == w || (WaterNodes.Contains(j) && j < w))
@@ -1068,15 +1089,19 @@ void AArenaNavGraph::Build(const FBox& InBounds, AArenaLevelBuilder* Builder, co
 				const FVector BFrom = WaterNodes.Contains(j) ? B : B - FVector(0.f, 0.f, NodeHeight - SweepLift);
 				if (Ctx.SweepClear(A, BFrom))
 				{
-					AddLink(w, j, EArenaNavLinkType::Walk);
+					// (out of the water only as high as one jumps, back from any height one may drop)
+					if (WaterNodes.Contains(j) || B.Z - NodeHeight < Surface + WaterJump)
+					{
+						AddLink(w, j, EArenaNavLinkType::Walk);
+						++NumSwim;
+					}
 					AddLink(j, w, EArenaNavLinkType::Walk);
-					++NumSwim;
 				}
 			}
 		}
 		if (NumSwim > 0)
 		{
-			UE_LOG(LogOpenUT2k4, Log, TEXT("NavGraph: %d swim link pair(s) through %d water node(s)"), NumSwim, WaterNodes.Num());
+			UE_LOG(LogOpenUT2k4, Log, TEXT("NavGraph: %d swim link(s) through %d water node(s)"), NumSwim, WaterNodes.Num());
 		}
 	}
 	for (const FTeleInfo& T : TeleInfos)
@@ -1803,7 +1828,10 @@ int32 AArenaNavGraph::FindNearestNode(const FVector& Location, bool bRequireVisi
 		{
 			for (const int32 Idx : *Cell)
 			{
-				Candidates.Emplace(Score(Nodes[Idx].Location), Idx);
+				if (!Nodes[Idx].bGone)
+				{
+					Candidates.Emplace(Score(Nodes[Idx].Location), Idx);
+				}
 			}
 		}
 	}
@@ -1965,11 +1993,11 @@ bool AArenaNavGraph::LoadCache(const FString& File, const TArray<FString>& DoorN
 	return true;
 }
 
-void AArenaNavGraph::RefreshAround(const FBox& Region, const UPrimitiveComponent* MoverFloor)
+void AArenaNavGraph::RefreshAround(const FBox& Region, const UPrimitiveComponent* MoverFloor, const FBox& Doorway)
 {
 	using namespace ArenaNavBuild;
 	UWorld* World = GetWorld();
-	if (!World || Nodes.Num() == 0 || (DeferredPoints.Num() == 0 && !MoverFloor))
+	if (!World || Nodes.Num() == 0 || (DeferredPoints.Num() == 0 && !MoverFloor && !Doorway.IsValid))
 	{
 		return;
 	}
@@ -1980,38 +2008,7 @@ void AArenaNavGraph::RefreshAround(const FBox& Region, const UPrimitiveComponent
 		Ctx.Params.AddIgnoredActor(*It);
 	}
 	const UArenaWorldZoneSubsystem* Zones = UArenaWorldZoneSubsystem::Get(World);
-	auto Link = [this](int32 From, int32 To, EArenaNavLinkType Type)
-	{
-		for (const FArenaNavLink& L : Nodes[From].Links)
-		{
-			if (L.To == To)
-			{
-				return;
-			}
-		}
-		FArenaNavLink& L = Nodes[From].Links.AddDefaulted_GetRef();
-		L.To = To;
-		L.Type = Type;
-		L.Cost = LinkCost(Type, Nodes[From].Location, Nodes[To].Location);
-	};
-	auto Connect = [&](int32 From, int32 To, ESim R, float Gap)
-	{
-		const FVector& A = Nodes[From].Location;
-		const FVector& B = Nodes[To].Location;
-		if (R == ESim::Walk)
-		{
-			Link(From, To, EArenaNavLinkType::Walk);
-		}
-		else if (R == ESim::Drop)
-		{
-			Link(From, To, EArenaNavLinkType::Drop);
-		}
-		else if (B.Z - A.Z >= -MaxStep && Ctx.CanJump(A, B) && (R != ESim::Gap || Gap < MaxGapJump))
-		{
-			Link(From, To, EArenaNavLinkType::Jump);
-		}
-	};
-	int32 Added = 0, NewLinks = 0;
+	int32 Added = 0;
 	// candidates: the map's navigation points without a floor so far, and a grid over the mover's own top (a spawn trailer
 	// at the end of its run, AS-Convoy)
 	TArray<FVector> Candidates;
@@ -2047,6 +2044,35 @@ void AArenaNavGraph::RefreshAround(const FBox& Region, const UPrimitiveComponent
 			}
 		}
 	}
+	// and the floor in a doorway that was shut when the graph was made: the nodes on both sides can be too far apart
+	if (Doorway.IsValid && Doorway.GetExtent().GetAbsMin() > 1.0)
+	{
+		const FVector Size = Doorway.GetSize();
+		const int32 NumX = FMath::Max(1, FMath::CeilToInt(Size.X / GridSpacing)), NumY = FMath::Max(1, FMath::CeilToInt(Size.Y / GridSpacing));
+		for (int32 i = 0; i < NumX * NumY; ++i)
+		{
+			// (a door may reach through more than one floor: AS-BP2-SubRosa's FrontDoorBack)
+			for (double Z = Doorway.Min.Z; Z < Doorway.Max.Z - NodeHeight; Z += 150.0)
+			{
+				const FVector Foot(Doorway.Min.X + (i % NumX + 0.5) * Size.X / NumX, Doorway.Min.Y + (i / NumX + 0.5) * Size.Y / NumY, Z);
+				float FloorZ = 0.f;
+				if (!Ctx.FindFloor(Foot, 80.f, 80.f, FloorZ))
+				{
+					continue;
+				}
+				const FVector At(Foot.X, Foot.Y, FloorZ + NodeHeight);
+				bool bNear = Candidates.ContainsByPredicate([&At](const FVector& Other) { return FVector::DistSquared(Other, At) < FMath::Square(120.f); });
+				for (const int32 Idx : Cells.FindRef(CellOf(At)))
+				{
+					bNear |= FVector::DistSquared(Nodes[Idx].Location, At) < FMath::Square(120.f);
+				}
+				if (!bNear)
+				{
+					Candidates.Add(At);
+				}
+			}
+		}
+	}
 	for (int32 c = 0; c < Candidates.Num(); ++c)
 	{
 		const FVector Pt = Candidates[c];
@@ -2068,27 +2094,410 @@ void AArenaNavGraph::RefreshAround(const FBox& Region, const UPrimitiveComponent
 		const int32 NewIdx = Nodes.Num() - 1;
 		Cells.FindOrAdd(CellOf(N.Location)).Add(NewIdx);
 		++Added;
-		// link with every node around it (the other new ones included), both ways
-		const FVector A = Nodes[NewIdx].Location;
-		for (int32 j = 0; j < NewIdx; ++j)
-		{
-			const FVector B = Nodes[j].Location;
-			const float D2 = FVector::DistSquared2D(A, B);
-			if (D2 > FMath::Square(UE2PointLinkRadius) || FMath::Abs(A.Z - B.Z) > MaxDrop || D2 < 1.f)
-			{
-				continue;
-			}
-			const int32 Before = Nodes[NewIdx].Links.Num() + Nodes[j].Links.Num();
-			float GapAB = 0.f, GapBA = 0.f;
-			Connect(NewIdx, j, Ctx.Simulate(A, B, GapAB), GapAB);
-			Connect(j, NewIdx, Ctx.Simulate(B, A, GapBA), GapBA);
-			NewLinks += Nodes[NewIdx].Links.Num() + Nodes[j].Links.Num() - Before;
-		}
+		NodesToLink.Add({ NewIdx });
 	}
 	if (Added > 0)
 	{
-		UE_LOG(LogOpenUT2k4, Log, TEXT("NavGraph: %d node(s) and %d link(s) added around a mover that came to rest at %s"), Added, NewLinks, *Region.GetCenter().ToCompactString());
+		UE_LOG(LogOpenUT2k4, Log, TEXT("NavGraph: %d node(s) added around a mover that came to rest at %s"), Added, *Region.GetCenter().ToCompactString());
+		if (!GetWorldTimerManager().IsTimerActive(LinkTimer))
+		{
+			LinkTimer = GetWorldTimerManager().SetTimerForNextTick(this, &AArenaNavGraph::LinkSomeNodes);
+		}
 	}
+}
+
+void AArenaNavGraph::LinkSomeNodes()
+{
+	using namespace ArenaNavBuild;
+	FContext Ctx(GetWorld());
+	Ctx.Params = BuildParams;
+	for (TActorIterator<APawn> It(GetWorld()); It; ++It)
+	{
+		Ctx.Params.AddIgnoredActor(*It);
+	}
+	const auto Connect = [&](int32 From, int32 To)
+	{
+		const FVector A = Nodes[From].Location, B = Nodes[To].Location;
+		if (const FArenaNavLink* const Has = Nodes[From].Links.FindByPredicate([To](const FArenaNavLink& L) { return L.To == To; }))
+		{
+			return !Has->bOff;
+		}
+		float Gap = 0.f;
+		const ESim Way = Ctx.Simulate(A, B, Gap);
+		const bool bJumps = Way != ESim::Walk && Way != ESim::Drop && B.Z - A.Z >= -MaxStep && (Way != ESim::Gap || Gap < MaxGapJump) && Ctx.CanJump(A, B);
+		if (Way == ESim::Walk || Way == ESim::Drop || bJumps)
+		{
+			FArenaNavLink& New = Nodes[From].Links.AddDefaulted_GetRef();
+			New.To = To;
+			New.Type = bJumps ? EArenaNavLinkType::Jump : Way == ESim::Drop ? EArenaNavLinkType::Drop : EArenaNavLinkType::Walk;
+			New.Cost = LinkCost(New.Type, A, B);
+			New.Door = DoorBetween(A, B);
+			++NumLinked;
+			if (LinksIn.IsValidIndex(To))
+			{
+				LinksIn[To].Add(From);
+			}
+			return true;
+		}
+		return false;
+	};
+	const double Until = FPlatformTime::Seconds() + 0.003;
+	while (NodesToLink.Num() > 0 && FPlatformTime::Seconds() < Until)
+	{
+		FToLink& Now = NodesToLink[0];
+		if (Now.bFar && !Now.bSorted && WaysToCheck.Num() > 0)
+		{
+			break; // (first what still holds)
+		}
+		const FVector A = Nodes[Now.Node].Location;
+		if (float Floor = 0.f; !Now.bSorted && (!Ctx.FindFloor(A, 60.f, 400.f, Floor) || FMath::Abs(Floor + NodeHeight - A.Z) > MaxStep))
+		{
+			// (its mover has gone on: once it is back, this is asked again)
+			NodesToLink.RemoveAt(0, EAllowShrinking::No);
+			continue;
+		}
+		if (!Now.bSorted)
+		{
+			// both ways with what is near, the others that came with it included; once all have that, with what is farther off
+			// what is a short walk away needs no way of its own, and what it is a short walk from none to it
+			TMap<int32, double> Reached, Reaching;
+			if (Now.bFar)
+			{
+				if (LinksIn.Num() != Nodes.Num())
+				{
+					LinksIn.Reset();
+					LinksIn.SetNum(Nodes.Num());
+					for (int32 i = 0; i < Nodes.Num(); ++i)
+					{
+						for (const FArenaNavLink& L : Nodes[i].Links)
+						{
+							LinksIn[L.To].Add(i);
+						}
+					}
+				}
+				const auto Spread = [&](TMap<int32, double>& Out, bool bBack)
+				{
+					TArray<int32> Next = { Now.Node };
+					Out.Add(Now.Node, 0.0);
+					for (int32 i = 0; i < Next.Num(); ++i)
+					{
+						const int32 From = Next[i];
+						const double Sum = Out[From];
+						const auto Try = [&](int32 To, bool bOff)
+						{
+							const double Then = Sum + FVector::Dist(Nodes[From].Location, Nodes[To].Location);
+							const double* const Was = Out.Find(To);
+							if (!bOff && Then < 1.5 * UE2PointLinkRadius && (!Was || Then < *Was - 1.0))
+							{
+								Out.Add(To, Then);
+								Next.Add(To);
+							}
+						};
+						if (bBack)
+						{
+							for (const int32 To : LinksIn[From])
+							{
+								const FArenaNavLink* const L = Nodes[To].Links.FindByPredicate([From](const FArenaNavLink& It) { return It.To == From; });
+								Try(To, !L || L->bOff);
+							}
+						}
+						else
+						{
+							for (const FArenaNavLink& L : Nodes[From].Links)
+							{
+								Try(L.To, L.bOff);
+							}
+						}
+					}
+				};
+				Spread(Reached, false);
+				Spread(Reaching, true);
+			}
+			for (int32 j = 0; j < Nodes.Num(); ++j)
+			{
+				const bool bOut = !Reached.Contains(j), bIn = !Reaching.Contains(j);
+				if (!bOut && !bIn)
+				{
+					continue;
+				}
+				const double Far = FVector::DistSquared2D(A, Nodes[j].Location);
+				if (Far >= 1.0 && (Now.bFar ? Far > FMath::Square(LinkRadius) && Far <= FMath::Square(UE2PointLinkRadius) : Far <= FMath::Square(LinkRadius)) && FMath::Abs(A.Z - Nodes[j].Location.Z) <= MaxDrop)
+				{
+					Now.With.Add({ j, bOut, bIn });
+				}
+			}
+			Now.With.Sort([&](const FToLink::FOther& L, const FToLink::FOther& R) { return FVector::DistSquared2D(A, Nodes[L.Node].Location) > FVector::DistSquared2D(A, Nodes[R.Node].Location); });
+			Now.bSorted = true;
+		}
+		while (Now.With.Num() > 0 && FPlatformTime::Seconds() < Until)
+		{
+			const FToLink::FOther Other = Now.With.Pop(EAllowShrinking::No);
+			if (Other.bOut)
+			{
+				Connect(Now.Node, Other.Node);
+			}
+			if (Other.bIn)
+			{
+				Connect(Other.Node, Now.Node);
+			}
+		}
+		if (Now.With.Num() == 0)
+		{
+			if (!Now.bFar)
+			{
+				NodesToLink.Add({ Now.Node, {}, false, true });
+			}
+			NodesToLink.RemoveAt(0, EAllowShrinking::No);
+		}
+	}
+	if (NodesToLink.Num() > 0)
+	{
+		LinkTimer = GetWorldTimerManager().SetTimerForNextTick(this, &AArenaNavGraph::LinkSomeNodes);
+		return;
+	}
+	UE_LOG(LogOpenUT2k4, Log, TEXT("NavGraph: %d link(s) to the new nodes"), NumLinked);
+	NumLinked = 0;
+	LinksIn.Empty();
+}
+
+void AArenaNavGraph::CheckWaysIn(const FBox& Before, const FBox& Now)
+{
+	const bool bRuns = WaysToCheck.Num() > 0;
+	CheckedPlaces.Append({ Before.ExpandBy(60.f), Now.ExpandBy(60.f) });
+	TSet<int32> All(WaysToCheck);
+	const FBox Near = (Before + Now).ExpandBy(ArenaNavBuild::UE2PointLinkRadius);
+	for (int32 i = 0; i < Nodes.Num(); ++i)
+	{
+		if (Near.IsInside(Nodes[i].Location))
+		{
+			All.Add(i);
+		}
+	}
+	WaysToCheck = All.Array();
+	// those that came with movers look again for ways to what is farther off
+	for (int32 i = FirstAdded; i != INDEX_NONE && i < Nodes.Num(); ++i)
+	{
+		if (Near.IsInside(Nodes[i].Location) && !NodesToLink.ContainsByPredicate([i](const FToLink& It) { return It.Node == i && !It.bSorted; }))
+		{
+			NodesToLink.Add({ i });
+		}
+	}
+	if (NodesToLink.Num() > 0 && !GetWorldTimerManager().IsTimerActive(LinkTimer))
+	{
+		LinkTimer = GetWorldTimerManager().SetTimerForNextTick(this, &AArenaNavGraph::LinkSomeNodes);
+	}
+	if (!bRuns && WaysToCheck.Num() > 0)
+	{
+		NumWaysOff = NumWaysOn = NumWaysNew = 0;
+		GetWorldTimerManager().SetTimerForNextTick(this, &AArenaNavGraph::CheckSomeWays);
+	}
+}
+
+void AArenaNavGraph::CheckSomeWays()
+{
+	using namespace ArenaNavBuild;
+	FContext Ctx(GetWorld());
+	Ctx.Params = BuildParams;
+	for (TActorIterator<APawn> It(GetWorld()); It; ++It)
+	{
+		Ctx.Params.AddIgnoredActor(*It);
+	}
+	const double Until = FPlatformTime::Seconds() + 0.002;
+	const UArenaWorldZoneSubsystem* const Zones = UArenaWorldZoneSubsystem::Get(GetWorld());
+	const auto InWater = [Zones](const FVector& At)
+	{
+		const AArenaPhysicsVolume* const Volume = Zones ? Zones->GetPhysicsVolumeAt(At) : nullptr;
+		return Volume && Volume->bWaterVolume;
+	};
+	while (WaysToCheck.Num() > 0 && FPlatformTime::Seconds() < Until)
+	{
+		const int32 Index = WaysToCheck.Pop(EAllowShrinking::No);
+		FArenaNavNode& Node = Nodes[Index];
+		const FVector Here = Node.Location;
+		float Floor = 0.f;
+		if (CheckedPlaces.ContainsByPredicate([&Here](const FBox& Place) { return Place.IsInside(Here) || Place.IsInside(Here - FVector(0.0, 0.0, NodeHeight)); }))
+		{
+			Node.bGone = !InWater(Here) && (!Ctx.FindFloor(Here, 60.f, 400.f, Floor) || FMath::Abs(Floor + NodeHeight - Here.Z) > MaxStep);
+		}
+		// ways that weren't there before
+		const FIntVector Cell = CellOf(Here);
+		const int32 Cells2D = FMath::CeilToInt(LinkRadius / CellSize);
+		for (int32 dx = -Cells2D; dx <= Cells2D && !Node.bGone && !InWater(Here); ++dx)
+		for (int32 dy = -Cells2D; dy <= Cells2D; ++dy)
+		for (int32 dz = -1; dz <= 1; ++dz)
+		{
+			const TArray<int32>* const Near = Cells.Find(Cell + FIntVector(dx, dy, dz));
+			for (int32 k = 0; Near && k < Near->Num(); ++k)
+			{
+				const int32 To = (*Near)[k];
+				const FVector There = Nodes[To].Location;
+				if (To == Index || Nodes[To].bGone || FVector::DistSquared2D(Here, There) > FMath::Square(LinkRadius) || FMath::Abs(Here.Z - There.Z) > MaxDrop || InWater(There)
+					|| Node.Links.ContainsByPredicate([To](const FArenaNavLink& L) { return L.To == To; })
+					|| !CheckedPlaces.ContainsByPredicate([&](const FBox& Place) { return FMath::LineBoxIntersection(Place, Here, There, There - Here); }))
+				{
+					continue;
+				}
+				float Gap = 0.f;
+				const ESim Way = Ctx.Simulate(Here, There, Gap);
+				const bool bJumps = Way != ESim::Walk && Way != ESim::Drop && There.Z - Here.Z >= -MaxStep && (Way != ESim::Gap || Gap < MaxGapJump) && Ctx.CanJump(Here, There);
+				if (Way == ESim::Walk || Way == ESim::Drop || bJumps)
+				{
+					FArenaNavLink& New = Node.Links.AddDefaulted_GetRef();
+					New.To = To;
+					New.Type = bJumps ? EArenaNavLinkType::Jump : Way == ESim::Drop ? EArenaNavLinkType::Drop : EArenaNavLinkType::Walk;
+					New.Cost = LinkCost(New.Type, Here, There);
+					New.Door = DoorBetween(Here, There);
+					++NumWaysNew;
+				}
+			}
+		}
+		for (FArenaNavLink& L : Node.Links)
+		{
+			const bool bOwn = L.Type == EArenaNavLinkType::Walk || L.Type == EArenaNavLinkType::Drop || L.Type == EArenaNavLinkType::Jump;
+			const FVector A = Node.Location, B = Nodes[L.To].Location;
+			if (!bOwn || L.Door != INDEX_NONE || !CheckedPlaces.ContainsByPredicate([&](const FBox& Place) { return FMath::LineBoxIntersection(Place, A, B, B - A); }))
+			{
+				continue;
+			}
+			if (InWater(A) || InWater(B))
+			{
+				L.bOff = !Ctx.SweepClear(InWater(A) ? A : A - FVector(0.f, 0.f, NodeHeight - SweepLift), InWater(B) ? B : B - FVector(0.f, 0.f, NodeHeight - SweepLift));
+				continue; // (swum)
+			}
+			float FloorZ = 0.f, Gap = 0.f;
+			bool bHolds = Ctx.FindFloor(A, 60.f, 400.f, FloorZ) && FMath::Abs(FloorZ + NodeHeight - A.Z) <= MaxStep && Ctx.FindFloor(B, 60.f, 400.f, FloorZ) && FMath::Abs(FloorZ + NodeHeight - B.Z) <= MaxStep;
+			if (bHolds)
+			{
+				const ESim Way = Ctx.Simulate(A, B, Gap);
+				bHolds = L.Type == EArenaNavLinkType::Jump ? Ctx.CanJump(A, B) : L.Type == EArenaNavLinkType::Walk ? Way == ESim::Walk : Way != ESim::Fail;
+			}
+			NumWaysOff += !bHolds && !L.bOff ? 1 : 0;
+			NumWaysOn += bHolds && L.bOff ? 1 : 0;
+			L.bOff = !bHolds;
+		}
+	}
+	if (WaysToCheck.Num() > 0)
+	{
+		GetWorldTimerManager().SetTimerForNextTick(this, &AArenaNavGraph::CheckSomeWays);
+		return;
+	}
+	if (NumWaysOff > 0 || NumWaysOn > 0 || NumWaysNew > 0)
+	{
+		UE_LOG(LogOpenUT2k4, Log, TEXT("NavGraph: %d link(s) no longer hold where movers have come to rest, %d hold again, %d are new"), NumWaysOff, NumWaysOn, NumWaysNew);
+	}
+	CheckedPlaces.Reset();
+}
+
+AArenaMover* AArenaNavGraph::GetLiftAt(const FVector& NodePlace) const
+{
+	for (const int32 i : Cells.FindRef(CellOf(NodePlace)))
+	{
+		if (Nodes[i].Lift.IsValid() && FVector::DistSquared(Nodes[i].Location, NodePlace) < 1.0)
+		{
+			return Nodes[i].Lift.Get();
+		}
+	}
+	return nullptr;
+}
+
+bool AArenaNavGraph::FindWayOut(const FVector& From, const FBox& Of, FVector& OutPlace) const
+{
+	double Best = FMath::Square(1500.0);
+	for (const FArenaNavNode& Node : Nodes)
+	{
+		const double Far = FVector::DistSquared2D(Node.Location, From);
+		if (Far < Best && !Node.bGone && !Of.IsInsideXY(Node.Location) && FMath::Abs(Node.Location.Z - From.Z) < 120.0 && IsClearLine(From, Node.Location))
+		{
+			Best = Far;
+			OutPlace = Node.Location;
+		}
+	}
+	return Best < FMath::Square(1500.0);
+}
+
+int32 AArenaNavGraph::DoorBetween(const FVector& A, const FVector& B) const
+{
+	return DoorBoxes.IndexOfByPredicate([&](const FBox& Door) { return Door.IsInside(A) || Door.IsInside(B) || FMath::LineBoxIntersection(Door, A, B, B - A); });
+}
+
+FString AArenaNavGraph::DescribeGap(const FVector& Start, const FVector& End) const
+{
+	const int32 S = FindNearestNode(Start, true), E = FindNearestNode(End, true);
+	if (S == INDEX_NONE || E == INDEX_NONE)
+	{
+		return FString::Printf(TEXT("no node near the %s"), S == INDEX_NONE ? TEXT("start") : TEXT("end"));
+	}
+	TArray<TArray<int32>> Reverse;
+	Reverse.SetNum(Nodes.Num());
+	auto Open = [this](const FArenaNavLink& L)
+	{
+		const AArenaMover* const Door = ScriptedDoors.IsValidIndex(L.Door) ? ScriptedDoors[L.Door].Get() : nullptr;
+		return !L.bOff && !(Door && Door->IsClosed()) && L.Type != EArenaNavLinkType::Translocate;
+	};
+	for (int32 i = 0; i < Nodes.Num(); ++i)
+	{
+		for (const FArenaNavLink& L : Nodes[i].Links)
+		{
+			if (Open(L) || (L.To == E && !L.bOff)) // (in front of a door is near enough)
+			{
+				Reverse[L.To].Add(i);
+			}
+		}
+	}
+	TArray<int32> From = { S }, To = { E };
+	TBitArray<> InFrom(false, Nodes.Num()), InTo(false, Nodes.Num());
+	InFrom[S] = true;
+	InTo[E] = true;
+	for (int32 i = 0; i < From.Num(); ++i)
+	{
+		for (const FArenaNavLink& L : Nodes[From[i]].Links)
+		{
+			if (Open(L) && !InFrom[L.To])
+			{
+				InFrom[L.To] = true;
+				From.Add(L.To);
+			}
+		}
+	}
+	for (int32 i = 0; i < To.Num(); ++i)
+	{
+		for (const int32 Prev : Reverse[To[i]])
+		{
+			if (!InTo[Prev])
+			{
+				InTo[Prev] = true;
+				To.Add(Prev);
+			}
+		}
+	}
+	double Best = TNumericLimits<double>::Max();
+	int32 A = S, B = E;
+	for (const int32 i : From)
+	{
+		for (const int32 j : To)
+		{
+			const double Far = FVector::DistSquared(Nodes[i].Location, Nodes[j].Location);
+			if (Far < Best)
+			{
+				Best = Far;
+				A = i;
+				B = j;
+			}
+		}
+	}
+	FString Text = FString::Printf(TEXT("%d nodes from the start, %d lead to the end, nearest %s and %s"), From.Num(), To.Num(), *Nodes[A].Location.ToCompactString(), *Nodes[B].Location.ToCompactString());
+	for (const int32 i : From)
+	{
+		for (const FArenaNavLink& L : Nodes[i].Links)
+		{
+			if (!Open(L) && InTo[L.To] && Text.Len() < 700)
+			{
+				Text += FString::Printf(TEXT("; shut: %s to %s (%s)"), *Nodes[i].Location.ToCompactString(), *Nodes[L.To].Location.ToCompactString(),
+					L.bOff ? TEXT("off") : ScriptedDoors.IsValidIndex(L.Door) && ScriptedDoors[L.Door].IsValid() ? *ScriptedDoors[L.Door]->GetName() : TEXT("translocator"));
+			}
+		}
+	}
+	return Text;
 }
 
 int32 AArenaNavGraph::RunPadPathTest() const
@@ -2206,7 +2615,7 @@ void AArenaNavGraph::SetForbidden(int32 Team, TFunction<bool(const FVector&, con
 }
 
 bool AArenaNavGraph::FindPath(const FVector& Start, const FVector& End, TArray<FVector>& OutPath, TArray<EArenaNavLinkType>& OutLinkTypes,
-	bool bCanTranslocate, bool bDoorsOpen, int32 Team) const
+	bool bCanTranslocate, bool bDoorsOpen, int32 Team, float Within) const
 {
 	using namespace ArenaNavBuild;
 
@@ -2215,7 +2624,7 @@ bool AArenaNavGraph::FindPath(const FVector& Start, const FVector& End, TArray<F
 
 	const TFunction<bool(const FVector&, const FVector&)>* const Crosses = (Team == 0 || Team == 1) && Forbidden[Team] ? &Forbidden[Team] : nullptr;
 	int32 S = FindNearestNode(Start, true);
-	const int32 E = FindNearestNode(End, true);
+	int32 E = FindNearestNode(End, true);
 	if (Crosses && S != INDEX_NONE && (*Crosses)(Start, Nodes[S].Location))
 	{
 		// the nearest one lies behind it
@@ -2283,7 +2692,7 @@ bool AArenaNavGraph::FindPath(const FVector& Start, const FVector& End, TArray<F
 
 		for (const FArenaNavLink& Link : Nodes[Cur.Node].Links)
 		{
-			if (Closed[Link.To] || (Link.Type == EArenaNavLinkType::Translocate && !bCanTranslocate))
+			if (Closed[Link.To] || Link.bOff || (Link.Type == EArenaNavLinkType::Translocate && !bCanTranslocate))
 			{
 				continue;
 			}
@@ -2312,7 +2721,22 @@ bool AArenaNavGraph::FindPath(const FVector& Start, const FVector& End, TArray<F
 
 	if (!bFound)
 	{
-		return false;
+		// as near to it as one gets, where that will do (an objective in a shut door: AS-Convoy's charge)
+		double Nearest = FMath::Square(Within);
+		E = INDEX_NONE;
+		for (int32 i = 0; i < N; ++i)
+		{
+			const double Far = FVector::DistSquared2D(Nodes[i].Location, End);
+			if (Closed[i] && Far < Nearest && FMath::Abs(Nodes[i].Location.Z - End.Z) < 200.0)
+			{
+				Nearest = Far;
+				E = i;
+			}
+		}
+		if (E == INDEX_NONE)
+		{
+			return false;
+		}
 	}
 
 	TArray<int32> NodePath;

@@ -156,6 +156,8 @@ public:
 	UPROPERTY(VisibleAnywhere, Category = UE2) bool bNoDecals = false;
 	/** Kills on entry (UE2 kill volumes / xFallingVolume with huge damage). */
 	UPROPERTY(VisibleAnywhere, Category = UE2) bool bKillVolume = false;
+	/** UnrealGame.ConvoyPhysicsVolume (AS-Convoy's road): whoever gets there bursts at once. */
+	bool bGibs = false;
 	UPROPERTY(VisibleAnywhere, Category = UE2) FString LocationName;
 	UPROPERTY(VisibleAnywhere, Category = UE2) int32 LocationPriority = 0;
 	UPROPERTY(VisibleAnywhere, Category = UE2) TObjectPtr<USoundBase> EntrySound;

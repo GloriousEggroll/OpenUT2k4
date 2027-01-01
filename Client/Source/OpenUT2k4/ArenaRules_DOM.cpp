@@ -1,4 +1,5 @@
 #include "ArenaRules_DOM.h"
+#include "ArenaSquads.h"
 #include "ArenaDefense.h"
 #include "OpenUT2k4.h"
 #include "ArenaAssets.h"
@@ -675,20 +676,13 @@ void UArenaRules_DOM::GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBo
 	{
 		return;
 	}
-	// Split each team's bots between A and B by their order in the bot list
-	int32 Index = 0;
-	for (AController* Other : GameMode->GetBots())
+	// each squad has one of the points, or none for now
+	UArenaSquads* const Squads = UArenaSquads::Get(Bot);
+	const AActor* const Mine = Squads ? Squads->GetGoalOf(*Bot) : nullptr;
+	if (!Mine || Bot->IsFreelance())
 	{
-		if (Other == Bot)
-		{
-			break;
-		}
-		if (GetTeamOf(Other) == MyTeam)
-		{
-			Index++;
-		}
+		return;
 	}
-	const int32 Preferred = Index % 2;
 	const bool bDefender = Bot->IsDefender();
 	const int32 EnemyTeam = 1 - MyTeam;
 	const bool bEnemyHoldsBoth = Points[0]->OwnerTeam == EnemyTeam && Points[1]->OwnerTeam == EnemyTeam;
@@ -697,9 +691,13 @@ void UArenaRules_DOM::GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBo
 	for (int32 i = 0; i < 2; ++i)
 	{
 		AArenaDOM_ControlPoint* Pt = Points[i];
-		const bool bMine = i == Preferred;
+		const bool bMine = Pt == Mine;
 		const FVector Loc = Pt->GetFloorLocation();
 		const float Dist = FVector::Dist(MyLoc, Loc);
+		if (!bMine)
+		{
+			continue;
+		}
 		if (!Pt->bEnabled)
 		{
 			// Locked after a score: be there when it opens
@@ -756,6 +754,81 @@ void UArenaRules_DOM::GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBo
 			OutGoals.Add(O);
 		}
 	}
+}
+
+int32 UArenaRules_DOM::GetPrimaryTeam(int32 Index) const
+{
+	return Points[Index] && Points[Index]->Label.Equals(TEXT("A"), ESearchCase::IgnoreCase) ? 1 : 0;
+}
+
+void UArenaRules_DOM::GetSquadGoals(TArray<FArenaSquadGoal>& Out) const
+{
+	for (const TObjectPtr<AArenaDOM_ControlPoint>& Point : Points)
+	{
+		if (Point)
+		{
+			FArenaSquadGoal& Goal = Out.AddDefaulted_GetRef();
+			Goal.Actor = Point.Get();
+			Goal.Defender = Point->OwnerTeam == 0 || Point->OwnerTeam == 1 ? Point->OwnerTeam : 255;
+		}
+	}
+}
+
+AActor* UArenaRules_DOM::PickSquadGoal(const UArenaSquads& Squads, int32 Team, const FArenaSquad* For, EArenaSquadPick Pick)
+{
+	AArenaDOM_ControlPoint* Best = nullptr;
+	for (int32 i = 0; i < 2; ++i)
+	{
+		const bool bFits = Pick == EArenaSquadPick::Freelance || (GetPrimaryTeam(i) == Team) == (Pick == EArenaSquadPick::Defense);
+		if (Points[i] && bFits && (!Best || Best->OwnerTeam == Team))
+		{
+			Best = Points[i];
+		}
+	}
+	return Best;
+}
+
+EArenaBotOrder UArenaRules_DOM::GetSquadOrder(int32 Team, int32 Index, int32 Size) const
+{
+	using EOrder = EArenaBotOrder;
+	static constexpr EOrder Orders[] = { EOrder::Attack, EOrder::Defend, EOrder::Attack, EOrder::Freelance, EOrder::Defend, EOrder::Attack, EOrder::Freelance, EOrder::Freelance };
+	return Index == 0 && Size == 1 ? EOrder::Freelance : Orders[Index % UE_ARRAY_COUNT(Orders)];
+}
+
+EArenaSquadOrders UArenaRules_DOM::GetOrdersOfSquad(const UArenaSquads& Squads, const FArenaSquad& Squad) const
+{
+	const AArenaDOM_ControlPoint* const Point = Cast<AArenaDOM_ControlPoint>(Squad.Goal.Get());
+	const bool bOurs = Point && Point->OwnerTeam == Squad.Team;
+	return Squad.bFreelance && (!Point || bOurs) ? EArenaSquadOrders::Freelance : bOurs ? EArenaSquadOrders::Defend : EArenaSquadOrders::Attack;
+}
+
+void UArenaRules_DOM::ReviseSquads(UArenaSquads& Squads)
+{
+	// DOMTeamAI.CheckFreelanceObjective
+	for (int32 Team = 0; Team < 2; ++Team)
+	{
+		FArenaSquad* const Free = Squads.GetFreelance(Team);
+		if (Free && GetOrdersOfSquad(Squads, *Free) == EArenaSquadOrders::Freelance)
+		{
+			Squads.SetGoal(*Free, PickSquadGoal(Squads, Team, Free, EArenaSquadPick::Freelance));
+		}
+	}
+}
+
+AActor* UArenaRules_DOM::GetOrderedGoal(EArenaBotOrder Order) const
+{
+	using EOrder = EArenaBotOrder;
+	if (Order == EOrder::Defend || Order == EOrder::Attack)
+	{
+		for (int32 i = 0; i < 2; ++i)
+		{
+			if (GetPrimaryTeam(i) == (Order == EOrder::Defend ? 1 : 0))
+			{
+				return Points[i];
+			}
+		}
+	}
+	return nullptr;
 }
 
 bool UArenaRules_DOM::UpdateBotObjective(AArenaBotController* Bot, FArenaBotObjective& Objective)

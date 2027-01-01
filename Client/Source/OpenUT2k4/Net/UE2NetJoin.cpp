@@ -1204,10 +1204,29 @@ namespace ArenaNet
 		return true;
 	}
 
+	/** The vote of the game that we host, if it is of that kind. */
+	static const FUE2MapVoteView* Hosts(TFunctionRef<bool(const FUE2MapVoteView&)> Has)
+	{
+		const FUE2MapVoteView* const Own = UE2ServerHooks::GetMapVote();
+		return Own && Has(*Own) ? Own : nullptr;
+	}
+
 	const FUE2MapVoteView* GetMapVote()
 	{
 		using namespace UE2NetJoinLocal;
-		return GMapVote.IsValid() && GMapVote->IsAvailable() ? static_cast<const FUE2MapVoteView*>(GMapVote.Get()) : UE2ServerHooks::GetMapVote();
+		return GMapVote.IsValid() && GMapVote->IsAvailable() ? static_cast<const FUE2MapVoteView*>(GMapVote.Get()) : Hosts([](const FUE2MapVoteView& V) { return V.bMapVote; });
+	}
+
+	const FUE2MapVoteView* GetKickVote()
+	{
+		using namespace UE2NetJoinLocal;
+		return GMapVote.IsValid() && GMapVote->CanKick() ? static_cast<const FUE2MapVoteView*>(GMapVote.Get()) : Hosts([](const FUE2MapVoteView& V) { return V.bKickVote; });
+	}
+
+	bool SendKickVote(int32 PlayerId)
+	{
+		using namespace UE2NetJoinLocal;
+		return GMapVote.IsValid() ? GMapVote->SendKick(PlayerId) : UE2ServerHooks::VoteKick(PlayerId);
 	}
 
 	bool SendMapVote(int32 MapIndex, int32 GameIndex)

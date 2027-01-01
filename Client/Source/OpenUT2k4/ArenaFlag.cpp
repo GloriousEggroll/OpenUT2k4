@@ -606,10 +606,12 @@ void AArenaFlag::Drop(AController* By, const AController* Killer)
 
 void AArenaFlag::ShowFall()
 {
-	FlagModel->SetWorldLocationAndRotation(Falling->Place - FVector(0.0, 0.0, MapFlagHeight * ArenaUE2World::Scale), FRotator(0.0, Falling->Turn.Yaw, 0.0));
-	if (MapBase && FlagSkel)
+	// (moving it may make somebody touch it, and then it falls no more)
+	const FVector Place = Falling->Place;
+	FlagModel->SetWorldLocationAndRotation(Place - FVector(0.0, 0.0, MapFlagHeight * ArenaUE2World::Scale), FRotator(0.0, Falling->Turn.Yaw, 0.0));
+	if (Falling && MapBase && FlagSkel)
 	{
-		FlagSkel->SetWorldTransform(AArenaMapPart::MeshPlace(Falling->Place, DropTurn, FVector::ZeroVector, FVector(MapFlagScale), MapFlagPivot));
+		FlagSkel->SetWorldTransform(AArenaMapPart::MeshPlace(Place, DropTurn, FVector::ZeroVector, FVector(MapFlagScale), MapFlagPivot));
 	}
 }
 
@@ -620,6 +622,10 @@ void AArenaFlag::TickFall(float DeltaSeconds)
 	// (CTFFlag.Landed: it lies on its side)
 	DropTurn = Floor ? FRotator(90.0, Falling->Turn.Yaw, 0.0) : Falling->Turn;
 	ShowFall();
+	if (!Falling)
+	{
+		return; // somebody has taken it
+	}
 	if (Floor)
 	{
 		Falling.Reset();

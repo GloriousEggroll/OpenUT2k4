@@ -156,10 +156,9 @@ struct FArenaASTurretDesc
 	float PitchUp = 99.f;
 	float PitchDown = -90.f;
 	float TurnRate = 110.f;
-	/** Bots / automatic aim error (cm at the target, UE2 aimerror / 2). */
-	float AimError = 150.f;
-	/** Seen enemies within this range are attacked (cm). */
-	float SightRange = 9000.f;
+	/** How far it sees by itself (the factory's AIVisibilityDist), and how far a bot in it does (the class' SightRadius), in cm. */
+	float SightRange = 30000.f;
+	float BotSightRange = 50000.f;
 	/** Driver view: camera offset relative to the gun (cm). */
 	FVector CameraOffset = FVector(-50.f, 0.f, 180.f);
 	/** UE2 EntryRadius (cm). */
@@ -268,9 +267,13 @@ protected:
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	void BuildModel();
-	/** Picks the nearest seen enemy (characters, vehicles) within the sight range. */
+	/** An enemy in sight: for a bot the nearest, for the turret's own controller whoever shows up first (Controller.SeePlayer). */
 	AActor* FindTarget() const;
-	bool CanSee(const AActor* Target, FVector& OutAimPoint) const;
+	bool CanSee(const AActor* Target) const;
+	/** Nobody mans it: TurretController, ASSentinelController. Answers whether it fires. */
+	bool TickOwnMind(float DeltaSeconds);
+	/** ASVehicle.GetBotError, in units: how far off its mark 65536 units ahead whoever isn't a player aims. */
+	FVector GetAimError() const;
 	void AimAt(const FRotator& Desired, float DeltaSeconds);
 	/** With nobody in sight it looks about: every 2 to 5 seconds another way (TurretController, ASSentinelController, LinkTurretController: ScanRotation). */
 	void LookAbout(float DeltaSeconds);
@@ -334,7 +337,11 @@ protected:
 	FVector OrderedAim = FVector::ZeroVector;
 	float NextTargetTime = 0.f;
 	TWeakObjectPtr<AActor> Target;
-	FVector TargetAim = FVector::ZeroVector;
+	/** TurretController's states: it looks about, it fires at whom it sees, it goes on firing where it saw them last. */
+	enum class EMind : uint8 { Searching, Engaged, Waiting };
+	EMind Mind = EMind::Searching;
+	float NextMindTime = 0.f;
+	FVector LastSeen = FVector::ZeroVector;
 	TWeakObjectPtr<AArenaCharacter> Gunner;
 	TMap<TWeakObjectPtr<AActor>, bool> GunnerHidden;
 	/** Where he was when he got in. */

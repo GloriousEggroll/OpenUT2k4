@@ -1,4 +1,5 @@
 #include "ArenaRules_ONS.h"
+#include "ArenaSquads.h"
 #include "ArenaMessages.h"
 #include "Kismet/GameplayStatics.h"
 #include "Misc/FileHelper.h"
@@ -1044,6 +1045,9 @@ void UArenaRules_ONS::OnRoundReset(int32 Round)
 {
 	ResetNetwork();
 	StartChoices.Reset();
+	// (ONSTeamAI.Reset; the sides have changed for their nodes)
+	bAllNodesTaken[0] = bAllNodesTaken[1] = false;
+	SeenNodes = 0;
 }
 
 void UArenaRules_ONS::ResetNetwork()
@@ -1240,6 +1244,10 @@ void UArenaRules_ONS::TellAttacked(const AArenaONS_PowerNode& Node) const
 {
 	const float Left = Node.GetHealthFraction();
 	Tell((!Node.IsCore() ? 9 : Left > 0.55f ? 7 : Left > 0.45f ? 25 : 18) + Node.GetTeam(), &Node);
+	if (UArenaSquads* const Squads = UArenaSquads::Get(this))
+	{
+		Squads->WarnOf(Node.GetTeam(), const_cast<AArenaONS_PowerNode&>(Node), Node.GetLastAttacker());
+	}
 }
 
 void UArenaRules_ONS::AnnounceNextRound(int32 Seconds) const
@@ -2243,65 +2251,316 @@ bool UArenaRules_ONS::OnPlayerUse(AController* Controller)
 // Bots
 // =============================================================================================
 
-bool UArenaRules_ONS::ChooseNodeObjective(int32 Team, const FVector& Location, uint32 Seed, bool bDefender, FArenaBotObjective& Out) const
+bool UArenaRules_ONS::IsPowered(const AArenaONS_PowerNode& Node, int32 Team)
+{
+	return Node.GetLinks().ContainsByPredicate([Team](const AArenaONS_PowerNode* Next) { return Next && Next->IsOwnedBy(Team) && !Next->IsSevered(); });
+}
+
+bool UArenaRules_ONS::IsNextToBuilt(const AArenaONS_PowerNode& Node, int32 Team)
+{
+	return Node.GetLinks().ContainsByPredicate([Team](const AArenaONS_PowerNode* Next) { return Next && Next->IsConstructing() && Next->GetTeam() == Team; });
+}
+
+int32 UArenaRules_ONS::GetNodePriority(const AArenaONS_PowerNode& Node)
+{
+	return Node.IsCore() ? 10 : Node.GetLinks().ContainsByPredicate([](const AArenaONS_PowerNode* Next) { return Next && Next->IsCore(); }) ? 5 : 1;
+}
+
+float UArenaRules_ONS::RateNode(const AArenaONS_PowerNode& Node) const
+{
+	float Sum = 0.f;
+	for (const TWeakObjectPtr<AArenaONS_Vehicle>& Its : Vehicles)
+	{
+		const AActor* const From = Its.IsValid() ? Cast<AActor>(Its->GetFactory()) : nullptr;
+		if (From && !Its->IsStand() && GetClosestNode(From->GetActorLocation()) == &Node)
+		{
+			const float Worth = Its->GetBotData().Desireability;
+			Sum += Worth * Worth + (Worth > 0.6f ? 0.5f : 0.f);
+		}
+	}
+	return Sum;
+}
+
+void UArenaRules_ONS::GetSquadGoals(TArray<FArenaSquadGoal>& Out) const
+{
+	for (const TObjectPtr<AArenaONS_PowerNode>& Node : Nodes)
+	{
+		if (Node && !Node->IsUnused())
+		{
+			FArenaSquadGoal& Goal = Out.AddDefaulted_GetRef();
+			Goal.Actor = Node.Get();
+			Goal.Defender = !Node->IsNeutral() && (Node->GetTeam() == 0 || Node->GetTeam() == 1) ? Node->GetTeam() : 255;
+			Goal.Priority = GetNodePriority(*Node);
+		}
+	}
+}
+
+AArenaONS_PowerNode* UArenaRules_ONS::PickFreeNode(const UArenaSquads& Squads, int32 Team)
+{
+	const auto Rate = [Team](const AArenaONS_PowerNode* Node) -> int32
+	{
+		if (!Node || Node->IsUnused() || !Node->IsNeutral() || !(IsPowered(*Node, Team) || IsNextToBuilt(*Node, Team)))
+		{
+			return -1;
+		}
+		return IsPowered(*Node, 1 - Team) ? 1 : IsNextToBuilt(*Node, 1 - Team) ? 2 : Node->GetLinks().Num() == 1 ? 3 : 4;
+	};
+	const FArenaSquad* const Free = Squads.GetFreelance(Team);
+	if (AArenaONS_PowerNode* const Now = Free ? Cast<AArenaONS_PowerNode>(Free->Goal.Get()) : nullptr; Rate(Now) > 0)
+	{
+		return Now;
+	}
+	AArenaONS_PowerNode* Best = nullptr;
+	int32 BestScore = 0;
+	float BestRating = 0.f;
+	for (const TObjectPtr<AArenaONS_PowerNode>& Node : Nodes)
+	{
+		const int32 Score = Rate(Node);
+		if (Score <= 0 || Score < BestScore)
+		{
+			continue;
+		}
+		const float Rating = RateNode(*Node);
+		if (Score > BestScore || !Best || Rating > BestRating)
+		{
+			Best = Node;
+			BestScore = Score;
+			BestRating = Rating;
+		}
+	}
+	bAllNodesTaken[Team] |= Best == nullptr;
+	return Best;
+}
+
+AActor* UArenaRules_ONS::PickSquadGoal(const UArenaSquads& Squads, int32 Team, const FArenaSquad* For, EArenaSquadPick Pick)
 {
 	if (Team != 0 && Team != 1)
 	{
-		return false;
+		return nullptr;
 	}
-	const AArenaONS_PowerNode* BestNode = nullptr;
-	float BestScore = -1.f;
-	int32 BestTag = 0;
-	for (int32 i = 0; i < Nodes.Num(); ++i)
+	AArenaONS_PowerNode* Best = nullptr;
+	if (Pick == EArenaSquadPick::Defense)
 	{
-		const AArenaONS_PowerNode* N = Nodes[i];
-		if (!N)
+		for (const TObjectPtr<AArenaONS_PowerNode>& Node : Nodes)
 		{
-			continue;
-		}
-		float Base = -1.f;
-		int32 Tag = 0;
-		if (N->IsAttackableBy(Team))
-		{
-			Base = N->IsCore() ? 1.35f : 1.1f;
-			Tag = TagAttack;
-		}
-		else if (N->IsBuildableBy(Team))
-		{
-			Base = 1.15f;
-			Tag = TagBuild;
-		}
-		else if (N->GetTeam() == Team && !N->IsNeutral() && N->IsAttackableBy(1 - Team))
-		{
-			Base = N->IsCore() ? 0.85f : (N->IsConstructing() ? 0.8f : 0.65f);
-			if (bDefender)
+			if (Node && !Node->IsUnused() && Node->IsOwnedBy(Team) && IsPowered(*Node, 1 - Team) && (!Best || GetNodePriority(*Best) < GetNodePriority(*Node)
+				|| (GetNodePriority(*Best) == GetNodePriority(*Node) && Squads.CountDefenders(Team, Best) > Squads.CountDefenders(Team, Node))))
 			{
-				Base *= 1.7f;
+				Best = Node;
 			}
-			Tag = TagDefend;
 		}
-		else if (bDefender && N->IsCore() && N->GetTeam() == Team)
+		return Best ? Best : PickSquadGoal(Squads, Team, nullptr, EArenaSquadPick::Attack);
+	}
+	if (Pick == EArenaSquadPick::Freelance)
+	{
+		if (!bAllNodesTaken[Team])
 		{
-			Base = 0.4f;
-			Tag = TagDefend;
+			if (AArenaONS_PowerNode* const Free = PickFreeNode(Squads, Team))
+			{
+				return Free;
+			}
 		}
-		if (Base < 0.f)
+		for (const TObjectPtr<AArenaONS_PowerNode>& Node : Nodes)
+		{
+			if (Node && !Node->IsUnused() && (Node->IsNeutral() || (Node->IsConstructing() && Node->GetTeam() != Team)) && IsPowered(*Node, 1 - Team)
+				&& (!Best || GetNodePriority(*Best) < GetNodePriority(*Node)))
+			{
+				Best = Node;
+			}
+		}
+		return Best ? Best : PickSquadGoal(Squads, Team, nullptr, EArenaSquadPick::Attack);
+	}
+	const auto IsCovered = [&Squads, Team](const AActor* Node)
+	{
+		return Squads.GetSquads().ContainsByPredicate([Node, Team](const TUniquePtr<FArenaSquad>& Squad) { return Squad->Team == Team && Squad->Goal == Node; });
+	};
+	bool bBestCovered = false;
+	TArray<AArenaONS_PowerNode*> Next;
+	for (const TObjectPtr<AArenaONS_PowerNode>& Node : Nodes)
+	{
+		if (!Node || Node->IsUnused() || Node->IsOwnedBy(Team) || !IsPowered(*Node, Team))
 		{
 			continue;
 		}
-		const float Dist = FVector::Dist(Location, N->GetActorLocation());
-		const float Score = Base + Hash01(Seed, uint32(i)) * 0.3f - FMath::Min(Dist / 25000.f, 0.5f);
-		if (Score > BestScore)
+		// those that can be had once this one is built, unless the others hold it
+		if ((Node->IsConstructing() && Node->GetTeam() == Team) || Node->IsNeutral())
 		{
-			BestScore = Score;
-			BestNode = N;
-			BestTag = Tag;
+			for (const TObjectPtr<AArenaONS_PowerNode>& Other : Node->GetLinks())
+			{
+				if (Other && !Other->IsUnused() && (Other->IsNeutral() || Other->IsConstructing()))
+				{
+					Next.AddUnique(Other);
+				}
+			}
+		}
+		const bool bCovered = IsCovered(Node);
+		const int32 Its = GetNodePriority(*Node), Bests = Best ? GetNodePriority(*Best) : 0;
+		if (!Best || (!bCovered && (bBestCovered || Bests < Its)) || (Bests == Its && bBestCovered == bCovered && FMath::FRand() < 0.5f))
+		{
+			Best = Node;
+			bBestCovered = bCovered;
 		}
 	}
+	if (Best && bBestCovered)
+	{
+		AArenaONS_PowerNode* Later = nullptr;
+		for (AArenaONS_PowerNode* const Node : Next)
+		{
+			if (!IsCovered(Node) && (!Later || GetNodePriority(*Later) < GetNodePriority(*Node) || (GetNodePriority(*Later) == GetNodePriority(*Node) && FMath::FRand() < 0.5f)))
+			{
+				Later = Node;
+			}
+		}
+		Best = Later ? Later : Best;
+	}
+	return Best;
+}
+
+EArenaBotOrder UArenaRules_ONS::GetSquadOrder(int32 Team, int32 Index, int32 Size) const
+{
+	using EOrder = EArenaBotOrder;
+	static constexpr EOrder Orders[] = { EOrder::Attack, EOrder::Attack, EOrder::Defend, EOrder::Freelance, EOrder::Defend, EOrder::Attack, EOrder::Attack, EOrder::Attack };
+	return Orders[Index % UE_ARRAY_COUNT(Orders)];
+}
+
+EArenaSquadOrders UArenaRules_ONS::GetOrdersOfSquad(const UArenaSquads& Squads, const FArenaSquad& Squad) const
+{
+	if (Squad.bFreelance && !Squad.bFreelanceAttack && !Squad.bFreelanceDefend)
+	{
+		return EArenaSquadOrders::Freelance;
+	}
+	return Squad.bDefending || Squad.bFreelanceDefend || (Squad.Goal.IsValid() && Squads.GetDefenders(Squad.Team, Squad.Goal.Get()) == &Squad) ? EArenaSquadOrders::Defend : EArenaSquadOrders::Attack;
+}
+
+void UArenaRules_ONS::ReviseSquads(UArenaSquads& Squads)
+{
+	// ONSTeamAI.FindNewObjectives: when something has become of a node
+	uint32 Now = 0;
+	for (const TObjectPtr<AArenaONS_PowerNode>& Node : Nodes)
+	{
+		Now = HashCombineFast(Now, Node ? GetTypeHash(uint32(Node->GetState()) * 64 + uint32(Node->GetTeam() + 1) * 8 + (Node->IsSevered() ? 2 : 0) + (Node->IsUnused() ? 1 : 0)) : 0u);
+	}
+	if (Now == SeenNodes)
+	{
+		return;
+	}
+	SeenNodes = Now;
+	TArray<int32> Ids;
+	for (const TUniquePtr<FArenaSquad>& Squad : Squads.GetSquads())
+	{
+		Ids.Add(Squad->Id);
+	}
+	for (const int32 Id : Ids)
+	{
+		// (one may have joined another meanwhile)
+		const TUniquePtr<FArenaSquad>* const Its = Squads.GetSquads().FindByPredicate([Id](const TUniquePtr<FArenaSquad>& S) { return S->Id == Id; });
+		FArenaSquad* const Squad = Its ? Its->Get() : nullptr;
+		if (!Squad || Squad->IsLedByPlayer())
+		{
+			continue;
+		}
+		const int32 Team = Squad->Team;
+		const AArenaONS_PowerNode* const Node = Cast<AArenaONS_PowerNode>(Squad->Goal.Get());
+		const bool bUsable = Node && !Node->IsUnused();
+		const bool bVulnerable = Nodes.ContainsByPredicate([Team](const AArenaONS_PowerNode* N) { return N && !N->IsUnused() && N->IsOwnedBy(Team) && IsPowered(*N, 1 - Team); });
+		const EArenaSquadOrders Orders = GetOrdersOfSquad(Squads, *Squad);
+		const bool bDefends = Orders == EArenaSquadOrders::Defend;
+		if (Orders == EArenaSquadOrders::Attack || (bDefends && !bVulnerable))
+		{
+			if (!bUsable || Node->IsOwnedBy(Team) || (!IsPowered(*Node, Team) && (bVulnerable || !IsNextToBuilt(*Node, Team))))
+			{
+				Squads.FindNewGoal(*Squad);
+			}
+		}
+		else if (bDefends)
+		{
+			if (!bUsable || (!Node->IsNeutral() && !(Node->IsOwnedBy(Team) && IsPowered(*Node, 1 - Team))))
+			{
+				Squads.FindNewGoal(*Squad);
+			}
+		}
+		else
+		{
+			Squads.FindNewGoal(*Squad);
+		}
+	}
+}
+
+void UArenaRules_ONS::ReassessSquad(UArenaSquads& Squads, FArenaSquad& Free)
+{
+	const int32 Team = Free.Team;
+	const AArenaONS_PowerNode* const Own = GetCore(Team);
+	const AArenaONS_PowerNode* const Theirs = GetCore(1 - Team);
+	const AArenaGameState* const GS = GetGameState();
+	if (!Own || !Theirs || !GS)
+	{
+		Super::ReassessSquad(Squads, Free);
+		return;
+	}
+	Free.bFreelanceAttack = IsPowered(*Own, 1 - Team) || IsPowered(*Theirs, Team) || (GS->bOvertime && Own->GetHealth() < Theirs->GetHealth());
+	Free.bFreelanceDefend = !Free.bFreelanceAttack && GS->bOvertime && Own->GetHealth() > Theirs->GetHealth();
+	AActor* const Goal = PickSquadGoal(Squads, Team, &Free, Free.bFreelanceAttack ? EArenaSquadPick::Attack : Free.bFreelanceDefend ? EArenaSquadPick::Defense : EArenaSquadPick::Freelance);
+	if (Goal && Goal != Free.Goal)
+	{
+		Squads.SetGoal(Free, Goal);
+	}
+}
+
+bool UArenaRules_ONS::CanLeaveSquadGoal(const AActor* Goal) const
+{
+	const AArenaONS_PowerNode* const Node = Cast<AArenaONS_PowerNode>(Goal);
+	return !Node || (!Node->IsUnderAttack() && !Node->IsNeutral());
+}
+
+float UArenaRules_ONS::ModifyBotThreat(const AArenaBotController& Bot, AArenaCharacter& Its, bool bVisible, float Threat) const
+{
+	const UArenaSquads* const Squads = UArenaSquads::Get(&Bot);
+	const FArenaSquad* const Squad = Squads ? Squads->Find(&Bot) : nullptr;
+	const AArenaONS_PowerNode* const Node = Squad ? Cast<AArenaONS_PowerNode>(Squad->Goal.Get()) : nullptr;
+	const AArenaONS_Vehicle* const Ridden = ArenaONS::GetRiddenVehicle(&Its);
+	const AController* const Theirs = Ridden ? Ridden->GetController() : Its.GetController();
+	const APawn* const Own = Bot.GetPawn();
+	if (!Node || !Theirs || !Own || !Node->IsUnderAttack() || Node->GetLastAttacker() != Theirs)
+	{
+		return Threat;
+	}
+	const AArenaONS_PowerNode* const Core = GetCore(Squad->Team);
+	if (Core && Core->GetLastAttacker() == Theirs)
+	{
+		return Threat + 6.f;
+	}
+	if (!bVisible)
+	{
+		return Threat + 0.5f;
+	}
+	return Threat + (FVector::Dist(Own->GetActorLocation(), Its.GetActorLocation()) < 2000.0 * ArenaUE2World::Scale || !Own->IsA<AArenaCharacter>() || Bot.IsSniping()
+		|| Node->GetHealthFraction() < 0.5f ? 6.f : 1.5f);
+}
+
+bool UArenaRules_ONS::KeepsBotEnemy(const AArenaBotController& Bot, AArenaCharacter& Its) const
+{
+	const UArenaSquads* const Squads = UArenaSquads::Get(&Bot);
+	const FArenaSquad* const Squad = Squads ? Squads->Find(&Bot) : nullptr;
+	const AArenaONS_PowerNode* const Node = Squad ? Cast<AArenaONS_PowerNode>(Squad->Goal.Get()) : nullptr;
+	const AArenaONS_Vehicle* const Ridden = ArenaONS::GetRiddenVehicle(&Its);
+	const AController* const Theirs = Ridden ? Ridden->GetController() : Its.GetController();
+	const AArenaONS_PowerNode* const Core = Squad ? GetCore(Squad->Team) : nullptr;
+	return Node && Theirs && ((Node->IsUnderAttack() && Node->GetLastAttacker() == Theirs) || (Core && Core->GetLastAttacker() == Theirs));
+}
+
+bool UArenaRules_ONS::ChooseNodeObjective(const AController* Its, int32 Team, const FVector& Location, FArenaBotObjective& Out) const
+{
+	AArenaBotController* const Bot = const_cast<AArenaBotController*>(Cast<AArenaBotController>(Its));
+	UArenaSquads* const Squads = Bot ? UArenaSquads::Get(Bot) : nullptr;
+	const AArenaONS_PowerNode* const BestNode = Squads && (Team == 0 || Team == 1) ? Cast<AArenaONS_PowerNode>(Squads->GetGoalOf(*Bot)) : nullptr;
 	if (!BestNode)
 	{
 		return false;
 	}
+	const bool bDefender = Bot->IsDefender();
+	const uint32 Seed = Bot->PlayerState ? uint32(Bot->PlayerState->GetPlayerId()) : 0u;
+	// (one that can't be had yet: it waits there)
+	const int32 BestTag = BestNode->IsAttackableBy(Team) ? TagAttack : BestNode->IsBuildableBy(Team) ? TagBuild : TagDefend;
 	auto Nearest = [&Location](const TArray<FVector>& Points, const FVector& Fallback)
 	{
 		float BestD = TNumericLimits<float>::Max();
@@ -2345,13 +2604,21 @@ bool UArenaRules_ONS::ChooseNodeObjective(int32 Team, const FVector& Location, u
 bool UArenaRules_ONS::GetDriveDestination(AController* Driver, const FVector& From, FVector& OutDest, AArenaONS_PowerNode*& OutNode, bool& bOutAttack)
 {
 	const int32 Team = ArenaONS::TeamOfController(Driver);
-	const APlayerState* PS = Driver ? Driver->PlayerState.Get() : nullptr;
-	const uint32 Seed = PS ? uint32(PS->GetPlayerId()) : 0u;
 	FArenaBotObjective O;
-	const AArenaBotController* const Bot = Cast<AArenaBotController>(Driver);
-	if (!ChooseNodeObjective(Team, From, Seed, Bot && Bot->IsDefender(), O))
+	if (!ChooseNodeObjective(Driver, Team, From, O))
 	{
-		return false;
+		// with a player who leads its squad it stays (SquadAI.TellBotToFollow)
+		AArenaBotController* const Bot = Cast<AArenaBotController>(Driver);
+		UArenaSquads* const Squads = Bot ? UArenaSquads::Get(Bot) : nullptr;
+		const AController* const Leader = Squads ? Squads->GetLeaderToFollow(*Bot) : nullptr;
+		if (!Leader || Squads->IsCloseToLeader(*Bot, *Leader))
+		{
+			return false;
+		}
+		OutNode = GetClosestNode(Leader->GetPawn()->GetActorLocation());
+		bOutAttack = false;
+		OutDest = Leader->GetPawn()->GetActorLocation();
+		return OutNode != nullptr;
 	}
 	OutNode = Cast<AArenaONS_PowerNode>(O.Actor.Get());
 	bOutAttack = O.Tag == TagAttack;
@@ -2416,7 +2683,9 @@ AArenaONS_Vehicle* UArenaRules_ONS::FindRideForBot(const AArenaBotController& Bo
 		FVector To;
 		AArenaONS_PowerNode* Node = nullptr;
 		bool bAttack = false;
-		if (GetDriveDestination(Driver, V->GetActorLocation(), To, Node, bAttack) && Node == Goal)
+		const UArenaSquads* const Squads = UArenaSquads::Get(&Bot);
+		const FArenaSquad* const Squad = Squads ? Squads->Find(&Bot) : nullptr;
+		if (Squad && Squad->Bots.Contains(Driver) && GetDriveDestination(Driver, V->GetActorLocation(), To, Node, bAttack) && Node == Goal)
 		{
 			Reach = FVector::Dist(V->GetActorLocation(), Its->GetActorLocation());
 			Best = V;
@@ -2562,10 +2831,8 @@ void UArenaRules_ONS::GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBo
 		return;
 	}
 	const int32 Team = Bot->GetTeam();
-	const APlayerState* PS = Bot->PlayerState;
-	const uint32 Seed = PS ? uint32(PS->GetPlayerId()) : 0u;
 	FArenaBotObjective O;
-	if (!ChooseNodeObjective(Team, P->GetActorLocation(), Seed, Bot->IsDefender(), O))
+	if (!ChooseNodeObjective(Bot, Team, P->GetActorLocation(), O))
 	{
 		return;
 	}
@@ -2659,7 +2926,9 @@ bool UArenaRules_ONS::UpdateBotObjective(AArenaBotController* Bot, FArenaBotObje
 	case TagDefend:
 	{
 		const AArenaONS_PowerNode* Node = Cast<AArenaONS_PowerNode>(Objective.Actor.Get());
-		return Node && Node->GetTeam() == Team && !Node->IsNeutral();
+		const UArenaSquads* const Squads = UArenaSquads::Get(Bot);
+		const FArenaSquad* const Squad = Squads ? Squads->Find(Bot) : nullptr;
+		return Node && Squad && (Squad->Goal == Node || Squad->IsLedByPlayer()) && !Node->IsAttackableBy(Team) && !Node->IsBuildableBy(Team);
 	}
 	case TagAttack:
 	{

@@ -1,4 +1,7 @@
 #include "ArenaScriptHUD.h"
+#include "ArenaSquads.h"
+#include "ArenaBR_Goal.h"
+#include "Net/UE2NetWorld.h"
 #include "ArenaCommands.h"
 
 #include "UScript/UScriptCore.h"
@@ -9,6 +12,7 @@
 #include "ArenaAS_Objective.h"
 #include "ArenaAS_Turret.h"
 #include "ArenaArtItems.h"
+#include "ArenaAS_Core.h"
 #include "ArenaBR_Ball.h"
 #include "ArenaBR_BallLauncher.h"
 #include "ArenaBotController.h"
@@ -1098,7 +1102,7 @@ private:
 				SetObj(O, TEXT("PlayerVolume"), Place ? OfMap.FindRef(Place->UE2Name) : nullptr);
 			}
 			PullOrders(*PS, O);
-			SetObj(O, TEXT("HasFlag"), Figure && Figure->CarriedFlag ? Find(Figure->CarriedFlag) : nullptr);
+			SetObj(O, TEXT("HasFlag"), !Figure ? nullptr : Figure->CarriedFlag ? Find(Figure->CarriedFlag) : Figure->GetCarriedObject() ? Find(Figure->GetCarriedObject()) : nullptr);
 			if (FUSObject* const Controller = ControllerOf.FindRef(O))
 			{
 				P.ControllerPawn.Set<FUSObject*>(Controller, bAlive ? Find(Pawn) : nullptr);
@@ -1107,37 +1111,59 @@ private:
 		}
 	}
 
-	/** What a bot of a team is after, which the scoreboard tells its team: in UT2004 the squad that it belongs to knows it. */
+	/** What a bot of a team is after, which the scoreboard tells its team: its squad knows it (ArenaSquads.h). */
 	void PullOrders(const AArenaPlayerState& PS, FUSObject* Info)
 	{
 		const AArenaBotController* const Bot = Cast<AArenaBotController>(PS.GetOwningController());
+		const UArenaSquads* const All = Bot ? UArenaSquads::Get(Bot) : nullptr;
+		const FArenaSquad* const Its = All ? All->Find(Bot) : nullptr;
 		FUSObject* const Team = TeamOf(PS.Team);
-		if (!Bot || !Team)
+		FUE2NetWorld* const Net = Bot || !PS.IsABot() ? nullptr : FUE2NetWorld::Get();
+		FUE2NetWorld::FSquadView View;
+		if (Team && Net && Net->GetSquad(PS, View))
+		{
+			FUSObject*& Known = Squads.FindOrAdd(View.Id);
+			if (!Known)
+			{
+				Known = Make(FUSRuntime::Get().FindClass(TEXT("UnrealGame.SquadAI")));
+			}
+			SetObj(Info, TEXT("Squad"), Known);
+			PutBool(Info, TEXT("bHolding"), View.bHolding);
+			SetObj(Known, TEXT("LeaderPRI"), View.Leader ? Find(View.Leader) : nullptr);
+			SetObj(Known, TEXT("Team"), Team);
+			FUSObject* const Objective = View.Objective.IsEmpty() ? nullptr : OfMap.FindRef(View.Objective);
+			SetObj(Known, TEXT("SquadObjective"), Objective);
+			// (GetOrders works it out anew, and there by whose the objective is)
+			PutBool(Known, TEXT("bFreelance"), View.bFreelance);
+			PutBool(Known, TEXT("bFreelanceAttack"), View.Orders == TEXT("Attack"));
+			PutBool(Known, TEXT("bFreelanceDefend"), View.Orders == TEXT("Defend"));
+			return;
+		}
+		if (!Its || !Team)
 		{
 			return;
 		}
-		FUSObject* Squad = GetObj(Info, TEXT("Squad"));
+		FUSObject*& Squad = Squads.FindOrAdd(Its->Id);
 		if (!Squad)
 		{
 			Squad = Make(FUSRuntime::Get().FindClass(TEXT("UnrealGame.SquadAI")));
-			SetObj(Info, TEXT("Squad"), Squad);
-			SetObj(Squad, TEXT("LeaderPRI"), Info);
-			SetObj(Squad, TEXT("SquadLeader"), ControllerOf.FindRef(Info));
 		}
+		SetObj(Info, TEXT("Squad"), Squad);
+		PutBool(Info, TEXT("bHolding"), Bot->IsHolding());
+		FUSObject* const Leader = Its->Leader.IsValid() ? Find(Its->Leader->PlayerState) : nullptr;
+		SetObj(Squad, TEXT("LeaderPRI"), Leader);
+		SetObj(Squad, TEXT("SquadLeader"), ControllerOf.FindRef(Leader));
 		SetObj(Squad, TEXT("Team"), Team);
-		// (one that fetches something or fights on the way keeps its orders)
-		const FArenaBotObjective* const Goal = Bot->GetCurrentObjective();
-		FUSObject* Objective = Goal ? Find(Goal->Actor.Get()) : nullptr;
-		if (GS->ModeId == TEXT("CTF") || GS->ModeId == TEXT("BR"))
-		{
-			Objective = Bases[Bot->IsDefender() ? PS.Team : 1 - PS.Team];
-		}
-		if (Objective && Is(Objective->Class, { TEXT("GameObjective") }))
-		{
-			SetObj(Squad, TEXT("SquadObjective"), Objective);
-		}
-		PutBool(Squad, TEXT("bFreelance"), GetObj(Squad, TEXT("SquadObjective")) == nullptr);
+		const AActor* const Goal = Its->Goal.Get();
+		const AArenaFlag* const Flag = Cast<AArenaFlag>(Goal);
+		const AArenaBR_Goal* const Hoop = Cast<AArenaBR_Goal>(Goal);
+		FUSObject* const Objective = Flag ? Bases[Flag->GetTeam() == 1 ? 1 : 0] : Hoop ? Bases[Hoop->GetTeam() == 1 ? 1 : 0] : Find(Goal);
+		SetObj(Squad, TEXT("SquadObjective"), Objective && Is(Objective->Class, { TEXT("GameObjective") }) ? Objective : nullptr);
+		PutBool(Squad, TEXT("bFreelance"), Its->bFreelance);
+		PutBool(Squad, TEXT("bFreelanceAttack"), Its->bFreelanceAttack);
+		PutBool(Squad, TEXT("bFreelanceDefend"), Its->bFreelanceDefend);
 	}
+	TMap<int32, FUSObject*> Squads;
 
 	FUSObject* ControllerOfPawn(const APawn& Pawn) const
 	{
@@ -1586,7 +1612,38 @@ private:
 			{
 				PullObjective(**It);
 			}
+			for (TActorIterator<AArenaAS_Core> It(World.Get()); It; ++It)
+			{
+				PullCore(**It);
+			}
 		}
+	}
+
+	/** UT2k4Assault.GameObject_EnergyCore, which HUD_Assault follows. */
+	void PullCore(const AArenaAS_Core& Core)
+	{
+		const FUSEngineProps& P = USProps();
+		FUSObject* O = Find(&Core);
+		if (!Core.Exists())
+		{
+			if (O && Read<FUSObject*>(GRI, TEXT("GameObject"), nullptr) == O)
+			{
+				SetObj(GRI, TEXT("GameObject"), nullptr);
+			}
+			return;
+		}
+		if (!O)
+		{
+			O = Make(FUSRuntime::Get().FindClass(TEXT("UT2k4Assault.GameObject_EnergyCore")));
+			Stand(&Core, O);
+		}
+		const AArenaCharacter* const Carrier = Core.IsCarried() ? Core.GetCarrier() : nullptr;
+		P.Location.Set<FUSVector>(O, USUnits::ToUE2(Core.GetObjectLocation()));
+		PutBool(O, TEXT("bHome"), Core.IsHome());
+		PutBool(O, TEXT("bHeld"), Carrier != nullptr);
+		SetObj(O, TEXT("HolderPRI"), Carrier ? Find(Carrier->GetPlayerState()) : nullptr);
+		P.Base.Set<FUSObject*>(O, Find(Carrier));
+		SetObj(GRI, TEXT("GameObject"), O);
 	}
 
 	void PullBall(const AArenaBR_Ball& Ball)

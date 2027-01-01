@@ -42,12 +42,19 @@ public:
 	virtual bool UpdateBotObjective(AArenaBotController* Bot, FArenaBotObjective& Objective) override;
 	virtual float GetBotEnemyWeight(AArenaBotController* Bot, AArenaCharacter* Candidate) const override;
 	virtual float GetBotHuntPriority(AArenaBotController* Bot, AArenaCharacter* Enemy, const FVector& LastSeen) const override;
+	// how the bots of a team work together (ArenaSquads.h)
+	virtual void GetSquadGoals(TArray<FArenaSquadGoal>& Out) const override;
+	virtual EArenaBotOrder GetSquadOrder(int32 Team, int32 Index, int32 Size) const override;
+	virtual int32 GetSquadSize() const override { return 3; }
+	virtual float ModifyBotThreat(const AArenaBotController& Bot, AArenaCharacter& Its, bool bVisible, float Threat) const override;
+	virtual bool KeepsBotEnemy(const AArenaBotController& Bot, AArenaCharacter& Its) const override;
+	virtual FVector GetSquadPlace(const AActor& Goal) const override;
 
 	// HUD
 	virtual bool DrawScoreInfo(AArenaHUD* HUD, UCanvas* Canvas) override;
 
 	// flag events (forwarded by AArenaGameMode::Flag*)
-	virtual void OnFlagTaken(AArenaFlag* Flag, AController* By);
+	virtual void OnFlagTaken(AArenaFlag* Flag, AController* By, bool bFromBase);
 	virtual void OnFlagDropped(AArenaFlag* Flag, AController* By);
 	virtual void OnFlagReturned(AArenaFlag* Flag, AController* By);
 	virtual void OnFlagCaptured(AArenaFlag* Flag, AController* By);
@@ -63,27 +70,18 @@ public:
 		Tag_FlagLocation = 2, // go to a flag (take / return)
 		Tag_Chase = 3,        // chase a flag carrier
 		Tag_Defend = 4,       // guard our base
-		Tag_Via = 5,          // the squad's alternate route (UE2 AssaultPath) on the way to the flag or home
+		Tag_Via = 5,          // a carrier's way home (UE2 AssaultPath)
 		Tag_Heal = 6          // a hurt carrier picks up health / armour on the way
 	};
 
 protected:
 	AArenaFlag* SpawnFlag(AArenaLevelBuilder* Builder, const FVector& FloorLocation, int32 Team);
-	/**
-	 * UE2 SquadAI alternate paths: a random AssaultPath (weighted by its Priority) leading to the objective at
-	 * ObjectiveLoc that is not much of a detour from From to To. bReturn: a carrier going home (bReturnOnly paths
-	 * allowed, bNoReturn ones not); otherwise the other way round.
-	 */
-	const class AArenaNavGraph* GetBotNavGraph() const;
-	bool PickAltPath(const FVector& From, const FVector& To, const FVector& ObjectiveLoc, bool bReturn, FRandomStream& Rng, FVector& OutVia) const;
-
-	/** The alternate route a bot took for its current trip (to the enemy flag, or home with it). */
+	/** CTFSquadAI.ReturnPath: the chain of AssaultPaths that a carrier goes home by. */
 	struct FBotRoute
 	{
 		TWeakObjectPtr<APawn> Pawn;
-		bool bCarry = false;
-		bool bPicked = false;
-		bool bDone = true;
+		int32 Path = INDEX_NONE;
+		FName Tag;
 		FVector Via = FVector::ZeroVector;
 	};
 	TMap<TWeakObjectPtr<AController>, FBotRoute> Routes;

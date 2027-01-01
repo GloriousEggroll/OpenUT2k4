@@ -1,4 +1,5 @@
 #include "ArenaRuntimeMap.h"
+#include "ArenaLocalMessages.h"
 #include "OpenUT2k4.h"
 #include "ArenaBakedLight.h"
 #include "ArenaCoronas.h"
@@ -1748,6 +1749,7 @@ bool ArenaRuntimeMap::BuildWorld(UWorld* World, const FString& MapName)
 		UE_LOG(LogOpenUT2k4, Error, TEXT("RuntimeMap: could not read %s/map.json"), *Dir);
 		return false;
 	}
+	ArenaLocalMessages::LocalizeMap(MapName, *Doc);
 	const TSharedPtr<FJsonObject> Markers = ObjectField(Doc, TEXT("markers"));
 	const TArray<TSharedPtr<FJsonValue>>& Actors = ArrayField(Doc, TEXT("actors"));
 	// actors the native UE2 world classes take over (movers place their own meshes)

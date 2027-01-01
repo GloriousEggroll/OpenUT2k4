@@ -113,6 +113,7 @@ void AArenaMover::InitFromUE2(const FArenaUE2ActorDesc& Desc)
 	ClosingEvent = P.Name(TEXT("ClosingEvent"));
 	ClosedEvent = P.Name(TEXT("ClosedEvent"));
 	ReturnGroup = P.Name(TEXT("ReturnGroup"));
+	bIsLeader = P.Bool(TEXT("bIsLeader"));
 	// PHYS_Rotating with a fixed rotation direction: a spinning mover (fans)
 	if (int32(P.Num(TEXT("Physics"), 8)) == 5)
 	{
@@ -255,21 +256,29 @@ void AArenaMover::InterpolateTo(int32 NewKey, float Time)
 	FromRot = CurRot;
 	TargetKey = NewKey;
 	Alpha = 0.f;
+	PartFrom = NewKey > KeyNum ? 0.f : 1.f;
 	Rate = 1.f / FMath::Max(Time, 0.01f);
 	bInterpolating = true;
 	++NetMoveSerial;
 	SetHumming(true);
 }
 
-void AArenaMover::DoOpen()
+float AArenaMover::GetPart() const
 {
-	if (NumKeys < 2)
+	return !bInterpolating ? (KeyNum > 0 ? 1.f : 0.f) : FMath::Lerp(PartFrom, bOpening ? 1.f : 0.f, Alpha);
+}
+
+void AArenaMover::DoOpen(bool bByLeader)
+{
+	if (NumKeys < 2 || (bByLeader && bOpening && bInterpolating))
 	{
 		return;
 	}
+	bLed = bByLeader;
+	const float Behind = bInterpolating ? GetPart() : 0.f;
 	bOpening = true;
 	bWaitToClose = false;
-	if (DelayTime > 0.f && !bWaitToOpen && !bInterpolating && KeyNum == 0)
+	if (DelayTime > 0.f && !bByLeader && !bWaitToOpen && !bInterpolating && KeyNum == 0)
 	{
 		bWaitToOpen = true;
 		WaitTime = DelayTime;
@@ -285,15 +294,26 @@ void AArenaMover::DoOpen()
 	{
 		Events->TriggerEvent(OpeningEvent, this, LastInstigator.Get());
 	}
-	InterpolateTo(FMath::Min(KeyNum + 1, NumKeys - 1), MoveTime);
+	// (Mover.InterpolateTo: one that is on its way back turns round where it is)
+	InterpolateTo(FMath::Min(KeyNum + 1, NumKeys - 1), MoveTime * FMath::Max(1.f - Behind, 0.01f));
+	PartFrom = Behind;
+	for (const TWeakObjectPtr<AArenaMover>& M : ReturnGroupMovers)
+	{
+		if (bIsLeader && M.IsValid())
+		{
+			M->DoOpen(true);
+		}
+	}
 }
 
-void AArenaMover::DoClose()
+void AArenaMover::DoClose(bool bByLeader)
 {
-	if (NumKeys < 2)
+	if (NumKeys < 2 || (bByLeader && !bOpening && (bInterpolating || KeyNum == 0)))
 	{
 		return;
 	}
+	bLed = bByLeader;
+	const float Behind = GetPart();
 	bOpening = false;
 	bWaitToClose = false;
 	bWaitToOpen = false;
@@ -308,39 +328,60 @@ void AArenaMover::DoClose()
 	}
 	// from a partial move: back to the key we came from
 	const int32 Target = bInterpolating ? KeyNum : FMath::Max(KeyNum - 1, 0);
-	InterpolateTo(Target, MoveTime * (bInterpolating ? FMath::Max(Alpha, 0.05f) : 1.f));
+	const float Left = bInterpolating ? Behind : 1.f;
+	InterpolateTo(Target, MoveTime * FMath::Max(Left, 0.01f));
+	PartFrom = Left;
+	for (const TWeakObjectPtr<AArenaMover>& M : ReturnGroupMovers)
+	{
+		if (bIsLeader && M.IsValid())
+		{
+			M->DoClose(true);
+		}
+	}
+}
+
+void AArenaMover::TellPaths(const FBox& Before)
+{
+	// a big scripted mover at rest (AS-Convoy's crane, a bridge): the bots' nav graph picks up the floor it brings
+	if (HasAuthority() && Mesh && InitialState != EArenaMoverState::StandOpenTimed && InitialState != EArenaMoverState::BumpOpenTimed
+		&& InitialState != EArenaMoverState::ConstantLoop && InitialState != EArenaMoverState::LeadInOutLooper && Mesh->Bounds.BoxExtent.GetMax() > 300.f)
+	{
+		const AArenaGameMode* const GM = GetWorld() ? GetWorld()->GetAuthGameMode<AArenaGameMode>() : nullptr;
+		if (AArenaNavGraph* const Nav = GM ? GM->GetNavGraph() : nullptr)
+		{
+			Nav->CheckWaysIn(Before, Mesh->Bounds.GetBox());
+			// (a door: thin, and taller than a player)
+			const FVector Size = Before.IsValid ? Before.GetSize() : FVector::ZeroVector;
+			const bool bDoor = FMath::Min(Size.X, Size.Y) < 600.0 && Size.Z > 200.0;
+			Nav->RefreshAround(Mesh->Bounds.GetBox().ExpandBy(600.f), KeyNum != 0 ? Mesh.Get() : nullptr, bDoor && KeyNum != 0 ? Before : FBox(ForceInit));
+			UE_LOG(LogOpenUT2k4, Verbose, TEXT("NavGraph: %s rests at key %d, %s -> %s"), *UE2Name, KeyNum, *Before.ToString(), *Mesh->Bounds.GetBox().ToString());
+		}
+	}
 }
 
 void AArenaMover::FinishedInterpolation()
 {
 	bInterpolating = false;
 	KeyNum = TargetKey;
-	// a big scripted mover at rest (AS-Convoy's crane, a bridge): the bots' nav graph picks up the floor it brings
-	if (HasAuthority() && Mesh && InitialState != EArenaMoverState::StandOpenTimed && InitialState != EArenaMoverState::BumpOpenTimed
-		&& InitialState != EArenaMoverState::ConstantLoop && InitialState != EArenaMoverState::LeadInOutLooper && Mesh->Bounds.BoxExtent.GetMax() > 300.f)
-	{
-		if (const AArenaGameMode* GM = GetWorld() ? GetWorld()->GetAuthGameMode<AArenaGameMode>() : nullptr)
-		{
-			if (AArenaNavGraph* Nav = GM->GetNavGraph())
-			{
-				Nav->RefreshAround(Mesh->Bounds.GetBox().ExpandBy(600.f), KeyNum != 0 ? Mesh.Get() : nullptr);
-			}
-		}
-	}
+	TellPaths(Mesh ? Mesh->CalcBounds(PoseAt(FromLoc, FromRot)).GetBox() : FBox(ForceInit));
 	UArenaEventSubsystem* Events = UArenaEventSubsystem::Get(this);
 	if (bOpening)
 	{
-		if (KeyNum < NumKeys - 1 && InitialState != EArenaMoverState::TriggerAdvance)
+		if (KeyNum < NumKeys - 1)
 		{
 			InterpolateTo(KeyNum + 1, MoveTime);
 			return;
 		}
 		SetHumming(false);
 		PlayMoverSound(OpenedSound);
+		if (bLed)
+		{
+			return; // (the rest is its leader's)
+		}
 		if (Events)
 		{
-			Events->TriggerEvent(OpenedEvent, this, LastInstigator.Get());
 			Events->TriggerEvent(Event, this, LastInstigator.Get());
+			Events->TriggerEvent(OpenedEvent, this, LastInstigator.Get());
 		}
 		switch (InitialState)
 		{
@@ -353,9 +394,13 @@ void AArenaMover::FinishedInterpolation()
 			bWaitToClose = true;
 			WaitTime = 0.f;
 			break;
-		case EArenaMoverState::TriggerToggle:
-		case EArenaMoverState::TriggerControl:
 		case EArenaMoverState::TriggerAdvance:
+			bSpent = true;
+			break;
+		case EArenaMoverState::TriggerControl:
+			bSpent = bTriggerOnceOnly;
+			break;
+		case EArenaMoverState::TriggerToggle:
 		case EArenaMoverState::None:
 			break;
 		case EArenaMoverState::TriggerOpenTimed:
@@ -368,8 +413,11 @@ void AArenaMover::FinishedInterpolation()
 			}
 			break;
 		default:
-			bWaitToClose = true;
-			WaitTime = StayOpenTime;
+			if (!bTriggerOnceOnly) // (else WasOpenTimedMover)
+			{
+				bWaitToClose = true;
+				WaitTime = StayOpenTime;
+			}
 			break;
 		}
 	}
@@ -382,10 +430,18 @@ void AArenaMover::FinishedInterpolation()
 		}
 		SetHumming(false);
 		PlayMoverSound(ClosedSound);
+		if (bLed)
+		{
+			return;
+		}
 		if (Events)
 		{
 			Events->TriggerEvent(ClosedEvent, this, LastInstigator.Get());
 			Events->UntriggerEvent(Event, this, LastInstigator.Get());
+		}
+		if (InitialState == EArenaMoverState::StandOpenTimed)
+		{
+			AskAgain = FMath::Max(StayOpenTime, 0.01f);
 		}
 		if (InitialState == EArenaMoverState::ConstantLoop || InitialState == EArenaMoverState::LeadInOutLooper
 			|| (InitialState == EArenaMoverState::TriggerPound && bTriggerOn))
@@ -497,7 +553,16 @@ void AArenaMover::SetNetMove(int32 NewKey, int32 PrevKey, float InAlpha, float I
 	Rate = FMath::Max(InRate, 0.01f);
 	bOpening = NewKey > PrevKey;
 	bInterpolating = Alpha < 1.f;
-	SetHumming(bInterpolating);
+	SetHumming(bInterpolating && !bNetStopped);
+}
+
+void AArenaMover::SetNetStopped(bool bInStopped)
+{
+	if (bNetStopped != bInStopped)
+	{
+		bNetStopped = bInStopped;
+		SetHumming(bInterpolating && !bNetStopped);
+	}
 }
 
 void AArenaMover::SetNetRest(const FVector& Location, const FRotator& Rotation)
@@ -519,7 +584,7 @@ void AArenaMover::Tick(float DeltaSeconds)
 	if (bNetDriven && !bRotating)
 	{
 		// the server's moves only: interpolate, nothing else
-		if (bInterpolating && KeyPos.IsValidIndex(TargetKey) && KeyRot.IsValidIndex(TargetKey))
+		if (bInterpolating && !bNetStopped && KeyPos.IsValidIndex(TargetKey) && KeyRot.IsValidIndex(TargetKey))
 		{
 			const FVector PrevNetLoc = CurLoc;
 			Alpha = FMath::Min(1.f, Alpha + DeltaSeconds * Rate);
@@ -556,6 +621,10 @@ void AArenaMover::Tick(float DeltaSeconds)
 	if (InitialState != EArenaMoverState::None)
 	{
 		ScanPawns();
+	}
+	if (bStopped)
+	{
+		return;
 	}
 	if (bInterpolating)
 	{
@@ -601,11 +670,6 @@ void AArenaMover::Tick(float DeltaSeconds)
 	}
 	if (bWaitToClose || bWaitToOpen)
 	{
-		// lifts stay up while someone stands on them
-		if (bWaitToClose && InitialState == EArenaMoverState::StandOpenTimed && TouchingPawns.Num() > 0)
-		{
-			WaitTime = FMath::Max(WaitTime, 0.5f);
-		}
 		WaitTime -= DeltaSeconds;
 		if (WaitTime <= 0.f)
 		{
@@ -616,6 +680,18 @@ void AArenaMover::Tick(float DeltaSeconds)
 			else
 			{
 				DoOpen();
+			}
+		}
+	}
+	else if (AskAgain > 0.f && (AskAgain -= DeltaSeconds) <= 0.f && KeyNum == 0)
+	{
+		// (Mover.StandOpenTimed.ShouldReTrigger: whoever still stands on it once it has been down for StayOpenTime)
+		for (const TWeakObjectPtr<APawn>& Its : TouchingPawns)
+		{
+			if (Its.IsValid())
+			{
+				StandOn(Its.Get());
+				break;
 			}
 		}
 	}
@@ -652,7 +728,8 @@ void AArenaMover::ScanPawns()
 		if (bTouch)
 		{
 			Now.Add(C);
-			if (!TouchingPawns.Contains(C))
+			// (one bumps into a door anew with every step)
+			if (!TouchingPawns.Contains(C) || (bBump && !C->GetCharacterMovement()->GetCurrentAcceleration().IsNearlyZero()))
 			{
 				if (bStand)
 				{
@@ -678,16 +755,15 @@ void AArenaMover::Bump(APawn* Other)
 	{
 		return;
 	}
+	// (Mover.OpenTimedMover: from its opening until it is shut again nothing triggers it, and nothing keeps it open)
+	if (bInterpolating || KeyNum != 0 || bWaitToOpen)
+	{
+		return;
+	}
 	bTriggeredOnce = true;
 	LastInstigator = Other;
-	if (!bOpening || (!bInterpolating && KeyNum == 0))
-	{
-		DoOpen();
-	}
-	else if (bWaitToClose)
-	{
-		WaitTime = FMath::Max(WaitTime, StayOpenTime);
-	}
+	AskAgain = 0.f;
+	DoOpen();
 }
 
 void AArenaMover::StandOn(APawn* Other)
@@ -697,7 +773,8 @@ void AArenaMover::StandOn(APawn* Other)
 
 void AArenaMover::Trigger(AActor* Other, APawn* EventInstigator)
 {
-	if (bNetDriven || (bTriggerOnceOnly && bTriggeredOnce))
+	const bool bHeldOpen = InitialState == EArenaMoverState::TriggerControl || InitialState == EArenaMoverState::TriggerAdvance;
+	if (bNetDriven || bSpent || (bTriggerOnceOnly && bTriggeredOnce && !bHeldOpen))
 	{
 		return;
 	}
@@ -725,16 +802,16 @@ void AArenaMover::Trigger(AActor* Other, APawn* EventInstigator)
 		}
 		break;
 	case EArenaMoverState::TriggerControl:
-		DoOpen();
-		break;
 	case EArenaMoverState::TriggerAdvance:
-		// UT2004 Mover state TriggerAdvance: on to the next key, one step per trigger
-		if (!bInterpolating && KeyNum < NumKeys - 1)
+		++Holders;
+		if (bStopped)
 		{
-			bOpening = true;
-			bWaitToClose = false;
-			PlayMoverSound(OpeningSound);
-			InterpolateTo(KeyNum + 1, MoveTime);
+			bStopped = false;
+			SetHumming(true);
+		}
+		if (!bOpening)
+		{
+			DoOpen();
 		}
 		break;
 	case EArenaMoverState::TriggerPound:
@@ -752,13 +829,20 @@ void AArenaMover::Trigger(AActor* Other, APawn* EventInstigator)
 void AArenaMover::ResetUE2()
 {
 	KeyNum = InitialKeyNum;
-	bInterpolating = bOpening = bWaitToClose = bWaitToOpen = bTriggerOn = bTriggeredOnce = false;
+	bInterpolating = bOpening = bLed = bWaitToClose = bWaitToOpen = bTriggerOn = bTriggeredOnce = bStopped = bSpent = false;
+	Holders = 0;
+	AskAgain = 0.f;
 	SetHumming(false);
 	if (!bRotating)
 	{
+		const FBox Before = Mesh ? Mesh->Bounds.GetBox() : FBox(ForceInit);
 		CurLoc = BasePos + KeyPos[KeyNum];
 		CurRot = BaseRot + KeyRot[KeyNum];
 		ApplyPose(CurLoc, CurRot);
+		if (Mesh && !Before.Equals(Mesh->Bounds.GetBox(), 5.0))
+		{
+			TellPaths(Before);
+		}
 	}
 	if (InitialState == EArenaMoverState::ConstantLoop || InitialState == EArenaMoverState::LeadInOutLooper)
 	{
@@ -772,9 +856,26 @@ void AArenaMover::UnTrigger(AActor* Other, APawn* EventInstigator)
 	{
 		return;
 	}
-	if (InitialState == EArenaMoverState::TriggerControl)
+	if (InitialState == EArenaMoverState::TriggerControl || InitialState == EArenaMoverState::TriggerAdvance)
 	{
-		DoClose();
+		Holders = FMath::Max(Holders - 1, 0);
+		if (Holders > 0 || bSpent || !bOpening)
+		{
+			return;
+		}
+		if (InitialState == EArenaMoverState::TriggerControl)
+		{
+			DoClose();
+		}
+		else if (bWaitToOpen)
+		{
+			bWaitToOpen = bOpening = false; // (not yet under way: it has to wait once more)
+		}
+		else
+		{
+			bStopped = true;
+			SetHumming(false);
+		}
 	}
 	else if (InitialState == EArenaMoverState::TriggerPound)
 	{

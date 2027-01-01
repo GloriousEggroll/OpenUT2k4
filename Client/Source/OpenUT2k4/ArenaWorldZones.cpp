@@ -462,6 +462,7 @@ void AArenaPhysicsVolume::InitFromUE2(const FArenaUE2ActorDesc& Desc)
 	Priority = int32(P.Num(TEXT("Priority"), Priority));
 	bWaterVolume = P.Bool(TEXT("bWaterVolume"), bWaterVolume);
 	bPainCausing = P.Bool(TEXT("bPainCausing"), bPainCausing);
+	bGibs = Desc.IsA(TEXT("ConvoyPhysicsVolume"));
 	DamagePerSec = float(P.Num(TEXT("DamagePerSec"), DamagePerSec));
 	DamageType = P.Str(TEXT("DamageType"), DamageType);
 	bDestructive = P.Bool(TEXT("bDestructive"), bDestructive);
@@ -593,7 +594,19 @@ void AArenaPhysicsVolume::ActorEnteredVolume(AActor* Other)
 				Events->TriggerEvent(Event, this, Pawn);
 			}
 		}
-		if (bKillVolume)
+		if (bGibs)
+		{
+			// (ConvoyPhysicsVolume.PawnEnteredVolume: Died(None, class'ConvoyGibbed'); on a UT2004 server that is the server's)
+			const AArenaCharacter* const Char = Cast<AArenaCharacter>(Pawn);
+			if (!(Char && Char->bNetProxy) && !ArenaUE2World::IsUE2NetWorld(GetWorld()))
+			{
+				FArenaHitInfo Info;
+				Info.WeaponName = TEXT("Gibbed");
+				Info.DamageType = TEXT("UnrealGame.ConvoyGibbed");
+				ArenaDamage::ApplyDamage(Pawn, 100000.f, nullptr, this, Info);
+			}
+		}
+		else if (bKillVolume)
 		{
 			Pawn->FellOutOfWorld(*GetDefault<UDamageType>());
 		}
@@ -1330,7 +1343,7 @@ FString UArenaWorldZoneSubsystem::GetLocationNameAt(const FVector& Point) const
 bool UArenaWorldZoneSubsystem::IsHazardAt(const FVector& Point) const
 {
 	AArenaPhysicsVolume* V = GetPhysicsVolumeAt(Point);
-	return V && (V->bKillVolume || (V->bPainCausing && V->DamagePerSec > 0.f));
+	return V && (V->bKillVolume || V->bGibs || (V->bPainCausing && V->DamagePerSec > 0.f));
 }
 
 void UArenaWorldZoneSubsystem::OnWorldBeginPlay(UWorld& InWorld)

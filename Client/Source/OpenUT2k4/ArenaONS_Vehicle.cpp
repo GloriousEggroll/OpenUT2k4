@@ -1,4 +1,5 @@
 #include "ArenaONS_Vehicle.h"
+#include "ArenaSquads.h"
 #include "ArenaKarmaHull.h"
 #include "ArenaKarmaShape.h"
 #include "ArenaProjectile.h"
@@ -1164,6 +1165,10 @@ bool AArenaONS_Vehicle::EnterSeat(AArenaCharacter* Char, int32 Seat)
 		const FRotator Look = C->GetControlRotation();
 		C->Possess(this);
 		C->SetControlRotation(C->IsA<APlayerController>() ? Look : FRotator(-10.f, Yaw, 0.f)); // (in UT2004 a player goes on looking the same way)
+		if (const AArenaGameMode* const Mode = World->GetAuthGameMode<AArenaGameMode>(); Mode && Mode->GetRules())
+		{
+			Mode->GetRules()->OnVehicleTaken(*this);
+		}
 		bDebugAutoDrive = Cast<APlayerController>(C) && ArenaONS::HasDebugFlag(TEXT("ONSAutoDrive"));
 	}
 	else if (AArenaONS_VehicleSeat* const SeatPawn = GetSeatPawn(Seat); SeatPawn && !SeatPawn->GetRider())
@@ -2001,7 +2006,7 @@ void AArenaONS_Vehicle::UpdateRoadkill(float DeltaSeconds)
 // AI driving
 // =============================================================================================
 
-bool AArenaONS_Vehicle::FindAITarget(int32 Seat, AActor*& OutTarget, FVector& OutAimPoint) const
+bool AArenaONS_Vehicle::FindAITarget(int32 Seat, const AActor* Current, AActor*& OutTarget, FVector& OutAimPoint) const
 {
 	UWorld* World = GetWorld();
 	OutTarget = nullptr;
@@ -2010,53 +2015,79 @@ bool AArenaONS_Vehicle::FindAITarget(int32 Seat, AActor*& OutTarget, FVector& Ou
 		return false;
 	}
 	const FArenaONS_VehicleSpec& S = GetSpec();
-	const float Range = S.Mode == EArenaONS_DriveMode::Flyer ? 7000.f : 5500.f;
-	// (an SPMA shoots at what its camera sees, a Leviathan's cannon reaches far)
+	// Vehicle.SightRadius; that of a space fighter reaches further. A gun shoots as far as ONSWeapon.MaxRange
+	const float Sight = (S.Mode == EArenaONS_DriveMode::Flyer && !ArenaONSVeh::GetRules(this) ? 25000.f : 15000.f) * ArenaUE2World::Scale;
+	const FArenaVehicleGun* const Gun = GetArms().Guns.IsValidIndex(GetGunOf(Seat)) ? &GetArms().Guns[GetGunOf(Seat)] : nullptr;
+	const float Range = Gun ? Gun->AimRange : Sight;
+	// (an SPMA shoots at what its camera sees)
 	const bool bMortar = Seat == 0 && FindSpecial(FArenaVehicleGun::EKind::Mortar) != INDEX_NONE;
-	const float SiegeRange = bMortar ? 15000.f * ArenaUE2World::Scale : Seat == 0 && FindSpecial(FArenaVehicleGun::EKind::Implosion) != INDEX_NONE ? 9000.f * ArenaUE2World::Scale : Range;
+	const float SiegeRange = bMortar ? 15000.f * ArenaUE2World::Scale : Range;
 	const FVector Eye = GetActorLocation() + FVector(0.f, 0.f, S.HalfExtent.Z + 50.f);
 	FCollisionQueryParams QP(SCENE_QUERY_STAT(ArenaONSAISight), false, this);
 	AddIgnoredActors(QP);
 
-	float BestScore = TNumericLimits<float>::Max();
+	const UArenaSquads* const Squads = UArenaSquads::Get(World);
+	const AArenaBotController* const Bot = Cast<AArenaBotController>(GetSeatController(Seat));
+	const AArenaGameMode* const GM = World->GetAuthGameMode<AArenaGameMode>();
+	UArenaGameRules* const ModeRules = GM ? GM->GetRules() : nullptr;
+	float BestScore = -TNumericLimits<float>::Max();
 	FVector BestPoint = FVector::ZeroVector;
 	AActor* Best = nullptr;
-	for (TActorIterator<AArenaCharacter> It(World); It; ++It)
+	// DestroyableObjective.KillEnemyFirst: what it is to destroy comes before any enemy
+	if (S.Mode != EArenaONS_DriveMode::Flyer && !ArenaONSVeh::GetRules(this) && ModeRules)
 	{
-		AArenaCharacter* Char = *It;
-		if (!Char || !Char->IsAlive())
-		{
-			continue;
-		}
-		const int32 T = ArenaONS::TeamOfCharacter(Char);
-		if (T < 0 || T == Team)
-		{
-			continue;
-		}
-		AArenaONS_Vehicle* Ridden = ArenaONS::GetRiddenVehicle(Char);
-		AActor* TargetActor = Ridden ? static_cast<AActor*>(Ridden) : static_cast<AActor*>(Char);
-		const FVector Point = TargetActor->GetActorLocation();
+		ModeRules->GetVehicleSiegeTarget(Team, Eye, SiegeRange, Best, BestPoint);
+	}
+	const AArenaAS_TurretController* const Automatic = Cast<AArenaAS_TurretController>(LastDamager.Get());
+	const APawn* const Hurts = World->GetTimeSeconds() - LastDamageTime > 3.f ? nullptr : Automatic ? Automatic->Turret.Get() : LastDamager.IsValid() ? LastDamager->GetPawn() : nullptr;
+	// SquadAI.FindNewEnemyFor: the greatest threat of those it sees
+	const auto Consider = [&](APawn& Who, AActor& Its, const FVector& Point)
+	{
 		const float Dist = FVector::Dist(Eye, Point);
-		if (Dist > Range)
+		// (who is not in its view does not count, unless it is near or does damage)
+		const bool bKnown = &Its == Current || Dist < 1500.f * ArenaUE2World::Scale || (!Current && Hurts && (Hurts == &Who || Hurts == &Its));
+		if (Dist > Sight || (!bKnown && Bot && S.Mode != EArenaONS_DriveMode::Flyer && (Bot->GetControlRotation().Vector() | (Point - Eye).GetSafeNormal()) < Bot->GetSightCos()))
 		{
-			continue;
+			return;
 		}
-		const float Score = Dist * (Ridden ? 0.8f : 1.f);
-		if (Score >= BestScore)
+		float Score = Squads && Bot && Bot->GetArenaPawn() ? Squads->AssessThreat(*Bot, Who, true, Current) : 1.f - Dist / Sight;
+		const AArenaONS_Vehicle* const Flies = Cast<AArenaONS_Vehicle>(&Its);
+		Score -= Gun && !Gun->IsInstant(0) && Flies && Flies->GetSpec().Mode == EArenaONS_DriveMode::Flyer ? 3.f : 0.f; // (ONSVehicle.ModifyThreat)
+		if (Best && Score <= BestScore)
 		{
-			continue;
+			return;
 		}
 		FCollisionQueryParams Q2 = QP;
-		Q2.AddIgnoredActor(TargetActor);
-		Q2.AddIgnoredActor(Char);
+		Q2.AddIgnoredActor(&Its);
+		Q2.AddIgnoredActor(&Who);
 		FHitResult Hit;
 		if (World->LineTraceSingleByChannel(Hit, Eye, Point, ECC_Visibility, Q2))
 		{
-			continue;
+			return;
 		}
 		BestScore = Score;
 		BestPoint = Point;
-		Best = TargetActor;
+		Best = &Its;
+	};
+	if (!Best)
+	{
+		for (TActorIterator<AArenaCharacter> It(World); It; ++It)
+		{
+			const int32 Theirs = It->IsAlive() ? ArenaONS::TeamOfCharacter(*It) : Team;
+			if (Theirs >= 0 && Theirs != Team)
+			{
+				AArenaONS_Vehicle* const Ridden = ArenaONS::GetRiddenVehicle(*It);
+				AActor& Its = Ridden ? static_cast<AActor&>(*Ridden) : static_cast<AActor&>(**It);
+				Consider(**It, Its, Its.GetActorLocation());
+			}
+		}
+		for (TActorIterator<AArenaAS_Turret> It(World); It; ++It)
+		{
+			if (!It->IsDestroyedTurret() && It->GetTeam() != Team)
+			{
+				Consider(**It, **It, It->GetTargetPoint());
+			}
+		}
 	}
 	if (!Best)
 	{
@@ -2071,7 +2102,7 @@ bool AArenaONS_Vehicle::FindAITarget(int32 Seat, AActor*& OutTarget, FVector& Ou
 				}
 				const FVector Point = Node->GetAimPoint();
 				const float Dist = FVector::Dist(Eye, Point);
-				if (Dist > SiegeRange || Dist >= BestScore)
+				if (Dist > SiegeRange || (Best && Dist >= BestScore))
 				{
 					continue;
 				}
@@ -2088,11 +2119,9 @@ bool AArenaONS_Vehicle::FindAITarget(int32 Seat, AActor*& OutTarget, FVector& Ou
 			}
 		}
 	}
-	if (!Best && !ArenaONSVeh::GetRules(this))
+	if (!Best && S.Mode == EArenaONS_DriveMode::Flyer && !ArenaONSVeh::GetRules(this))
 	{
 		// other modes (Assault): the mode's targets for vehicles
-		const AArenaGameMode* GM = World->GetAuthGameMode<AArenaGameMode>();
-		UArenaGameRules* ModeRules = GM ? GM->GetRules() : nullptr;
 		AActor* Siege = nullptr;
 		FVector SiegePoint;
 		if (ModeRules && ModeRules->GetVehicleSiegeTarget(Team, Eye, Range, Siege, SiegePoint))
@@ -2106,7 +2135,6 @@ bool AArenaONS_Vehicle::FindAITarget(int32 Seat, AActor*& OutTarget, FVector& Ou
 		return false;
 	}
 	// Lead moving targets with the speed of what the gun of that seat shoots (AIInfo.bLeadTarget).
-	const FArenaVehicleGun* const Gun = GetArms().Guns.IsValidIndex(GetGunOf(Seat)) ? &GetArms().Guns[GetGunOf(Seat)] : nullptr;
 	FArenaProjectileParams Shot;
 	if (Gun && !Gun->IsInstant(0) && AArenaProjectile::ReadClass(Gun->GetProjectile(0, Team), Shot))
 	{
@@ -2227,7 +2255,7 @@ void AArenaONS_Vehicle::GatherAIInput(AController* C, float DeltaSeconds)
 		AINextTargetTime = Now + 0.3f;
 		AActor* Target = nullptr;
 		FVector Aim;
-		if (FindAITarget(0, Target, Aim))
+		if (FindAITarget(0, AITarget.Get(), Target, Aim))
 		{
 			AITarget = Target;
 			AITargetAim = Aim;
@@ -3628,7 +3656,7 @@ void AArenaONS_VehicleSeat::Tick(float DeltaSeconds)
 			AINextTargetTime = Now + 0.3f;
 			AActor* T = nullptr;
 			FVector P;
-			if (Vehicle->FindAITarget(SeatIndex, T, P))
+			if (Vehicle->FindAITarget(SeatIndex, AITarget.Get(), T, P))
 			{
 				AITarget = T;
 				AITargetAim = P;

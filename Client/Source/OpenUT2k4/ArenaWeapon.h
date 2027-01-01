@@ -161,6 +161,8 @@ public:
 
 	/** Bot helpers */
 	virtual float GetBotRating(float DistanceToEnemy) const;
+	/** Weapon.CanAttack, its first half: one of its fire modes gets that far (cm). */
+	bool CanReach(double Distance) const;
 	/** Which mode a bot should use at this range. */
 	virtual uint8 GetBotFireMode(float DistanceToEnemy) const;
 	/** Projectile speed for aim leading (0 = instant hit). */

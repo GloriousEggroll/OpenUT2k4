@@ -71,6 +71,15 @@ public:
 	virtual void GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBotObjective>& OutGoals) override;
 	virtual bool UpdateBotObjective(AArenaBotController* Bot, FArenaBotObjective& Objective) override;
 	virtual float GetBotEnemyWeight(AArenaBotController* Bot, AArenaCharacter* Candidate) const override;
+	// how the bots of a team work together (ArenaSquads.h)
+	virtual void GetSquadGoals(TArray<FArenaSquadGoal>& Out) const override;
+	virtual EArenaBotOrder GetSquadOrder(int32 Team, int32 Index, int32 Size) const override;
+	virtual int32 GetSquadSize() const override { return 3; }
+	virtual float ModifyBotThreat(const AArenaBotController& Bot, AArenaCharacter& Its, bool bVisible, float Threat) const override;
+	virtual bool KeepsBotEnemy(const AArenaBotController& Bot, AArenaCharacter& Its) const override;
+	virtual AActor* PickSquadGoal(const UArenaSquads& Squads, int32 Team, const FArenaSquad* For, EArenaSquadPick Pick) override;
+	virtual int32 GetDefenseSize() const override { return 3; }
+	virtual bool SidesAreFixed() const override { return true; }
 
 	// HUD
 	virtual bool DrawScoreInfo(AArenaHUD* HUD, UCanvas* Canvas) override;
@@ -121,9 +130,14 @@ protected:
 		bool bNeedsVehicle = false;
 		/** GameObjective.VehiclePathName: the point of the roads that vehicles go to for it. */
 		FString Road;
+		int32 Priority = 0;
 	};
 	/** That by the objective's index. */
 	TMap<int32, FString> ObjectiveRoads;
+	/** GameObjective.DefensePriority by the objective's index, and what each team has picked last (TeamAI.PickedObjective). */
+	TMap<int32, int32> ObjectivePriorities;
+	TWeakObjectPtr<AArenaAS_Objective> Picked[2];
+	bool IsKeyVehicle(const APawn& Its) const;
 	/** Which bot is on its way to a vehicle, and until when that counts (Vehicle.SetReservation). */
 	TMap<TWeakObjectPtr<AArenaONS_Vehicle>, TPair<TWeakObjectPtr<AController>, double>> VehicleReservations;
 	/** Objectives (by index) that need a vehicle in UT2004 (we spawn none): dropped when the paths do not reach them. */
@@ -235,6 +249,8 @@ protected:
 		EArenaONS_VehicleType Type = EArenaONS_VehicleType::Bulwark;
 		AArenaONS_Vehicle::FMapRules Rules;
 		int32 RelTeam = 1;
+		/** Vehicle.bKeyVehicle: its team needs it. */
+		bool bKey = false;
 		FString VehicleEvent;
 		FName VehicleTag;
 		FString Source;
@@ -248,15 +264,26 @@ protected:
 		 */
 		FName Tag;
 		FName NextTag;
+		/** VehiclePossessedEvent: fired when somebody takes the wheel (AS-Glacier: the tank is captured). */
+		FName PossessedEvent;
+		FString VehicleClass;
+		/** Tries so far to make one while somebody stands in its place (BlockCount). */
+		int32 Blocked = 0;
 		uint8 Function = 0;
 		bool bInitial = true;
 		bool bEnabled = true;
 		/** Seconds until a destroyed one comes back, -1: it stays gone. */
 		float RespawnDelay = -1.f;
+		/** There is one, and it is not a wreck. */
+		bool Lives() const;
 	};
 	TArray<FAssaultVehicle> AssaultVehicles;
+	TArray<TWeakObjectPtr<class AArenaAS_Core>> Cores;
 	void SetFactoryEnabled(int32 Index, bool bEnabled);
 	void TriggerFactory(int32 Index);
+	/** Things to carry appear with their objectives. */
+	void TickCores();
+	virtual void OnVehicleTaken(APawn& Vehicle) override;
 	void RemoveAssaultVehicle(FAssaultVehicle& AV);
 
 	/** UE2 UseTrigger (no native actor of its own): Use within its radius fires Event. */
@@ -345,7 +372,6 @@ protected:
 
 	/** Bots currently firing at a destroy objective because we told them to. */
 	TSet<TWeakObjectPtr<AArenaBotController>> FiringBots;
-	TMap<TWeakObjectPtr<AArenaBotController>, float> BotAttackTime;
 	float StatusAccum = 0.f;
 
 	// HUD cache (client side too)

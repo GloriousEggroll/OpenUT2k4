@@ -40,6 +40,14 @@ public:
 	virtual void GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBotObjective>& OutGoals) override;
 	virtual bool UpdateBotObjective(AArenaBotController* Bot, FArenaBotObjective& Objective) override;
 	virtual float GetBotEnemyWeight(AArenaBotController* Bot, AArenaCharacter* Candidate) const override;
+	// how the bots of a team work together (ArenaSquads.h)
+	virtual void GetSquadGoals(TArray<FArenaSquadGoal>& Out) const override;
+	virtual AActor* PickSquadGoal(const UArenaSquads& Squads, int32 Team, const FArenaSquad* For, EArenaSquadPick Pick) override;
+	virtual EArenaBotOrder GetSquadOrder(int32 Team, int32 Index, int32 Size) const override;
+	virtual EArenaSquadOrders GetOrdersOfSquad(const UArenaSquads& Squads, const FArenaSquad& Squad) const override;
+	virtual void ReviseSquads(UArenaSquads& Squads) override;
+	virtual int32 GetSquadSize() const override { return 5; }
+	virtual AActor* GetOrderedGoal(EArenaBotOrder Order) const override;
 
 	// HUD
 	virtual void DrawHUD(AArenaHUD* HUD, UCanvas* Canvas) override;
@@ -60,6 +68,8 @@ public:
 
 protected:
 	void ProcessTouches();
+	/** DominationPoint.PrimaryTeam: that team's defenders go to it (xDomPointA: 1, xDomPointB: 0). */
+	int32 GetPrimaryTeam(int32 Index) const;
 	void ScorePoint(int32 Team);
 	/** The announcer on a team that has lost its second point so many seconds after it took it. */
 	void TellAverted(int32 Seconds) const;

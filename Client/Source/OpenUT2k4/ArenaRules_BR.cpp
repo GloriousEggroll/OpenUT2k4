@@ -1,4 +1,5 @@
 #include "ArenaRules_BR.h"
+#include "ArenaSquads.h"
 #include "ArenaDefense.h"
 #include "OpenUT2k4.h"
 #include "ArenaAssets.h"
@@ -820,6 +821,22 @@ void UArenaRules_BR::OnBallPickedUp(AArenaBR_Ball* InBall, AArenaCharacter* By)
 	AController* C = By->GetController();
 	const int32 Team = By->GetTeam();
 	CarrierScoringRand = FMath::FRand();
+	// BombingRunSquadAI.BombTakenBy
+	if (UArenaSquads* const Squads = C ? UArenaSquads::Get(C) : nullptr)
+	{
+		if (FArenaSquad* const Squad = const_cast<FArenaSquad*>(Squads->Find(C)))
+		{
+			if (InBall && FVector::Dist(By->GetActorLocation(), InBall->GetHomeLocation()) < 500.0 * ArenaUE2World::Scale)
+			{
+				Squads->PickPath(*Squad, true);
+			}
+			else if (!C->IsA<AArenaBotController>() || (InBall && InBall->GetLastThrowerTeam() != Team))
+			{
+				Squad->Finals.Append(Squad->Bots);
+			}
+		}
+		Squads->Lead(*C);
+	}
 	NextCarrierOrders = 0.f;
 	const bool bPass = InBall && InBall->GetLastThrowerTeam() == Team && InBall->GetCarryState() == EArenaCarryState::Carried && InBall->GetLastThrower() && InBall->GetLastThrower() != C;
 	UE_LOG(LogOpenUT2k4, Log, TEXT("BR: ball %s by %s (%s)"), bPass ? TEXT("caught") : TEXT("taken"), *ArenaBR::NameOf(C), *ArenaTeam::Name(Team));
@@ -1253,7 +1270,9 @@ void UArenaRules_BR::BotCarrierThink(AArenaBotController* Bot, AArenaCharacter* 
 	const FVector Facing = P->GetActorForwardVector();
 	if (bCanPass)
 	{
-		// (players first, then bots)
+		// (players first, then the bots of its squad)
+		const UArenaSquads* const Squads = UArenaSquads::Get(Bot);
+		const FArenaSquad* const Squad = Squads ? Squads->Find(Bot) : nullptr;
 		for (int32 Kind = 0; Kind < 2; ++Kind)
 		{
 			for (TActorIterator<AArenaCharacter> It(GetWorld()); It; ++It)
@@ -1262,7 +1281,7 @@ void UArenaRules_BR::BotCarrierThink(AArenaBotController* Bot, AArenaCharacter* 
 				const AController* const Its = C->GetController();
 				const AArenaBotController* const Mate = Cast<AArenaBotController>(Its);
 				if (C == P || !Its || !C->IsAlive() || C->GetTeam() != MyTeam || C->GetCarriedObject() || (Mate != nullptr) != (Kind == 1)
-					|| (Mate && (Mate->IsDefender() || C->GetCharacterMovement()->IsFalling())))
+					|| (Mate && (!Squad || !Squad->Bots.Contains(Mate) || C->GetCharacterMovement()->IsFalling())))
 				{
 					continue;
 				}
@@ -1272,7 +1291,7 @@ void UArenaRules_BR::BotCarrierThink(AArenaBotController* Bot, AArenaCharacter* 
 				if (bFit && To.Size() < 3500.0 * Scale && (Facing | To.GetSafeNormal()) > 0.5 && (!Mate || !Bot->IsEnemyVisible() || SharesWay(*Bot, *Mate))
 					&& ArenaDamage::IsFree(GetWorld(), P->GetPawnViewLocation(), C->GetPlace(), Query) && Launcher->PassTo(C))
 				{
-					UE_LOG(LogOpenUT2k4, Log, TEXT("BR: %s passes to %s"), *ArenaBR::NameOf(Bot), *ArenaBR::NameOf(Its));
+					UE_LOG(LogOpenUT2k4, Log, TEXT("BR: %s passes to %s, %.0f from the hoop"), *ArenaBR::NameOf(Bot), *ArenaBR::NameOf(Its), HoopDist);
 					if (AArenaBotController* const Receiver = Cast<AArenaBotController>(C->GetController()))
 					{
 						Receiver->ForceGoalUpdate();
@@ -1317,6 +1336,54 @@ void UArenaRules_BR::BotCarrierThink(AArenaBotController* Bot, AArenaCharacter* 
 			UE_LOG(LogOpenUT2k4, Log, TEXT("BR: %s throws the ball ahead"), *ArenaBR::NameOf(Bot));
 		}
 	}
+}
+
+void UArenaRules_BR::GetSquadGoals(TArray<FArenaSquadGoal>& Out) const
+{
+	for (int32 Team = 0; Team < 2; ++Team)
+	{
+		if (Goals[Team])
+		{
+			FArenaSquadGoal& Goal = Out.AddDefaulted_GetRef();
+			Goal.Actor = Goals[Team].Get();
+			Goal.Defender = Team;
+		}
+	}
+}
+
+EArenaBotOrder UArenaRules_BR::GetSquadOrder(int32 Team, int32 Index, int32 Size) const
+{
+	using EOrder = EArenaBotOrder;
+	static constexpr EOrder Orders[] = { EOrder::Attack, EOrder::Attack, EOrder::Defend, EOrder::Attack, EOrder::Freelance, EOrder::Defend, EOrder::Attack, EOrder::Defend };
+	return Orders[Index % UE_ARRAY_COUNT(Orders)];
+}
+
+float UArenaRules_BR::ModifyBotThreat(const AArenaBotController& Bot, AArenaCharacter& Its, bool bVisible, float Threat) const
+{
+	const APawn* const Own = Bot.GetPawn();
+	const int32 Team = GetTeamOf(&Bot);
+	const bool bPlayer = Its.IsPlayerControlled();
+	if (Ball && Ball->IsCarried() && Ball->GetCarrier() == &Its && bVisible && Own && (Team == 0 || Team == 1))
+	{
+		const double Dist = FVector::Dist(Own->GetActorLocation(), Its.GetActorLocation()) / ArenaUE2World::Scale;
+		if (Goals[Team] && Dist > 1500.0 && FVector::Dist(Its.GetActorLocation(), Goals[Team]->GetActorLocation()) > 5000.0 * ArenaUE2World::Scale)
+		{
+			// UnderFire: another of its squad has it for an enemy and sees it
+			const UArenaSquads* const Squads = UArenaSquads::Get(&Bot);
+			const FArenaSquad* const Squad = Squads ? Squads->Find(&Bot) : nullptr;
+			if (Squad && Squad->Bots.ContainsByPredicate([&](const TWeakObjectPtr<AArenaBotController>& Mate) { return Mate.IsValid() && Mate != &Bot && Mate->GetEnemy() == &Its && Mate->IsEnemyVisible(); }))
+			{
+				return Threat + (bPlayer ? 1.f : 0.5f);
+			}
+		}
+		return Threat + (Dist < 1500.0 || Bot.IsSniping() ? 6.f : 1.5f);
+	}
+	return Threat + (bPlayer ? 0.4f : 0.f);
+}
+
+bool UArenaRules_BR::KeepsBotEnemy(const AArenaBotController& Bot, AArenaCharacter& Its) const
+{
+	return Ball && Ball->IsCarried() && Ball->GetCarrier() == &Its;
 }
 
 bool UArenaRules_BR::SharesWay(const AArenaBotController& Carrier, const AArenaBotController& Mate)

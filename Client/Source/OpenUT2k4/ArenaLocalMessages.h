@@ -53,6 +53,8 @@ enum class EArenaLocalMessage : uint8
  * there): ConsoleMessageCount lines in GetConsoleFont, colour GetConsoleColor (xDeathMessage: HUD GreenColor), each
  * line lives the message class's Lifetime, no fade; position see ConsoleMessagePosX / Y below.
  */
+class FJsonObject;
+
 namespace ArenaLocalMessages
 {
 	enum class EStackMode : uint8
@@ -124,6 +126,11 @@ namespace ArenaLocalMessages
 
 	/** A string of System/<Package>.int ([Section] Key=...), quotes removed. False when the file or key is missing. */
 	OPENUT2K4_API bool Localize(const FString& Package, const FString& Section, const FString& Key, FString& OutValue);
+	/**
+	 * The names of places, objectives, subtitles ... of a converted map (map.json), from the map's language file where that has them:
+	 * they win over those in the map (measured in UT2004: AS-Glacier, DM-IronDeity).
+	 */
+	OPENUT2K4_API void LocalizeMap(const FString& MapName, FJsonObject& Map);
 	/** True when the install's System/<Package>.int can be read. */
 	OPENUT2K4_API bool HasLocalization(const FString& Package);
 }

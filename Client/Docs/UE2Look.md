@@ -495,6 +495,9 @@ effects of `ArenaArtFX` come instead (`arena.ScriptEffects 0`).
 - **Vehicles** (`GetWreckRules`): smoke below half of the health, fire below a quarter, which then burns down by itself; an
   explosion, a wreck that flies and burns for some seconds, and nothing but the explosion after a very hard hit. Karma's time
   runs at 0.9 of the game's. A new vehicle appears 2 s after its build effect began.
+- **How vehicles drive** (`ArenaKarmaDrive`, `ArenaKarmaHull`): the forces of UT2004's classes, in steps of their own length whatever the frame
+  rate. `MaxPhysicsDeltaTime` is 0.15 s, so that they are not slower below 33 frames a second. When a hard landing has pressed a wheel's hub
+  into the ground, a second line from above the body finds the ground again; without it the vehicle stayed stuck.
 - **What driving stirs up** (`ArenaVehicleDrive`): dust and water under hovercraft, dirt from wheels, exhausts, streamers on wings
   and headlights come from the vehicles' own `DrivingStatusChanged` and `Tick`. They need what UT2004's physics would tell
   them (engine and wheel speeds, slip, the ground's surface), which is worked out from how the vehicle moves here.

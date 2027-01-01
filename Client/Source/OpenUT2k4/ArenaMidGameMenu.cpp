@@ -51,6 +51,8 @@ namespace ArenaMidGameMenuLocal
 		int32 VoteGame = -1;
 		int32 VoteSel = -1;
 		bool bShowVoteTab = false;
+		/** Kick voting: PlayerID of the row chosen. */
+		int32 KickSel = -1;
 		/** The Map Voting tab's index when the menu was last drawn (INDEX_NONE: none). */
 		int32 VoteTabIndex = INDEX_NONE;
 		/** Onslaught's map: open the menu with it, it is there to go to another node by (UT2K4Tab_OnslaughtMap.bNodeTeleporting). */
@@ -517,6 +519,13 @@ namespace ArenaMidGameMenuLocal
 		}
 		G.Label(Panel.Sub(0.037154f, 0.01f, 0.919753f, 0.05f), Status, TEXT("TextLabel"), EAlign::Center, EFontScale::Small);
 
+		if (MV.Mode > 0 && MV.Mode < 8)
+		{
+			static const TCHAR* const Modes[] = { TEXT("Majority Mode"), TEXT("Majority & Elimination Mode"), TEXT("Score Mode"), TEXT("Score & Elimination Mode"), TEXT("Majority & Accumulation Mode"),
+				TEXT("Majority & Accumulation & Elimination Mode"), TEXT("Score & Accumulation Mode"), TEXT("Score & Accumulation & Elimination Mode") };
+			G.Label(Panel.Sub(0.037154f, 0.845f, 0.919753f, 0.05f), LocArray(TEXT("xVoting"), TEXT("MapVotingPage"), TEXT("lmsgMode"), MV.Mode, Modes[MV.Mode]), TEXT("TextLabel"), EAlign::Center, EFontScale::Small);
+		}
+
 		FRect MapsArea = Panel.Sub(0.037154f, 0.07f, 0.919753f, 0.66f);
 		if (Games.Num() > 1)
 		{
@@ -579,6 +588,41 @@ namespace ArenaMidGameMenuLocal
 		if (bVote && bHasSel)
 		{
 			ArenaNet::SendMapVote(RowMap[S.VoteSel], S.VoteGame);
+		}
+	}
+
+	/** The Kick Voting tab (xVoting's KickVotingPage): everybody but bots and administrators, and how many want them gone. */
+	void DrawKickVoteTab(FGUI& G, const FRect& Panel, const FUE2MapVoteView& MV, const AArenaGameState* GS)
+	{
+		FState& S = State();
+		TArray<FListItem> Rows;
+		TArray<int32> Ids;
+		int32 Sel = -1;
+		for (const APlayerState* const PS : GS ? ObjectPtrDecay(GS->PlayerArray) : TArray<APlayerState*>())
+		{
+			const AArenaPlayerState* const Its = Cast<AArenaPlayerState>(PS);
+			if (!Its || Its->IsABot() || Its->bNetAdmin || ArenaAdmin::IsAdmin(Its) || Its->GetPlayerName() == TEXT("WebAdmin") || Its->GetPlayerName() == TEXT("DemoRecSpectator"))
+			{
+				continue;
+			}
+			static const TCHAR* const Colours[] = { TEXT("Red"), TEXT("Blue"), TEXT("Green"), TEXT("Gold") };
+			FListItem Row;
+			Row.Cells = { Its->GetPlayerName(), GS->IsTeamGame() && Its->Team >= 0 && Its->Team < 4 ? LocArray(TEXT("Engine"), TEXT("TeamInfo"), TEXT("ColorNames"), Its->Team, Colours[Its->Team]) : FString(),
+				FString::FromInt(Its->GetPlayerId()), FString::FromInt(MV.GetKickVotes(Its->GetPlayerId())) };
+			Sel = Its->GetPlayerId() == S.KickSel ? Rows.Num() : Sel;
+			Rows.Add(Row);
+			Ids.Add(Its->GetPlayerId());
+		}
+		const FRect R = G.Section(Panel.Sub(0.037154f, 0.07f, 0.919753f, 0.66f), TEXT("Players  (team, number, votes against them)"), true);
+		static const TArray<FListColumn> Columns = { { 0.55f, EAlign::Left }, { 0.15f, EAlign::Center }, { 0.15f, EAlign::Center }, { 0.15f, EAlign::Center } };
+		bool bVote = false;
+		G.List(FGUI::Id(TEXT("KickPlayers")), R, Rows, Sel, bVote, TEXT("Double click a player to vote for their removal"), TEXT("UT2SmallHeaderFont"), false, &Columns);
+		S.KickSel = Ids.IsValidIndex(Sel) ? Ids[Sel] : -1;
+		bVote |= G.Button(FGUI::Id(TEXT("KickSubmit")), Panel.Sub(0.375f, 0.765f, 0.25f, 0.06f), TEXT("SquareMenuButton"), Loc(TEXT("xVoting"), TEXT("KickVotingPage"), TEXT("KickButton.Caption"), TEXT("Kick")),
+			TEXT("Vote to have the selected player removed"), S.KickSel >= 0);
+		if (bVote && S.KickSel >= 0)
+		{
+			ArenaNet::SendKickVote(S.KickSel);
 		}
 	}
 }
@@ -739,6 +783,12 @@ void ArenaMidGameMenu::DrawPauseMenu(AHUD* HUD, UCanvas* Canvas, AArenaPlayerCon
 		VoteTab = Tabs.Add(MapVotingCaption);
 		Hints.Add(TEXT("Vote for the next map"));
 	}
+	const FUE2MapVoteView* const KickVote = ArenaNet::GetKickVote();
+	const int32 KickTab = KickVote ? Tabs.Add(Loc(TEXT("GUI2K4"), TEXT("UT2K4Tab_PlayerLoginControls"), TEXT("KickVotingButton.Caption"), TEXT("Kick Voting"))) : INDEX_NONE;
+	if (KickVote)
+	{
+		Hints.Add(TEXT("Vote to have a player removed"));
+	}
 	// (UT2K4OnslaughtLoginMenu puts it before the others; here it follows them, so that the first tab stays the match's)
 	const bool bOnslaught = PC && IsOnslaught(*PC);
 	const int32 MapTab = bOnslaught ? Tabs.Add(Loc(TEXT("GUI2K4"), TEXT("UT2K4OnslaughtLoginMenu"), TEXT("OnslaughtMapPanel.Caption"), TEXT("Map"))) : INDEX_NONE;
@@ -869,6 +919,10 @@ void ArenaMidGameMenu::DrawPauseMenu(AHUD* HUD, UCanvas* Canvas, AArenaPlayerCon
 	else if (S.Tab == VoteTab && MapVote)
 	{
 		DrawMapVoteTab(G, Panel, *MapVote);
+	}
+	else if (S.Tab == KickTab && KickVote)
+	{
+		DrawKickVoteTab(G, Panel, *KickVote, GS);
 	}
 	else if (S.Tab == AdminTab)
 	{

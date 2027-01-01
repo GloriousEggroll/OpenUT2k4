@@ -293,7 +293,7 @@ bool ArenaScriptHost::Start(const FMatch& Match, FString& OutError)
 	{
 		Url += FString::Printf(TEXT("?MaxPlayers=%d?MaxSpectators=%d?ServerName=%s?LANServer=%d?Advertise=%d"), FMath::Clamp(S->HostMaxPlayers, 1, 32), FMath::Clamp(S->HostMaxSpectators, 0, 32),
 			*FArenaServerConfig::EncodeOption(S->HostServerName.Left(64)), S->bHostLANServer ? 1 : 0, S->bHostAdvertise ? 1 : 0);
-		Url += FString::Printf(TEXT("?AdminCanPause=%d?MapVote=%d"), S->bHostAdminCanPause ? 1 : 0, S->bHostMapVote ? 1 : 0);
+		Url += FString::Printf(TEXT("?AdminCanPause=%d?MapVote=%d?KickVote=%d"), S->bHostAdminCanPause ? 1 : 0, S->bHostMapVote ? 1 : 0, S->bHostKickVote ? 1 : 0);
 	}
 	else
 	{

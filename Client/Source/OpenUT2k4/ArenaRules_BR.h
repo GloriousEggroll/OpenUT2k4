@@ -42,6 +42,12 @@ public:
 	virtual bool UpdateBotObjective(AArenaBotController* Bot, FArenaBotObjective& Objective) override;
 	virtual float GetBotEnemyWeight(AArenaBotController* Bot, AArenaCharacter* Candidate) const override;
 	virtual float GetBotHuntPriority(AArenaBotController* Bot, AArenaCharacter* Enemy, const FVector& LastSeen) const override;
+	// how the bots of a team work together (ArenaSquads.h)
+	virtual void GetSquadGoals(TArray<FArenaSquadGoal>& Out) const override;
+	virtual EArenaBotOrder GetSquadOrder(int32 Team, int32 Index, int32 Size) const override;
+	virtual int32 GetSquadSize() const override { return 3; }
+	virtual float ModifyBotThreat(const AArenaBotController& Bot, AArenaCharacter& Its, bool bVisible, float Threat) const override;
+	virtual bool KeepsBotEnemy(const AArenaBotController& Bot, AArenaCharacter& Its) const override;
 
 	// HUD
 	virtual bool DrawScoreInfo(AArenaHUD* HUD, UCanvas* Canvas) override;

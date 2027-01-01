@@ -1,4 +1,5 @@
 #include "ArenaAS_Objective.h"
+#include "ArenaAS_Core.h"
 #include "ArenaFX.h"
 #include "Engine/SkeletalMesh.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -11,10 +12,13 @@
 #include "ArenaDamage.h"
 #include "ArenaGameMode.h"
 #include "ArenaGameState.h"
+#include "ArenaMover.h"
 #include "ArenaONS_Vehicle.h"
 #include "ArenaPlayerState.h"
 #include "ArenaNavGraph.h"
 #include "ArenaTypes.h"
+#include "ArenaUE2World.h"
+#include "Components/CapsuleComponent.h"
 #include "Components/BoxComponent.h"
 #include "Components/PointLightComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -200,6 +204,8 @@ void AArenaAS_Objective::ResetObjective()
 	Users.Reset();
 	Shares.Reset();
 	DoneBy.Reset();
+	Touching.Reset();
+	LastTouching.Reset();
 	if (Type == EArenaASObjectiveType::Destroy && HitBox && !bVehicleLinked)
 	{
 		HitBox->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
@@ -270,6 +276,10 @@ float AArenaAS_Objective::GetWorkFraction() const
 
 FVector AArenaAS_Objective::GetMarkerLocation() const
 {
+	if (bPlaced && Type == EArenaASObjectiveType::Destroy)
+	{
+		return MapPlace;
+	}
 	const float Z = Type == EArenaASObjectiveType::Destroy ? 160.f : Type == EArenaASObjectiveType::Use ? 120.f : 100.f;
 	return GetActorLocation() + FVector(0.f, 0.f, Z);
 }
@@ -355,6 +365,175 @@ bool AArenaAS_Objective::NotifyUse(AController* User, float Now)
 	}
 	Users.Add(User, Now);
 	return true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Objectives that are touched: ProximityObjective and HoldObjective of a UT2004 map
+// ---------------------------------------------------------------------------------------------
+
+void AArenaAS_Objective::SetTouch(const FVector& Place, double InRadius, double InHalfHeight, const FString& PawnClass, FName Mover)
+{
+	bMapTouch = true;
+	TouchPlace = Place;
+	TouchRadius = InRadius;
+	TouchHalfHeight = InHalfHeight;
+	TouchClass = PawnClass;
+	TouchMover = Mover;
+	LinkedMovers.Reset();
+	bMoverReturns = false;
+	if (TouchMover.IsNone())
+	{
+		return;
+	}
+	for (TActorIterator<AArenaMover> It(GetWorld()); It; ++It)
+	{
+		if (It->Tag == TouchMover)
+		{
+			LinkedMovers.Add(*It);
+			bMoverReturns |= It->InitialState == EArenaMoverState::TriggerControl;
+		}
+	}
+	UE_LOG(LogOpenUT2k4, Log, TEXT("AS: %s is held by %d mover(s) '%s'%s"), *UE2SourceName, LinkedMovers.Num(), *TouchMover.ToString(), bMoverReturns ? TEXT(" that return") : TEXT(""));
+}
+
+TArray<AArenaAS_Objective::FTouch> AArenaAS_Objective::GatherTouching() const
+{
+	TArray<FTouch> Out;
+	// ProximityObjective.ConstraintPawnClass: players (UnrealPawn, xPawn), a vehicle class, or any vehicle
+	const bool bOnFoot = TouchClass.IsEmpty() || TouchClass.EndsWith(TEXT("Pawn"));
+	if (bOnFoot)
+	{
+		for (TActorIterator<AArenaCharacter> It(GetWorld()); It; ++It)
+		{
+			const UCapsuleComponent* const Body = It->GetCapsuleComponent();
+			// (who sits in something touches nothing)
+			if (!It->IsAlive() || !It->GetController() || It->GetTeam() != AttackingTeam || !Body->IsQueryCollisionEnabled())
+			{
+				continue;
+			}
+			const FVector Way = It->GetActorLocation() - TouchPlace;
+			if (Way.Size2D() < TouchRadius + Body->GetScaledCapsuleRadius() && FMath::Abs(Way.Z) < TouchHalfHeight + Body->GetScaledCapsuleHalfHeight())
+			{
+				Out.Add({ It->GetController(), *It });
+			}
+		}
+		return Out;
+	}
+	const TOptional<EArenaONS_VehicleType> Kind = ArenaArtVehicles::FindType(TouchClass);
+	for (TActorIterator<AArenaONS_Vehicle> It(GetWorld()); It; ++It)
+	{
+		if (!It->HasDriver() || It->GetTeam() != AttackingTeam || (Kind.IsSet() && It->GetVehicleType() != *Kind))
+		{
+			continue;
+		}
+		const FBox Hull = It->GetComponentsBoundingBox();
+		const FVector Near = Hull.GetClosestPointTo(TouchPlace);
+		if (FVector::Dist2D(Near, TouchPlace) < TouchRadius && Hull.Min.Z < TouchPlace.Z + TouchHalfHeight && Hull.Max.Z > TouchPlace.Z - TouchHalfHeight)
+		{
+			Out.Add({ It->GetSeatController(0), *It });
+		}
+	}
+	return Out;
+}
+
+bool AArenaAS_Objective::TickTouch(float DeltaSeconds, float Now)
+{
+	TArray<FTouch> Here = GatherTouching();
+	if (bNeedsCore)
+	{
+		// (on foot or at the wheel: it is the player who has it)
+		Here.Reset();
+		for (TActorIterator<AArenaAS_Core> It(GetWorld()); It; ++It)
+		{
+			AArenaCharacter* const Who = It->GetCarrier();
+			const UCapsuleComponent* const Body = Who ? Who->GetCapsuleComponent() : nullptr;
+			const FVector Way = Who ? Who->GetActorLocation() - TouchPlace : FVector::ZeroVector;
+			const APawn* const Ridden = Who ? ArenaONS::GetRiddenVehicle(Who) : nullptr;
+			AController* const By = !Who ? nullptr : Who->GetController() ? Who->GetController() : Ridden ? Ridden->GetController() : nullptr;
+			if (Who && Who->IsAlive() && By && Who->GetTeam() == AttackingTeam && Way.Size2D() < TouchRadius + Body->GetScaledCapsuleRadius() && FMath::Abs(Way.Z) < TouchHalfHeight + Body->GetScaledCapsuleHalfHeight())
+			{
+				Here.Add({ By, Who });
+				It->Deliver();
+				break;
+			}
+		}
+	}
+	if (!IsHeldByMover())
+	{
+		// ProximityObjective.Touch: one is enough
+		bWorked = false;
+		if (Here.IsEmpty())
+		{
+			return false;
+		}
+		DoneBy = Here[0].By;
+		if (Here[0].By.IsValid())
+		{
+			ShareOf(Here[0].By.Get()).Share = 1.f; // (GameObjective.AwardAssaultScore)
+		}
+		Progress = 1.f;
+		bCompleted = true;
+		return true;
+	}
+
+	UArenaEventSubsystem* const Events = UArenaEventSubsystem::Get(this);
+	const auto Holds = [](const TArray<FTouch>& List, const FTouch& Who) { return List.ContainsByPredicate([&Who](const FTouch& T) { return T.By == Who.By && T.Pawn == Who.Pawn; }); };
+	// (they may trigger what ends the round)
+	const TArray<FTouch> Before = Touching;
+	Touching = Here;
+	for (const FTouch& Who : Before)
+	{
+		if (!Holds(Here, Who))
+		{
+			// HoldObjective.RemoveTouchingPlayer
+			LastTouching = Who.By;
+			if (FShare* const Its = bMoverReturns ? Shares.FindByPredicate([&Who](const FShare& Share) { return Share.By == Who.By; }) : nullptr)
+			{
+				Its->Share = 0.f;
+			}
+			if (Events)
+			{
+				Events->UntriggerEvent(TouchMover, this, Who.Pawn.Get());
+			}
+		}
+	}
+	for (const FTouch& Who : Here)
+	{
+		if (!Holds(Before, Who) && Events)
+		{
+			Events->TriggerEvent(TouchMover, this, Who.Pawn.Get()); // HoldObjective.AddNewTouchingPlayer
+		}
+	}
+	TArray<AController*, TInlineAllocator<8>> By;
+	for (const FTouch& Who : Here)
+	{
+		By.Add(Who.By.Get());
+	}
+	KeepTime(By, DeltaSeconds, Now);
+	bWorked = Here.Num() > 0;
+	// HoldObjective.GetObjectiveProgress: that of the slowest of them
+	const AArenaMover* Slowest = nullptr;
+	for (const TWeakObjectPtr<AArenaMover>& Mover : LinkedMovers)
+	{
+		Slowest = Mover.IsValid() && (!Slowest || Mover->MoveTime > Slowest->MoveTime) ? Mover.Get() : Slowest;
+	}
+	Progress = Slowest ? Slowest->GetOpenShare() : 0.f;
+	return false;
+}
+
+void AArenaAS_Objective::FinishByMover(APawn* EventInstigator)
+{
+	if (bCompleted)
+	{
+		return;
+	}
+	// HoldObjective.Trigger, AwardAssaultScore: who has been on it the longest, or who let go of it last
+	AController* By = nullptr;
+	FinishHeld(GetWorld()->GetTimeSeconds());
+	By = DoneBy.IsValid() ? DoneBy.Get() : EventInstigator && EventInstigator->GetController() ? EventInstigator->GetController() : LastTouching.Get();
+	const bool bShared = Shares.ContainsByPredicate([](const FShare& Share) { return Share.Share > 0.f; });
+	CompleteByEvent(bShared ? nullptr : By);
+	DoneBy = By;
 }
 
 void AArenaAS_Objective::CompleteByEvent(AController* By)
@@ -465,6 +644,15 @@ bool AArenaAS_Objective::ServerTick(float DeltaSeconds, float Now)
 	if (!IsActive())
 	{
 		return false;
+	}
+
+	if (bCompletedByEvent)
+	{
+		return false; // (TriggeredObjective)
+	}
+	if (bMapTouch && (Type == EArenaASObjectiveType::Touch || Type == EArenaASObjectiveType::Hold) && (TouchMover.IsNone() || IsHeldByMover()))
+	{
+		return TickTouch(DeltaSeconds, Now);
 	}
 
 	// Who is around?

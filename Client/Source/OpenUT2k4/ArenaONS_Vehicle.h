@@ -385,7 +385,7 @@ protected:
 	bool FlipOver(const FVector& Way);
 
 	// ---- AI ----
-	bool FindAITarget(int32 Seat, AActor*& OutTarget, FVector& OutAimPoint) const;
+	bool FindAITarget(int32 Seat, const AActor* Current, AActor*& OutTarget, FVector& OutAimPoint) const;
 	/** What a bot at the wheel shoots at in Onslaught before what FindAITarget found (Enemy, if it is one). nullptr: nothing else. */
 	AActor* GetBotPriority(AController& Who, AActor* Enemy);
 	/** Vehicle.ImportantVehicle, or artillery. */

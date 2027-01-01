@@ -9,6 +9,7 @@
 #include "../ArenaArtFX.h"
 #include "../ArenaAS_Info.h"
 #include "../ArenaAS_Objective.h"
+#include "../ArenaAS_Core.h"
 #include "../ArenaBR_Ball.h"
 #include "../ArenaBR_Goal.h"
 #include "../ArenaDOM_ControlPoint.h"
@@ -781,6 +782,12 @@ void FUE2NetWorld::ActorClosed(const FUE2NetActor& A)
 			}
 		}
 		break;
+	case EKind::GameObject:
+		if (AArenaAS_Core* const Core = Cast<AArenaAS_Core>(Native))
+		{
+			Core->Deliver();
+		}
+		break;
 	case EKind::Vehicle:
 	case EKind::WeaponPawn:
 		if (AUE2NetPawn* Pawn = PawnForChannel(E.PawnChannel))
@@ -960,6 +967,10 @@ void FUE2NetWorld::ApplyPRI(FEntity& E, const FUE2NetActor& A, const TArray<FStr
 	}
 	auto Changes = [&](const TCHAR* Key) { return bInitial || Changed.Contains(Key); };
 	PS->bNetAdmin = GetBool(A, TEXT("bAdmin"));
+	if (const int32 Number = GetInt(A, TEXT("PlayerID"), -1); A.Channel == OwnPRIChannel && Number >= 0 && PS->GetPlayerId() != Number)
+	{
+		PS->SetPlayerId(Number);
+	}
 	if (A.Channel != OwnPRIChannel)
 	{
 		if (Changes(TEXT("PlayerName")))
@@ -2330,6 +2341,10 @@ void FUE2NetWorld::ApplyMover(FEntity& E, const FUE2NetActor& A, const TArray<FS
 	{
 		return;
 	}
+	if (Changed.Contains(TEXT("StoppedPosition")))
+	{
+		Mover->SetNetStopped(GetInt(A, TEXT("StoppedPosition")) != 0);
+	}
 	if (Changed.Contains(TEXT("SimInterpolate")))
 	{
 		// Mover.SimInterpolate: X = 100 * PhysAlpha, Y = 100 * PhysRate, Z = 256 * PrevKeyNum + KeyNum
@@ -3214,6 +3229,43 @@ void FUE2NetWorld::ApplyVehicleWeapon(FEntity& E, const FUE2NetActor& A, const T
 // Game objectives (ONS power nodes, Assault objectives), the bombing run ball
 // =================================================================================================
 
+bool FUE2NetWorld::GetSquad(const AArenaPlayerState& Bot, FSquadView& Out)
+{
+	if (!Connection)
+	{
+		return false;
+	}
+	const TMap<int32, FUE2NetActor>& Actors = Connection->GetActors();
+	for (const TPair<int32, FEntity>& P : Entities)
+	{
+		if (P.Value.Kind != EKind::PRI || P.Value.PS != &Bot)
+		{
+			continue;
+		}
+		const FUE2NetActor* const Info = Actors.Find(P.Key);
+		const int32 Channel = Info ? GetRef(*Info, TEXT("Squad")) : 0;
+		const FUE2NetActor* const Squad = Channel ? Actors.Find(Channel) : nullptr;
+		if (!Squad)
+		{
+			return false;
+		}
+		Out.Id = Channel;
+		Out.bHolding = GetBool(*Info, TEXT("bHolding"));
+		Out.bFreelance = GetBool(*Squad, TEXT("bFreelance"));
+		const int32 Leader = GetRef(*Squad, TEXT("LeaderPRI"));
+		Out.Leader = Leader ? PSForChannel(Leader) : nullptr;
+		if (const FUE2NetValue* const Orders = Find(*Squad, TEXT("CurrentOrders")))
+		{
+			Out.Orders = Orders->N;
+		}
+		const int32 Goal = GetRef(*Squad, TEXT("SquadObjective"));
+		const FUE2NetActor* const Objective = Goal ? Actors.Find(Goal) : nullptr;
+		Out.Objective = Objective ? MapActorName(*Objective) : FPaths::GetExtension(GetObjPath(*Squad, TEXT("SquadObjective")));
+		return true;
+	}
+	return false;
+}
+
 FString FUE2NetWorld::MapActorName(const FUE2NetActor& A) const
 {
 	if (!A.bStatic)
@@ -3438,7 +3490,29 @@ void FUE2NetWorld::ApplyGameObject(FEntity& E, const FUE2NetActor& A, const TArr
 {
 	using namespace UE2NetWorldLocal;
 	UWorld* W = World.Get();
-	AArenaBR_Ball* Ball = Cast<AArenaBR_Ball>(E.Native.Get());
+	AArenaCarryable* Ball = Cast<AArenaCarryable>(E.Native.Get());
+	if (!Ball && Has(E, TEXT("gameobject_energycore")))
+	{
+		// (several of them: the one whose place is nearest, among those with that mesh)
+		const FString Mesh = GetObjPath(A, TEXT("StaticMesh"));
+		const FVector At = GetVec(A, TEXT("Location"), ToVec(A.SpawnLocation)) * S;
+		double Best = TNumericLimits<double>::Max();
+		for (TActorIterator<AArenaAS_Core> It(W); It; ++It)
+		{
+			const double Far = FVector::Dist(It->GetHomeLocation(), At) + (!Mesh.IsEmpty() && It->GetMeshPath() != Mesh ? 1.0e9 : 0.0) + (It->Exists() ? 1.0e8 : 0.0);
+			if (Far < Best)
+			{
+				Best = Far;
+				Ball = *It;
+			}
+		}
+		if (Ball)
+		{
+			E.Native = Ball;
+			E.bOwned = false;
+			bInitial = true;
+		}
+	}
 	if (!Ball && Has(E, TEXT("xbombflag")))
 	{
 		TActorIterator<AArenaBR_Ball> It(W);
@@ -3494,11 +3568,12 @@ void FUE2NetWorld::ApplyGameObject(FEntity& E, const FUE2NetActor& A, const TArr
 	}
 	// its look as the server has it: loose, its own StaticMesh (E_Pickups.BombBall.FullBomb) at its DrawScale; carried,
 	// our ball model on the carrier (UE2 draws BombEffectMesh on the holder's spine)
-	if (Holder)
+	AArenaBR_Ball* const Bomb = Cast<AArenaBR_Ball>(Ball);
+	if (Bomb && Holder)
 	{
-		Ball->SetNetMesh(nullptr, 1.f);
+		Bomb->SetNetMesh(nullptr, 1.f);
 	}
-	else
+	else if (Bomb)
 	{
 		FString MeshPath = GetObjPath(A, TEXT("StaticMesh"));
 		if (MeshPath.IsEmpty() && !Find(A, TEXT("StaticMesh")))
@@ -3506,7 +3581,7 @@ void FUE2NetWorld::ApplyGameObject(FEntity& E, const FUE2NetActor& A, const TArr
 			MeshPath = DefaultText(A.Class, TEXT("StaticMesh"));
 		}
 		UStaticMesh* Loose = MeshPath.IsEmpty() ? nullptr : ArenaRuntimeContent::LoadStaticMeshByObjectPath(MeshPath);
-		Ball->SetNetMesh(Loose, GetFloat(A, TEXT("DrawScale"), 1.f));
+		Bomb->SetNetMesh(Loose, GetFloat(A, TEXT("DrawScale"), 1.f));
 		static bool bLogged = false;
 		if (!bLogged)
 		{
@@ -3518,7 +3593,7 @@ void FUE2NetWorld::ApplyGameObject(FEntity& E, const FUE2NetActor& A, const TArr
 	if (Old != Ball->GetCarryState())
 	{
 		static const TCHAR* Names[] = { TEXT("home"), TEXT("carried"), TEXT("dropped"), TEXT("thrown") };
-		UE_LOG(LogUE2Net, Log, TEXT("UE2NetWorld: ball %s%s"), Names[FMath::Clamp(int32(Ball->GetCarryState()), 0, 3)],
+		UE_LOG(LogUE2Net, Log, TEXT("UE2NetWorld: %s %s%s"), Bomb ? TEXT("ball") : TEXT("energy core"), Names[FMath::Clamp(int32(Ball->GetCarryState()), 0, 3)],
 			Holder && Holder->GetPlayerState() ? *(FString(TEXT(" by ")) + Holder->GetPlayerState()->GetPlayerName()) : TEXT(""));
 	}
 }

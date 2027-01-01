@@ -236,6 +236,20 @@ bool FArenaRoads::FindWay(const AActor& Who, const FBody& Body, int32 Goal, cons
 	{
 		UE_LOG(LogOpenUT2k4, Verbose, TEXT("Roads: none for %s (%.0f wide, %.0f high) from %s to %s %s: %d points to start from, %d seen"), *Who.GetName(), Body.Radius, Body.Height, *(Here / Scale).ToCompactString(),
 			GetPoint(Goal) ? *Points[Goal].Name : TEXT("a place"), *(There / Scale).ToCompactString(), Starts, Seen);
+		if (UE_LOG_ACTIVE(LogOpenUT2k4, VeryVerbose))
+		{
+			// what keeps it in
+			for (int32 i = 0; i < Points.Num(); ++i)
+			{
+				for (const FWay& Way : Points[i].Ways)
+				{
+					if (Cost[i] < TNumericLimits<double>::Max() && Cost[Way.To] == TNumericLimits<double>::Max())
+					{
+						UE_LOG(LogOpenUT2k4, VeryVerbose, TEXT("Roads: %s to %s: %.0f wide, %.0f high, flags %d%s"), *Points[i].Name, *Points[Way.To].Name, Way.Radius, Way.Height, Way.How, Points[Way.To].IsBlocked() ? TEXT(", blocked") : TEXT(""));
+					}
+				}
+			}
+		}
 		return false;
 	}
 	if (End != Goal)

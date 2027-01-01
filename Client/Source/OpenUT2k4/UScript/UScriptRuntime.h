@@ -241,6 +241,8 @@ public:
 	TFunction<bool(FUSObject*, const FString&, FString&)> ConsoleCommandHook;
 	/** Localized string from System/<Package>.int. */
 	bool GetLocalized(const FString& Package, const FString& Section, const FString& Key, FString& OutValue);
+	/** What that section of System/<Package>.int says about a property (all its elements), if it does, into the values at Data. */
+	void ImportLocalized(const FUSProperty* P, const FString& Package, const FString& Section, uint8* Data);
 
 private:
 	FUSRuntime() = default;

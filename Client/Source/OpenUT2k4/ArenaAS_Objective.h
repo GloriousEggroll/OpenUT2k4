@@ -69,6 +69,27 @@ public:
 	FName UE2Tag;
 	FName UE2Event;
 	bool bCompletedByEvent = false;
+	/** ASOBJ_EnergyCore_Spawn: what is taken here (that completes it); ASOBJ_EnergyCore_Delivery: only who carries such a thing completes it. */
+	TWeakObjectPtr<class AArenaAS_Core> Core;
+	bool bNeedsCore = false;
+	/**
+	 * Server, of a map objective that is touched (ProximityObjective, HoldObjective): its cylinder (cm) and who may do it
+	 * (ConstraintPawnClass: players on foot, or a kind of vehicle). Mover: the MoverTag of a HoldObjective. Whoever touches it
+	 * triggers those movers and lets go of them by leaving; one of them fires its Event, the objective's Tag, when it is open,
+	 * and with that it is done. So the movers alone say how long it takes and what is lost by leaving.
+	 */
+	void SetTouch(const FVector& Place, double TouchRadius, double TouchHalfHeight, const FString& PawnClass, FName Mover = NAME_None);
+	/** The middle of that cylinder. */
+	FVector GetTouchPlace() const { return bMapTouch ? TouchPlace : GetActorLocation() + FVector(0.0, 0.0, 90.0); }
+	/** Its movers do it (see SetTouch). */
+	bool IsHeldByMover() const { return LinkedMovers.Num() > 0; }
+	/** Server: one of the movers is open (HoldObjective.Trigger). */
+	void FinishByMover(APawn* EventInstigator);
+	/** Server: that one stands on it now. */
+	bool IsTouchedBy(const AController* Who) const { return Touching.ContainsByPredicate([Who](const FTouch& T) { return T.By == Who; }); }
+	bool IsTouchedAtAll() const { return Touching.Num() > 0; }
+	/** What those who did it share (GameObjective.Score). */
+	float Points = 5.f;
 	/** The announcer's words when it is done, and what the attackers and the defenders have to do (GameObjective.Announcer_...). */
 	FName WordDone;
 	FName WordAttack;
@@ -142,6 +163,9 @@ public:
 	int32 GetDefendingTeam() const { return DefendingTeam; }
 	/** World point to show on the HUD / aim at. */
 	FVector GetMarkerLocation() const;
+	/** Where the map has it (not the floor underneath), and where bots aim (DestroyableObjective.AIShootOffset). */
+	void SetPlace(const FVector& Place, const FVector& ShootOffset) { MapPlace = Place; ShootPlace = Place + ShootOffset; bPlaced = true; }
+	virtual FVector GetTargetLocation(AActor* RequestedBy = nullptr) const override { return bPlaced ? ShootPlace : GetMarkerLocation(); }
 	/** Short type label for the HUD. */
 	static FString TypeLabel(EArenaASObjectiveType InType);
 	/** Use: is the controller close enough to use it? */
@@ -177,6 +201,8 @@ protected:
 	UPROPERTY(Replicated) int32 Index = 0;
 	UPROPERTY(Replicated) int32 Stage = 0;
 	UPROPERTY(Replicated) bool bOptional = false;
+	bool bPlaced = false;
+	FVector MapPlace = FVector::ZeroVector, ShootPlace = FVector::ZeroVector;
 	UPROPERTY(Replicated) FString Description;
 	UPROPERTY(Replicated) float Radius = 200.f;
 	UPROPERTY(Replicated) float Duration = 5.f;
@@ -192,6 +218,25 @@ protected:
 
 	// server only
 	bool bPendingCompletion = false;
+	struct FTouch
+	{
+		TWeakObjectPtr<AController> By;
+		TWeakObjectPtr<APawn> Pawn;
+	};
+	/** Who may do it and touches it now. */
+	TArray<FTouch> GatherTouching() const;
+	/** One tick of such an objective; true: it has just been done. */
+	bool TickTouch(float DeltaSeconds, float Now);
+	bool bMapTouch = false;
+	FVector TouchPlace = FVector::ZeroVector;
+	double TouchRadius = 0.0, TouchHalfHeight = 0.0;
+	FString TouchClass;
+	FName TouchMover;
+	TArray<FTouch> Touching;
+	TWeakObjectPtr<AController> LastTouching;
+	TArray<TWeakObjectPtr<class AArenaMover>> LinkedMovers;
+	/** One of them goes back when it is let go of: who leaves it loses their share, too (bIsTriggerControl). */
+	bool bMoverReturns = false;
 	float LastHitTime = -100.f;
 	TMap<TWeakObjectPtr<AController>, float> Users;
 	TArray<FShare> Shares;

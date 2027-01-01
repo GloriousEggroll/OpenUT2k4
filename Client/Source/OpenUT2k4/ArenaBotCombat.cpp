@@ -165,7 +165,7 @@ FVector AArenaBotController::AdjustAimUE2(const AArenaWeapon* Weapon, uint8 Mode
 	// Focus on a non-pawn target (an incoming warhead, SetShootTarget): lead it, with the UE2 aim error left out
 	if (const AActor* ST = GetShootTarget())
 	{
-		FVector Aim = ST->GetActorLocation();
+		FVector Aim = ST->GetTargetLocation(P);
 		const float Speed = FM.FireType == EArenaFireType::Projectile ? Weapon->GetProjectileSpeed(Mode) : 0.f;
 		if (Speed > 1.f)
 		{
@@ -525,6 +525,10 @@ void AArenaBotController::DelayedWarning()
 
 bool AArenaBotController::TryToDuck(FVector DuckDir, bool bReversed)
 {
+	if (bGoalReached && CurrentObjective.bStand && GoalKind == EArenaBotGoal::Objective)
+	{
+		return false; // (state ShieldSelf)
+	}
 	AArenaCharacter* P = GetArenaPawn();
 	UWorld* World = GetWorld();
 	if (!P || !World)

@@ -80,8 +80,8 @@ void FUE2NetMapVote::Claim(const FUE2NetActor& Actor)
 	Reset();
 	Channel = Actor.Channel;
 	ActorUpdated(Actor, {});
-	UE_LOG(LogUE2Net, Log, TEXT("MapVote: %s on channel %d (map voting %s, %d maps, %d game types)"), *Actor.ClassPath, Channel,
-		bMapVote ? TEXT("on") : TEXT("off"), MapCount, PropInt(Actor, TEXT("GameConfigCount")));
+	UE_LOG(LogUE2Net, Log, TEXT("MapVote: %s on channel %d (map voting %s, kick voting %s, %d maps, %d game types)"), *Actor.ClassPath, Channel,
+		bMapVote ? TEXT("on") : TEXT("off"), bKickVote ? TEXT("on") : TEXT("off"), MapCount, PropInt(Actor, TEXT("GameConfigCount")));
 }
 
 void FUE2NetMapVote::ActorUpdated(const FUE2NetActor& Actor, const TArray<FString>& Changed)
@@ -91,6 +91,8 @@ void FUE2NetMapVote::ActorUpdated(const FUE2NetActor& Actor, const TArray<FStrin
 		return;
 	}
 	bMapVote = PropInt(Actor, TEXT("bMapVote")) != 0;
+	bKickVote = PropInt(Actor, TEXT("bKickVote")) != 0;
+	Mode = uint8(PropInt(Actor, TEXT("Mode")));
 	MapCount = PropInt(Actor, TEXT("MapCount"));
 	CurrentGameConfig = PropInt(Actor, TEXT("CurrentGameConfig"));
 }
@@ -171,6 +173,19 @@ bool FUE2NetMapVote::FunctionCall(const FUE2NetActor& Actor, FUSFunction* Functi
 		}
 		return true;
 	}
+	if (Name == TEXT("ReceiveKickVoteCount"))
+	{
+		// KickVoteScore (PlayerID, Team, KickVoteCount), bReply
+		if (const FUE2NetValue* P = Param(Params, 0))
+		{
+			NoteKick({ MemberInt(*P, TEXT("PlayerID"), -1), MemberInt(*P, TEXT("KickVoteCount")) });
+		}
+		if (const FUE2NetValue* const bReply = Param(Params, 1); bReply && bReply->I != 0)
+		{
+			Reply();
+		}
+		return true;
+	}
 	if (Name == TEXT("OpenWindow"))
 	{
 		UE_LOG(LogUE2Net, Log, TEXT("MapVote: the server opens map voting (%d of %d maps, %d game types)"), Maps.Num(), MapCount, GameConfigs.Num());
@@ -195,6 +210,26 @@ bool FUE2NetMapVote::FunctionCall(const FUE2NetActor& Actor, FUSFunction* Functi
 		return true;
 	}
 	return false;
+}
+
+int32 FUE2MapVoteView::GetKickVotes(int32 PlayerId) const
+{
+	const FKick* const Its = Kicks.FindByPredicate([PlayerId](const FKick& K) { return K.PlayerId == PlayerId; });
+	return Its ? Its->Count : 0;
+}
+
+void FUE2MapVoteView::NoteKick(const FKick& Kick)
+{
+	if (FKick* const Its = Kicks.FindByPredicate([&Kick](const FKick& K) { return K.PlayerId == Kick.PlayerId; }))
+	{
+		Its->Count = Kick.Count;
+	}
+	else if (Kick.PlayerId >= 0)
+	{
+		Kicks.Add(Kick);
+	}
+	// (the votes start anew when somebody was kicked)
+	MyKick = Kick.PlayerId == MyKick && Kick.Count <= 0 ? -1 : MyKick;
 }
 
 int32 FUE2MapVoteView::GetSecondsLeft() const
@@ -241,10 +276,27 @@ bool FUE2NetMapVote::SendVote(int32 MapIndex, int32 GameIndex)
 	return true;
 }
 
+bool FUE2NetMapVote::SendKick(int32 PlayerId)
+{
+	FUE2NetValue Whom;
+	Whom.Kind = FUE2NetValue::EKind::Int;
+	Whom.I = PlayerId;
+	if (!CanKick() || PlayerId < 0 || !Connection.SendFunction(Channel, TEXT("SendKickVote"), { Whom }))
+	{
+		return false;
+	}
+	MyKick = PlayerId;
+	UE_LOG(LogUE2Net, Log, TEXT("MapVote: voted to kick player %d"), PlayerId);
+	return true;
+}
+
 void FUE2NetMapVote::Reset()
 {
 	Channel = 0;
-	bMapVote = false;
+	bMapVote = bKickVote = false;
+	Mode = 0;
+	Kicks.Reset();
+	MyKick = -1;
 	MapCount = 0;
 	CurrentGameConfig = 0;
 	Maps.Reset();

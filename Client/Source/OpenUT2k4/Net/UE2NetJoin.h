@@ -94,6 +94,10 @@ namespace ArenaNet
 	OPENUT2K4_API const FUE2MapVoteView* GetMapVote();
 	/** Votes for a map (index into GetMapVote()->GetMaps()) and game type (GetGameConfigs()). */
 	OPENUT2K4_API bool SendMapVote(int32 MapIndex, int32 GameIndex);
+	/** The same where they vote on who is kicked (bKickVote), else null. */
+	OPENUT2K4_API const FUE2MapVoteView* GetKickVote();
+	/** Votes to kick the player with that PlayerID. */
+	OPENUT2K4_API bool SendKickVote(int32 PlayerId);
 	/** True once when the server asked to open the map voting window (end of the match). */
 	OPENUT2K4_API bool ConsumeMapVoteOpenRequest();
 	/** True once when the server closed map voting (a map was chosen). */

@@ -76,7 +76,7 @@ namespace ArenaKarma
 		Start = Body.Location + Body.X * At.X + Body.Y * At.Y + Body.Z * At.Z;
 		// (measured, tanks and bikes at every tilt: a thruster looks straight down in the world, also when it lies on its back: it lifts itself up again)
 		Down = bWheel ? Body.Z * -1.0 : V3{0, 0, -1};
-		Reach = bWheel ? P.Wheels[Index].Radius - P.SuspensionOffset - P.PenOffset * Metre : P.HoverCheck;
+		Reach = bWheel ? P.Wheels[Index].Radius - P.SuspensionOffset : P.HoverCheck;
 	}
 
 	void FVehicle::Drive(const FBody& Body, const FInput& Input, double Dt)
@@ -127,7 +127,7 @@ namespace ArenaKarma
 		Steering += Clamp(Goal - Steering, -Turn, Turn);
 	}
 
-	void FVehicle::Step(FBody& Body, const FInput& Input, const std::vector<FGround>& Ground, const V3& Gravity, const V3& Extra, const V3& ExtraTorque, double Dt)
+	void FVehicle::Step(FBody& Body, const FInput& Input, const std::vector<FGround>& Ground, const V3& Gravity, const V3& Extra, const V3& ExtraTorque, double Dt, double Frame)
 	{
 		const V3 X = Body.X, Y = Body.Y, Z = Body.Z, Up = {0, 0, 1};
 		const V3 Arm = X * (P.MassCentre.X * Metre) + Y * (P.MassCentre.Y * Metre) + Z * (P.MassCentre.Z * Metre);
@@ -147,7 +147,10 @@ namespace ArenaKarma
 		if (bWheels)
 		{
 			const double Steered = Steering;
-			Drive(Body, Input, Dt);
+			if (Frame > 0.0)
+			{
+				Drive(Body, Input, Frame);
+			}
 			const double Ratio = P.Gears.empty() ? 1.0 : P.Gears[Gear] * P.TransRatio;
 			int Powered = 0;
 			double Total = 0.0;
@@ -169,17 +172,17 @@ namespace ArenaKarma
 				Wheel.Steer = Steered * Class.Steers;
 				const double Angle = Wheel.Steer * Pi / 180.0;
 				const V3 At = Turned(Class.Place * P.DrawScale) - Arm;
-				// (as deep as its trace went into the ground)
-				const double Reach = Class.Radius - P.SuspensionOffset - P.PenOffset * Metre, Depth = Reach - Below.Distance;
-				Wheel.bGround = Below.bHit && Depth > 0.0;
+				// (measured in 4,256 wheels: it touches as soon as its trace meets the ground, but the spring is at rest PenOffset deeper, and pulls until then)
+				const double Reach = Class.Radius - P.SuspensionOffset, Depth = Reach - P.PenOffset * Metre - Below.Distance;
+				Wheel.bGround = Below.bHit && Below.Distance < Reach;
 				Wheel.Suspension = Below.bHit ? Class.Radius - Below.Distance + P.PenOffset * Metre : 0.0;
-				const V3 Contact = At - Z * Below.Distance;
+				// (measured on an SPMA's shot: it touches the ground with the lowest point of the wheel as it hangs down, however far it is pressed in)
+				const V3 Contact = At - Z * (Class.Radius - P.SuspensionOffset);
 				const V3 Moves = Body.Velocity + (Body.Spin ^ Contact);
-				// where it points, along the ground
+				// where it points
 				const V3 Normal = Below.Normal;
-				V3 Ahead = X * std::cos(Angle) - Y * std::sin(Angle);
-				Ahead = Unit(Ahead - Normal * (Ahead | Normal));
-				const V3 Axle = Normal ^ Ahead;
+				const V3 Ahead = X * std::cos(Angle) - Y * std::sin(Angle);
+				const V3 Axle = Unit(Normal ^ Ahead);
 				const double Along = Moves | Ahead, Across = Moves | Axle;
 				Wheel.Slip = Wheel.bGround ? Wheel.Spin * Class.Radius - Along : 0.0;
 				Wheel.SlipAngle = std::abs(Along) + std::abs(Across) > 1.0 ? std::atan2(std::abs(Across), std::abs(Along)) * 180.0 / Pi : 0.0;
@@ -199,32 +202,42 @@ namespace ArenaKarma
 				Wheel.DriveForce = 0.0;
 				if (!Wheel.bGround)
 				{
-					Wheel.Load = 0.0;
+					Wheel.Load = Wheel.LatLimit = Wheel.LatSlip = 0.0;
+					Wheel.LongLimit = P.MinBrakeFriction * Brake;
 					continue;
 				}
 				bOnGround = true;
 				FRow Carry;
 				Carry.Along = Z;
 				Carry.Lever = Contact ^ Z;
-				Carry.Goal = Gamma * Depth / Metre * P.PenScale;
+				Carry.Goal = Gamma * Depth / Metre * P.PenScale + P.Restitution * std::max(0.0, -(Moves | Z)) / Metre;
 				Carry.Softness = P.Softness;
 				Carry.Low = 0.0;
 				Rows.push_back(Carry);
-				// (measured in 12,391 wheels without gas: what is braked, by its brake or by the engine, is held where it touches the ground. One that doesn't
-				// spin yet has nothing to be braked and is pushed at its middle, like one that is driven: so a shot doesn't tip an SPMA further)
-				const bool bBraked = Brake > 0.0 || (std::abs(Before) > 0.005 && (Before > 0.0) == (Gear > 0));
+				// (the contact holds as well as was worked out for it in the step before this: measured on an SPMA's shot at 30, 60 and 90 steps a second.
+				// What a wheel pushes with acts at once. Both act along the wheel, also when the body leans)
 				FRow Side;
 				Side.Along = Axle;
 				Side.Lever = Contact ^ Axle;
-				const bool bSlides = bHandbrake && Class.bHandbrake;
-				Wheel.LatLimit = P.LatFrictionScale * Wheel.Load * (bSlides ? P.HandbrakeFriction : 1.0);
-				Side.Softness = P.LatSlip.Eval(Wheel.SlipAngle) * (bSlides ? P.HandbrakeSlip : 1.0);
+				Side.Softness = Wheel.LatSlip;
 				Side.High = Wheel.LatLimit;
 				Side.Low = -Side.High;
 				Rows.push_back(Side);
+				FRow Hold;
+				Hold.Along = Ahead;
+				Hold.Lever = Contact ^ Ahead;
+				Hold.Softness = P.LongSlip;
+				Hold.High = Wheel.LongLimit;
+				Hold.Low = -Hold.High;
+				Rows.push_back(Hold);
+				const bool bSlides = bHandbrake && Class.bHandbrake;
+				Wheel.LatLimit = P.LatFrictionScale * Wheel.Load * (bSlides ? P.HandbrakeFriction : 1.0);
+				Wheel.LatSlip = P.LatSlip.Eval(Wheel.SlipAngle) * (bSlides ? P.HandbrakeSlip : 1.0);
+				// (measured in 12,391 wheels without gas: what is braked, by its brake or by the engine, is held where it touches the ground. One that doesn't
+				// spin yet has nothing to be braked and is pushed at its middle, like one that is driven: so a shot doesn't tip an SPMA further)
+				const bool bBraked = Brake > 0.0 || (std::abs(Before) > 0.005 && (Before > 0.0) == (Gear > 0));
 				if (Gas > 0.0 || !bBraked)
 				{
-					Wheel.bHeld = false;
 					Wheel.DriveForce = Pull;
 					Wheel.LongLimit = 0.0;
 					Force += Ahead * Pull;
@@ -232,15 +245,7 @@ namespace ArenaKarma
 				}
 				else
 				{
-					Wheel.bHeld = true;
-					FRow Hold;
-					Hold.Along = Ahead;
-					Hold.Lever = Contact ^ Ahead;
 					Wheel.LongLimit = P.MinBrakeFriction * Brake + Grip;
-					Hold.Softness = P.LongSlip;
-					Hold.High = Wheel.LongLimit;
-					Hold.Low = -Hold.High;
-					Rows.push_back(Hold);
 				}
 			}
 			if (Rows.size())
@@ -401,7 +406,7 @@ namespace ArenaKarma
 				if (Wheel.bGround)
 				{
 					Wheel.Load = Rows[At].Force;
-					At += Wheel.bHeld ? 3 : 2;
+					At += 3;
 				}
 			}
 		}

@@ -1,4 +1,7 @@
 #include "ArenaAS_Turret.h"
+#include "ArenaGameMode.h"
+#include "Net/UE2ServerWorld.h"
+#include "ArenaGameRules.h"
 
 #include "OpenUT2k4.h"
 #include "ArenaArt.h"
@@ -251,7 +254,6 @@ bool ArenaASTurret::DescribeFactory(const FString& FactoryClass, const FString& 
 		Out.FireInterval = FMath::Max(0.05f, Num(Mode, TEXT("FireRate"), 0.25f));
 		Out.bHitscan = Bool(Mode, TEXT("bInstantHit"));
 		Out.Spread = Num(Mode, TEXT("Spread"), 0.f);
-		Out.AimError = Num(Mode, TEXT("aimerror"), 300.f) * S * 0.25f;
 		const FVector ModeOffset = Vec(Default(Mode, TEXT("ProjSpawnOffset")));
 		Out.MuzzleOffset = (ProjOffset.IsNearlyZero() ? ModeOffset : ProjOffset) * S;
 		Out.FireSound = Default(Mode, TEXT("FireSound"));
@@ -334,8 +336,11 @@ bool ArenaASTurret::DescribeFactory(const FString& FactoryClass, const FString& 
 	{
 		Out.Color = FLinearColor(0.3f, 1.f, 0.3f);
 	}
-	Out.SightRange = bSentinel ? 6000.f * S : 9000.f;
-	Out.TurnRate = bSentinel ? 140.f : 110.f;
+	// (ASVehicleFactory.VehicleSpawned: Child.SightRadius = AIVisibilityDist)
+	Out.SightRange = Num(Factory, TEXT("AIVisibilityDist"), 15000.f) * S;
+	Out.BotSightRange = Num(Vehicle, TEXT("SightRadius"), 25000.f) * S;
+	// (Controller.AcquisitionYawRate; measured: both ways at once, without a start or a stop)
+	Out.TurnRate = RotDeg(Num(FindClass(Default(Vehicle, TEXT("AutoTurretControllerClass"))), TEXT("AcquisitionYawRate"), bSentinel ? 10000.f : 20000.f));
 	return true;
 }
 
@@ -713,6 +718,10 @@ bool AArenaAS_Turret::EnterTurret(AArenaCharacter* Char)
 	}
 	C->Possess(this);
 	C->SetControlRotation(AimRotation);
+	if (const AArenaGameMode* const Mode = GetWorld()->GetAuthGameMode<AArenaGameMode>(); Mode && Mode->GetRules())
+	{
+		Mode->GetRules()->OnVehicleTaken(*this);
+	}
 	ArenaAssets::PlaySoundAt(this, TEXT("S_WeaponSwitch"), GetActorLocation(), 0.8f, 0.7f);
 	const APlayerState* PS = C->PlayerState;
 	UE_LOG(LogOpenUT2k4, Log, TEXT("AS: %s manned the %s"), PS ? *PS->GetPlayerName() : TEXT("?"), *Desc.DisplayName);
@@ -811,6 +820,8 @@ void AArenaAS_Turret::ResetTurret()
 	SetActorEnableCollision(true);
 	SetActorTransform(HomeTransform);
 	AimRotation = ScanRotation = FRotator(0.f, HomeTransform.Rotator().Yaw, 0.f);
+	Mind = EMind::Searching;
+	Target.Reset();
 	Target.Reset();
 	// (a new one: UT2004 spawns it again)
 	Show(UArenaScriptEffects::ETurret::Gone);
@@ -909,10 +920,6 @@ float AArenaAS_Turret::TakeDamage(float DamageAmount, FDamageEvent const& Damage
 		Obj->SetVehicleHealth(GetHealthFraction(), EventInstigator);
 	}
 	LastDamageType = ArenaDamage::GetTypeDealt();
-	if (Desc.bAuto && EventInstigator && EventInstigator->GetPawn())
-	{
-		Target = EventInstigator->GetPawn(); // shot at: turn on the shooter
-	}
 	if (Health <= 0.f)
 	{
 		Wreck(EventInstigator);
@@ -991,63 +998,173 @@ void AArenaAS_Turret::Wreck(AController* Killer)
 	UE_LOG(LogOpenUT2k4, Log, TEXT("AS: %s (team %d) destroyed by %s"), *Desc.DisplayName, Team, KPS ? *KPS->GetPlayerName() : TEXT("nobody"));
 }
 
-bool AArenaAS_Turret::CanSee(const AActor* InTarget, FVector& OutAimPoint) const
+bool AArenaAS_Turret::CanSee(const AActor* InTarget) const
 {
 	if (!InTarget)
 	{
 		return false;
 	}
-	const FVector From = GunRoot ? GunRoot->GetComponentLocation() : GetActorLocation();
-	OutAimPoint = InTarget->GetActorLocation() + FVector(0.f, 0.f, 20.f);
-	if (FVector::DistSquared(From, OutAimPoint) > FMath::Square(Desc.SightRange))
+	const bool bOwn = !Gunner.IsValid();
+	const FVector Where = InTarget->GetActorLocation(), Way = Where - GetActorLocation();
+	// (Pawn.PeripheralVision: 0 for a turret, all around for one that keeps others out, -0.7 for a bot in it. Who is being watched already may leave that)
+	const double Side = bOwn ? (Desc.bKeepsOut ? -1.0 : 0.0) : -0.7;
+	const bool bKnown = InTarget == Target.Get();
+	if (Way.Size() > (bOwn ? Desc.SightRange * (bKnown ? 1.25f : 1.f) : Desc.BotSightRange) || (!bKnown && (Way.GetSafeNormal() | AimRotation.Vector()) < Side))
 	{
 		return false;
 	}
 	FCollisionQueryParams Q(SCENE_QUERY_STAT(ArenaASTurretSight), false, this);
 	Q.AddIgnoredActor(InTarget);
+	float Eyes = 0.f;
 	if (const APawn* P = Cast<APawn>(InTarget))
 	{
 		TArray<AActor*> Attached;
 		P->GetAttachedActors(Attached);
 		Q.AddIgnoredActors(Attached);
+		Eyes = P->BaseEyeHeight;
 	}
-	return !GetWorld()->LineTraceTestByChannel(From, OutAimPoint, ECC_Visibility, Q);
+	// (measured: its eyes are at 0.8 of its height; those of sentinels, which have none, in the middle)
+	const FVector From = GetActorLocation() + FVector(0.0, 0.0, 0.8 * Desc.Size.Y);
+	const UWorld* const World = GetWorld();
+	return !World->LineTraceTestByChannel(From, Where, ECC_Visibility, Q) || (Eyes > 0.f && !World->LineTraceTestByChannel(From, Where + FVector(0.f, 0.f, Eyes), ECC_Visibility, Q));
 }
 
 AActor* AArenaAS_Turret::FindTarget() const
 {
-	AActor* Best = nullptr;
-	float BestDist = TNumericLimits<float>::Max();
-	FVector Aim;
+	const bool bOwn = !Gunner.IsValid();
+	TArray<TPair<double, AActor*>> All;
+	const auto Add = [this, bOwn, &All](AActor* Its)
+	{
+		All.Emplace(bOwn ? double(FMath::FRand()) : FVector::DistSquared(Its->GetActorLocation(), GetActorLocation()), Its);
+	};
 	for (TActorIterator<AArenaCharacter> It(GetWorld()); It; ++It)
 	{
-		AArenaCharacter* C = *It;
-		if (!C || !C->IsAlive() || C->IsHidden() || C->GetTeam() == Team || (C->GetTeam() != 0 && C->GetTeam() != 1))
+		if (It->IsAlive() && !It->IsHidden() && It->GetTeam() != Team && (It->GetTeam() == 0 || It->GetTeam() == 1))
 		{
-			continue;
-		}
-		const float D = float(FVector::DistSquared(C->GetActorLocation(), GetActorLocation()));
-		if (D < BestDist && CanSee(C, Aim))
-		{
-			BestDist = D;
-			Best = C;
+			Add(*It);
 		}
 	}
 	for (TActorIterator<AArenaONS_Vehicle> It(GetWorld()); It; ++It)
 	{
-		AArenaONS_Vehicle* V = *It;
-		if (!V || V->IsEmpty() || V->GetTeam() == Team)
+		if (!It->IsEmpty() && It->GetTeam() != Team)
 		{
-			continue;
-		}
-		const float D = float(FVector::DistSquared(V->GetActorLocation(), GetActorLocation()));
-		if (D < BestDist && CanSee(V, Aim))
-		{
-			BestDist = D;
-			Best = V;
+			Add(*It);
 		}
 	}
-	return Best;
+	All.Sort([](const TPair<double, AActor*>& A, const TPair<double, AActor*>& B) { return A.Key < B.Key; });
+	for (const TPair<double, AActor*>& Its : All)
+	{
+		if (CanSee(Its.Value))
+		{
+			return Its.Value;
+		}
+	}
+	return nullptr;
+}
+
+bool AArenaAS_Turret::TickOwnMind(float DeltaSeconds)
+{
+	const float Now = GetWorld()->GetTimeSeconds();
+	const auto IsRelevant = [this]()
+	{
+		const AArenaCharacter* const Who = Cast<AArenaCharacter>(Target.Get());
+		const AArenaONS_Vehicle* const What = Cast<AArenaONS_Vehicle>(Target.Get());
+		return ((Who && Who->IsAlive() && !Who->IsHidden() && Who->GetTeam() != Team) || (What && !What->IsEmpty() && What->GetTeam() != Team))
+			&& FVector::Dist(Target->GetActorLocation(), GetActorLocation()) < Desc.SightRange * 1.25f;
+	};
+	const auto Engage = [this, Now](AActor* Whom)
+	{
+		Target = Whom;
+		Mind = EMind::Engaged;
+		NextMindTime = Now + 1.f;
+		LastSeen = Whom->GetActorLocation();
+	};
+	if (Desc.bDeploys && Desc.bKeepsOut && DeployState == 0)
+	{
+		SetDeployState(1); // (they never sleep)
+	}
+	if (Now >= NextTargetTime)
+	{
+		NextTargetTime = Now + 0.15f + 0.1f * FMath::FRand();
+		if (Mind != EMind::Engaged)
+		{
+			if (AActor* const Seen = FindTarget())
+			{
+				Engage(Seen);
+			}
+		}
+		else if (CanSee(Target.Get()))
+		{
+			LastSeen = Target->GetActorLocation();
+		}
+		else if (IsRelevant())
+		{
+			Mind = EMind::Waiting;
+			NextMindTime = Now + (Desc.bKeepsOut ? 2.f : 3.f + 5.f * FMath::FRand());
+		}
+		else
+		{
+			Mind = EMind::Searching;
+		}
+	}
+	if (Mind != EMind::Searching && Now >= NextMindTime)
+	{
+		NextMindTime = Now + 1.f;
+		Mind = Mind == EMind::Engaged && IsRelevant() ? EMind::Engaged : EMind::Searching;
+	}
+	if (Mind == EMind::Searching)
+	{
+		Target.Reset();
+		if (DeployState != 1 && DeployState != 3)
+		{
+			LookAbout(DeltaSeconds);
+		}
+		return false;
+	}
+	LastTargetTime = Now;
+	bLevels = false;
+	if (Desc.bDeploys && DeployState != 2)
+	{
+		if (DeployState == 0)
+		{
+			SetDeployState(1);
+		}
+		return false;
+	}
+	FVector Mark = LastSeen;
+	if (Mind == EMind::Engaged && Target.IsValid())
+	{
+		// TurretController.Possess: how far it aims ahead of who runs, for each unit that is between them. That is a fifth of what its plasma would need,
+		// and nothing at all in a game of one's own up to skill 3 (measured at the original, 1000 to 24000 units away: this, and the last frame's place)
+		float Lead = 0.000042f;
+		if (Desc.bKeepsOut)
+		{
+			Lead = 0.f;
+		}
+		else if (!UE2ServerHooks::IsHosting())
+		{
+			const AArenaGameMode* const Game = GetWorld()->GetAuthGameMode<AArenaGameMode>();
+			const float Skill = Game ? float(Game->GetBotSkill()) : 3.f;
+			Lead = Skill > 3.f ? 0.07f * FMath::Min(Skill, 7.f) / 10000.f : 0.f;
+		}
+		Mark = Target->GetActorLocation();
+		Mark += Target->GetVelocity() * (Lead * FVector::Dist(Mark, GetActorLocation()) / ArenaASTurretLocal::S);
+	}
+	AimAt((Mark - GetActorLocation()).Rotation(), DeltaSeconds);
+	return true; // (also while it still turns)
+}
+
+FVector AArenaAS_Turret::GetAimError() const
+{
+	const AActor* const Whom = Target.Get();
+	if (!Whom)
+	{
+		return FVector::ZeroVector;
+	}
+	const AArenaGameMode* const Game = GetWorld()->GetAuthGameMode<AArenaGameMode>();
+	const double Most = 1500.0 - 100.0 * (Game ? Game->GetBotSkill() : 3);
+	// (measured: with almost every shot another way, and as far as it may be)
+	return FMath::VRand() * FMath::Min(Most, 0.2 * FVector::Dist(Whom->GetActorLocation(), GetActorLocation()) / ArenaASTurretLocal::S);
 }
 
 void AArenaAS_Turret::AimAt(const FRotator& Desired, float DeltaSeconds)
@@ -1119,8 +1236,8 @@ FVector AArenaAS_Turret::GetMark(const AController* InstigatorController) const
 {
 	// GetCrosshairWorldLocation is far out, right ahead of the gun; what is in the way there, as the gun or a player's eyes see it
 	const FVector Gun = GetActorLocation() + AimRotation.RotateVector(Desc.MuzzleOffset);
-	const FVector Far = Gun + AimRotation.Vector() * 65536.0 * ArenaASTurretLocal::S;
 	const APlayerController* PC = Cast<APlayerController>(InstigatorController);
+	const FVector Far = Gun + (AimRotation.Vector() * 65536.0 + (PC || bOrdered ? FVector::ZeroVector : GetAimError())) * ArenaASTurretLocal::S;
 	const bool bEyes = PC && PC->PlayerCameraManager;
 	const FVector Ahead = bEyes ? PC->PlayerCameraManager->GetCameraRotation().Vector() : AimRotation.Vector();
 	FCollisionQueryParams Q(SCENE_QUERY_STAT(ArenaASTurretMark), false, this);
@@ -1501,58 +1618,41 @@ void AArenaAS_Turret::Tick(float DeltaSeconds)
 	}
 	else if (HasAuthority() && bPlaying && bActiveTurret && (Gunner.IsValid() || Desc.bAuto))
 	{
-		// a bot gunner or the turret's own controller (UE2 TurretController / ASSentinelController): the nearest seen enemy
-		if (Now >= NextTargetTime)
+		if (!Gunner.IsValid())
 		{
-			NextTargetTime = Now + 0.4f;
-			AActor* Current = Target.Get();
-			FVector Aim;
-			const bool bKeep = Current && CanSee(Current, Aim) && !(Cast<AArenaCharacter>(Current) && !Cast<AArenaCharacter>(Current)->IsAlive());
-			Target = bKeep ? Current : FindTarget();
-			if (Target.IsValid())
-			{
-				CanSee(Target.Get(), TargetAim);
-				TargetAim += Desc.bKeepsOut ? FVector::ZeroVector : FMath::VRand() * Desc.AimError * FMath::FRand();
-			}
+			bPressed = TickOwnMind(DeltaSeconds);
+			Shooter = AutoController.Get();
 		}
-		if (Desc.bDeploys)
+		else
 		{
-			// UE2 ASVehicle_Sentinel: open when an enemy shows up, close a while after the last one (LookAbout)
-			if (Target.IsValid())
+			// a bot in it: the nearest enemy it sees
+			if (Now >= NextTargetTime)
 			{
-				LastTargetTime = Now;
-				bLevels = false;
+				NextTargetTime = Now + 0.2f;
+				const AArenaCharacter* const Who = Cast<AArenaCharacter>(Target.Get());
+				if (!CanSee(Target.Get()) || (Who && !Who->IsAlive()))
+				{
+					Target = FindTarget();
+				}
 			}
-			if (DeployState == 0 && (Target.IsValid() || Desc.bKeepsOut))
+			if (const AActor* const T = Target.Get())
 			{
-				SetDeployState(1);
+				// (Bot.ResetSkill: AcquisitionYawRate; it doesn't aim ahead, for no turret asks its AdjustAim)
+				const AArenaGameMode* const Game = World->GetAuthGameMode<AArenaGameMode>();
+				const float Skill = Game ? float(Game->GetBotSkill()) : 3.f;
+				const float Rate = 0.75f * (Skill > 7.f ? 90000.f : Skill >= 4.f ? 7000.f + 10000.f * Skill : 30000.f + 4000.f * Skill) * 360.f / 65536.f;
+				const FRotator Desired = (T->GetActorLocation() - GetActorLocation()).Rotation();
+				AimAt(Desired, DeltaSeconds * Rate / FMath::Max(Desc.TurnRate, 1.f));
+				const float Off = FMath::Abs(FRotator::NormalizeAxis(Desired.Yaw - AimRotation.Yaw)) + FMath::Abs(FRotator::NormalizeAxis(Desired.Pitch - AimRotation.Pitch));
+				// (once it fires it goes on while it follows its target)
+				bPressed = Off < (FlashCount > 0 || HeldSince >= 0.f || bHolding ? 25.f : 6.f);
+				if (bPressed && !Desc.Held.Beam.IsEmpty() && FVector::Dist(T->GetActorLocation(), GetActorLocation()) <= Desc.Held.Range)
+				{
+					// (Weapon_LinkTurret.BestMode: a bot takes the beam as far as it reaches)
+					bPressed = false;
+					bAltPressed = true;
+				}
 			}
-		}
-		const bool bCanFire = !Desc.bDeploys || DeployState == 2;
-		if (AActor* T = bCanFire ? Target.Get() : nullptr)
-		{
-			// lead moving targets for projectiles
-			FVector AimPoint = TargetAim;
-			if (!Desc.bHitscan && Desc.ProjSpeed > 0.f && !Desc.bKeepsOut)
-			{
-				AimPoint += T->GetVelocity() * (FVector::Dist(GetMuzzle(), AimPoint) / Desc.ProjSpeed);
-			}
-			const FRotator Desired = (AimPoint - GetActorLocation()).Rotation();
-			AimAt(Desired, DeltaSeconds);
-			const float Off = FMath::Abs(FRotator::NormalizeAxis(Desired.Yaw - AimRotation.Yaw)) + FMath::Abs(FRotator::NormalizeAxis(Desired.Pitch - AimRotation.Pitch));
-			// (once it fires it goes on while it follows its target)
-			bPressed = Off < (FlashCount > 0 || HeldSince >= 0.f || bHolding ? 25.f : 6.f);
-			Shooter = Gunner.IsValid() ? Controller.Get() : AutoController.Get();
-			if (bPressed && Gunner.IsValid() && !Desc.Held.Beam.IsEmpty() && FVector::Dist(T->GetActorLocation(), GetActorLocation()) <= Desc.Held.Range)
-			{
-				// (Weapon_LinkTurret.BestMode: a bot takes the beam as far as it reaches)
-				bPressed = false;
-				bAltPressed = true;
-			}
-		}
-		else if (!Gunner.IsValid() && DeployState != 1 && DeployState != 3)
-		{
-			LookAbout(DeltaSeconds);
 		}
 	}
 	if (HasAuthority())

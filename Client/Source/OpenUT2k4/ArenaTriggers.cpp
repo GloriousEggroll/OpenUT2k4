@@ -416,7 +416,7 @@ void AArenaCounter::InitFromUE2(const FArenaUE2ActorDesc& Desc)
 void AArenaBlockedPath::InitFromUE2(const FArenaUE2ActorDesc& Desc)
 {
 	Super::InitFromUE2(Desc);
-	bBlocked = bStartBlocked = Desc.Props.Bool(TEXT("bBlocked"));
+	bBlocked = bStartBlocked = Desc.Props.Bool(TEXT("bBlocked"), true);
 	PrimaryActorTick.bStartWithTickEnabled = false;
 }
 

@@ -114,8 +114,8 @@ void ArenaKarmaHull::Step(UBoxComponent& Body, const FArenaVehicleRules& Rules, 
 	It.Spin = ToKarma(Turning);
 	// (never faster than KMaxAngularSpeed, also where it stands: its hull would beat the ground)
 	Solver.KickSpin = ToKarma((Turning + FromKarma(Solver.KickSpin)).GetClampedToMaxSize(Rules.MaxSpin) - Turning);
-	// (steps that its springs can follow)
-	const int32 Steps = FMath::Clamp(FMath::CeilToInt32(DeltaSeconds * 60.f - 0.05f), 1, 6);
+	// (measured at nine frame rates: the original takes frames of up to 1/40 second whole, those from 0.0262 s in two)
+	const int32 Steps = FMath::Clamp(FMath::CeilToInt32(DeltaSeconds * 40.f - 0.01f), 1, 6);
 	const double Dt = double(DeltaSeconds) * Time / Steps;
 	std::vector<ArenaKarma::FGround> Ground(size_t(Solver.NumProbes()));
 	for (int32 Step = 0; Step < Steps; ++Step)
@@ -142,6 +142,17 @@ void ArenaKarmaHull::Step(UBoxComponent& Body, const FArenaVehicleRules& Rules, 
 				Ground[i].bHit = Ground[i].Distance < Reach;
 				Ground[i].Normal = ToKarma(Hit.ImpactNormal);
 			}
+			else if (Solver.P.Kind == ArenaKarma::EKind::Wheels && It.Z.Z > 0.0)
+			{
+				// (a hard landing can press its hubs into the ground, where a line from there meets nothing: without this it would lie on its belly for good)
+				const FVector Above = From - FromKarma(Down) * (FMath::Max((It.Location - Start) | It.Z, 0.0) + 20.0) * Scale;
+				if (World->LineTraceSingleByChannel(Hit, Above, From, ECC_Vehicle, Query) && !Hit.bStartPenetrating && (Hit.ImpactNormal | FromKarma(It.Z)) > 0.7)
+				{
+					Ground[i].bHit = true;
+					Ground[i].Distance = 0.0;
+					Ground[i].Normal = ToKarma(Hit.ImpactNormal);
+				}
+			}
 			FVector Water, WaterUp;
 			if (Zones && Zones->TraceWater(From, Ground[i].bHit ? FVector(Hit.ImpactPoint) : To, Water, WaterUp))
 			{
@@ -150,13 +161,26 @@ void ArenaKarmaHull::Step(UBoxComponent& Body, const FArenaVehicleRules& Rules, 
 				Ground[i].Normal = { 0, 0, 1 };
 			}
 		}
-		Solver.Step(It, Drive, Ground, ToKarma(Pull.Gravity), ToKarma(Pull.Force), ToKarma(Pull.Torque), Dt);
+		Solver.Step(It, Drive, Ground, ToKarma(Pull.Gravity), ToKarma(Pull.Force), ToKarma(Pull.Torque), Dt, Step == 0 ? Dt * Steps : 0.0);
 		Centre += FromKarma(It.Velocity) * Dt;
 		const FVector Spin = FromKarma(It.Spin);
 		Turn = (FQuat(Spin.GetSafeNormal(), Spin.Size() * Dt) * Turn).GetNormalized();
 		for (int32 i = 0; Spins && i < Spins->Num(); ++i)
 		{
 			(*Spins)[i] = FMath::Fmod((*Spins)[i] + float(FMath::RadiansToDegrees(Solver.Wheels[i].Spin * Dt)), 360.f);
+		}
+	}
+	if (Steps > 1)
+	{
+		// (the physics will move it by its last speed for the whole frame: it starts from where that leads to where the steps did)
+		const double Frame = Dt * Steps;
+		const FVector Spin = FromKarma(It.Spin);
+		const FQuat Start = (FQuat(Spin.GetSafeNormal(), Spin.Size() * Frame).Inverse() * Turn).GetNormalized();
+		const FVector Middle = (Centre - FromKarma(It.Velocity) * Frame) * Scale;
+		const FVector Place = Middle - Start.RotateVector(MeshOffset + Arm * Scale);
+		if (FVector::Dist(Place, Hull.GetLocation()) > 0.05 || Start.AngularDistance(Hull.GetRotation()) > 0.0005)
+		{
+			Body.SetWorldLocationAndRotation(Place, Start, false, nullptr, ETeleportType::TeleportPhysics);
 		}
 	}
 	Body.SetPhysicsLinearVelocity(FromKarma(It.Velocity) * (Scale * Time));

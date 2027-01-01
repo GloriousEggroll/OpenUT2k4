@@ -181,7 +181,7 @@ Combat and scoring (server):
 | `void OnTimeLimitReached()` | Called every second while `RemainingTime == 0` and not in overtime, until you change the phase, set `GS->bOvertime` or reset `GS->RemainingTime`. Default: tie gives overtime, otherwise the leader wins. |
 | `bool OnPlayerUse(AController*)` | Use key (E, or gamepad face-left) or `AArenaBotController::RequestUse()`. Enter vehicles, use objectives. |
 
-Bots (server): see section 6. `GetBotObjective`, `GetBotObjectives`, `UpdateBotObjective`, `GetBotEnemyWeight`.
+Bots (server): see section 6. `GetBotObjective`, `GetBotObjectives`, `UpdateBotObjective`, `GetBotEnemyWeight`, and the hooks of the squads.
 
 HUD (clients too): see section 7. `DrawScoreInfo`, `DrawHUD`, `GetScoreboardExtra`, `GetScoreboardHeaderExtra`,
 `GetDeadScreenMessage`, `ShouldDrawDeadScreen`.
@@ -392,6 +392,7 @@ struct FArenaBotObjective
 	EArenaBotAction Action;           // Move, Attack, Defend, Collect, Deliver, Escort, Use (informational)
 	bool bTrackActor = false;         // default UpdateBotObjective: Location follows Actor
 	bool bCompleteOnReach = true;     // re-evaluate when reached (100 cm 2D, 150 cm Z); false = stay on it
+	bool bStand = false;              // stands still once there, even in a fight
 	int32 Tag = 0;                    // yours, e.g. the kind of objective
 };
 ```
@@ -429,6 +430,22 @@ Movement, aiming, weapon choice and dodging stay automatic. Bots move on the nav
 `AreOnSameTeam` says is an enemy. A bot carrying your object is told where to deliver it by an objective with
 `Action = Deliver`, a high priority and `bCompleteOnReach = false`.
 
+**Squads** (`ArenaSquads.*`, after TeamAI, SquadAI and the classes of each mode): in team games every bot belongs to a squad with a leader
+and an objective. Squads share the enemies they know of; whom a bot fights is the greatest threat (`AssessThreat`), not the nearest. A player's
+orders (speech menu, scoreboard) go through the same place. A mode takes part with these hooks of `UArenaGameRules`:
+
+| Hook | Notes |
+|------|-------|
+| `GetSquadGoals(Out)`, `PickSquadGoal(...)`, `GetSquadPlace(Goal)` | The objectives, which one a team should take next, and where it is. |
+| `GetSquadOrder(Team, Index, Size)`, `GetSquadSize()`, `GetDefenseSize()` | Who attacks and who defends (`OrderList`), and how many together. |
+| `GetOrdersOfSquad`, `ReviseSquads`, `ReassessSquad`, `KeepsDefending`, `CanLeaveSquadGoal` | When squads get another task. |
+| `SidesAreFixed()`, `GetOrderedGoal(Order)` | What a player's order can mean here. |
+| `ModifyBotThreat(...)`, `KeepsBotEnemy(...)` | Who matters more than others: who carries the flag, who attacks the core. |
+
+**Sight and range**: on foot a bot sees 12,000 units far, in a vehicle 15,000 (`SightRadius`), within its angle of view
+(`SetPeripheralVision`); a weapon is used as far as it reaches (`AArenaWeapon::CanReach`, `FArenaVehicleGun::AimRange`). Automatic turrets
+are enemies like players, on foot and in a vehicle (`UpdateTurretEnemy`, `AArenaONS_Vehicle::FindAITarget`).
+
 Known limits:
 
 - A vehicle that a bot drives takes the map's own roads (`FArenaRoads`): the ReachSpecs of the map package, of which a vehicle fits
@@ -448,10 +465,11 @@ Known limits:
   use them yet.
 - No bot's way leads through its own goal of Bombing Run (`AArenaNavGraph::SetForbidden`): that hole kills it.
 - Bots mend a node of theirs before they board (the link gun's second mode), take free seats of those who drive to the same node, and go from
-  node to node for a vehicle, not to the same one again for 20 s (that number is ours). Not there: UT2004's squads, and boarding an enemy's
+  node to node for a vehicle, not to the same one again for 20 s (that number is ours). Not there: boarding an enemy's
   vehicle to have it before it is mended.
-- On AS-RobotFactory the automatic link turrets shoot down every tank that bots attack with, and on AS-BP2-Thrust the
-  attackers get stuck below the first objective. Bots complete no objective on these two maps.
+- Assault, 5 against 5 at skill 3, first objective of AS-RobotFactory: 197 and 263 s in our game, 239 to 325 s in four matches of the
+  original. On AS-MotherShip bots rarely get past the first objective. Matches with a fixed time step always go the same way: another
+  number of bots, or another skill, makes another match.
 
 ---
 
@@ -773,6 +791,15 @@ These are suggestions; the design is yours.
   `PlayerStartTeam`). The map's script switches them on and off by their tag. Two of them can point to the same starts: on
   AS-RobotFactory the attackers start later on where the defenders do at first (`UArenaRules_AS::BuildImportedSpawnGroups`).
 - Set `GS->TimeLimit` for the round length.
+- **Objectives to destroy**: bots stop and shoot as soon as a weapon reaches it, before any enemy (`KillEnemyFirst` is false), at its place in the
+  map plus `AIShootOffset`, not at the floor below. `ConstraintPawnClass` says who can harm it.
+- **Automatic turrets** (`AArenaAS_Turret`, measured with a mutator on the original): they see as far as their factory's `AIVisibilityDist`,
+  180 degrees wide, turn at 20,000 units a second (sentinels 10,000), take any enemy they see and fire 3 to 8 s at where they saw him last. They
+  miss by a random angle that grows with the distance and shrinks with the skill. They do not turn to who shoots at them.
+- **Vehicle factories** and their triggers, and the **energy core** of AS-Junkyard (`ArenaAS_Core.*`), follow UT2004's classes. The core hangs on
+  the bone `spine` of who carries it, by `GameObjOffset` times the scale of the player's mesh (0.44), as everything on a bone does.
+- **Movers** (`ArenaMover.*`): from when an `OpenTimedMover` starts to open until it is shut nothing triggers it or keeps it open. A
+  `StandOpenTimed` one closes after `StayOpenTime` though somebody stands on it, and asks again once it is shut. Lifts depend on that.
 
 **Onslaught (ONS)**
 
@@ -792,7 +819,8 @@ These are suggestions; the design is yours.
 - **Known film differences**: UT2004 draws the side stages almost black, ours are lit; the screen under the stage has another moire;
   the `CameraTextureClient` screen of Mov-UT2-intro is not drawn; `TriggerLight0/1` do nothing; figures cast no shadows.
 - **Tutorials**: `TUT-*` maps run their own scripts (`ScriptedTrigger`, `ScriptedSequence`) in a match; missing script actions:
-  `SpawnActor`, `GotoMenu`. The second figure of the CTF lesson does not throw its translocator. Map subtitles are not translated (`.int`).
+  `SpawnActor`, `GotoMenu`. The second figure of the CTF lesson does not throw its translocator. The texts a map's script
+  shows come from the localization files of the map or the install (`.int`), and from the map where there is none.
 - **Assault**: when an objective moves the spawn area, the player is offered a teleport to it (translocator key).
 - **Playing and watching**: Spectate / Join of the midgame menu changes sides at once (`BecomeSpectator`, `BecomeActivePlayer`).
 - **Community page** (`ArenaCommunityPage.*`): Demos and Movies. The tabs that need Epic's servers are gone. No "Create AVI".

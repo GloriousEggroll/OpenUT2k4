@@ -1,4 +1,6 @@
 #include "ArenaRules_AS.h"
+#include "ArenaSquads.h"
+#include "ArenaLocalMessages.h"
 #include "ArenaDefense.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonReader.h"
@@ -9,11 +11,13 @@
 #include "ArenaRuntimeMap.h"
 #include "OpenUT2k4.h"
 #include "ArenaAS_Info.h"
+#include "ArenaAS_Core.h"
 #include "ArenaAS_Objective.h"
 #include "ArenaAssets.h"
 #include "ArenaBotController.h"
 #include "ArenaCharacter.h"
 #include "ArenaGameMode.h"
+#include "ArenaWeapon.h"
 #include "ArenaGameState.h"
 #include "ArenaHUD.h"
 #include "ArenaArtHUD.h"
@@ -86,8 +90,6 @@ namespace ArenaAS
 		}
 		return false;
 	}
-	/** Bots attacking a destroy objective: max distance. */
-	constexpr float BotDestroyRange = 2200.f;
 
 	// ---- tolerant json access (raw marker fields may be top level or inside "properties") ----
 
@@ -292,6 +294,7 @@ namespace ArenaASLocal
 			UE_LOG(LogOpenUT2k4, Log, TEXT("AS: no map json for %s, objectives keep their stand-in models"), *MapName);
 			return Out;
 		}
+		ArenaLocalMessages::LocalizeMap(MapName, *Root);
 		const TArray<TSharedPtr<FJsonValue>>* Actors = nullptr;
 		if (Root->TryGetArrayField(TEXT("actors"), Actors))
 		{
@@ -503,9 +506,7 @@ bool UArenaRules_AS::ReadImportedObjectives(AArenaLevelBuilder* Builder, TArray<
 		Def.Yaw = M.Rotation.Yaw;
 		if (ContainsAny(Cls, { TEXT("energycore_spawn") }))
 		{
-			// the energy core's pick-up spot: a reach objective before its delivery point (the core is not carried here)
-			Def.Type = EArenaASObjectiveType::Touch;
-			SkippedNotes.Add(FString::Printf(TEXT("%s: energy core pick-up played as a reach objective (no carried core)"), *Label));
+			Def.Type = EArenaASObjectiveType::Touch; // (done by taking what lies there: AArenaAS_Core)
 		}
 		else if (ContainsAny(Cls, { TEXT("destroy") }))
 		{
@@ -513,13 +514,7 @@ bool UArenaRules_AS::ReadImportedObjectives(AArenaLevelBuilder* Builder, TArray<
 		}
 		else if (ContainsAny(Cls, { TEXT("hold") }))
 		{
-			// Hold objectives that are worked at a device (panels, switches, charges) become Use objectives;
-			// the rest are zones to hold. Only the original hint text is inspected, never shown.
-			const FString Hint = (GetStr(M, { TEXT("info_attacker"), TEXT("ObjectiveDescription") }) + TEXT(" ")
-				+ GetStr(M, { TEXT("description"), TEXT("ObjectiveName") })).ToLower();
-			const bool bDevice = ContainsAny(Hint, { TEXT("panel"), TEXT("switch"), TEXT("console"), TEXT("lever"), TEXT("terminal"),
-				TEXT("explosive"), TEXT("charge"), TEXT("open"), TEXT("extend"), TEXT("activate"), TEXT("operate"), TEXT("disable") });
-			Def.Type = bDevice ? EArenaASObjectiveType::Use : EArenaASObjectiveType::Hold;
+			Def.Type = EArenaASObjectiveType::Hold;
 		}
 		else if (ContainsAny(Cls, { TEXT("useobjective"), TEXT(" use"), TEXT("trigger_asuse") }))
 		{
@@ -595,6 +590,7 @@ bool UArenaRules_AS::ReadImportedObjectives(AArenaLevelBuilder* Builder, TArray<
 		else if (GetNum(M, { TEXT("defense_priority"), TEXT("DefensePriority") }, Priority))
 		{
 			P.OrderKey = 1000.0 - Priority; // highest defense priority first
+			P.Def.Priority = int32(Priority);
 		}
 		else
 		{
@@ -703,6 +699,7 @@ void UArenaRules_AS::SpawnObjectives(const TArray<FObjectiveDef>& Defs)
 	NumStages = 0;
 	VehicleObjectives.Reset();
 	ObjectiveRoads.Reset();
+	ObjectivePriorities.Reset();
 	for (const FObjectiveDef& D : Defs)
 	{
 		NumStages = FMath::Max(NumStages, D.Stage + 1);
@@ -721,6 +718,7 @@ void UArenaRules_AS::SpawnObjectives(const TArray<FObjectiveDef>& Defs)
 			continue;
 		}
 		float Health = D.Health;
+		FString Words;
 		if (!D.SourceActor.IsEmpty())
 		{
 			// UT2004's objectives are the map's own things: its mesh (DestroyableObjective_SM) or nothing visible.
@@ -748,10 +746,27 @@ void UArenaRules_AS::SpawnObjectives(const TArray<FObjectiveDef>& Defs)
 						Obj->SetMapVehicle(VehicleMesh, VehicleTM);
 					}
 				}
+				{
+					FVector Offset = FVector::ZeroVector;
+					const TSharedPtr<FJsonObject>* Own = nullptr;
+					const TArray<TSharedPtr<FJsonValue>>* Axes = nullptr;
+					if ((*Rec)->TryGetObjectField(TEXT("properties"), Own) && (*Own)->TryGetArrayField(TEXT("AIShootOffset"), Axes) && Axes->Num() == 3)
+					{
+						Offset = FVector((*Axes)[0]->AsNumber(), (*Axes)[1]->AsNumber(), (*Axes)[2]->AsNumber()) * ArenaUE2World::Scale;
+					}
+					Obj->SetPlace(ArenaASLocal::JsonVector(*Rec, TEXT("location"), D.Location), Offset);
+				}
 				Obj->UE2Event = Event.IsEmpty() || Event == TEXT("None") ? NAME_None : FName(*Event);
-				Obj->bCompletedByEvent = D.SourceClass.Contains(TEXT("Triggered"));
+				const bool bCore = D.SourceClass.Contains(TEXT("EnergyCore_Spawn"));
+				Obj->bCompletedByEvent = D.SourceClass.Contains(TEXT("Triggered")) || bCore;
+				Obj->bNeedsCore = D.SourceClass.Contains(TEXT("EnergyCore_Delivery"));
 				const TSharedPtr<FJsonObject>* Props = nullptr;
 				(*Rec)->TryGetObjectField(TEXT("properties"), Props);
+				// (what UT2004's own HUD calls it; the class' words if the map has none)
+				if (!Props || !(*Props)->TryGetStringField(TEXT("Objective_Info_Attacker"), Words) || Words.IsEmpty())
+				{
+					Words = ArenaSP::GetStockValue(D.SourceClass.Contains(TEXT("Destroy")) ? TEXT("UnrealGame.DestroyableObjective") : TEXT("UnrealGame.GameObjective"), TEXT("Objective_Info_Attacker"));
+				}
 				const auto WordOf = [Props](const TCHAR* Property)
 				{
 					FString Sound;
@@ -766,6 +781,22 @@ void UArenaRules_AS::SpawnObjectives(const TArray<FObjectiveDef>& Defs)
 				Obj->WordDone = WordOf(TEXT("Announcer_DisabledObjective"));
 				Obj->WordAttack = WordOf(TEXT("Announcer_ObjectiveInfo"));
 				Obj->WordDefend = WordOf(TEXT("Announcer_DefendObjective"));
+				if (bCore)
+				{
+					FString CoreMesh;
+					if (Props)
+					{
+						(*Props)->TryGetStringField(TEXT("FlagMesh"), CoreMesh);
+					}
+					const FTransform CoreSpot(FRotator(0.0, D.Yaw, 0.0), ArenaASLocal::JsonVector(*Rec, TEXT("location"), D.Location));
+					if (AArenaAS_Core* const Core = GetWorld()->SpawnActorDeferred<AArenaAS_Core>(AArenaAS_Core::StaticClass(), CoreSpot, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn))
+					{
+						Core->SetSource(Obj, CoreSpot, CoreMesh);
+						Core->FinishSpawning(CoreSpot);
+						Obj->Core = Core;
+						Cores.Add(Core);
+					}
+				}
 				if (Props)
 				{
 					(*Props)->TryGetBoolField(TEXT("bAnnounceNextObjective"), Obj->bAnnouncesNext);
@@ -794,16 +825,30 @@ void UArenaRules_AS::SpawnObjectives(const TArray<FObjectiveDef>& Defs)
 					}
 				}
 				// UT2004 Hold / Use objectives' MoverTag: the mover they work (AS-Convoy's crane extends the boarding platform)
-				FString MoverTag;
-				if (Props && (*Props)->TryGetStringField(TEXT("MoverTag"), MoverTag)
-					&& !MoverTag.IsEmpty() && MoverTag != TEXT("None"))
+				FString MoverTag, PawnClass;
+				if (Props && (*Props)->TryGetStringField(TEXT("MoverTag"), MoverTag) && !(MoverTag.IsEmpty() || MoverTag == TEXT("None")) && D.Type != EArenaASObjectiveType::Hold)
 				{
 					ObjectiveMoverTags.Add(D.SourceActor, FName(*MoverTag));
 				}
+				double Number = 0.0;
+				Obj->Points = Props && (*Props)->TryGetNumberField(TEXT("Score"), Number) ? float(Number) : FCString::Atof(*ArenaSP::GetStockValue(TEXT("UnrealGame.GameObjective"), TEXT("Score")));
+				if (!Obj->bCompletedByEvent && (D.Type == EArenaASObjectiveType::Hold || D.Type == EArenaASObjectiveType::Touch))
+				{
+					double Radius = 0.0, Height = 0.0;
+					(*Rec)->TryGetNumberField(TEXT("collision_radius"), Radius);
+					(*Rec)->TryGetNumberField(TEXT("collision_height"), Height);
+					if (Props)
+					{
+						(*Props)->TryGetStringField(TEXT("ConstraintPawnClass"), PawnClass);
+					}
+					Obj->UE2SourceName = D.SourceActor;
+					Obj->SetTouch(ArenaASLocal::JsonVector(*Rec, TEXT("location"), D.Location), Radius, Height, PawnClass, D.Type == EArenaASObjectiveType::Hold && !MoverTag.IsEmpty() && MoverTag != TEXT("None") ? FName(*MoverTag) : NAME_None);
+				}
 			}
 		}
+		ObjectivePriorities.Add(Objectives.Num(), D.Priority);
 		Obj->UE2SourceName = D.SourceActor; // a UT2004 server's state finds its objective by this (Net/UE2NetWorld.h)
-		Obj->Setup(D.Type, Objectives.Num(), D.Stage, D.bOptional, MakeDescription(D.Type, D.Stage, D.bOptional, i), D.Radius, D.Duration, Health);
+		Obj->Setup(D.Type, Objectives.Num(), D.Stage, D.bOptional, Words.IsEmpty() ? MakeDescription(D.Type, D.Stage, D.bOptional, i) : Words, D.Radius, D.Duration, Health);
 		if ((D.bNeedsVehicle && Obj->ByVehicles > 0.f) || Obj->OnlyVehicle != INDEX_NONE)
 		{
 			VehicleObjectives.Add(Objectives.Num());
@@ -1100,6 +1145,12 @@ void UArenaRules_AS::OnRoundStart(int32 Round)
 
 void UArenaRules_AS::OnRoundReset(int32 Round)
 {
+	// each bot is for something else now
+	if (UArenaSquads* const Squads = UArenaSquads::Get(this))
+	{
+		Squads->Reset();
+	}
+	Picked[0] = Picked[1] = nullptr;
 	// doors, lifts, triggers and scripted sequences back to their map start state
 	ArenaUE2World::ResetWorldActors(GetWorld());
 	for (FSpawnGroup& G : SpawnGroups)
@@ -1114,8 +1165,14 @@ void UArenaRules_AS::OnRoundReset(int32 Round)
 			Obj->ResetObjective();
 		}
 	}
+	for (const TWeakObjectPtr<AArenaAS_Core>& Core : Cores)
+	{
+		if (Core.IsValid())
+		{
+			Core->ResetCore();
+		}
+	}
 	FiringBots.Reset();
-	BotAttackTime.Reset();
 	CurrentStage = 0;
 	bAttackFinished = false;
 	Scene.Reset();
@@ -1165,6 +1222,7 @@ void UArenaRules_AS::Tick(float DeltaSeconds)
 		}
 		UpdateBotDestroyFire(DeltaSeconds);
 		TickAssaultVehicles(Now);
+		TickCores();
 		TeleportBots();
 		UpdateMoverStall(Now);
 
@@ -1210,9 +1268,9 @@ void UArenaRules_AS::Tick(float DeltaSeconds)
 				{
 					TArray<FVector> Path;
 					TArray<EArenaNavLinkType> Links;
-					const bool bPath = Nav->FindPath(NearestLoc, Obj->GetActorLocation() + FVector(0.f, 0.f, 90.f), Path, Links);
+					const bool bPath = Nav->FindPath(NearestLoc, Obj->GetActorLocation() + FVector(0.f, 0.f, 90.f), Path, Links, false, false, INDEX_NONE, 320.f);
 					PathNote = bPath && Path.Num() > 0 ? FString::Printf(TEXT(", path %d nodes ending %.0f cm away"), Path.Num(), FVector::Dist(Path.Last(), Obj->GetActorLocation() + FVector(0.f, 0.f, 90.f)))
-						: FString(TEXT(", no path"));
+						: FString(TEXT(", no path: ")) + (UE_LOG_ACTIVE(LogOpenUT2k4, Verbose) ? Nav->DescribeGap(NearestLoc, Obj->GetActorLocation() + FVector(0.f, 0.f, 90.f)) : FString());
 				}
 				UE_LOG(LogOpenUT2k4, Log, TEXT("AS: status: objective %d %s work %.0f%% - nearest attacker %.0f cm (at %s)%s"), Obj->GetIndex(),
 					*AArenaAS_Objective::TypeLabel(Obj->GetType()), Obj->GetWorkFraction() * 100.f, Nearest, *NearestLoc.ToCompactString(), *PathNote);
@@ -1459,7 +1517,7 @@ void UArenaRules_AS::OnUE2Event(FName Event, AActor* Other, APawn* EventInstigat
 	TArray<int32> Called;
 	for (int32 i = 0; i < AssaultVehicles.Num(); ++i)
 	{
-		if (AssaultVehicles[i].bTurret && AssaultVehicles[i].Tag == Event)
+		if (AssaultVehicles[i].Tag == Event)
 		{
 			Called.Add(i);
 		}
@@ -1470,7 +1528,11 @@ void UArenaRules_AS::OnUE2Event(FName Event, AActor* Other, APawn* EventInstigat
 	}
 	for (AArenaAS_Objective* Obj : Objectives)
 	{
-		if (Obj && Obj->bCompletedByEvent && Obj->UE2Tag == Event)
+		if (Obj && Obj->IsHeldByMover() && Obj->IsActive() && Obj->UE2Tag == Event)
+		{
+			Obj->FinishByMover(EventInstigator);
+		}
+		else if (Obj && Obj->bCompletedByEvent && Obj->UE2Tag == Event)
 		{
 			Obj->CompleteByEvent(EventInstigator ? EventInstigator->GetController() : nullptr);
 		}
@@ -1569,7 +1631,8 @@ void UArenaRules_AS::OnObjectiveCompleted(AArenaAS_Objective* Obj)
 	{
 		if (AArenaPlayerState* const PS = Share.By.IsValid() ? Share.By->GetPlayerState<AArenaPlayerState>() : nullptr)
 		{
-			PS->AddScore((Obj->IsOptional() ? 5.f : 10.f) * Share.Share);
+			PS->AddScore(Obj->Points * Share.Share);
+			AArenaCharacter::AwardAdrenaline(Share.By.Get(), Obj->Points * Share.Share);
 			Names.Add(FString::Printf(TEXT("%s %.0f%%"), *PS->GetPlayerName(), Share.Share * 100.f));
 		}
 	}
@@ -2517,9 +2580,12 @@ void UArenaRules_AS::GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBot
 		return Want;
 	};
 
+	// each squad has one of them (or none: it stays with its leader, GetLeaderToFollow)
+	UArenaSquads* const Squads = UArenaSquads::Get(Bot);
+	const AActor* const Mine = Squads ? Squads->GetGoalOf(*Bot) : nullptr;
 	for (AArenaAS_Objective* Obj : Objectives)
 	{
-		if (!Obj || !Obj->IsActive())
+		if (!Obj || !Obj->IsActive() || Obj != Mine)
 		{
 			continue;
 		}
@@ -2528,20 +2594,68 @@ void UArenaRules_AS::GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBot
 		const int32 Idx = Obj->GetIndex();
 		if (bAttacker)
 		{
-			const float Pri = Obj->IsOptional() ? (Dist < 2500.f ? 0.9f : 0.3f) : 1.4f;
+			const float Pri = 1.4f;
 			FArenaBotObjective O;
 			O.Actor = Obj;
 			O.Priority = Pri;
 			O.Tag = Tag_Attack + Idx;
+			if (Obj->bNeedsCore || Obj->Core.IsValid())
+			{
+				// ASOBJ_EnergyCore_Delivery.TellBotHowToDisable: bring it there, stay with who has it, or fetch it
+				const AArenaAS_Core* Core = Obj->Core.Get();
+				for (const TWeakObjectPtr<AArenaAS_Core>& Its : Cores)
+				{
+					Core = !Obj->Core.IsValid() && Its.IsValid() && Its->Exists() && (!Core || Its->GetCarrier() == P) ? Its.Get() : Core;
+				}
+				const AArenaCharacter* const Holder = Core && Core->Exists() ? Core->GetCarrier() : nullptr;
+				if (!Core || !Core->Exists() || (Holder && Holder != P && FVector::Dist(Holder->GetActorLocation(), MyLoc) < 1200.0 * ArenaUE2World::Scale))
+				{
+					continue;
+				}
+				O.Actor = Holder == P ? static_cast<AActor*>(Obj) : Holder ? const_cast<AArenaCharacter*>(Holder) : static_cast<AActor*>(const_cast<AArenaAS_Core*>(Core));
+				O.Location = Holder == P ? Obj->GetTouchPlace() : Core->GetObjectLocation();
+				O.Action = Holder && Holder != P ? EArenaBotAction::Defend : EArenaBotAction::Collect;
+				O.Priority = Holder == P ? 2.5f : Pri;
+				O.bCompleteOnReach = !Holder || Holder == P;
+				OutGoals.Add(O);
+				continue;
+			}
+			if (Obj->bCompletedByEvent)
+			{
+				// (TriggeredObjective: what fires its event is the goal; here a vehicle somebody has to take)
+				const int32 Key = AssaultVehicles.IndexOfByPredicate([Obj](const FAssaultVehicle& AV) { return !AV.PossessedEvent.IsNone() && AV.PossessedEvent == Obj->UE2Tag && AV.Lives(); });
+				if (Key != INDEX_NONE)
+				{
+					APawn* const It = AssaultVehicles[Key].Pawn.Get();
+					O.Actor = It;
+					O.Location = It->GetActorLocation();
+					O.Action = EArenaBotAction::Move;
+					O.bCompleteOnReach = false;
+					O.Tag = Tag_Vehicle + Key;
+					OutGoals.Add(O);
+					continue;
+				}
+			}
 			switch (Obj->GetType())
 			{
 			case EArenaASObjectiveType::Touch:
-				O.Location = L + FVector(0.f, 0.f, 90.f);
+				O.Location = Obj->GetTouchPlace();
 				O.Action = EArenaBotAction::Collect;
 				O.bCompleteOnReach = true;
 				break;
 			case EArenaASObjectiveType::Hold:
 			{
+				if (Obj->IsHeldByMover())
+				{
+					// HoldObjective.TellBotHowToDisable: one of the squad is enough; the others stay around him
+					const bool bOther = Dist < 1000.0 * ArenaUE2World::Scale && Obj->IsTouchedAtAll() && !Obj->IsTouchedBy(Bot);
+					const float Side = Rng.FRandRange(0.f, 2.f * UE_PI);
+					O.Location = bOther ? Snap(L + FVector(FMath::Cos(Side), FMath::Sin(Side), 0.f) * Rng.FRandRange(300.f, 700.f), 500.f) : Obj->GetTouchPlace();
+					O.Action = bOther ? EArenaBotAction::Defend : EArenaBotAction::Use;
+					O.bStand = !bOther;
+					O.bCompleteOnReach = false;
+					break;
+				}
 				const FVector2D Off = FVector2D(Rng.FRandRange(-1.f, 1.f), Rng.FRandRange(-1.f, 1.f)).GetSafeNormal() * Rng.FRandRange(0.f, Obj->GetRadius() * 0.5f);
 				O.Location = L + FVector(Off.X, Off.Y, 90.f);
 				O.Action = EArenaBotAction::Defend;
@@ -2569,7 +2683,7 @@ void UArenaRules_AS::GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBot
 			}
 			OutGoals.Add(O);
 		}
-		else if (!Obj->IsOptional())
+		else
 		{
 			// Defenders: guard the current objective; rush it when attackers work on it or are close
 			bool bThreat = Obj->IsBeingWorked() || (Obj->GetType() != EArenaASObjectiveType::Destroy && Obj->GetProgress() > 0.02f);
@@ -2708,10 +2822,6 @@ bool UArenaRules_AS::UpdateBotObjective(AArenaBotController* Bot, FArenaBotObjec
 		{
 			Bot->RequestUse();
 		}
-		else if (Obj->GetType() == EArenaASObjectiveType::Destroy)
-		{
-			BotAttackTime.Add(Bot, GetWorld()->GetTimeSeconds());
-		}
 	}
 	else if (Base == Tag_Guard && Obj->IsBeingWorked())
 	{
@@ -2739,8 +2849,7 @@ void UArenaRules_AS::UpdateBotDestroyFire(float DeltaSeconds)
 	{
 		return;
 	}
-	UWorld* World = GetWorld();
-	const float Now = World->GetTimeSeconds();
+	const UWorld* const World = GetWorld();
 	for (AController* C : GameMode->GetBots())
 	{
 		AArenaBotController* Bot = Cast<AArenaBotController>(C);
@@ -2748,48 +2857,162 @@ void UArenaRules_AS::UpdateBotDestroyFire(float DeltaSeconds)
 		{
 			continue;
 		}
-		const FArenaBotObjective* Cur = Bot->GetCurrentObjective();
-		const float* Asked = BotAttackTime.Find(Bot);
-		AArenaAS_Objective* Obj = nullptr;
-		if (Cur && Asked && Now - *Asked < 0.5f && Cur->Tag >= Tag_Attack && Cur->Tag < Tag_Attack + 1000)
+		const FArenaBotObjective* const Cur = Bot->GetCurrentObjective();
+		const AArenaCharacter* const P = Bot->GetArenaPawn();
+		AArenaAS_Objective* const Obj = Cur && Cur->Tag >= Tag_Attack && Cur->Tag < Tag_Attack + 1000 && Objectives.IsValidIndex(Cur->Tag - Tag_Attack) ? Objectives[Cur->Tag - Tag_Attack].Get() : nullptr;
+		if (!Obj || !P || !P->IsAlive() || !Obj->IsActive() || Obj->GetType() != EArenaASObjectiveType::Destroy || Obj->OnlyVehicle != INDEX_NONE)
 		{
-			const int32 Idx = Cur->Tag - Tag_Attack;
-			Obj = Objectives.IsValidIndex(Idx) ? Objectives[Idx].Get() : nullptr;
-		}
-		AArenaCharacter* P = Bot->GetArenaPawn();
-		if (!Obj || !P || !P->IsAlive() || !Obj->IsActive() || Obj->GetType() != EArenaASObjectiveType::Destroy || Bot->IsEnemyVisible())
-		{
-			StopBotFire(Bot);
 			continue;
 		}
-		const FVector Eye = P->GetPawnViewLocation();
-		const FVector Target = Obj->GetMarkerLocation();
-		if (FVector::Dist(Eye, Target) > ArenaAS::BotDestroyRange)
+		// DestroyableObjective.TellBotHowToDisable: as soon as it can be hit (Weapon.CanAttack), and before any enemy
+		const AArenaWeapon* const Weapon = P->GetCurrentWeapon();
+		const FVector Eye = P->GetPawnViewLocation(), Target = Obj->GetTargetLocation();
+		const double Dist = FVector::Dist(Eye, Target);
+		if (!Weapon || !Weapon->CanReach(Dist))
 		{
-			StopBotFire(Bot);
 			continue;
 		}
 		FCollisionQueryParams QP(SCENE_QUERY_STAT(ArenaASBotAim), false, P);
 		FHitResult Hit;
-		const bool bBlocked = World->LineTraceSingleByChannel(Hit, Eye, Target, ECC_Visibility, QP) && Hit.GetActor() != Obj;
-		if (bBlocked)
+		if (!World->LineTraceSingleByChannel(Hit, Eye, Target, ECC_Visibility, QP) || Hit.GetActor() == Obj)
 		{
-			StopBotFire(Bot);
-			continue;
-		}
-		// Turn towards it (the bot's own aim smoothing does the turning) and fire once roughly on target
-		Bot->NotifyTookDamage(nullptr, Target);
-		const FVector Fwd = Bot->GetControlRotation().Vector();
-		const bool bOnTarget = FVector::DotProduct(Fwd, (Target - Eye).GetSafeNormal()) > FMath::Cos(FMath::DegreesToRadians(12.f));
-		if (bOnTarget)
-		{
-			if (!FiringBots.Contains(Bot))
-			{
-				P->StartFire(0);
-				FiringBots.Add(Bot);
-			}
+			Bot->ShootObjective(*Obj);
 		}
 	}
+}
+
+bool UArenaRules_AS::IsKeyVehicle(const APawn& Its) const
+{
+	return AssaultVehicles.ContainsByPredicate([&Its](const FAssaultVehicle& V) { return V.bKey && V.Pawn == &Its; });
+}
+
+void UArenaRules_AS::GetSquadGoals(TArray<FArenaSquadGoal>& Out) const
+{
+	for (const TObjectPtr<AArenaAS_Objective>& Obj : Objectives)
+	{
+		if (Obj)
+		{
+			FArenaSquadGoal& Goal = Out.AddDefaulted_GetRef();
+			Goal.Actor = Obj.Get();
+			Goal.Defender = Obj->GetDefendingTeam();
+			Goal.bActive = Obj->IsActive();
+			Goal.bOptional = Obj->IsOptional();
+			Goal.Priority = ObjectivePriorities.FindRef(Obj->GetIndex());
+		}
+	}
+}
+
+AActor* UArenaRules_AS::PickSquadGoal(const UArenaSquads& Squads, int32 Team, const FArenaSquad* For, EArenaSquadPick Pick)
+{
+	TArray<FArenaSquadGoal> Goals;
+	GetSquadGoals(Goals);
+	const FArenaSquadGoal* Best = nullptr;
+	if (Pick == EArenaSquadPick::Defense)
+	{
+		// ASTeamAI.GetLeastDefendedObjective
+		for (const FArenaSquadGoal& G : Goals)
+		{
+			if (!G.Actor.IsValid() || !G.bActive || G.Defender != Team)
+			{
+				continue;
+			}
+			const int32 Here = Squads.CountDefenders(Team, G.Actor.Get()), There = Best ? Squads.CountDefenders(Team, Best->Actor.Get()) : 0;
+			const bool bBetter = !Best || (Here == 0 ? There > 0 || (!G.bOptional && Best->Priority > G.Priority) : There > 0 && (Here < There || (Best->bOptional && There >= GetDefenseSize())));
+			Best = bBetter ? &G : Best;
+		}
+		return Best ? Best->Actor.Get() : nullptr;
+	}
+	if (Team != 0 && Team != 1)
+	{
+		return nullptr;
+	}
+	// ASTeamAI.GetPriorityAttackObjectiveFor
+	const auto IsAttacked = [&Squads, Team, For](const AActor* Goal)
+	{
+		return Squads.GetSquads().ContainsByPredicate([=](const TUniquePtr<FArenaSquad>& Squad) { return Squad->Team == Team && Squad.Get() != For && Squad->Goal == Goal; });
+	};
+	const AActor* const Before = For ? For->Goal.Get() : Picked[Team].Get();
+	const AActor* Old = nullptr;
+	Best = Goals.FindByPredicate([Before](const FArenaSquadGoal& G) { return Before && G.Actor == Before; });
+	if (!Best || !Best->bActive || Best->Defender == Team)
+	{
+		Old = Before;
+		Best = nullptr;
+	}
+	double Near = 800.0 * ArenaUE2World::Scale;
+	// (once true, its bSwitch stays so for the objectives after that, unless the last case sets it anew)
+	bool bSwitch = false;
+	for (const FArenaSquadGoal& G : Goals)
+	{
+		if (!G.Actor.IsValid() || !G.bActive || G.Defender == Team)
+		{
+			continue;
+		}
+		const bool bHere = IsAttacked(G.Actor.Get()), bThere = Best && IsAttacked(Best->Actor.Get());
+		const double Dist = Old ? FVector::Dist(G.Actor->GetActorLocation(), Old->GetActorLocation()) : TNumericLimits<double>::Max();
+		if (!Best || Dist < Near)
+		{
+			bSwitch = true;
+		}
+		else if (bHere)
+		{
+			if (!bThere || G.bOptional)
+			{
+				continue;
+			}
+			bSwitch |= Best->bOptional || FMath::FRand() < 0.35f;
+		}
+		else if (bThere)
+		{
+			bSwitch = true;
+		}
+		else
+		{
+			const float Share = Best->bOptional ? (Best->Priority >= G.Priority ? 1.4f : 0.6f) : Best->Priority > G.Priority ? 1.4f : Best->Priority < G.Priority ? 0.7f : 1.f;
+			bSwitch = FMath::FRand() * Share < 0.3f;
+		}
+		if (bSwitch)
+		{
+			Best = &G;
+			Near = Old ? Dist : Near;
+		}
+	}
+	Picked[Team] = Best ? Cast<AArenaAS_Objective>(Best->Actor.Get()) : nullptr;
+	return Picked[Team].Get();
+}
+
+EArenaBotOrder UArenaRules_AS::GetSquadOrder(int32 Team, int32 Index, int32 Size) const
+{
+	return Team == GetAttackingTeam() ? EArenaBotOrder::Attack : EArenaBotOrder::Defend;
+}
+
+float UArenaRules_AS::ModifyBotThreat(const AArenaBotController& Bot, AArenaCharacter& Its, bool bVisible, float Threat) const
+{
+	// (not copied: what only some kinds of pawns can do to an objective, and the volume around it)
+	const APawn* const Own = Bot.GetPawn();
+	const AArenaONS_Vehicle* const Ridden = ArenaONS::GetRiddenVehicle(&Its);
+	if (bVisible && Own && (Its.GetCarriedObject() || (Ridden && IsKeyVehicle(*Ridden))))
+	{
+		return Threat + (FVector::Dist(Own->GetActorLocation(), Its.GetActorLocation()) < 2500.0 * ArenaUE2World::Scale || Bot.IsSniping() ? 6.f : 1.5f);
+	}
+	return Threat + (Its.IsPlayerControlled() ? 0.5f : Ridden && Ridden->IsStand() && bVisible ? 0.3f : 0.f);
+}
+
+bool UArenaRules_AS::KeepsBotEnemy(const AArenaBotController& Bot, AArenaCharacter& Its) const
+{
+	const UArenaSquads* const Squads = UArenaSquads::Get(&Bot);
+	const FArenaSquad* const Squad = Squads ? Squads->Find(&Bot) : nullptr;
+	const AActor* const Goal = Squad ? Squad->Goal.Get() : nullptr;
+	const AArenaONS_Vehicle* const Ridden = ArenaONS::GetRiddenVehicle(&Its);
+	if (Its.GetCarriedObject() || (Ridden && IsKeyVehicle(*Ridden)))
+	{
+		return true;
+	}
+	// GameObjective.NearObjective
+	FCollisionQueryParams Query(SCENE_QUERY_STAT(ArenaASNear), false, &Its);
+	Query.AddIgnoredActor(Goal);
+	return Goal && FVector::Dist(Goal->GetActorLocation(), Its.GetActorLocation()) < 2000.0 * ArenaUE2World::Scale
+		&& !GetWorld()->LineTraceTestByChannel(Its.GetPawnViewLocation(), Goal->GetActorLocation() + FVector(0.0, 0.0, 100.0), ECC_Visibility, Query);
 }
 
 float UArenaRules_AS::GetBotEnemyWeight(AArenaBotController* Bot, AArenaCharacter* Candidate) const
@@ -3237,6 +3460,21 @@ void UArenaRules_AS::ReadAssaultVehicles(const FString& MapName)
 		Props->TryGetNumberField(TEXT("VehicleLinkHealMult"), Heals);
 		Props->TryGetBoolField(TEXT("bKeyVehicle"), bKey);
 		Props->TryGetBoolField(TEXT("bHighScoreKill"), bHigh);
+		AV.bKey = bKey;
+		FString Tag, Next;
+		AV.Tag = FName(Props->TryGetStringField(TEXT("Tag"), Tag) && !Tag.IsEmpty() ? *Tag : *Class);
+		AV.NextTag = Props->TryGetStringField(TEXT("NextFactoryTag"), Next) && !Next.IsEmpty() ? FName(*Next) : FName();
+		Props->TryGetBoolField(TEXT("bEnabled"), AV.bInitial);
+		AV.bEnabled = AV.bInitial;
+		double Function = 0.0, Delay = 3.0;
+		Props->TryGetNumberField(TEXT("TriggeredFunction"), Function);
+		AV.Function = uint8(Function);
+		FString Taken;
+		AV.PossessedEvent = Props->TryGetStringField(TEXT("VehiclePossessedEvent"), Taken) && !Taken.IsEmpty() && Taken != TEXT("None") ? FName(*Taken) : FName();
+		bool bComesBack = false;
+		Props->TryGetBoolField(TEXT("bRespawnWhenDestroyed"), bComesBack);
+		Props->TryGetNumberField(TEXT("RespawnDelay"), Delay);
+		AV.RespawnDelay = bComesBack ? FMath::Max(0.f, float(Delay)) : -1.f;
 		if (bScripts && ArenaASTurret::DescribeFactory(Class, VehicleClass, AV.Turret))
 		{
 			AV.bTurret = true;
@@ -3247,19 +3485,11 @@ void UArenaRules_AS::ReadAssaultVehicles(const FString& MapName)
 			Props->TryGetBoolField(TEXT("bEnter_TeamUnlocks"), AV.Turret.bUnlocks);
 			Props->TryGetBoolField(TEXT("bSpawnProtected"), AV.Turret.bProtected);
 			Props->TryGetBoolField(TEXT("bSpawnCampProtection"), AV.Turret.bKeepsOut);
+			if (double Sees = 0.0; Props->TryGetNumberField(TEXT("AIVisibilityDist"), Sees) && Sees > 0.0)
+			{
+				AV.Turret.SightRange = float(Sees * ArenaUE2World::Scale);
+			}
 			AV.RelTeam = bTeam ? FMath::Clamp(int32(TeamNum), 0, 1) : AV.Turret.Team; // (whatever isn't 0 are the defenders)
-			FString Tag, Next;
-			AV.Tag = FName(Props->TryGetStringField(TEXT("Tag"), Tag) && !Tag.IsEmpty() ? *Tag : *Class);
-			AV.NextTag = Props->TryGetStringField(TEXT("NextFactoryTag"), Next) && !Next.IsEmpty() ? FName(*Next) : FName();
-			Props->TryGetBoolField(TEXT("bEnabled"), AV.bInitial);
-			AV.bEnabled = AV.bInitial;
-			double Function = 0.0, Delay = 3.0;
-			Props->TryGetNumberField(TEXT("TriggeredFunction"), Function);
-			AV.Function = uint8(Function);
-			bool bComesBack = false;
-			Props->TryGetBoolField(TEXT("bRespawnWhenDestroyed"), bComesBack);
-			Props->TryGetNumberField(TEXT("RespawnDelay"), Delay);
-			AV.RespawnDelay = bComesBack ? FMath::Max(0.f, float(Delay)) : -1.f;
 			if (double Glow = 0.0; Props->TryGetNumberField(TEXT("VehicleAmbientGlow"), Glow) && Glow > 0.0)
 			{
 				AV.Turret.Glow[0] = uint8(FMath::Min(Glow, 254.0));
@@ -3286,6 +3516,7 @@ void UArenaRules_AS::ReadAssaultVehicles(const FString& MapName)
 		if (ArenaASLocal::VehicleTypeFor(VehicleClass, AV.Type))
 		{
 			AV.bTurret = false;
+			AV.VehicleClass = VehicleClass;
 			AV.Rules.Health = float(OwnHealth);
 			AV.Rules.LinkHeal = Heals >= 0.0 ? float(Heals) : 0.35f;
 			AV.Rules.bProtected = AV.Rules.bEjects = true;
@@ -3337,6 +3568,28 @@ void UArenaRules_AS::SpawnAssaultVehicle(int32 Index)
 	FAssaultVehicle& AV = AssaultVehicles[Index];
 	const int32 Attack = GetAttackingTeam();
 	const int32 Team = AV.RelTeam == 1 ? 1 - Attack : Attack;
+	if (!AV.bTurret)
+	{
+		// (ASVehicleFactory.SpawnVehicle: not while somebody stands there, five tries)
+		const FString Radius = ArenaSP::GetStockValue(AV.VehicleClass, TEXT("CollisionRadius"));
+		const double Reach = FMath::Max(FCString::Atod(*Radius), 34.0) * 1.5 * ArenaUE2World::Scale;
+		bool bBlocked = false;
+		for (TActorIterator<APawn> It(World); It && AV.Blocked < 5 && !bBlocked; ++It)
+		{
+			bBlocked = *It != AV.Pawn.Get() && !It->IsHidden() && !It->IsA<AArenaONS_VehicleSeat>() && FVector::Dist(It->GetActorLocation(), AV.Transform.GetLocation()) < Reach + It->GetSimpleCollisionRadius();
+		}
+		if (bBlocked)
+		{
+			++AV.Blocked;
+			AV.RespawnAt = World->GetTimeSeconds() + 1.5f;
+			return;
+		}
+		AV.Blocked = 0;
+		if (AV.Pawn.IsValid() && !AV.Lives())
+		{
+			AV.Pawn.Reset(); // (the wreck goes by itself)
+		}
+	}
 	RemoveAssaultVehicle(AV); // (what is left of the one before)
 	if (AV.bTurret)
 	{
@@ -3365,12 +3618,29 @@ void UArenaRules_AS::SpawnAssaultVehicle(int32 Index)
 	}
 }
 
+bool UArenaRules_AS::FAssaultVehicle::Lives() const
+{
+	const AArenaAS_Turret* const T = Cast<AArenaAS_Turret>(Pawn.Get());
+	const AArenaONS_Vehicle* const V = Cast<AArenaONS_Vehicle>(Pawn.Get());
+	return (T && !T->IsDestroyedTurret()) || (V && !V->IsDestroyedVehicle());
+}
+
+void UArenaRules_AS::OnVehicleTaken(APawn& Vehicle)
+{
+	const FAssaultVehicle* const AV = AssaultVehicles.FindByPredicate([&Vehicle](const FAssaultVehicle& Its) { return Its.Pawn == &Vehicle; });
+	UArenaEventSubsystem* const Events = UArenaEventSubsystem::Get(GetWorld());
+	if (AV && !AV->PossessedEvent.IsNone() && Events)
+	{
+		const FName Event = AV->PossessedEvent;
+		Events->TriggerEvent(Event, &Vehicle, &Vehicle);
+	}
+}
+
 void UArenaRules_AS::SetFactoryEnabled(int32 Index, bool bEnabled)
 {
 	FAssaultVehicle& AV = AssaultVehicles[Index];
 	AV.bEnabled = bEnabled;
-	const AArenaAS_Turret* T = Cast<AArenaAS_Turret>(AV.Pawn.Get());
-	if (bEnabled && AV.Function != 1 && (!T || T->IsDestroyedTurret()))
+	if (bEnabled && AV.Function != 1 && !AV.Lives())
 	{
 		SpawnAssaultVehicle(Index);
 	}
@@ -3380,8 +3650,8 @@ void UArenaRules_AS::SetFactoryEnabled(int32 Index, bool bEnabled)
 void UArenaRules_AS::TriggerFactory(int32 Index)
 {
 	FAssaultVehicle& AV = AssaultVehicles[Index];
-	AArenaAS_Turret* T = Cast<AArenaAS_Turret>(AV.Pawn.Get());
-	const bool bLives = T && !T->IsDestroyedTurret();
+	APawn* const T = AV.Pawn.Get();
+	const bool bLives = AV.Lives();
 	if (AV.Function == 1)
 	{
 		if (bLives)
@@ -3396,16 +3666,21 @@ void UArenaRules_AS::TriggerFactory(int32 Index)
 		return;
 	}
 	const int32 Next = AV.bEnabled && AV.Function == 2 && !AV.NextTag.IsNone()
-		? AssaultVehicles.IndexOfByPredicate([&AV](const FAssaultVehicle& Other) { return Other.bTurret && Other.Tag == AV.NextTag; }) : INDEX_NONE;
+		? AssaultVehicles.IndexOfByPredicate([&AV](const FAssaultVehicle& Other) { return Other.Tag == AV.NextTag; }) : INDEX_NONE;
 	if (Next != INDEX_NONE && Next != Index)
 	{
 		FAssaultVehicle& NextAV = AssaultVehicles[Next];
 		if (bLives)
 		{
-			// one left alone where the next place can't see it goes; else it counts as the one of the next place
+			// one left alone nearer to the next place than to its own, or where that can't see it, goes; else it counts as
+			// the one of the next place
 			FCollisionQueryParams Params(SCENE_QUERY_STAT(ArenaASFactory), false, T);
 			const bool bSeen = !GetWorld()->LineTraceTestByObjectType(NextAV.Transform.GetLocation(), T->GetActorLocation(), FCollisionObjectQueryParams(ECC_WorldStatic), Params);
-			if (T->IsManned() || bSeen)
+			const AArenaAS_Turret* const Turret = Cast<AArenaAS_Turret>(T);
+			const AArenaONS_Vehicle* const Vehicle = Cast<AArenaONS_Vehicle>(T);
+			const bool bUsed = (Turret && Turret->IsManned()) || (Vehicle && !Vehicle->IsEmpty());
+			const FVector Its = T->GetActorLocation();
+			if (bUsed || (bSeen && FVector::Dist(Its, AV.Transform.GetLocation()) <= FVector::Dist(Its, NextAV.Transform.GetLocation())))
 			{
 				NextAV.Pawn = T;
 				AV.Pawn.Reset();
@@ -3445,9 +3720,21 @@ void UArenaRules_AS::ResetAssaultVehicles()
 	for (int32 i = 0; i < AssaultVehicles.Num(); ++i)
 	{
 		AssaultVehicles[i].bEnabled = AssaultVehicles[i].bInitial;
+		AssaultVehicles[i].Blocked = 0;
 		if (AssaultVehicles[i].bEnabled && AssaultVehicles[i].Function != 1)
 		{
 			SpawnAssaultVehicle(i);
+		}
+	}
+}
+
+void UArenaRules_AS::TickCores()
+{
+	for (const TWeakObjectPtr<AArenaAS_Core>& Core : Cores)
+	{
+		if (Core.IsValid() && !Core->Exists() && Core->GetSpawnObjective() && Core->GetSpawnObjective()->IsActive())
+		{
+			Core->Appear();
 		}
 	}
 }
@@ -3461,18 +3748,22 @@ void UArenaRules_AS::TickAssaultVehicles(float Now)
 		APawn* P = AV.Pawn.Get();
 		if (!AV.bTurret)
 		{
-			// destroyed vehicles come back after a while (UE2 ASVehicleFactory RespawnTime)
-			if (!P)
+			// (ASVehicleFactory.VehicleDestroyed, Timer)
+			if (!AV.bEnabled || AV.Lives())
 			{
-				if (AV.RespawnAt <= 0.f)
-				{
-					AV.RespawnAt = Now + 30.f;
-				}
-				else if (Now >= AV.RespawnAt)
+				AV.RespawnAt = 0.f;
+			}
+			else if (AV.RespawnAt > 0.f)
+			{
+				if (Now >= AV.RespawnAt)
 				{
 					AV.RespawnAt = 0.f;
 					SpawnAssaultVehicle(i);
 				}
+			}
+			else if (AV.RespawnDelay >= 0.f && AV.Function != 1)
+			{
+				AV.RespawnAt = Now + FMath::Max(AV.RespawnDelay, 0.05f);
 			}
 			continue;
 		}
@@ -3597,14 +3888,12 @@ void UArenaRules_AS::GetBotVehicleObjectives(AArenaBotController* Bot, TArray<FA
 bool UArenaRules_AS::GetVehicleSiegeTarget(int32 Team, const FVector& Eye, float Range, AActor*& OutTarget, FVector& OutPoint)
 {
 	UWorld* World = GetWorld();
-	// objectives are big, fixed targets: UT2004's vehicle and space fighter weapons engage them from further away than
-	// enemies (AS-MotherShip's fighters circle the shield generator about 70 m out)
-	float Best = Range * 2.5f;
+	float Best = Range;
 	FCollisionQueryParams Q(SCENE_QUERY_STAT(ArenaASSiege), false);
 	auto Consider = [&](AActor* Actor, const FVector& Point)
 	{
 		const float D = float(FVector::Dist(Eye, Point));
-		if (D >= Best || (!Cast<AArenaAS_Objective>(Actor) && D >= Range))
+		if (D >= Best)
 		{
 			return;
 		}
@@ -3645,16 +3934,8 @@ bool UArenaRules_AS::GetVehicleSiegeTarget(int32 Team, const FVector& Eye, float
 					Vehicle = AV.Objective.Get() == Obj ? AV.Pawn.Get() : Vehicle;
 				}
 				const AArenaAS_Turret* T = Cast<AArenaAS_Turret>(Vehicle);
-				Consider(Vehicle ? Vehicle : static_cast<AActor*>(Obj), T ? T->GetTargetPoint() : Vehicle ? Vehicle->GetActorLocation() + FVector(0.f, 0.f, 40.f) : Obj->GetMarkerLocation());
+				Consider(Vehicle ? Vehicle : static_cast<AActor*>(Obj), T ? T->GetTargetPoint() : Vehicle ? Vehicle->GetActorLocation() + FVector(0.f, 0.f, 40.f) : Obj->GetTargetLocation());
 			}
-		}
-	}
-	for (const FAssaultVehicle& AV : AssaultVehicles)
-	{
-		const AArenaAS_Turret* T = Cast<AArenaAS_Turret>(AV.Pawn.Get());
-		if (T && !T->IsDestroyedTurret() && T->GetTeam() != Team)
-		{
-			Consider(const_cast<AArenaAS_Turret*>(T), T->GetTargetPoint());
 		}
 	}
 	return OutTarget != nullptr;

@@ -1,4 +1,5 @@
 #include "ArenaGameRules.h"
+#include "ArenaSquads.h"
 #include "ArenaAS_Turret.h"
 #include "OpenUT2k4.h"
 #include "ArenaGameMode.h"
@@ -584,6 +585,118 @@ void UArenaGameRules::GetBotObjectives(AArenaBotController* Bot, TArray<FArenaBo
 	if (GetBotObjective(Bot, Goal))
 	{
 		OutGoals.Add(Goal);
+	}
+}
+
+AActor* UArenaGameRules::PickSquadGoal(const UArenaSquads& Squads, int32 Team, const FArenaSquad* For, EArenaSquadPick Pick)
+{
+	TArray<FArenaSquadGoal> Goals;
+	GetSquadGoals(Goals);
+	const FArenaSquadGoal* Best = nullptr;
+	if (Pick == EArenaSquadPick::Defense)
+	{
+		// TeamAI.GetLeastDefendedObjective
+		for (const FArenaSquadGoal& G : Goals)
+		{
+			if (G.Actor.IsValid() && G.bActive && G.Defender == Team && (!Best || Best->Priority < G.Priority
+				|| (Best->Priority == G.Priority && Squads.CountDefenders(Team, Best->Actor.Get()) > Squads.CountDefenders(Team, G.Actor.Get()))))
+			{
+				Best = &G;
+			}
+		}
+		return Best ? Best->Actor.Get() : nullptr;
+	}
+	// TeamAI.GetPriorityAttackObjectiveFor: what it has picked once the team keeps to (PickedObjective)
+	for (const TUniquePtr<FArenaSquad>& Squad : Squads.GetSquads())
+	{
+		const FArenaSquadGoal* const Its = Squad->Team == Team ? Goals.FindByPredicate([&Squad](const FArenaSquadGoal& G) { return G.Actor.IsValid() && G.Actor == Squad->Goal; }) : nullptr;
+		if (Its && Its->bActive && Its->Defender != Team)
+		{
+			return Its->Actor.Get();
+		}
+	}
+	for (const FArenaSquadGoal& G : Goals)
+	{
+		if (G.Actor.IsValid() && G.bActive && G.Defender != Team && (!Best || Best->Priority < G.Priority || (Best->Priority == G.Priority && FMath::FRand() < 0.3f)))
+		{
+			Best = &G;
+		}
+	}
+	return Best ? Best->Actor.Get() : nullptr;
+}
+
+FVector UArenaGameRules::GetSquadPlace(const AActor& Goal) const
+{
+	return Goal.GetActorLocation();
+}
+
+EArenaBotOrder UArenaGameRules::GetSquadOrder(int32 Team, int32 Index, int32 Size) const
+{
+	using EOrder = EArenaBotOrder;
+	static constexpr EOrder Orders[] = { EOrder::Follow, EOrder::Attack, EOrder::Defend, EOrder::Freelance };
+	return Orders[Index % 4];
+}
+
+EArenaSquadOrders UArenaGameRules::GetOrdersOfSquad(const UArenaSquads& Squads, const FArenaSquad& Squad) const
+{
+	if (Squad.bFreelance && !Squad.bFreelanceAttack && !Squad.bFreelanceDefend)
+	{
+		return EArenaSquadOrders::Freelance;
+	}
+	TArray<FArenaSquadGoal> Goals;
+	GetSquadGoals(Goals);
+	const FArenaSquadGoal* const Its = Goals.FindByPredicate([&Squad](const FArenaSquadGoal& G) { return G.Actor.IsValid() && G.Actor == Squad.Goal; });
+	return Its && Its->Defender == Squad.Team ? EArenaSquadOrders::Defend : EArenaSquadOrders::Attack;
+}
+
+void UArenaGameRules::ReviseSquads(UArenaSquads& Squads)
+{
+	TArray<FArenaSquadGoal> Goals;
+	GetSquadGoals(Goals);
+	TArray<FArenaSquad*> Done;
+	for (const TUniquePtr<FArenaSquad>& Squad : Squads.GetSquads())
+	{
+		if (!Squad->Goal.IsExplicitlyNull() && !Goals.ContainsByPredicate([&Squad](const FArenaSquadGoal& G) { return G.bActive && G.Actor == Squad->Goal; }))
+		{
+			Done.Add(Squad.Get());
+		}
+	}
+	if (Done.Num())
+	{
+		for (const TUniquePtr<FArenaSquad>& Squad : Squads.GetSquads())
+		{
+			if (Squad->Goal.IsExplicitlyNull())
+			{
+				Done.Add(Squad.Get());
+			}
+		}
+	}
+	for (FArenaSquad* const Squad : Done)
+	{
+		// (one of them may have joined another meanwhile)
+		if (Squads.GetSquads().ContainsByPredicate([Squad](const TUniquePtr<FArenaSquad>& S) { return S.Get() == Squad; }))
+		{
+			Squads.FindNewGoal(*Squad);
+		}
+	}
+}
+
+void UArenaGameRules::ReassessSquad(UArenaSquads& Squads, FArenaSquad& Free)
+{
+	const AArenaGameState* const GS = GetGameState();
+	if (!GS || (Free.Team != 0 && Free.Team != 1))
+	{
+		return;
+	}
+	const bool bTimed = GS->TimeLimit > 0;
+	const int32 Ahead = bTimed ? 0 : 2, Behind = bTimed && GS->RemainingTime < 180 ? 0 : 2;
+	const int32 Lead = GS->TeamScores[Free.Team] - GS->TeamScores[1 - Free.Team];
+	Free.bFreelanceDefend = Lead > Ahead;
+	Free.bFreelanceAttack = !Free.bFreelanceDefend && Lead < -Behind;
+	if (AActor* const Goal = PickSquadGoal(Squads, Free.Team, &Free, Free.bFreelanceDefend ? EArenaSquadPick::Defense : Free.bFreelanceAttack ? EArenaSquadPick::Attack : EArenaSquadPick::Freelance);
+		Goal && Goal != Free.Goal)
+	{
+		Squads.SetGoal(Free, Goal);
 	}
 }
 

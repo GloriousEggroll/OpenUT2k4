@@ -70,7 +70,7 @@ namespace ArenaKarma
 		};
 		std::vector<FWheel> Wheels;
 		double DrawScale = 1.0;
-		double Softness = 0.025, PenScale = 1.2, PenOffset = 0.01, SuspensionOffset = 0.0, WheelInertia = 0.1;
+		double Softness = 0.025, PenScale = 1.2, PenOffset = 0.01, Restitution = 0.1, SuspensionOffset = 0.0, WheelInertia = 0.1;
 		double LongFrictionScale = 1.1, LatFrictionScale = 1.35, HandbrakeSlip = 0.01, HandbrakeFriction = 0.1, LongSlip = 0.001;
 		double FTScale = 0.03, ChassisTorqueScale = 0.4, MinBrakeFriction = 4.0;
 		FCurve LongFriction, LatSlip, MaxSteer, Torque;
@@ -127,9 +127,8 @@ namespace ArenaKarma
 
 		struct FWheelState
 		{
-			double Spin = 0.0, Load = 0.0, Slip = 0.0, SlipAngle = 0.0, Steer = 0.0, Suspension = 0.0, DriveForce = 0.0, LatLimit = 0.0, LongLimit = 0.0;
-			/** bHeld: by its brake or the engine, where it touches the ground. */
-			bool bGround = false, bHeld = false;
+			double Spin = 0.0, Load = 0.0, Slip = 0.0, SlipAngle = 0.0, Steer = 0.0, Suspension = 0.0, DriveForce = 0.0, LatLimit = 0.0, LongLimit = 0.0, LatSlip = 0.0;
+			bool bGround = false;
 		};
 		std::vector<FWheelState> Wheels;
 		std::vector<bool> Touching;
@@ -144,8 +143,11 @@ namespace ArenaKarma
 		int NumProbes() const { return int(P.Kind == EKind::Wheels ? P.Wheels.size() : P.Thrusters.size()); }
 		/** Where the ground is looked for: from Start along Down as far as Reach. */
 		void GetProbe(const FBody& Body, int Index, V3& Start, V3& Down, double& Reach) const;
-		/** One step of physics time: how velocity and spin of the body change. Gravity and Extra (forces) act on it too. */
-		void Step(FBody& Body, const FInput& Input, const std::vector<FGround>& Ground, const V3& Gravity, const V3& Extra, const V3& ExtraTorque, double Dt);
+		/**
+		 * One step of physics time: how velocity and spin of the body change. Gravity and Extra (forces) act on it too.
+		 * Frame: how long the frame is that begins with this step (pedals, gear and steering are its driver's matter, once a frame); 0: it goes on.
+		 */
+		void Step(FBody& Body, const FInput& Input, const std::vector<FGround>& Ground, const V3& Gravity, const V3& Extra, const V3& ExtraTorque, double Dt, double Frame);
 
 	private:
 		std::vector<double> Impulses;
