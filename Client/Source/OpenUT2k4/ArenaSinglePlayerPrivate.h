@@ -28,6 +28,18 @@ namespace ArenaSPUI
 		/** Bot name -> team (-1 none). */
 		TMap<FString, int32> BotTeams;
 		ArenaSP::FMatchResult Result;
+		/** UT2004's own code runs it, in a program of its own (ArenaScriptLadder). */
+		bool bScript = false;
+		/** ... and we have been in it. */
+		bool bJoined = false;
+		/** The player's profile as it was before, should that program not start. */
+		TSharedPtr<ArenaSP::FProfile> Before;
+		/** Why it didn't: for the page to say. */
+		FString Problem;
+		bool bNotStarted = false;
+		bool bCheater = false;
+		bool bLeft = false;
+		double NextLook = 0.0;
 		// match observation
 		TWeakObjectPtr<UWorld> MatchWorld;
 		bool bSetup = false;

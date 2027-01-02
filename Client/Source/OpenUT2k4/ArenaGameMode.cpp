@@ -34,6 +34,7 @@
 #include "ArenaSinglePlayer.h"
 #include "ArenaRules_CTF.h"
 #include "ArenaWeapons.h"
+#include "ScriptServer/ArenaScriptHost.h"
 #include "UScript/ArenaUScript.h"
 #include "Net/UE2BoxPawn.h"
 #include "Net/UE2Server.h"
@@ -365,6 +366,10 @@ void AArenaGameMode::StartIntro()
 
 void AArenaGameMode::TickIntro()
 {
+	if (bFilmOver)
+	{
+		return; // (the match's server takes its time)
+	}
 	const UArenaScenes* const Scenes = UArenaScenes::Get(this);
 	if (Scenes && Scenes->GetShown())
 	{
@@ -377,6 +382,14 @@ void AArenaGameMode::TickIntro()
 		{
 			return; // (it is about to begin)
 		}
+	}
+	if (UGameplayStatics::HasOption(TEXT("?") + MatchOptions, TEXT("FilmFirst")))
+	{
+		// (the match itself is another program's: ArenaScriptHost::ShowFilm)
+		bFilmOver = true;
+		UE_LOG(LogOpenUT2k4, Log, TEXT("Arena: the opening film is over, now for the match"));
+		ArenaScriptHost::FilmOver();
+		return;
 	}
 	bIntro = false;
 	if (UArenaScenes* const All = UArenaScenes::Get(this))
@@ -422,7 +435,8 @@ void AArenaGameMode::StartPlay()
 	Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 	// the nav graph is for bots and the rules' bot helpers. A UT2004 server's world has neither (seconds on large
 	// maps): only test runs whose play script walks routes (Net/UE2NetPlay.h route= / goto=) or -UE2NetNavGraph build it
-	bool bWantNavGraph = true;
+	const bool bFilmFirst = UGameplayStatics::HasOption(TEXT("?") + MatchOptions, TEXT("FilmFirst"));
+	bool bWantNavGraph = !bFilmFirst;
 	if (ArenaUE2World::IsUE2NetWorld(GetWorld()))
 	{
 		FString PlayScript;
@@ -456,6 +470,11 @@ void AArenaGameMode::StartPlay()
 #endif
 
 	StartIntro();
+	if (bFilmFirst && !bIntro)
+	{
+		bIntro = bFilmOver = true; // (this map has none)
+		ArenaScriptHost::FilmOver();
+	}
 	if (!bIntro)
 	{
 		AddBots();

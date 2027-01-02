@@ -875,7 +875,7 @@ void ArenaMidGameMenu::DrawPauseMenu(AHUD* HUD, UCanvas* Canvas, AArenaPlayerCon
 				Mode->SetWatching(*Own, !bWatches);
 			}
 		}
-		if (FUE2NetPlay* const Play = bOnServer ? FUE2NetPlay::Get() : nullptr; Play)
+		if (FUE2NetPlay* const Play = bOnServer && !bCampaign ? FUE2NetPlay::Get() : nullptr; Play)
 		{
 			const bool bWatches = Play->IsWatching();
 			const FString Text = bWatches ? Loc(TEXT("GUI2K4"), Sec, TEXT("JoinGameButtonText"), TEXT("Join")) : Loc(TEXT("GUI2K4"), Sec, TEXT("SpectateButtonText"), TEXT("Spectate"));

@@ -16,6 +16,7 @@ namespace USVM
 	void (*GOnNewObject)(FUSObject*) = nullptr;
 	FUSNativeFunc GNatives[4096] = {};
 	uint64 GStatCalls = 0;
+	uint8* GNetMode = nullptr;
 	uint64 GStatTokens = 0;
 	uint64 GStatObjectVisits = 0;
 	uint64 GStatAborts = 0;
@@ -1654,7 +1655,15 @@ static FUSFunction* USForWorldOf(const FUSObject* Self, FUSFunction* Function)
 static void USRunScript(const FUSFunction* Function, FUSObject* Self, FUSFrame& Stack, void* Result)
 {
 	if (Function->Around) Function->Around(true);
-	USProcessInternal(Self, Stack, Result);
+	if (USVM::GNetMode)
+	{
+		const TGuardValue<uint8> Mode(*USVM::GNetMode, Function->bAlone ? 0 : 1);
+		USProcessInternal(Self, Stack, Result);
+	}
+	else
+	{
+		USProcessInternal(Self, Stack, Result);
+	}
 	if (Function->Around) Function->Around(false);
 }
 
@@ -1988,21 +1997,25 @@ bool USVM::GotoState(FUSObject* Self, FName NewState, FName Label)
 	{
 		NewState = StateNode->Name;
 	}
-	if (OldStateName != NAME_None && NewState != OldStateName)
+	// (measured: as long as an object's EndState runs, no GotoState of its own calls EndState. UT2k4Assault.ASGameInfo ends the match from there)
+	if (OldStateName != NAME_None && NewState != OldStateName && !SF->bEnding)
 	{
 		if (FUSFunction* F = FindFunction(Self, TEXT("EndState")))
 		{
-			FUSState* Before = SF->StateNode;
+			SF->bEnding = true;
+			SF->bWentOn = false;
 			ProcessEvent(Self, F, nullptr);
-			if (SF->StateNode != Before)
+			SF->bEnding = false;
+			if (SF->bWentOn)
 			{
-				return true; // preempted by a GotoState in EndState
+				return true; // preempted by a GotoState in EndState (not by one that leads to the same state or to none)
 			}
 		}
 	}
 	if (SF->StateNode != StateNode)
 	{
 		SF->Disabled = 0;
+		SF->bWentOn |= StateNode != Self->Class;
 	}
 	SF->StateNode = StateNode;
 	SF->CodeNode = StateNode;

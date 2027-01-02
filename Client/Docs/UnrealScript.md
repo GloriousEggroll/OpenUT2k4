@@ -261,6 +261,7 @@ UT2004 has from the closed engine is ours, and its rules were measured on the or
 **When it runs.** Instant Action and Host Game start it (`ArenaScriptHost`) when our own game can't do what was chosen: a game type or a
 mutator of a mod, Vehicle CTF, Instagib CTF, a map with creatures of its own (AS-BP2-Outback), whose players start in a space fighter
 (AS-MotherShip, AS-BP2-Acatana, AS-BP2-Jumpship), or whose scripts spawn more than shots and effects. "UT2004 Game Code" among the rules always does.
+The ladder of the single player game starts it for those maps too.
 A match for oneself answers on 127.0.0.1 alone, sends nothing to server lists and ends with its player. The dedicated server: `ScriptGame=`
 (`Server/Docs/DedicatedServer.md`). By hand:
 
@@ -279,6 +280,7 @@ environment (`OPENUT2K4_GAME_PASSWORD`, `OPENUT2K4_ADMIN_PASSWORD`); the script 
 | `ArenaScriptPhysics*`, `ArenaScriptCollision.*`, `ArenaScriptHull.*` | walking, falling, flying, swimming, projectiles; lines and boxes |
 | `ArenaScriptBody*` | bones, animations and hit boxes without a picture |
 | `ArenaScriptVehicles.*`, `ArenaScriptWeapons.*` | Karma vehicles and wrecks; what weapons need of the engine |
+| `ArenaScriptHost.*`, `ArenaScriptLadder.*` | starting it from our menus and joining it; a match of the single player ladder |
 | `ArenaScriptCommands.cpp`, `ArenaScriptServerNatives.cpp` | console commands; the other natives |
 
 Measured rules that are easy to get wrong:
@@ -289,6 +291,8 @@ Measured rules that are easy to get wrong:
 - **Animations.** `AnimEnd` reaches the actor and, for a pawn, its controller. Blending in takes its time as a share of the sequence.
 - **`SimAnim`** (`bReplicateAnimations`) is overwritten by what channel 0 plays: `AnimRate` 124 + 31 x rate (124: it stands), `AnimFrame`
   127 + 127 x share, `TweenRate` 4 / (frames x seconds). Sent when the name, the loop, the rate or the tweening changes, not for the frame alone.
+- **`GotoState` from `EndState`.** As long as an object's `EndState` runs, no `GotoState` of its own calls `EndState` again. The state that was asked
+  for first is then given up, unless the one from within led to the same state or to none (`ASGameInfo` ends the match from there).
 - **`ignores` and `Disable`** switch events off by name until the state changes; `Enable` brings them back.
 - **Karma bodies sleep** below 7 units/s, 0.03 rad/s and 12 units/s². Friction is half of `KFriction`. Inertia is a ball's without
   `bKNonSphericalInertia`. Water harms vehicles only with `bDamagesVehicles`.
@@ -299,11 +303,23 @@ Measured rules that are easy to get wrong:
 Compared with the original's server: bots' speed, scores and weapons in the stock game types, seven mods, monsters, vehicles driven by
 the same inputs. Not there:
 
-- savegames, data objects, `PlayInfo` settings changed in the running game, scripted textures on the server, warp zones, splines;
+- savegames, data objects (but for the ladder's profile), `PlayInfo` settings changed in the running game, scripted textures on the server, warp zones, splines;
 - `set` into the `.ini`; the debug outputs of `sockets`, `mem` and the like;
 - vehicles: a script sees what an impulse did one frame later than in the original, a bike or tank on its back can come to rest another way.
 
-The player of a private match may pause, cheat and design links as one who plays alone.
+The player of a private match may pause, cheat and design links as one who plays alone. Some rules of UT2004 ask for that themselves
+(`Level.NetMode == NM_Standalone`: the bots of Assault are 1.5 more skilled, those of one's own team too unless `bTeamBotsAsEpicIntended`, damage to a space fighter is less, pickups come back
+sooner). They must see it, while the rest of the scripts must see a server. So the functions concerned are marked when the game is made
+(`FUSServerGame::PlayAlone`, `FUSFunction::bAlone`) and `NetMode` is 0 only while their own code runs.
+
+**The ladder's matches** (`ArenaScriptLadder`). UT2004 gives the game `?SaveGame=`, and `GameInfo.InitGame` loads the profile by
+`LoadDataObject` and takes the rosters, the positions and the difficulty from it. Ours does the same: the server reads our profile and makes a
+`XGame.UT2K4GameProfile` of it. At the end of the match it writes what came of it to `<Saved>/TournamentMatch_<process>.json`;
+`SavePackage` (`ContinueSinglePlayerGame`) tells our game to go back to the menu, where our own profile registers the result. The script's copy of the
+profile is never saved. A match left early, during its opening film too, costs the forfeit fee; one that could not start costs nothing.
+
+**The opening film** of an Assault map is seen only by one who plays alone. Our own game shows it, in a level without a match
+(`?FilmFirst=1`, `ArenaScriptHost::ShowFilm`), while the server starts, and joins when it is over or skipped.
 
 **Bots in space fighters** (`FArenaScriptMinds::Turn`, `Bank`, `FlyPawn`; measured on AS-MotherShip with the original's bots, 38,000 frames):
 they accelerate straight at where they go, never fly slower than `MinFlySpeed`, and slow down near it only while they evade. The nose

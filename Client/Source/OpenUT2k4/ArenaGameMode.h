@@ -221,6 +221,8 @@ protected:
 	bool bMatchStarted = false;
 	/** ASGameInfo.SPIntroCinematic: the map's opening film is on; the match waits for its end. */
 	bool bIntro = false;
+	/** ?FilmFirst=1: it has been shown, and there is nothing more to come here. */
+	bool bFilmOver = false;
 	void StartIntro();
 	void TickIntro();
 	void AddBots();

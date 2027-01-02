@@ -5,6 +5,7 @@
 #if OPENUT2K4_USCRIPT_ENABLED
 
 #include "ArenaScriptHull.h"
+#include "ArenaScriptLadder.h"
 #include "ArenaScriptMinds.h"
 #include "ArenaScriptProps.h"
 #include "ArenaScriptReplication.h"
@@ -601,6 +602,21 @@ namespace USServerNativesLocal
 		USP_FINISH;
 		USValues::Put<uint8>(Self, TEXT("ViewPitch"), uint8((Pitch >> 8) & 255));
 	}
+	/** The only one that the game asks for is its player's profile (GameInfo.InitGame, ?SaveGame=). */
+	US_NATIVE(LoadDataObject)
+	{
+		USP_GET_OBJECT(Class);
+		USP_GET_STR(Name);
+		USP_GET_STR(Package);
+		USP_FINISH;
+		US_RESULT(FUSObject*) = Package.Equals(ArenaScriptLadder::SaveGame, ESearchCase::IgnoreCase) ? ArenaScriptLadder::MakeProfile(*ServerOf(Self)) : nullptr;
+	}
+	US_NATIVE(SavePackage)
+	{
+		USP_GET_STR(Package);
+		USP_FINISH;
+		US_RESULT(uint32) = Package.Equals(ArenaScriptLadder::SaveGame, ESearchCase::IgnoreCase) && ArenaScriptLadder::Leave() ? 1u : 0u;
+	}
 	US_NATIVE(GetTickRate)
 	{
 		USP_FINISH;
@@ -897,6 +913,7 @@ namespace USServerNativesLocal
 		{ TEXT("Actor"), TEXT("GetMapName"), &GetMapName }, { TEXT("LevelInfo"), TEXT("GetLocalURL"), &GetLocalURL },
 		{ TEXT("Actor"), TEXT("GetUrlOption"), &GetUrlOption }, { TEXT("PlayerController"), TEXT("SetViewTarget"), &SetViewTarget },
 		{ TEXT("Pawn"), TEXT("ReachedDestination"), &ReachedDestination }, { TEXT("Pawn"), TEXT("ForceCrouch"), &ForceCrouch }, { TEXT("Pawn"), TEXT("SetViewPitch"), &SetViewPitch },
+		{ TEXT("GameInfo"), TEXT("LoadDataObject"), &LoadDataObject }, { TEXT("GameInfo"), TEXT("SavePackage"), &SavePackage },
 		{ TEXT("GameInfo"), TEXT("GetCurrentTickRate"), &GetTickRate }, { TEXT("PlayerController"), TEXT("CheckSpeedHack"), &CheckSpeedHack },
 	};
 	constexpr int32 NumEntries = UE_ARRAY_COUNT(Entries);

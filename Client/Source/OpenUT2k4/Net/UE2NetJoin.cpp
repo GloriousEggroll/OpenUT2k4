@@ -33,6 +33,7 @@
 #include "../UScript/UScriptRuntime.h"
 #include "UE2NetModWeapons.h"
 #include "UE2NetLog.h"
+#include "../ScriptServer/ArenaScriptHost.h"
 #include "HAL/FileManager.h"
 #include "Misc/FileHelper.h"
 
@@ -1163,6 +1164,14 @@ namespace ArenaNet
 	bool GetMapChangeStatus(const UWorld* World, FString& OutTitle, FString& OutDetail, float& OutFraction)
 	{
 		using namespace UE2NetJoinLocal;
+		if (World && World->URL.HasOption(TEXT("FilmFirst")) && ArenaScriptHost::IsFilmOver())
+		{
+			// (the map's film is over, and the match that follows it isn't there yet)
+			OutTitle = FString::Printf(TEXT("Loading %s"), *AArenaLevelBuilder::GetMapNameFromLayoutId(World->URL.GetOption(TEXT("Layout="), TEXT(""))));
+			OutDetail = ArenaScriptHost::GetStatus();
+			OutFraction = -1.f;
+			return true;
+		}
 		if (!bChangingMap || !World || !World->URL.HasOption(TEXT("UE2Net")))
 		{
 			return false;

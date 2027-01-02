@@ -1,4 +1,5 @@
 #include "ArenaSinglePlayer.h"
+#include "HAL/FileManager.h"
 #include "ArenaSinglePlayerPrivate.h"
 #include "ArenaGUI2K4Pages.h"
 #include "ArenaGameMode.h"
@@ -10,7 +11,10 @@
 #include "ArenaUserSettings.h"
 #include "ArenaArt.h"
 #include "ArenaRuntimeContent.h"
+#include "ArenaUE2World.h"
 #include "OpenUT2k4.h"
+#include "ScriptServer/ArenaScriptHost.h"
+#include "ScriptServer/ArenaScriptLadder.h"
 #include "GameFramework/HUD.h"
 #include "GameFramework/PlayerController.h"
 #include "Kismet/GameplayStatics.h"
@@ -123,7 +127,7 @@ namespace ArenaSPUI
 
 bool ArenaSinglePlayer::IsCampaignMatch(const UWorld* World)
 {
-	return World && World->URL.HasOption(TEXT("SinglePlayer"));
+	return World && (World->URL.HasOption(TEXT("SinglePlayer")) || (Session().bActive && Session().bScript && ArenaUE2World::IsUE2NetWorld(World) && ArenaScriptHost::IsPrivate()));
 }
 
 bool ArenaSinglePlayer::HasPendingMatch()
@@ -139,10 +143,88 @@ bool FArenaSinglePlayerPage::ShouldOpenOnMenuStart()
 
 namespace ArenaSPUI
 {
+	/** The same for a match that UT2004's own code runs: what came of it stands in a file when it is over. */
+	void TickScriptMatch(FSession& S, bool bAtOnce)
+	{
+		const double Now = FPlatformTime::Seconds();
+		if (Now < S.NextLook && !bAtOnce)
+		{
+			return;
+		}
+		S.NextLook = Now + 0.25;
+		UWorld* World = nullptr;
+		for (const FWorldContext& C : GEngine->GetWorldContexts())
+		{
+			World = C.WorldType == EWorldType::Game || C.WorldType == EWorldType::PIE ? C.World() : World;
+		}
+		if (!S.bJoined)
+		{
+			S.bJoined = ArenaUE2World::IsUE2NetWorld(World) && ArenaSinglePlayer::IsCampaignMatch(World);
+			AArenaGameMode* const Film = World && !S.bJoined ? World->GetAuthGameMode<AArenaGameMode>() : nullptr;
+			APlayerController* const Viewer = Film ? World->GetFirstPlayerController() : nullptr;
+			if (const AArenaPlayerState* const Me = Viewer ? Viewer->GetPlayerState<AArenaPlayerState>() : nullptr; Me && !S.PlayerName.IsEmpty() && Me->GetPlayerName() != S.PlayerName)
+			{
+				Film->ChangeName(Viewer, S.PlayerName, false); // (the menu shows it)
+			}
+			if (!S.bJoined && !ArenaScriptHost::IsStarting() && !ArenaScriptHost::IsPrivate())
+			{
+				S.Problem = ArenaScriptHost::GetStatus();
+				if (S.Problem.IsEmpty())
+				{
+					S.bJoined = true; // (they left during its opening film, which is part of it: a match left before its end like any other)
+					return;
+				}
+				// no match, no fees
+				UE_LOG(LogOpenUT2k4, Log, TEXT("SinglePlayer: the match did not start: %s"), *S.Problem);
+				if (S.Before)
+				{
+					S.Before->Save();
+				}
+				S.bActive = false;
+				S.bNotStarted = true;
+				S.bReturnToPage = true;
+			}
+			return;
+		}
+		ArenaScriptLadder::FOutcome Outcome;
+		if (!ArenaScriptLadder::ReadResult(S.Result, Outcome))
+		{
+			return;
+		}
+		if (!S.bResultReady)
+		{
+			S.bResultReady = true;
+			S.bCheater = Outcome.bCheater;
+			S.Result.Map = S.Map;
+			S.Result.GameName = GameTypeName(S.GameType);
+			for (const FMatchResult::FPlayer& X : S.Result.Players)
+			{
+				UE_LOG(LogOpenUT2k4, Log, TEXT("SinglePlayer: %s: team %d, kills %.0f, deaths %.0f, score %.0f, goals %d, flak %d, combos %d, headshots %d, roadkills %d"), *X.Name, X.Team, X.Kills,
+					X.Deaths, X.Score, X.Goals, X.FlakCount, X.ComboCount, X.HeadCount, X.RanOverCount);
+			}
+			UE_LOG(LogOpenUT2k4, Log, TEXT("SinglePlayer: match over: %s (team %d, scores %.0f - %.0f, %.0f s)"), S.Result.bWon ? TEXT("WON") : TEXT("lost"), S.Result.MyTeam, S.Result.TeamScore[0],
+				S.Result.TeamScore[1], S.Result.GameTime);
+		}
+		if (Outcome.bLeave && !S.bLeft && !bAtOnce)
+		{
+			// (UT2K4GameProfile.ContinueSinglePlayerGame: "disconnect")
+			S.bLeft = true;
+			if (APlayerController* const PC = World ? World->GetFirstPlayerController() : nullptr)
+			{
+				PC->ClientTravel(TEXT("/Game/Maps/MainMenu"), TRAVEL_Absolute);
+			}
+		}
+	}
+
 	/** Watches the match of the session: teams and names before the start, sprees, the result at the end, test hooks. */
 	bool TickMatch(float DeltaTime)
 	{
 		FSession& S = Session();
+		if (S.bActive && S.bScript && GEngine)
+		{
+			TickScriptMatch(S, DeltaTime <= 0.f);
+			return true;
+		}
 		if (!S.bActive || S.bResultReady || !GEngine)
 		{
 			return true;
@@ -348,6 +430,7 @@ namespace ArenaSPUI
 	{
 		if (S.bResultReady && S.Result.bValid)
 		{
+			Profile.bCheater |= S.bCheater;
 			Profile.RegisterGame(S.Result);
 		}
 		else
@@ -357,6 +440,10 @@ namespace ArenaSPUI
 			Profile.ForfeitFee = 0;
 			Profile.bInLadderGame = false;
 			Profile.bIsChallenge = false;
+		}
+		if (S.bScript)
+		{
+			IFileManager::Get().Delete(*ArenaScriptLadder::GetResultFile(), false, true, true);
 		}
 	}
 
@@ -422,6 +509,10 @@ void FArenaSinglePlayerPage::OnOpened()
 	ProfileNames = FProfile::List();
 	FSession& S = Session();
 	S.bReturnToPage = false;
+	if (S.bActive && S.bScript && !S.bResultReady)
+	{
+		TickScriptMatch(S, true); // (it has ended, or never began, this very moment)
+	}
 	// back from a match: register its result
 	if (S.bActive)
 	{
@@ -865,10 +956,11 @@ void FArenaSinglePlayerPage::PlaySelectedMatch()
 void FArenaSinglePlayerPage::StartMatch()
 {
 	AHUD* HUD = Owner.Get();
-	if (!GP || !HUD)
+	if (!GP || !HUD || (Session().bActive && Session().bScript))
 	{
 		return;
 	}
+	const TSharedPtr<FProfile> Saved = FProfile::Load(GP->ProfileName);
 	if (!GP->bIsChallenge)
 	{
 		GP->CurrentLadder = SelLadder;
@@ -896,6 +988,38 @@ void FArenaSinglePlayerPage::StartMatch()
 	S.bTeamGame = bTeam;
 	// the player's team is blue in the stock URL (?Team=1)
 	S.MyTeam = 1;
+	if (ArenaScriptHost::HasCreatures(M.LevelName))
+	{
+		// its players start in what only UT2004's own code can fly: it runs the match, and takes the rosters from the profile by itself
+		S.bScript = true;
+		S.Before = Saved;
+		ArenaArt::ClearCharacterOverrides();
+		GP->Save();
+		EnsureTicker();
+		ArenaScriptHost::FMatch Match;
+		Match.Mode = Mode;
+		Match.GameClass = M.GameType;
+		Match.Map = M.LevelName;
+		Match.Team = S.MyTeam;
+		Match.Profile = GP->ProfileName;
+		Match.Player = TEXT("?Name=") + OptionSafe(GP->PlayerName) + TEXT("?Character=") + OptionSafe(GP->PlayerCharacter);
+		// UT2K4LadderInfo.MakeURLFoMatchInfo
+		Match.Options = FString::Printf(TEXT("?SaveGame=%s"), ArenaScriptLadder::SaveGame) + (M.URLString.IsEmpty() || M.URLString.StartsWith(TEXT("?")) ? TEXT("") : TEXT("?")) + M.URLString;
+		Match.Options += M.GoalScore != 0.f ? FString::Printf(TEXT("?GoalScore=%d"), FMath::RoundToInt(M.GoalScore)) : FString();
+		Match.Options += M.NumBots > 0 ? FString::Printf(TEXT("?NumBots=%d"), M.NumBots) : FString();
+		Match.Options += M.TimeLimit > 0.f ? FString::Printf(TEXT("?TimeLimit=%d"), FMath::RoundToInt(M.TimeLimit)) : FString();
+		UE_LOG(LogOpenUT2k4, Log, TEXT("SinglePlayer: %s in %s is run by UT2004's own code: %s"), *Match.GameClass, *Match.Map, *Match.Options);
+		FString Error;
+		if (ArenaScriptHost::Start(Match, Error))
+		{
+			ArenaScriptHost::ShowFilm(HUD->GetWorld(), Match);
+		}
+		else
+		{
+			UE_LOG(LogOpenUT2k4, Warning, TEXT("SinglePlayer: %s"), *Error);
+		}
+		return;
+	}
 	TArray<FString> Names;
 	TArray<int32> Teams;
 	TSet<FString> Used;
@@ -1173,6 +1297,16 @@ bool FArenaSinglePlayerPage::Draw(FGUI& InG)
 		RebuildTabs();
 	}
 	TickScript();
+	if (FSession& S = Session(); S.bNotStarted)
+	{
+		S.bNotStarted = S.bReturnToPage = false;
+		GP.Reset();
+		LoadProfile(S.ProfileName);
+		if (!S.Problem.IsEmpty())
+		{
+			PushQuestion(S.Problem);
+		}
+	}
 	const FData& D = Get();
 	FString PageCaption = Caption(TEXT("UT2K4SP_Main"), TEXT("PageCaption"), TEXT("Tournament"));
 	if (GP)

@@ -6,6 +6,7 @@
 
 #include "ArenaScriptBody.h"
 #include "ArenaScriptBodyAnim.h"
+#include "ArenaScriptLadder.h"
 #include "ArenaScriptMinds.h"
 #include "ArenaScriptProps.h"
 #include "../ArenaBreakable.h"
@@ -113,6 +114,7 @@ FUSServerGame::FUSServerGame(UWorld& InWorld)
 
 FUSServerGame::~FUSServerGame()
 {
+	USVM::GNetMode = nullptr;
 	for (const TPair<const FUSObject*, TWeakObjectPtr<AArenaScriptBody>>& Its : PawnBodies)
 	{
 		if (AArenaScriptBody* const Body = Its.Value.Get())
@@ -304,6 +306,11 @@ bool FUSServerGame::Start(const FString& InMap, const FString& GameClass, const 
 		Usual(Its ? Its->GetDefaultObject() : nullptr, TEXT("Maps"), TEXT("UE2MapList"), true);
 	}
 
+	if (bPrivate)
+	{
+		PlayAlone(*Kind);
+	}
+
 	// ---- the game ----
 	Game = MakeActor(*Kind, nullptr, FUSVector(), FUSRotator());
 	if (!Game)
@@ -334,6 +341,50 @@ bool FUSServerGame::Start(const FString& InMap, const FString& GameClass, const 
 	UE_LOG(LogUScript, Log, TEXT("Script server: %s in %s: %d actors, %d shown, %d volumes, started in %.1f s"), *Kind->GetPathName(), *MapName, GetActors().Num(), Shown.Num(), Shapes.Num(),
 		FPlatformTime::Seconds() - Began);
 	return P.Pawn != nullptr;
+}
+
+void FUSServerGame::PlayAlone(FUSClass& Kind)
+{
+	const auto Mark = [](FUSClass* Class, TConstArrayView<const TCHAR*> Names)
+	{
+		const auto Among = [&Names](const FUSStruct& Scope)
+		{
+			for (FUSField* Its = Scope.Children; Its; Its = Its->Next)
+			{
+				if (Its->Class && Its->Class->Name == TEXT("Function") && Names.ContainsByPredicate([Its](const TCHAR* Name) { return Its->Name == Name; }))
+				{
+					static_cast<FUSFunction*>(Its)->bAlone = true;
+				}
+			}
+		};
+		if (Class && Class->EnsureLoaded())
+		{
+			Among(*Class);
+			for (const TPair<FName, FUSState*>& State : Class->StateMap)
+			{
+				if (State.Value && State.Value->Outer == Class)
+				{
+					Among(*State.Value);
+				}
+			}
+		}
+	};
+	// the game's: how good its bots are, how many, on which side, when they return; what a shot does; who leaves a vehicle to the player
+	static const TCHAR* const OfGame[] = { TEXT("TweakSkill"), TEXT("SpawnWait"), TEXT("ReduceDamage"), TEXT("AdjustDestroyObjectiveDamage"), TEXT("GetBotTeam"), TEXT("NeedPlayers"), TEXT("TooManyBots"),
+		TEXT("AddBot"), TEXT("ForceAddBot"), TEXT("AddNamedBot"), TEXT("AddBots"), TEXT("KillBot"), TEXT("KillBots"), TEXT("RestartPlayer"), TEXT("AllowBecomeActivePlayer"), TEXT("Killed") };
+	for (FUSClass* Its = &Kind; Its; Its = Its->GetSuperClass())
+	{
+		Mark(Its, OfGame);
+	}
+	// (ASGameInfo's own two show the map's film first: ours has shown it already, ArenaScriptHost::Start)
+	Mark(LoadClass(TEXT("UnrealGame.DeathMatch")), { TEXT("Login"), TEXT("StartMatch") });
+	Mark(LoadClass(TEXT("Engine.GameInfo")), { TEXT("StartMatch") });
+	Mark(LoadClass(TEXT("UT2k4Assault.ASVehicle_SpaceFighter")), { TEXT("TakeDamage") });
+	Mark(LoadClass(TEXT("UT2k4AssaultFull.ASVehicle_SpaceFighter_Skaarj")), { TEXT("GetBotError") });
+	Mark(LoadClass(TEXT("UnrealGame.TurretController")), { TEXT("Possess") });
+	Mark(LoadClass(TEXT("Engine.WeaponPickup")), { TEXT("GetRespawnTime") });
+	Mark(LoadClass(TEXT("Onslaught.ONSSquadAI")), { TEXT("BotEnteredVehicle") });
+	USVM::GNetMode = USProps().NetMode.Ptr<uint8>(Level);
 }
 
 FUSObject* FUSServerGame::GetLocalPlayerController()
@@ -743,6 +794,7 @@ void FUSServerGame::Tick(float DeltaSeconds)
 			NextURL = Next;
 		}
 	}
+	ArenaScriptLadder::Tick(*this, Game);
 	CleanupDestroyed();
 	FlushWarningRepeats();
 }

@@ -30,6 +30,10 @@ namespace ArenaScriptHost
 		TOptional<bool> Translocator;
 		int32 Team = 0;
 		bool bWatch = false;
+		/** A match of the single player tournament (ArenaScriptLadder): whose, and the options that UT2004 gives it instead of the ones above. */
+		FString Profile, Options;
+		/** ?Name=...?Character=...: whom its player plays, if that isn't what the settings say. */
+		FString Player;
 		/** Others may join (Host Game: LISTEN), by the Host Game settings. Else only this computer can. */
 		bool bPublic = false;
 	};
@@ -46,10 +50,18 @@ namespace ArenaScriptHost
 
 	/** Starts the server; this program joins as soon as it is there. False: it couldn't be started. */
 	OPENUT2K4_API bool Start(const FMatch& Match, FString& OutError);
+	/**
+	 * Assault's maps open with a film in the player's own games (ASGameInfo.Login). A server's players never see it, so our own game shows it, in a
+	 * level without a match, while the server starts. Where there is none it is over at once.
+	 */
+	OPENUT2K4_API void ShowFilm(UWorld* World, const FMatch& Match);
 	/** From Start until we have joined, or have not. */
 	OPENUT2K4_API bool IsStarting();
 	/** What goes on, or what went wrong. */
 	OPENUT2K4_API FString GetStatus();
+	/** The film that opens the map has been shown, or there is none (AArenaGameMode, ?FilmFirst=1). */
+	OPENUT2K4_API void FilmOver();
+	OPENUT2K4_API bool IsFilmOver();
 	/** Ends the server of the last Start, if there is one. */
 	OPENUT2K4_API void Stop();
 	/**

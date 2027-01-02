@@ -440,6 +440,7 @@ void FArenaMenuScreens::StartMatch(EStart How)
 		{
 			FString Error;
 			HostMessage = ArenaScriptHost::Start(Match, Error) ? FString() : Error;
+			ArenaScriptHost::ShowFilm(HUD->GetWorld(), Match);
 		}
 		return;
 	}

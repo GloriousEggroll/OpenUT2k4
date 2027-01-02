@@ -469,9 +469,8 @@ Known limits:
   that is damaged they board first and get out again, so that it is theirs, and then mend it (`UArenaRules_ONS::ClaimsFirst`).
 - Assault, 5 against 5 at skill 3, first objective of AS-RobotFactory: 197 and 263 s in our game, 239 to 325 s in four matches of the
   original. Maps whose players start in a space fighter (AS-MotherShip, AS-BP2-Acatana,
-  AS-BP2-Jumpship) are run by UT2004's own code from Instant Action and Host Game (UnrealScript.md). In the ladder of the single
-  player game AS-MotherShip still goes by our rules, with a gunship of ours for a fighter, and there bots rarely get past the first
-  objective. Matches with a fixed time step always go the same way: another
+  AS-BP2-Jumpship) are run by UT2004's own code, from Instant Action, Host Game and the ladder of the single player game
+  (UnrealScript.md). Matches with a fixed time step always go the same way: another
   number of bots, or another skill, makes another match.
 
 ---

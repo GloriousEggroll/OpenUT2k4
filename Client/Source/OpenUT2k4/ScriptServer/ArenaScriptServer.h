@@ -157,9 +157,11 @@ public:
 	virtual FUSObject* GetLocalPlayerController() override;
 	/** The player has come: PlayerController.AddCheats. */
 	void Welcome(FUSObject& Player);
+	FUSClass* LoadClass(const TCHAR* Path) const;
 
 private:
-	FUSClass* LoadClass(const TCHAR* Path) const;
+	/** Such a game's rules are those of NM_Standalone (USVM::GNetMode). */
+	void PlayAlone(FUSClass& Kind);
 	FUSObject* MakeActor(FUSClass& Class, FUSObject* Owner, const FUSVector& At, const FUSRotator& Turned);
 	void BeginLevel();
 	void BeginTouch(FUSObject& One, FUSObject& Other);

@@ -1262,7 +1262,7 @@ by their bounds to the sizes in the tables, so a replacement of a different scal
   drivers go for their team's current objective and shoot destroy objectives and enemy turrets. A sentinel whose
   `VehicleEvent` is a `DestroyVehicleObjective`'s tag is that objective (AS-MotherShip's sentinels): damage to it is
   the objective's. Players whose spawn manager forces a space fighter (`ForcedPawnClass`, AS-MotherShip's space part)
-  spawn in our gunship. With vehicles for the attackers, objectives that need one (`bMustBoardVehicleFirst`, vehicle
+  spawn in our gunship (only when such a map is opened by its URL: the menus leave it to UT2004's own code, Docs/UnrealScript.md). With vehicles for the attackers, objectives that need one (`bMustBoardVehicleFirst`, vehicle
   paths) are played; objectives the paths do not reach with the movers at rest are kept (the movers run). UE2
   `UseTrigger`s fire their event on Use. When the attacking bots make no progress for 20 s and their path crosses a
   closed mover, they touch / use / shoot what opens it, or wait in front of it (`UpdateMoverStall`). In `?UE2Net=1`
@@ -1445,6 +1445,8 @@ rules.
   result (winner, scores, kills, deaths, goals, sprees, multi kills) is registered, the profile is saved and the menu
   reopens on the tournament with the details and the special events (ladders opening, the draft, qualification
   messages, team updates, challenges, injuries, the championship). Leaving a match early keeps the forfeit fee.
+  Maps whose players start in a space fighter, or with creatures of their own (AS-MotherShip, AS-BP2-Acatana, AS-BP2-Jumpship, AS-BP2-Outback), are run by
+  UT2004's own code (Docs/UnrealScript.md, "The ladder's matches").
 * Profiles: JSON in `<user data>/SinglePlayer/<name>.json` (`-SPProfileDir=<dir>` for tests); the high scores in
   `HighScores.json` next to them.
 * **Special awards**: the match keeps per player counters (`ArenaMatchStats.h`, a world subsystem fed by the death and

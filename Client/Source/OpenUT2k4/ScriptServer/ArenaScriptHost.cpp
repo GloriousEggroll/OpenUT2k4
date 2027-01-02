@@ -10,15 +10,20 @@
 #include "../UScript/ArenaUScript.h"
 #include "../UScript/UScriptBridge.h"
 #include "../UScript/UScriptRuntime.h"
+#include "ArenaScriptLadder.h"
 
 #include "Algo/AnyOf.h"
 #include "Containers/Ticker.h"
+#include "Engine/Engine.h"
+#include "Engine/World.h"
+#include "HAL/FileManager.h"
 #include "HAL/PlatformMisc.h"
 #include "HAL/PlatformProcess.h"
 #include "Misc/CommandLine.h"
 #include "Misc/CoreDelegates.h"
 #include "Misc/DelayedAutoRegister.h"
 #include "Misc/FileHelper.h"
+#include "Kismet/GameplayStatics.h"
 #include "Misc/Parse.h"
 #include "SocketSubsystem.h"
 #include "Sockets.h"
@@ -36,6 +41,22 @@ namespace ArenaScriptHostLocal
 	/** Since when nothing connects us to it any more. */
 	double LostAt = 0.0;
 	FString Problem;
+	/** We show the map's film meanwhile, and join when it is over. */
+	bool bFilm = false;
+	/** Since when nobody watches that film any more. */
+	double FilmLeftAt = 0.0;
+
+	bool IsFilmThere()
+	{
+		for (const FWorldContext& Context : GEngine->GetWorldContexts())
+		{
+			if (const UWorld* const World = Context.World(); (World && World->URL.HasOption(TEXT("FilmFirst"))) || Context.TravelURL.Contains(TEXT("FilmFirst")))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
 
 	/** Nobody has that port (and the next one, for the server's queries) on this computer. Wanted 0: any. Gives the port, or 0. */
 	int32 FindFreePort(int32 Wanted, bool bLocal)
@@ -80,7 +101,22 @@ namespace ArenaScriptHostLocal
 			UE_LOG(LogOpenUT2k4, Log, TEXT("Script game: its server has ended"));
 		}
 		bStarting = false;
+		bFilm = false;
 		LostAt = 0.0;
+	}
+
+	/** The film is there and its match won't come: back to the menu, which says why. */
+	void LeaveFilm()
+	{
+		for (const FWorldContext& Context : GEngine->GetWorldContexts())
+		{
+			const UWorld* const World = Context.World();
+			APlayerController* const Viewer = World && World->URL.HasOption(TEXT("FilmFirst")) && Context.TravelURL.IsEmpty() ? World->GetFirstPlayerController() : nullptr;
+			if (Viewer)
+			{
+				Viewer->ClientTravel(TEXT("/Game/Maps/MainMenu"), TRAVEL_Absolute);
+			}
+		}
 	}
 
 	bool Tick(float)
@@ -107,6 +143,10 @@ namespace ArenaScriptHostLocal
 		}
 		if (!Server.IsValid())
 		{
+			if (!Problem.IsEmpty())
+			{
+				LeaveFilm();
+			}
 			return true;
 		}
 		if (!FPlatformProcess::IsProcRunning(Server))
@@ -114,6 +154,16 @@ namespace ArenaScriptHostLocal
 			Problem = bStarting ? TEXT("The game's server could not start. Its log, OpenUT2k4ScriptGame.log, says why.") : TEXT("The game's server has stopped.");
 			UE_LOG(LogOpenUT2k4, Warning, TEXT("Script game: %s"), *Problem);
 			EndServer();
+			return true;
+		}
+		if (bStarting && bFilm)
+		{
+			// (left for the menu, by Escape)
+			FilmLeftAt = IsFilmThere() ? 0.0 : FilmLeftAt > 0.0 ? FilmLeftAt : Now;
+			if (FilmLeftAt > 0.0 && Now - FilmLeftAt > 1.0)
+			{
+				EndServer();
+			}
 			return true;
 		}
 		if (bStarting)
@@ -256,7 +306,7 @@ FString ArenaScriptHost::MakeOptions(const FMatch& Match)
 	FString Out = FString::Printf(TEXT("?NumBots=%d?MinPlayers=%d?Difficulty=%d"), Match.Bots, Match.MinPlayers >= 0 ? Match.MinPlayers : Match.Bots + (Match.bWatch || !Match.Bots ? 0 : 1), Match.Skill);
 	if (Match.TimeLimit >= 0)
 	{
-		Out += FString::Printf(TEXT("?TimeLimit=%d"), Match.TimeLimit);
+		Out += FString::Printf(TEXT("?%s=%d"), Match.Mode == TEXT("AS") ? TEXT("RoundTimeLimit") : TEXT("TimeLimit"), Match.TimeLimit); // (ASGameInfo has none for the whole match)
 	}
 	if (Match.Translocator.IsSet())
 	{
@@ -312,7 +362,13 @@ bool ArenaScriptHost::Start(const FMatch& Match, FString& OutError)
 		Url += TEXT("?UE2Private=1?MaxPlayers=1?MaxSpectators=1");
 		Args += TEXT(" -UE2ServerBind=127.0.0.1 -UE2NoUplink");
 	}
-	Url += MakeOptions(Match);
+	Url += Match.Profile.IsEmpty() ? MakeOptions(Match) : Match.Options;
+	Address += Match.Player;
+	IFileManager::Get().Delete(*ArenaScriptLadder::GetResultFile(), false, true, true);
+	if (!Match.Profile.IsEmpty())
+	{
+		Args += ArenaScriptLadder::MakeArguments(Match.Profile);
+	}
 	// (everybody on this computer can read a command line: passwords go by the environment)
 	FPlatformMisc::SetEnvironmentVar(TEXT("OPENUT2K4_ADMIN_PASSWORD"), Match.bPublic ? *S->HostAdminPassword : TEXT(""));
 	FPlatformMisc::SetEnvironmentVar(TEXT("OPENUT2K4_GAME_PASSWORD"), Match.bPublic ? *S->HostPassword : TEXT(""));
@@ -333,6 +389,35 @@ bool ArenaScriptHost::Start(const FMatch& Match, FString& OutError)
 	StartedAt = FPlatformTime::Seconds();
 	UE_LOG(LogOpenUT2k4, Log, TEXT("Script game: %s in %s, on port %d"), *Match.GameClass, *Match.Map, Port);
 	return true;
+}
+
+void ArenaScriptHost::ShowFilm(UWorld* World, const FMatch& Match)
+{
+	using namespace ArenaScriptHostLocal;
+	if (!bStarting || !World || Match.Mode != TEXT("AS") || Match.bPublic || Match.bWatch)
+	{
+		return;
+	}
+	bFilm = true;
+	FilmLeftAt = 0.0;
+	const FString Layout = AArenaLevelBuilder::MakeLayoutId(Match.Map);
+	const int32 Minutes = UGameplayStatics::GetIntOption(Match.Profile.IsEmpty() ? MakeOptions(Match) : Match.Options, TEXT("RoundTimeLimit"), 0); // (its clock is seen)
+	const FString Player = Match.Player.IsEmpty() ? TEXT("?Name=") + UArenaUserSettings::Get()->PlayerName.Replace(TEXT("?"), TEXT("")).Replace(TEXT("="), TEXT("")) : Match.Player;
+	UGameplayStatics::OpenLevel(World, FName(*AArenaLevelBuilder::GetLevelForLayout(Layout)), true,
+		FString::Printf(TEXT("Mode=AS?Layout=%s?Bots=0?FilmFirst=1?Team=%d%s%s%s"), *Layout, Match.Team, *Player, Minutes > 0 ? *FString::Printf(TEXT("?Time=%d"), Minutes) : TEXT(""),
+			Match.Profile.IsEmpty() ? TEXT("") : TEXT("?SinglePlayer=1")));
+}
+
+void ArenaScriptHost::FilmOver()
+{
+	using namespace ArenaScriptHostLocal;
+	bFilm = false;
+	StartedAt = FPlatformTime::Seconds();
+}
+
+bool ArenaScriptHost::IsFilmOver()
+{
+	return !ArenaScriptHostLocal::bFilm;
 }
 
 bool ArenaScriptHost::IsPrivate()

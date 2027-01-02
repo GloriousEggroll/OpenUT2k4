@@ -224,6 +224,9 @@ struct FUSStateFrame
 	FUSObject* LatentObject = nullptr;
 	/** The frame currently executing this state code (GotoState/GotoLabel update it too). */
 	FUSFrame* ActiveFrame = nullptr;
+	/** Its EndState is running; and it has gone on to another state from there. */
+	bool bEnding = false;
+	bool bWentOn = false;
 	/** Events that Disable('Name') has switched off, by USVM::GetProbe: until it goes to another state. */
 	uint64 Disabled = 0;
 };
@@ -411,6 +414,8 @@ struct FUSFunction : FUSStruct
 	TUniquePtr<FUSFunction> InOwnGames;
 	/** Told when its script begins and when it is done (FArenaScriptCanvas::CoverScreen). */
 	void (*Around)(bool bBegins) = nullptr;
+	/** Asks whether the game is somebody's own (NM_Standalone) for a rule of the game: USVM::GNetMode. */
+	bool bAlone = false;
 	/** Inferred Context/Switch types; the token's size byte indexes this (255 = unknown). */
 	TArray<FUSExprType> ExprTypes;
 	bool bExprTypesDone = false;
@@ -539,6 +544,12 @@ namespace USVM
 	extern uint8* GPropAddr;
 	/** Set when the current top-level call must unwind (runaway loop, fatal script error). */
 	extern bool GAbort;
+	/**
+	 * LevelInfo.NetMode of a script game server that runs a match for one player at this very computer. UT2004 plays such a match without a server,
+	 * and some of its rules ask for that (how good the bots of Assault are, how soon they return). Those functions (FUSFunction::bAlone) find NM_Standalone
+	 * there, for as long as their own script runs; what they call, and all else, finds the server that it is. Null: no such match.
+	 */
+	extern uint8* GNetMode;
 	/** Called for every object script makes with `new` (UScriptGUI: UE2's instanced GUI subobjects). */
 	extern void (*GOnNewObject)(FUSObject*);
 	/** Script new and the 3374 native object pool share validation, ownership and Created. */
